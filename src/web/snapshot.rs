@@ -1171,6 +1171,7 @@ mod tests {
                         started_at_ms: None,
                         finished_at_ms: None,
                         test_gate: None,
+                        spec_gate: None,
                     },
                     GraphNode {
                         id: "step-2".to_string(),
@@ -1186,6 +1187,7 @@ mod tests {
                         started_at_ms: None,
                         finished_at_ms: None,
                         test_gate: None,
+                        spec_gate: None,
                     },
                     GraphNode {
                         id: "step-3".to_string(),
@@ -1201,6 +1203,7 @@ mod tests {
                         started_at_ms: None,
                         finished_at_ms: None,
                         test_gate: None,
+                        spec_gate: None,
                     },
                 ],
                 edges: vec![GraphEdge {
@@ -1287,6 +1290,7 @@ mod tests {
             started_at_ms: None,
             finished_at_ms: None,
             test_gate: None,
+            spec_gate: None,
         };
         let run = GraphRun {
             plan: GraphPlan {
@@ -1507,6 +1511,7 @@ mod tests {
             started_at_ms: None,
             finished_at_ms: None,
             test_gate: None,
+            spec_gate: None,
         };
         let initial = PlanChange {
             rev: 1,
@@ -1602,6 +1607,7 @@ mod tests {
             started_at_ms: None,
             finished_at_ms: None,
             test_gate: None,
+            spec_gate: None,
         };
         let applied = PlanChange {
             rev: 2,
@@ -1751,6 +1757,7 @@ mod tests {
                         started_at_ms: None,
                         finished_at_ms: None,
                         test_gate: None,
+                        spec_gate: None,
                     },
                     GraphNode {
                         id: "s2".to_string(),
@@ -1766,6 +1773,7 @@ mod tests {
                         started_at_ms: None,
                         finished_at_ms: None,
                         test_gate: None,
+                        spec_gate: None,
                     },
                     GraphNode {
                         id: "s3".to_string(),
@@ -1781,6 +1789,7 @@ mod tests {
                         started_at_ms: None,
                         finished_at_ms: None,
                         test_gate: None,
+                        spec_gate: None,
                     },
                 ],
                 edges: Vec::new(),
@@ -1844,6 +1853,7 @@ mod tests {
                         started_at_ms: None,
                         finished_at_ms: None,
                         test_gate: None,
+                        spec_gate: None,
                     }],
                     edges: Vec::new(),
                 },
@@ -2149,6 +2159,7 @@ mod tests {
                     started_at_ms: None,
                     finished_at_ms: None,
                     test_gate: None,
+                    spec_gate: None,
                 }],
                 edges: Vec::new(),
             },

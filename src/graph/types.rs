@@ -58,6 +58,8 @@ pub struct GraphNode {
     pub finished_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub test_gate: Option<super::spec_first::TestGate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec_gate: Option<super::spec_first::SpecGate>,
 }
 
 /// FR-963: one planned task (one runner turn or less).

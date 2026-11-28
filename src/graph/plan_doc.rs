@@ -612,6 +612,7 @@ pub fn validate_plan_with_limit(
             started_at_ms: None,
             finished_at_ms: None,
             test_gate: None,
+            spec_gate: None,
         });
     }
 
@@ -1041,6 +1042,7 @@ pub fn one_node_plan_on(prompt: &str, runner: &str, model: &str, cause: &str) ->
                 started_at_ms: None,
                 finished_at_ms: None,
                 test_gate: None,
+                spec_gate: None,
             }],
             edges: Vec::new(),
             limits: default_limits(),
@@ -1280,6 +1282,7 @@ mod tests {
                 started_at_ms: None,
                 finished_at_ms: None,
                 test_gate: None,
+                spec_gate: None,
             }],
             edges: vec![],
             limits: default_limits(),

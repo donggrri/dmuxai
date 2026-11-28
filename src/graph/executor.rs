@@ -740,6 +740,7 @@ mod tests {
                     started_at_ms: None,
                     finished_at_ms: None,
                     test_gate: None,
+                    spec_gate: None,
                 },
                 GraphNode {
                     id: "step-1".to_owned(),
@@ -755,6 +756,7 @@ mod tests {
                     started_at_ms: None,
                     finished_at_ms: None,
                     test_gate: None,
+                    spec_gate: None,
                 },
                 GraphNode {
                     id: "step-2".to_owned(),
@@ -770,6 +772,7 @@ mod tests {
                     started_at_ms: None,
                     finished_at_ms: None,
                     test_gate: None,
+                    spec_gate: None,
                 },
                 GraphNode {
                     id: "step-3".to_owned(),
@@ -785,6 +788,7 @@ mod tests {
                     started_at_ms: None,
                     finished_at_ms: None,
                     test_gate: None,
+                    spec_gate: None,
                 },
                 GraphNode {
                     id: "step-4".to_owned(),
@@ -800,6 +804,7 @@ mod tests {
                     started_at_ms: None,
                     finished_at_ms: None,
                     test_gate: None,
+                    spec_gate: None,
                 },
             ],
             edges: vec![
@@ -911,6 +916,7 @@ mod tests {
                     started_at_ms: None,
                     finished_at_ms: None,
                     test_gate: None,
+                    spec_gate: None,
                 },
                 GraphNode {
                     id: "impl-1".to_owned(),
@@ -926,6 +932,7 @@ mod tests {
                     started_at_ms: None,
                     finished_at_ms: None,
                     test_gate: None,
+                    spec_gate: None,
                 },
                 GraphNode {
                     id: "research-1".to_owned(),
@@ -941,6 +948,7 @@ mod tests {
                     started_at_ms: None,
                     finished_at_ms: None,
                     test_gate: None,
+                    spec_gate: None,
                 },
             ],
             edges: vec![],

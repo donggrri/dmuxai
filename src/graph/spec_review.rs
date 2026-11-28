@@ -1157,6 +1157,7 @@ mod tests {
             started_at_ms: None,
             finished_at_ms: None,
             test_gate: None,
+            spec_gate: None,
         }
     }
 

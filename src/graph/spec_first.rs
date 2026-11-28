@@ -1,9 +1,10 @@
 //! Spec-first plan insertion, gates, and prompts (SPEC-spec-first-workflow FR-3503..FR-3512).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -22,6 +23,13 @@ const OLD_ALLOWED_ROLES: &str =
 const NEW_ALLOWED_ROLES: &str =
     "Allowed roles: spec, research, explore, test, implement, draft, plan, route, review.";
 
+/// Default interval between progress heartbeats emitted while `test_command`
+/// runs (FR-3517 / #378).
+pub const TEST_GATE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
+
+const TEST_GATE_TAIL_BYTES: usize = 8 * 1024;
+const TEST_GATE_RAW_CAP_BYTES: usize = TEST_GATE_TAIL_BYTES * 2;
+
 /// Recorded test gate outcome (FR-3509/FR-3510).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TestGate {
@@ -32,10 +40,20 @@ pub struct TestGate {
     pub output_tail: String,
 }
 
-/// Result of the spec diff gate (FR-3508).
+/// Recorded spec gate outcome (FR-3508/FR-3515).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpecGate {
+    /// `"changed"`, `"unchanged"`, or `"skipped"`.
+    pub outcome: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
+}
+
+/// Result of the spec diff gate (FR-3508/FR-3515).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SpecGateResult {
     Ok,
+    Unchanged(Vec<String>),
     Skipped(&'static str),
     Failed(String),
 }
@@ -185,6 +203,7 @@ fn make_spec_node(id: &str, template: &GraphNode, user_prompt: &str, spec_dir: &
         started_at_ms: None,
         finished_at_ms: None,
         test_gate: None,
+        spec_gate: None,
     }
 }
 
@@ -203,6 +222,7 @@ fn make_test_node(id: &str, template: &GraphNode, user_prompt: &str) -> GraphNod
         started_at_ms: None,
         finished_at_ms: None,
         test_gate: None,
+        spec_gate: None,
     }
 }
 
@@ -542,27 +562,141 @@ pub fn changed_spec_paths(
         .collect()
 }
 
+fn existing_spec_under_dir(
+    workspace: &Path,
+    spec_dir: &str,
+    canon_spec_dir: &Path,
+    candidate: &str,
+) -> Option<String> {
+    let dir = spec_dir.trim().trim_matches('/').replace('\\', "/");
+    if dir.is_empty() {
+        return None;
+    }
+    let rel = candidate.replace('\\', "/");
+    let rel = rel.strip_prefix("./").unwrap_or(&rel);
+    if rel.is_empty()
+        || rel.starts_with('/')
+        || rel == dir
+        || !path_under_spec_dir(rel, &dir)
+        || rel
+            .split('/')
+            .any(|comp| comp.is_empty() || comp == "." || comp == "..")
+    {
+        return None;
+    }
+    let full = workspace.join(rel);
+    if !full.is_file() {
+        return None;
+    }
+    let canon = std::fs::canonicalize(&full).ok()?;
+    if !canon.starts_with(canon_spec_dir) {
+        return None;
+    }
+    Some(rel.to_owned())
+}
+
+/// Existing regular files under `spec_dir` explicitly named in `texts`
+/// (workspace-relative, sorted, deduplicated; rejects traversal or symlinks
+/// outside `spec_dir`, FR-3515 / #376).
+pub fn referenced_existing_specs<'a>(
+    workspace: &Path,
+    spec_dir: &str,
+    texts: impl IntoIterator<Item = &'a str>,
+) -> Vec<String> {
+    let dir = spec_dir.trim().trim_matches('/').replace('\\', "/");
+    if dir.is_empty() {
+        return Vec::new();
+    }
+    let Ok(canon_spec_dir) = std::fs::canonicalize(workspace.join(&dir)) else {
+        return Vec::new();
+    };
+    let dir_prefix = format!("{dir}/");
+    let mut found = BTreeSet::new();
+
+    for text in texts {
+        for raw_token in text.split(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | '"' | '\'' | '`' | ',' | ';'
+                )
+        }) {
+            if raw_token.is_empty() {
+                continue;
+            }
+            let without_fragment = raw_token.split_once('#').map_or(raw_token, |(p, _)| p);
+            let normalized = without_fragment.replace('\\', "/");
+            let trimmed = normalized
+                .trim_end_matches(['.', ':', '?', '!'])
+                .trim_start_matches([':', '?', '!']);
+            let trimmed = trimmed.strip_prefix("./").unwrap_or(trimmed);
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(idx) = trimmed.find(&dir_prefix) {
+                let slice = &trimmed[idx..];
+                if let Some(valid) =
+                    existing_spec_under_dir(workspace, &dir, &canon_spec_dir, slice)
+                {
+                    found.insert(valid);
+                    continue;
+                }
+            }
+            if !trimmed.contains('/') && trimmed.starts_with("SPEC-") && trimmed.ends_with(".md") {
+                let joined = format!("{dir}/{trimmed}");
+                if let Some(valid) =
+                    existing_spec_under_dir(workspace, &dir, &canon_spec_dir, &joined)
+                {
+                    found.insert(valid);
+                }
+            }
+        }
+    }
+
+    found.into_iter().collect()
+}
+
+/// Existing spec files under `spec_dir` named by a plan's user prompt, node
+/// jobs, or tasks (FR-3515 / #376).
+pub fn plan_spec_references(plan: &GraphPlan, workspace: &Path, spec_dir: &str) -> Vec<String> {
+    let mut texts: Vec<&str> = Vec::with_capacity(1 + plan.nodes.len() + plan.tasks.len() * 2);
+    texts.push(plan.user_prompt.as_str());
+    for node in &plan.nodes {
+        texts.push(node.job.as_str());
+    }
+    for task in &plan.tasks {
+        texts.push(task.title.as_str());
+        texts.push(task.done_check.as_str());
+        for area in &task.areas {
+            texts.push(area.as_str());
+        }
+    }
+    referenced_existing_specs(workspace, spec_dir, texts)
+}
+
 pub fn check_spec_gate(
     before: Option<&BTreeMap<String, String>>,
     workspace: &Path,
     spec_dir: &str,
     lite: bool,
 ) -> SpecGateResult {
+    check_spec_gate_with_refs(before, workspace, spec_dir, lite, &[])
+}
+
+/// Like [`check_spec_gate`], but allows an unchanged spec when `referenced_specs`
+/// names one or more existing regular files under `spec_dir` (FR-3515 / #376).
+pub fn check_spec_gate_with_refs(
+    before: Option<&BTreeMap<String, String>>,
+    workspace: &Path,
+    spec_dir: &str,
+    lite: bool,
+    referenced_specs: &[String],
+) -> SpecGateResult {
     let after = match snapshot_impl(workspace, Some(spec_dir)) {
         Some(map) => map,
         None => return SpecGateResult::Skipped("spec gate skipped (not a git workspace)"),
     };
     let changed = changed_since(before, &after);
-
-    if changed.is_empty() {
-        return SpecGateResult::Failed(format!("spec step did not write a spec under {spec_dir}"));
-    }
-
-    let under_spec: Vec<String> = changed
-        .iter()
-        .filter(|p| path_under_spec_dir(p, spec_dir))
-        .cloned()
-        .collect();
 
     if !lite {
         let outside: Vec<String> = changed
@@ -578,11 +712,108 @@ pub fn check_spec_gate(
         }
     }
 
+    let under_spec: Vec<String> = changed
+        .iter()
+        .filter(|p| path_under_spec_dir(p, spec_dir))
+        .cloned()
+        .collect();
+
     if under_spec.is_empty() {
+        if !referenced_specs.is_empty()
+            && let Ok(canon_spec_dir) =
+                std::fs::canonicalize(workspace.join(spec_dir.trim().trim_matches('/')))
+        {
+            let valid: Vec<String> = referenced_specs
+                .iter()
+                .filter_map(|p| existing_spec_under_dir(workspace, spec_dir, &canon_spec_dir, p))
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            if !valid.is_empty() {
+                return SpecGateResult::Unchanged(valid);
+            }
+        }
         return SpecGateResult::Failed(format!("spec step did not write a spec under {spec_dir}"));
     }
 
     SpecGateResult::Ok
+}
+
+struct RollingTail {
+    buf: VecDeque<u8>,
+    cap: usize,
+}
+
+impl RollingTail {
+    fn new(cap: usize) -> Self {
+        Self {
+            buf: VecDeque::with_capacity(cap),
+            cap,
+        }
+    }
+
+    fn push(&mut self, bytes: &[u8]) {
+        if self.cap == 0 || bytes.is_empty() {
+            return;
+        }
+        if bytes.len() >= self.cap {
+            self.buf.clear();
+            self.buf.extend(&bytes[bytes.len() - self.cap..]);
+            return;
+        }
+        let overflow = self
+            .buf
+            .len()
+            .saturating_add(bytes.len())
+            .saturating_sub(self.cap);
+        if overflow > 0 {
+            self.buf.drain(..overflow);
+        }
+        self.buf.extend(bytes);
+    }
+
+    fn to_lossy_string(&self) -> String {
+        let (a, b) = self.buf.as_slices();
+        let mut all = Vec::with_capacity(a.len() + b.len());
+        all.extend_from_slice(a);
+        all.extend_from_slice(b);
+        String::from_utf8_lossy(&all).into_owned()
+    }
+}
+
+fn drain_pipe(mut reader: impl io::Read, tail: Arc<Mutex<RollingTail>>) {
+    let mut buf = [0u8; 8192];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if let Ok(mut guard) = tail.lock() {
+                    guard.push(&buf[..n]);
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+}
+
+fn finish_output_tail(
+    out_handle: Option<std::thread::JoinHandle<()>>,
+    err_handle: Option<std::thread::JoinHandle<()>>,
+    tail: &Arc<Mutex<RollingTail>>,
+) -> String {
+    if let Some(handle) = out_handle {
+        let _ = handle.join();
+    }
+    if let Some(handle) = err_handle {
+        let _ = handle.join();
+    }
+    let raw = tail
+        .lock()
+        .map(|guard| guard.to_lossy_string())
+        .unwrap_or_default();
+    let masked = mask_sensitive_tokens(&raw);
+    truncate_tail_utf8(&masked, TEST_GATE_TAIL_BYTES).to_owned()
 }
 
 #[cfg(unix)]
@@ -608,12 +839,28 @@ fn kill_child_process_group(child: &mut std::process::Child) {
     let _ = child.wait();
 }
 
-/// Runs `sh -c cmd` and records output (FR-3509).
+/// Runs `sh -c cmd` and records output (FR-3509, FR-3517).
 pub fn run_test_command(
     workspace: &Path,
     cmd: &str,
     timeout: Duration,
 ) -> (TestGate, Result<(), String>) {
+    run_test_command_with_heartbeat(workspace, cmd, timeout, Duration::ZERO, |_| {})
+}
+
+/// Runs `sh -c cmd`, draining stdout and stderr concurrently into a bounded
+/// tail buffer while the child runs, and calling `on_heartbeat(elapsed)` every
+/// `heartbeat_interval` (when non-zero) (FR-3509, FR-3517 / #378).
+pub fn run_test_command_with_heartbeat<F>(
+    workspace: &Path,
+    cmd: &str,
+    timeout: Duration,
+    heartbeat_interval: Duration,
+    mut on_heartbeat: F,
+) -> (TestGate, Result<(), String>)
+where
+    F: FnMut(Duration),
+{
     let start = Instant::now();
     let mut command = Command::new("sh");
     command.arg("-c").arg(cmd).current_dir(workspace);
@@ -637,12 +884,24 @@ pub fn run_test_command(
         }
     };
 
+    let tail_buf = Arc::new(Mutex::new(RollingTail::new(TEST_GATE_RAW_CAP_BYTES)));
+    let out_handle = child.stdout.take().map(|out| {
+        let buf = Arc::clone(&tail_buf);
+        std::thread::spawn(move || drain_pipe(out, buf))
+    });
+    let err_handle = child.stderr.take().map(|err| {
+        let buf = Arc::clone(&tail_buf);
+        std::thread::spawn(move || drain_pipe(err, buf))
+    });
+
     let deadline = start + timeout;
+    let mut next_heartbeat = (!heartbeat_interval.is_zero()).then(|| start + heartbeat_interval);
     let status = loop {
         match child.try_wait() {
             Ok(Some(s)) => break Some(s),
             Ok(None) => {
-                if Instant::now() >= deadline {
+                let now = Instant::now();
+                if now >= deadline {
                     #[cfg(unix)]
                     kill_child_process_group(&mut child);
                     #[cfg(not(unix))]
@@ -650,21 +909,34 @@ pub fn run_test_command(
                         let _ = child.kill();
                         let _ = child.wait();
                     }
+                    let tail = finish_output_tail(out_handle, err_handle, &tail_buf);
                     let gate = TestGate {
                         source: "command".to_owned(),
                         command: cmd.to_owned(),
                         exit: 124,
                         duration_ms: start.elapsed().as_millis() as u64,
-                        output_tail: String::new(),
+                        output_tail: tail,
                     };
                     let secs = timeout.as_secs();
                     return (gate, Err(format!("test_command timed out after {secs}s")));
+                }
+                if let Some(due) = next_heartbeat
+                    && now >= due
+                {
+                    on_heartbeat(now.saturating_duration_since(start));
+                    next_heartbeat = Some(now + heartbeat_interval);
                 }
                 std::thread::sleep(Duration::from_millis(25));
             }
             Err(e) => {
                 #[cfg(unix)]
                 kill_child_process_group(&mut child);
+                #[cfg(not(unix))]
+                {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                let _ = finish_output_tail(out_handle, err_handle, &tail_buf);
                 let gate = TestGate {
                     source: "command".to_owned(),
                     command: cmd.to_owned(),
@@ -677,20 +949,8 @@ pub fn run_test_command(
         }
     };
 
-    let mut stdout = String::new();
-    let mut stderr = String::new();
-    if let Some(mut out) = child.stdout.take() {
-        let _ = std::io::Read::read_to_string(&mut out, &mut stdout);
-    }
-    if let Some(mut err) = child.stderr.take() {
-        let _ = std::io::Read::read_to_string(&mut err, &mut stderr);
-    }
-
     let exit = status.map(|s| s.code().unwrap_or(1)).unwrap_or(124);
-    let combined = format!("{stdout}{stderr}");
-    let masked = mask_sensitive_tokens(&combined);
-    const TAIL: usize = 8 * 1024;
-    let tail = truncate_tail_utf8(&masked, TAIL).to_owned();
+    let tail = finish_output_tail(out_handle, err_handle, &tail_buf);
     let gate = TestGate {
         source: "command".to_owned(),
         command: cmd.to_owned(),
@@ -758,6 +1018,7 @@ mod tests {
                 started_at_ms: None,
                 finished_at_ms: None,
                 test_gate: None,
+                spec_gate: None,
             }],
             edges: vec![],
             limits: Default::default(),
@@ -797,6 +1058,7 @@ mod tests {
                 started_at_ms: None,
                 finished_at_ms: None,
                 test_gate: None,
+                spec_gate: None,
             }],
             ..sample_write_plan()
         };
@@ -843,6 +1105,7 @@ mod tests {
                 started_at_ms: None,
                 finished_at_ms: None,
                 test_gate: None,
+                spec_gate: None,
             },
         );
         plan.edges.push(GraphEdge {
@@ -948,6 +1211,7 @@ mod tests {
                 started_at_ms: None,
                 finished_at_ms: None,
                 test_gate: None,
+                spec_gate: None,
             });
         }
         let start = Instant::now();
@@ -959,5 +1223,206 @@ mod tests {
         let avg_ms = start.elapsed().as_micros() as f64 / n as f64 / 1000.0;
         eprintln!("tc_3515 apply_spec_first avg_ms={avg_ms}");
         assert!(avg_ms < 1.0, "avg {avg_ms} ms");
+    }
+
+    // TC-3516 / FR-3515 (#376): unchanged spec passes when prompt/plan names an
+    // existing spec under spec_dir; unnamed/missing/traversal/outside edits fail.
+    #[test]
+    fn tc_3516_spec_gate_unchanged_when_existing_spec_named() {
+        let dir = tempfile::tempdir().unwrap();
+        for args in [
+            vec!["init", "-q"],
+            vec!["config", "user.email", "t@t.com"],
+            vec!["config", "user.name", "t"],
+        ] {
+            assert!(
+                Command::new("git")
+                    .args(&args)
+                    .current_dir(dir.path())
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let existing = dir.path().join("docs/specs/SPEC-existing.md");
+        std::fs::create_dir_all(existing.parent().unwrap()).unwrap();
+        std::fs::write(&existing, "# Existing spec\n").unwrap();
+        std::fs::write(dir.path().join("README.md"), "# Readme\n").unwrap();
+        assert!(
+            Command::new("git")
+                .args(["add", "."])
+                .current_dir(dir.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["commit", "-q", "-m", "init"])
+                .current_dir(dir.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let before = spec_snapshot_in(dir.path(), "docs/specs").unwrap();
+
+        // 1. Prompt names an existing spec path -> Unchanged
+        let refs = referenced_existing_specs(
+            dir.path(),
+            "docs/specs",
+            ["Implement FR-1 from `docs/specs/SPEC-existing.md`."],
+        );
+        assert_eq!(refs, vec!["docs/specs/SPEC-existing.md".to_owned()]);
+        assert_eq!(
+            check_spec_gate_with_refs(Some(&before), dir.path(), "docs/specs", false, &refs),
+            SpecGateResult::Unchanged(vec!["docs/specs/SPEC-existing.md".to_owned()])
+        );
+
+        // 2. Bare SPEC-*.md filename resolves under spec_dir
+        let bare_refs = referenced_existing_specs(
+            dir.path(),
+            "docs/specs",
+            ["Already covered by SPEC-existing.md (section 4)."],
+        );
+        assert_eq!(bare_refs, vec!["docs/specs/SPEC-existing.md".to_owned()]);
+
+        // 3. Plan node job names existing spec
+        let mut plan = sample_write_plan();
+        plan.user_prompt = "fix bug".to_owned();
+        plan.nodes[0].job = "Follow docs/specs/SPEC-existing.md#4".to_owned();
+        let plan_refs = plan_spec_references(&plan, dir.path(), "docs/specs");
+        assert_eq!(plan_refs, vec!["docs/specs/SPEC-existing.md".to_owned()]);
+
+        // 4. Nonexistent spec or traversal path -> still fails
+        let missing_refs = referenced_existing_specs(
+            dir.path(),
+            "docs/specs",
+            [
+                "See docs/specs/SPEC-missing.md and docs/specs/../README.md",
+                "Also SPEC-missing.md",
+            ],
+        );
+        assert!(missing_refs.is_empty());
+        assert!(matches!(
+            check_spec_gate_with_refs(
+                Some(&before),
+                dir.path(),
+                "docs/specs",
+                false,
+                &missing_refs,
+            ),
+            SpecGateResult::Failed(msg) if msg.contains("did not write a spec under docs/specs")
+        ));
+
+        // 5. Direct traversal passed to check_spec_gate_with_refs is rejected
+        assert!(matches!(
+            check_spec_gate_with_refs(
+                Some(&before),
+                dir.path(),
+                "docs/specs",
+                false,
+                &["docs/specs/../README.md".to_owned()],
+            ),
+            SpecGateResult::Failed(_)
+        ));
+
+        // 6. Symlink escaping spec_dir is rejected
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("docs/specs/SPEC-escape.md");
+            std::os::unix::fs::symlink(dir.path().join("README.md"), &link).unwrap();
+            let esc_refs =
+                referenced_existing_specs(dir.path(), "docs/specs", ["docs/specs/SPEC-escape.md"]);
+            assert!(esc_refs.is_empty());
+            std::fs::remove_file(&link).unwrap();
+        }
+
+        // 7. No spec named and nothing changed -> fails
+        assert!(matches!(
+            check_spec_gate_with_refs(Some(&before), dir.path(), "docs/specs", false, &[]),
+            SpecGateResult::Failed(msg) if msg.contains("did not write a spec under docs/specs")
+        ));
+
+        // 8. Non-lite spec step editing outside spec_dir STILL fails even when existing spec named
+        let src_path = dir.path().join("src/a.rs");
+        std::fs::create_dir_all(src_path.parent().unwrap()).unwrap();
+        std::fs::write(&src_path, "fn main() {}\n").unwrap();
+        assert!(matches!(
+            check_spec_gate_with_refs(Some(&before), dir.path(), "docs/specs", false, &refs),
+            SpecGateResult::Failed(msg) if msg.contains("outside docs/specs") && msg.contains("src/a.rs")
+        ));
+
+        // 9. Lite mode editing src/a.rs without spec change passes as Unchanged when spec named
+        assert_eq!(
+            check_spec_gate_with_refs(Some(&before), dir.path(), "docs/specs", true, &refs),
+            SpecGateResult::Unchanged(vec!["docs/specs/SPEC-existing.md".to_owned()])
+        );
+    }
+
+    // TC-3518 / FR-3517 (#378): large stdout+stderr does not deadlock test gate;
+    // failing command keeps non-empty capped tail; heartbeats fire while running.
+    #[test]
+    fn tc_3518_test_command_drains_large_output_and_emits_heartbeats() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Build ~1 MiB to stdout AND ~1 MiB to stderr using pure POSIX sh
+        // (64-byte string doubled 8 times = 16 KiB; 64 iterations = 1 MiB each).
+        let big_ok_cmd = "\
+            s='0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'; \
+            s=\"$s$s\"; s=\"$s$s\"; s=\"$s$s\"; s=\"$s$s\"; \
+            s=\"$s$s\"; s=\"$s$s\"; s=\"$s$s\"; s=\"$s$s\"; \
+            i=0; while [ \"$i\" -lt 64 ]; do \
+              printf 'O%s\\n' \"$s\"; \
+              printf 'E%s\\n' \"$s\" >&2; \
+              i=$((i + 1)); \
+            done; \
+            printf 'OK_TAIL_MARKER\\n'";
+        let started = Instant::now();
+        let (gate_ok, res_ok) = run_test_command(dir.path(), big_ok_cmd, Duration::from_secs(10));
+        assert!(res_ok.is_ok(), "large output exit 0 failed: {res_ok:?}");
+        assert_eq!(gate_ok.exit, 0);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "should complete well within timeout, took {:?}",
+            started.elapsed()
+        );
+        assert!(!gate_ok.output_tail.is_empty());
+        assert!(gate_ok.output_tail.len() <= TEST_GATE_TAIL_BYTES);
+        assert!(gate_ok.output_tail.contains("OK_TAIL_MARKER"));
+
+        let big_fail_cmd = "\
+            s='0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'; \
+            s=\"$s$s\"; s=\"$s$s\"; s=\"$s$s\"; s=\"$s$s\"; \
+            s=\"$s$s\"; s=\"$s$s\"; s=\"$s$s\"; s=\"$s$s\"; \
+            i=0; while [ \"$i\" -lt 64 ]; do \
+              printf 'O%s\\n' \"$s\"; \
+              printf 'E%s\\n' \"$s\" >&2; \
+              i=$((i + 1)); \
+            done; \
+            printf 'FAIL_TAIL_MARKER\\n' >&2; exit 1";
+        let (gate_fail, res_fail) =
+            run_test_command(dir.path(), big_fail_cmd, Duration::from_secs(10));
+        assert!(res_fail.is_err());
+        assert_eq!(gate_fail.exit, 1);
+        assert!(!gate_fail.output_tail.is_empty());
+        assert!(gate_fail.output_tail.len() <= TEST_GATE_TAIL_BYTES);
+        assert!(gate_fail.output_tail.contains("FAIL_TAIL_MARKER"));
+
+        let mut beats: Vec<Duration> = Vec::new();
+        let (gate_hb, res_hb) = run_test_command_with_heartbeat(
+            dir.path(),
+            "sleep 0.25",
+            Duration::from_secs(5),
+            Duration::from_millis(50),
+            |elapsed| beats.push(elapsed),
+        );
+        assert!(res_hb.is_ok(), "heartbeat cmd failed: {res_hb:?}");
+        assert_eq!(gate_hb.exit, 0);
+        assert!(
+            beats.len() >= 2,
+            "expected at least 2 heartbeats, got {beats:?}"
+        );
+        assert!(beats.windows(2).all(|w| w[1] >= w[0]));
     }
 }

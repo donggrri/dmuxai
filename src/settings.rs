@@ -7717,6 +7717,7 @@ fallback = ["agy:composer-2.5"]
             started_at_ms: None,
             finished_at_ms: None,
             test_gate: None,
+            spec_gate: None,
         });
         run.normalize_legacy_runners();
         assert_eq!(run.plan.nodes[0].runner, crate::runner_id::CURSOR_RUNNER_ID);
