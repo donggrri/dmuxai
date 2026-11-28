@@ -1684,6 +1684,9 @@ pub struct App {
     headless_no_spec_review: bool,
     /// True while `run_headless` drives a run.
     headless_run: bool,
+    /// FR-3870 (#323): whether the active headless run was explicitly approved
+    /// (`--approve-plan` or `--approve-plan-id`).
+    headless_approved: bool,
     /// FR-3702: the human spec review controller of the current graph run.
     spec_review_gate: Option<SpecReviewGate>,
     /// FR-3716: the TUI spec review panel of the pending review round.
@@ -2510,6 +2513,7 @@ impl App {
             graph_node_spec_snapshot: HashMap::new(),
             headless_no_spec_review: false,
             headless_run: false,
+            headless_approved: false,
             spec_review_gate: None,
             spec_review_panel: None,
             spec_review_journal: None,
@@ -6905,11 +6909,17 @@ impl App {
             .flatten()
             .or_else(|| custom_spec.and_then(|spec| spec.default_model.clone()))
             .or_else(|| dmuxai::model_policy::default_model_for_runner(runner).map(str::to_owned));
+        // FR-2153, FR-3870 (#323): built-in write-turn system prompts ("edit
+        // files now") apply only to write turns — and in headless runs, only
+        // when edits were explicitly approved (`--approve-plan` /
+        // `--approve-plan-id`) and the turn is not read-only.
+        let write_turn =
+            policy == TurnPolicy::Agent && (!self.headless_run || self.headless_approved);
         let resolved_prompt = self.settings.resolve_agent_prompt_for(
             runner,
             resolved_model.as_deref(),
             prompt_role,
-            policy == TurnPolicy::Agent,
+            write_turn,
         );
 
         let mut injected_prompt_hash: Option<String> = None;
@@ -15770,6 +15780,7 @@ impl App {
         self.headless_no_spec_first = false;
         self.headless_no_spec_review = false;
         self.headless_run = false;
+        self.headless_approved = false;
     }
 
     fn headless_outcome_exit_7(
@@ -17151,6 +17162,7 @@ impl App {
         self.headless_no_spec_first = req.no_spec_first || continuation.is_some();
         self.headless_no_spec_review = req.no_spec_review;
         self.headless_run = true;
+        self.headless_approved = req.approve_plan;
         self.headless_spec_review = None;
         self.spec_review_gate = None;
         let read_only_workspace_before = if read_only_run {
@@ -17194,6 +17206,7 @@ impl App {
                 && !req.approve_plan
                 && self.pending_turn_policy != Some(TurnPolicy::ReadOnly)
             {
+                self.clear_headless_edit_policy();
                 return HeadlessOutcome::failure(
                     dmuxai::agent_api::exit::APPROVAL_REQUIRED,
                     headless_conversation_id,
@@ -41642,6 +41655,151 @@ out3
             assert!(prompt.contains("running headless in Cursor's agent"));
             assert!(prompt.contains("## Stop conditions"));
         }
+    }
+
+    async fn run_headless_builtin_prompt_case(
+        agent_name: &str,
+        mode: Option<&str>,
+        approve_plan: bool,
+        prompt_text: &str,
+    ) -> (HeadlessOutcome, String) {
+        let (mut app, sent, event_tx) = test_app_with_event_sender();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let sent_clone = Arc::clone(&sent);
+        tokio::spawn(async move {
+            for _ in 0..200 {
+                let maybe_req = {
+                    let lock = sent_clone.lock().unwrap();
+                    lock.first().cloned()
+                };
+                if let Some((agent, req)) = maybe_req {
+                    let conv_id = req.conversation_id.clone();
+                    let turn_id = req.turn_id.clone();
+                    let _ = event_tx
+                        .send(AgentOutput {
+                            agent,
+                            conversation_id: Some(conv_id.clone()),
+                            turn_id: Some(turn_id.clone()),
+                            event: AgentEvent::TextDelta("ok".to_owned()),
+                        })
+                        .await;
+                    let _ = event_tx
+                        .send(AgentOutput {
+                            agent,
+                            conversation_id: Some(conv_id),
+                            turn_id: Some(turn_id),
+                            event: AgentEvent::Completed,
+                        })
+                        .await;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+        let req = HeadlessRequest {
+            prompt: prompt_text.to_owned(),
+            agent: Some(agent_name.to_owned()),
+            mode: mode.map(str::to_owned),
+            graph: false,
+            approve_plan,
+            approve_plan_id: None,
+            allow_sensitive: false,
+            todo_id: None,
+            model: None,
+            no_spec_first: true,
+            no_spec_review: false,
+            plan_only: false,
+        };
+        let outcome = app.run_headless(req, cancel).await;
+        let sent_prompt = sent
+            .lock()
+            .unwrap()
+            .first()
+            .map(|(_, r)| r.prompt.clone())
+            .expect("one request sent");
+        (outcome, sent_prompt)
+    }
+
+    // TC-3870 / FR-3870 (#323): read-only and unapproved headless runs (without
+    // --approve-plan) never receive built-in "edit files" system prompts.
+    #[tokio::test]
+    async fn tc_3870_headless_unapproved_and_readonly_skip_builtin_write_prompt() {
+        for (agent_name, mode, approve_plan, label) in [
+            ("cursor", Some("ask"), false, "cursor --read-only"),
+            ("cursor", Some("plan"), false, "cursor --mode plan"),
+            ("cursor", None, false, "cursor without --approve-plan"),
+            ("agy", Some("ask"), false, "agy --read-only"),
+            ("agy", None, false, "agy without --approve-plan"),
+            (
+                "cursor",
+                Some("ask"),
+                true,
+                "cursor --read-only overrides --approve-plan",
+            ),
+        ] {
+            let (outcome, sent_prompt) = run_headless_builtin_prompt_case(
+                agent_name,
+                mode,
+                approve_plan,
+                "Inspect the codebase (read-only, do not edit files).",
+            )
+            .await;
+            assert!(outcome.ok, "{label}: {outcome:?}");
+            assert!(
+                outcome.system_prompt.is_none(),
+                "{label}: unexpected system_prompt: {:?}",
+                outcome.system_prompt
+            );
+            assert!(
+                !sent_prompt.contains("<agent-instructions>"),
+                "{label}: must not prepend built-in write prompt: {sent_prompt}"
+            );
+            assert!(
+                !sent_prompt.contains("Implement it now by editing the files"),
+                "{label}: must not include AGY edit instruction: {sent_prompt}"
+            );
+            assert!(
+                !sent_prompt.contains("make the changes directly"),
+                "{label}: must not include Cursor edit instruction: {sent_prompt}"
+            );
+        }
+    }
+
+    // TC-3871 / FR-3870 (#323): headless write runs with --approve-plan still
+    // receive the runner's built-in write system prompt.
+    #[tokio::test]
+    async fn tc_3871_headless_approve_plan_gets_builtin_write_prompt() {
+        let (agy_outcome, agy_prompt) =
+            run_headless_builtin_prompt_case("agy", None, true, "Implement the requested change.")
+                .await;
+        assert!(agy_outcome.ok, "{agy_outcome:?}");
+        assert!(agy_prompt.starts_with("<agent-instructions>"));
+        assert!(agy_prompt.contains("Implement it now by editing the files"));
+        let agy_sp = agy_outcome
+            .system_prompt
+            .as_ref()
+            .expect("agy built-in system_prompt applied");
+        assert_eq!(agy_sp.source, "builtin:runner:agy");
+
+        let (cursor_outcome, cursor_prompt) = run_headless_builtin_prompt_case(
+            "cursor",
+            None,
+            true,
+            "Implement the requested change.",
+        )
+        .await;
+        assert!(cursor_outcome.ok, "{cursor_outcome:?}");
+        assert!(cursor_prompt.starts_with("<agent-instructions>"));
+        assert!(cursor_prompt.contains("make the changes directly"));
+        let cursor_sp = cursor_outcome
+            .system_prompt
+            .as_ref()
+            .expect("cursor built-in system_prompt applied");
+        assert!(
+            cursor_sp.source.starts_with("builtin:"),
+            "expected built-in prompt source, got {}",
+            cursor_sp.source
+        );
     }
 
     #[test]

@@ -1085,23 +1085,58 @@ struct CursorStreamState {
     session_id: Option<String>,
     emitted_text: bool,
     terminal: bool,
-    /// Text streamed as partials since the last segment aggregate or tool
-    /// call (FR-800).
+    /// Deduplicated text of the current assistant segment (since the last
+    /// `tool_call`, or start of turn). Buffered until `result` so only the
+    /// final assistant message after the last tool call reaches `TextDelta`
+    /// (SPEC-cursor-stream-dedupe FR-3872).
     segment_text: String,
+    /// Text streamed as partials (`timestamp_ms`, no `model_call_id`) in the
+    /// current segment, used to dedupe segment/final aggregates (FR-800).
+    segment_partials: String,
     /// Text streamed as partials in the segment immediately before the last
     /// tool call (#142).
     last_segment_text: String,
-    /// Every text delta shown so far in this turn (FR-800).
-    turn_text: String,
+    /// Concatenated text of earlier pre-tool segments demoted to activity,
+    /// used to strip pre-tool narration from whole-turn final aggregates and
+    /// `result.result` fallbacks (FR-3872).
+    prior_segments_text: String,
+    /// Whether any `tool_call` event has been seen in this turn.
+    saw_tool_call: bool,
+    /// Whether any non-empty assistant text has been seen in this turn.
+    saw_assistant_text: bool,
+    /// First `timestamp_ms` observed in the current segment (for activity).
+    segment_started_ms: Option<u64>,
+    /// Last `timestamp_ms` observed in the current segment (for activity).
+    segment_last_ms: Option<u64>,
+    /// Last late post-completion text reported in activity (FR-3873).
+    last_late_text: Option<String>,
+}
+
+fn extract_assistant_text(message: &Value) -> String {
+    message
+        .pointer("/message/content")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|block| block.get("type").and_then(Value::as_str) == Some("text"))
+        .filter_map(|block| block.get("text").and_then(Value::as_str))
+        .collect()
 }
 
 impl CursorStreamState {
     fn collapse_excess_newlines<'a>(&self, text: &'a str) -> &'a str {
-        if self.turn_text.is_empty() || text.is_empty() {
+        if text.is_empty() {
             return text;
         }
+        if self.segment_text.is_empty() {
+            return if self.saw_tool_call {
+                text.trim_start_matches('\n')
+            } else {
+                text
+            };
+        }
         let trailing = self
-            .turn_text
+            .segment_text
             .chars()
             .rev()
             .take_while(|&c| c == '\n')
@@ -1133,42 +1168,68 @@ impl CursorStreamState {
         trimmed.chars().any(char::is_whitespace) && text.ends_with('\n')
     }
 
-    fn emit(&mut self, events: &mut Vec<AgentEvent>, text: &str) {
+    fn append_to_segment(&mut self, text: &str, timestamp_ms: Option<u64>) {
         let text = self.collapse_excess_newlines(text);
         if text.is_empty() {
             return;
         }
-        self.emitted_text = true;
-        self.turn_text.push_str(text);
-        events.push(AgentEvent::TextDelta(text.to_owned()));
+        self.saw_assistant_text = true;
+        if self.segment_started_ms.is_none() {
+            self.segment_started_ms = timestamp_ms;
+        }
+        if timestamp_ms.is_some() {
+            self.segment_last_ms = timestamp_ms;
+        }
+        self.segment_text.push_str(text);
     }
 
-    /// The part of an aggregate that is not on screen yet
-    /// (SPEC-cursor-stream-dedupe FR-800, FR-801).
+    /// The part of an aggregate that is not in the current segment yet
+    /// (SPEC-cursor-stream-dedupe FR-800, FR-801, FR-3872).
     fn aggregate_missing<'a>(&mut self, text: &'a str, is_final: bool) -> &'a str {
-        let segment = std::mem::take(&mut self.segment_text);
+        let partials = std::mem::take(&mut self.segment_partials);
         if is_final {
-            // A whole-turn aggregate: add the tail beyond everything shown.
-            if let Some(tail) = text.strip_prefix(self.turn_text.as_str()) {
-                return tail;
-            }
-            // Otherwise it repeats the last segment: add only what that
-            // segment's partials did not stream.
-            if !segment.is_empty() {
-                return text.strip_prefix(segment.as_str()).unwrap_or("");
-            }
-            let turn_trimmed = self.turn_text.trim_end_matches(['\r', '\n']);
-            let text_trimmed = text.trim_end_matches(['\r', '\n']);
-            if !text_trimmed.is_empty() && turn_trimmed.ends_with(text_trimmed) {
-                return "";
-            }
-            return if self.turn_text.ends_with(text) {
-                ""
+            // Strip any pre-tool narration prefix when cursor-agent sends a
+            // whole-turn final aggregate (FR-3872).
+            let candidate = if !self.prior_segments_text.is_empty() {
+                text.strip_prefix(self.prior_segments_text.as_str())
+                    .unwrap_or(text)
             } else {
                 text
             };
+            // A whole-segment or whole-turn aggregate: add the tail beyond the
+            // current segment.
+            if let Some(tail) = candidate.strip_prefix(self.segment_text.as_str()) {
+                return tail;
+            }
+            // Otherwise it repeats the current segment's partials: add only
+            // what those partials did not stream.
+            if !partials.is_empty() {
+                return candidate.strip_prefix(partials.as_str()).unwrap_or("");
+            }
+            let seg_trimmed = self.segment_text.trim_end_matches(['\r', '\n']);
+            let cand_trimmed = if self.saw_tool_call {
+                candidate
+                    .trim_start_matches('\n')
+                    .trim_end_matches(['\r', '\n'])
+            } else {
+                candidate.trim_end_matches(['\r', '\n'])
+            };
+            if !cand_trimmed.is_empty() && seg_trimmed.ends_with(cand_trimmed) {
+                return "";
+            }
+            if self.segment_text.is_empty() && !self.last_segment_text.is_empty() {
+                let last_trimmed = self.last_segment_text.trim_end_matches(['\r', '\n']);
+                if cand_trimmed == last_trimmed {
+                    return "";
+                }
+            }
+            return if self.segment_text.ends_with(candidate) {
+                ""
+            } else {
+                candidate
+            };
         }
-        if segment.is_empty() {
+        if partials.is_empty() {
             // If repeating the segment streamed before a tool call (#142),
             // contribute only any unstreamed tail.
             if !self.last_segment_text.is_empty() {
@@ -1186,19 +1247,43 @@ impl CursorStreamState {
             return text;
         }
         // Partials were streamed: add only an unstreamed tail. An aggregate
-        // that does not extend them (e.g. re-formatted) adds nothing, since the
-        // segment is already visible.
+        // that does not extend them (e.g. re-formatted) adds nothing.
         let text_trimmed = text.trim_end_matches(['\r', '\n']);
-        let seg_trimmed = segment.trim_end_matches(['\r', '\n']);
-        if text_trimmed == seg_trimmed {
+        let partials_trimmed = partials.trim_end_matches(['\r', '\n']);
+        if text_trimmed == partials_trimmed {
             return "";
         }
-        text.strip_prefix(segment.as_str()).unwrap_or("")
+        text.strip_prefix(partials.as_str()).unwrap_or("")
     }
 }
 
 fn normalize_event(message: &Value, state: &mut CursorStreamState) -> Vec<AgentEvent> {
     let mut events = Vec::new();
+    // FR-3873 (#377): once the terminal `result` event has arrived, never emit
+    // further `TextDelta` or terminal events; report non-empty late assistant
+    // notices separately in `Activity`.
+    if state.terminal {
+        if message.get("type").and_then(Value::as_str) == Some("assistant") {
+            let text = extract_assistant_text(message);
+            let trimmed = text.trim();
+            if !trimmed.is_empty() && state.last_late_text.as_deref() != Some(trimmed) {
+                state.last_late_text = Some(trimmed.to_owned());
+                let ts = message
+                    .get("timestamp_ms")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                events.push(AgentEvent::Activity(
+                    dmuxai::activity::ActivityItem::Thinking {
+                        text: trimmed.to_owned(),
+                        started_ms: ts,
+                        finished_ms: Some(ts),
+                    },
+                ));
+            }
+        }
+        return events;
+    }
+
     if let Some(session_id) = message.get("session_id").and_then(Value::as_str)
         && state.session_id.as_deref() != Some(session_id)
     {
@@ -1208,52 +1293,72 @@ fn normalize_event(message: &Value, state: &mut CursorStreamState) -> Vec<AgentE
 
     match message.get("type").and_then(Value::as_str) {
         Some("assistant") => {
-            let text = message
-                .pointer("/message/content")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter(|block| block.get("type").and_then(Value::as_str) == Some("text"))
-                .filter_map(|block| block.get("text").and_then(Value::as_str))
-                .collect::<String>();
+            let text = extract_assistant_text(message);
             // With `--stream-partial-output`, cursor-agent sends three kinds of
-            // `assistant` events (SPEC-cursor-stream-dedupe FR-800):
+            // `assistant` events (SPEC-cursor-stream-dedupe FR-800, FR-3872):
             // - partial deltas (`timestamp_ms`, no `model_call_id`);
             // - a segment aggregate before each tool call (`model_call_id`,
             //   usually also `timestamp_ms`) repeating the segment's text;
             // - a final aggregate (neither key) repeating the last segment.
             // In addition (#142), cursor-agent may repeat the segment without
             // `model_call_id` or after a tool call.
-            // Deltas are shown as they arrive; an aggregate contributes only
-            // text that is not on screen yet.
+            // Text is buffered in the current segment until `result` so only
+            // the final assistant message after the last tool call is emitted
+            // as `TextDelta`; pre-tool narration is emitted as `Activity` when
+            // a `tool_call` arrives.
+            let timestamp_ms = message.get("timestamp_ms").and_then(Value::as_u64);
             let has_model_call = message.get("model_call_id").is_some();
-            let is_final = message.get("timestamp_ms").is_none();
+            let is_final = timestamp_ms.is_none();
             // A partial-looking assistant event is treated as a repeat of the
             // current/previous segment only when its whole text (ignoring
             // trailing newlines) equals that segment's whole text AND that
             // text is a complete paragraph. Short deltas and prefix matches
             // are real text, not repeats (TC-1686).
             let repeats_segment = state.is_complete_paragraph(&text)
-                && ((!state.segment_text.is_empty()
+                && ((!state.segment_partials.is_empty()
                     && text.trim_end_matches(['\r', '\n'])
-                        == state.segment_text.trim_end_matches(['\r', '\n']))
+                        == state.segment_partials.trim_end_matches(['\r', '\n']))
                     || (!state.last_segment_text.is_empty()
                         && text.trim_end_matches(['\r', '\n'])
                             == state.last_segment_text.trim_end_matches(['\r', '\n'])));
             if has_model_call || is_final || repeats_segment {
-                let missing = state.aggregate_missing(&text, is_final);
-                state.emit(&mut events, missing);
+                let missing = state.aggregate_missing(&text, is_final).to_owned();
+                state.append_to_segment(&missing, timestamp_ms);
             } else {
                 state.last_segment_text.clear();
-                state.segment_text.push_str(&text);
-                state.emit(&mut events, &text);
+                state.segment_partials.push_str(&text);
+                state.append_to_segment(&text, timestamp_ms);
             }
         }
         Some("tool_call") => {
-            // A tool call ends the segment; the next partials start fresh.
-            if !state.segment_text.is_empty() {
-                state.last_segment_text = std::mem::take(&mut state.segment_text);
+            // FR-3872 (#377): a tool call closes any preceding narration
+            // segment, moving it to activity so `TextDelta` holds only the
+            // final assistant message after the last tool call.
+            state.saw_tool_call = true;
+            if !state.segment_partials.is_empty() {
+                state.last_segment_text = std::mem::take(&mut state.segment_partials);
             }
+            if !state.segment_text.is_empty() {
+                let narration = std::mem::take(&mut state.segment_text);
+                state.prior_segments_text.push_str(&narration);
+                let trimmed = narration.trim();
+                if !trimmed.is_empty() {
+                    let started_ms = state.segment_started_ms.unwrap_or(0);
+                    let finished_ms = state
+                        .segment_last_ms
+                        .or(state.segment_started_ms)
+                        .unwrap_or(started_ms);
+                    events.push(AgentEvent::Activity(
+                        dmuxai::activity::ActivityItem::Thinking {
+                            text: trimmed.to_owned(),
+                            started_ms,
+                            finished_ms: Some(finished_ms),
+                        },
+                    ));
+                }
+            }
+            state.segment_started_ms = None;
+            state.segment_last_ms = None;
         }
         Some("result") => {
             state.terminal = true;
@@ -1263,6 +1368,11 @@ fn normalize_event(message: &Value, state: &mut CursorStreamState) -> Vec<AgentE
                 .unwrap_or(false)
                 || message.get("subtype").and_then(Value::as_str) != Some("success")
             {
+                let partial = std::mem::take(&mut state.segment_text);
+                if !partial.is_empty() {
+                    state.emitted_text = true;
+                    events.push(AgentEvent::TextDelta(partial));
+                }
                 events.push(AgentEvent::Error(AgentError::provider(
                     message
                         .get("result")
@@ -1271,11 +1381,27 @@ fn normalize_event(message: &Value, state: &mut CursorStreamState) -> Vec<AgentE
                         .to_owned(),
                 )));
             } else {
-                if !state.emitted_text
+                let final_segment = std::mem::take(&mut state.segment_text);
+                if !final_segment.is_empty() {
+                    state.emitted_text = true;
+                    events.push(AgentEvent::TextDelta(final_segment));
+                } else if !state.emitted_text
                     && let Some(result) = message.get("result").and_then(Value::as_str)
-                    && !result.is_empty()
                 {
-                    events.push(AgentEvent::TextDelta(result.to_owned()));
+                    let fallback = if !state.prior_segments_text.is_empty() {
+                        result
+                            .strip_prefix(state.prior_segments_text.as_str())
+                            .map(|tail| tail.trim_start_matches('\n'))
+                            .unwrap_or("")
+                    } else if !state.saw_assistant_text {
+                        result
+                    } else {
+                        ""
+                    };
+                    if !fallback.is_empty() {
+                        state.emitted_text = true;
+                        events.push(AgentEvent::TextDelta(fallback.to_owned()));
+                    }
                 }
                 events.push(AgentEvent::Completed);
             }
@@ -1420,48 +1546,61 @@ pub(crate) mod tests {
 
         assert_eq!(
             normalize_event(&partial, &mut state),
-            vec![
-                AgentEvent::ProviderSessionBound("session".to_owned()),
-                AgentEvent::TextDelta("CURSOR_OK".to_owned()),
-            ]
+            vec![AgentEvent::ProviderSessionBound("session".to_owned())]
         );
         assert!(normalize_event(&aggregate, &mut state).is_empty());
         assert_eq!(
             normalize_event(&result, &mut state),
-            vec![AgentEvent::Completed]
+            vec![
+                AgentEvent::TextDelta("CURSOR_OK".to_owned()),
+                AgentEvent::Completed,
+            ]
         );
         assert_eq!(state.session_id.as_deref(), Some("session"));
     }
 
-    // TC-800 / FR-800: a recorded cursor-agent 2026.10.16 stream (plan mode,
-    // tool calls between text segments) yields each text exactly once.
+    // TC-800 / FR-800, FR-3872: a recorded cursor-agent 2026.10.16 stream (plan
+    // mode, tool calls between text segments) keeps pre-tool narration in
+    // activity and yields only the final assistant summary once in TextDelta.
     #[test]
     fn tc_800_recorded_cursor_stream_text_appears_once() {
         let fixture =
             include_str!("../../tests/fixtures/cursor/stream-partial-tool-segments.jsonl");
         let mut state = CursorStreamState::default();
         let mut text = String::new();
+        let mut activities = Vec::new();
         let mut completed = 0;
-        let mut result_text = None;
+        let mut final_aggregate_text = None;
         for line in fixture.lines().filter(|line| !line.trim().is_empty()) {
             let message: Value = serde_json::from_str(line).unwrap();
-            if message.get("type").and_then(Value::as_str) == Some("result") {
-                result_text = message
-                    .get("result")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned);
+            if message.get("type").and_then(Value::as_str) == Some("assistant")
+                && message.get("timestamp_ms").is_none()
+            {
+                final_aggregate_text = Some(extract_assistant_text(&message));
             }
             for event in normalize_event(&message, &mut state) {
                 match event {
                     AgentEvent::TextDelta(delta) => text.push_str(&delta),
+                    AgentEvent::Activity(dmuxai::activity::ActivityItem::Thinking {
+                        text, ..
+                    }) => activities.push(text),
                     AgentEvent::Completed => completed += 1,
                     _ => {}
                 }
             }
         }
         let first = "README와 Cargo.toml만 읽어 프로젝트를 세 문장으로 요약합니다.";
-        assert_eq!(text.matches(first).count(), 1, "segment duplicated: {text}");
-        assert_eq!(Some(text.clone()), result_text);
+        assert!(
+            !text.contains(first),
+            "pre-tool narration must stay out of final text: {text}"
+        );
+        assert_eq!(
+            activities,
+            vec![first.to_owned()],
+            "pre-tool narration should be reported as activity"
+        );
+        assert_eq!(Some(text.clone()), final_aggregate_text);
+        assert_eq!(text.matches("**DmuxAI**").count(), 1);
         assert_eq!(completed, 1);
     }
 
@@ -1472,6 +1611,8 @@ pub(crate) mod tests {
     fn tc_801_cursor_segment_aggregates_add_only_missing_text() {
         let partial = |text: &str| json!({"type": "assistant", "timestamp_ms": 1, "message": {"content": [{"type": "text", "text": text}]}});
         let segment = |text: &str| json!({"type": "assistant", "timestamp_ms": 2, "model_call_id": "m", "message": {"content": [{"type": "text", "text": text}]}});
+        let ok_result =
+            json!({"type": "result", "subtype": "success", "is_error": false, "result": ""});
         let deltas = |events: Vec<AgentEvent>| {
             events
                 .into_iter()
@@ -1483,33 +1624,26 @@ pub(crate) mod tests {
         };
 
         let mut state = CursorStreamState::default();
-        assert_eq!(
-            deltas(normalize_event(&partial("Look"), &mut state)),
-            ["Look"]
-        );
-        assert_eq!(
-            deltas(normalize_event(&partial("ing."), &mut state)),
-            ["ing."]
-        );
+        assert!(deltas(normalize_event(&partial("Look"), &mut state)).is_empty());
+        assert!(deltas(normalize_event(&partial("ing."), &mut state)).is_empty());
         assert!(deltas(normalize_event(&segment("Looking."), &mut state)).is_empty());
         // A segment aggregate longer than the streamed text adds the tail only.
+        assert!(deltas(normalize_event(&partial(" Done"), &mut state)).is_empty());
+        assert!(deltas(normalize_event(&segment(" Done!"), &mut state)).is_empty());
         assert_eq!(
-            deltas(normalize_event(&partial("Done"), &mut state)),
-            ["Done"]
-        );
-        assert_eq!(
-            deltas(normalize_event(&segment("Done!"), &mut state)),
-            ["!"]
+            deltas(normalize_event(&ok_result, &mut state)),
+            ["Looking. Done!"]
         );
 
         // No partials (older cursor-agent or no --stream-partial-output).
         let mut state = CursorStreamState::default();
-        assert_eq!(
-            deltas(normalize_event(&segment("Only segment."), &mut state)),
-            ["Only segment."]
-        );
+        assert!(deltas(normalize_event(&segment("Only segment."), &mut state)).is_empty());
         let final_aggregate = json!({"type": "assistant", "message": {"content": [{"type": "text", "text": "Only segment."}]}});
         assert!(deltas(normalize_event(&final_aggregate, &mut state)).is_empty());
+        assert_eq!(
+            deltas(normalize_event(&ok_result, &mut state)),
+            ["Only segment."]
+        );
     }
 
     #[test]
@@ -1526,20 +1660,30 @@ pub(crate) mod tests {
             |text: &str| text_event(json!({"timestamp_ms": 2, "model_call_id": "m"}), text);
         let final_aggregate = |text: &str| text_event(json!({}), text);
         let tool_call = json!({"type": "tool_call", "subtype": "started"});
+        let ok_result =
+            json!({"type": "result", "subtype": "success", "is_error": false, "result": ""});
         let run = |events: &[Value]| {
             let mut state = CursorStreamState::default();
-            events
-                .iter()
-                .flat_map(|event| normalize_event(event, &mut state))
-                .filter_map(|event| match event {
-                    AgentEvent::TextDelta(text) => Some(text),
-                    _ => None,
-                })
-                .collect::<String>()
+            let mut text = String::new();
+            let mut activities = Vec::new();
+            for event in events.iter().chain(std::iter::once(&ok_result)) {
+                for out in normalize_event(event, &mut state) {
+                    match out {
+                        AgentEvent::TextDelta(t) => text.push_str(&t),
+                        AgentEvent::Activity(dmuxai::activity::ActivityItem::Thinking {
+                            text: t,
+                            ..
+                        }) => activities.push(t),
+                        _ => {}
+                    }
+                }
+            }
+            (text, activities)
         };
 
-        // A segment streamed without an aggregate, then a tool call: the next
-        // segment's aggregate is compared with that segment only.
+        // A segment streamed without an aggregate, then a tool call: pre-tool
+        // narration moves to activity; final text holds only the post-tool
+        // segment and its aggregate tail.
         assert_eq!(
             run(&[
                 partial("A. "),
@@ -1547,7 +1691,7 @@ pub(crate) mod tests {
                 partial("B"),
                 segment("BC")
             ]),
-            "A. BC"
+            ("BC".to_owned(), vec!["A.".to_owned()])
         );
         // Several segments without partials, then a final aggregate that
         // repeats the last one.
@@ -1558,16 +1702,16 @@ pub(crate) mod tests {
                 segment("Two."),
                 final_aggregate("Two.")
             ]),
-            "One. Two."
+            ("Two.".to_owned(), vec!["One.".to_owned()])
         );
-        // A whole-turn final aggregate adds only its unseen tail.
+        // A whole-turn final aggregate with no tool calls adds only its unseen tail.
         assert_eq!(
             run(&[
                 segment("One. "),
                 segment("Two."),
                 final_aggregate("One. Two. Three.")
             ]),
-            "One. Two. Three."
+            ("One. Two. Three.".to_owned(), vec![])
         );
         // The last segment was never streamed: the final aggregate shows it.
         assert_eq!(
@@ -1576,14 +1720,16 @@ pub(crate) mod tests {
                 tool_call.clone(),
                 final_aggregate("Last.")
             ]),
-            "One. Last."
+            ("Last.".to_owned(), vec!["One.".to_owned()])
         );
-        // Identical consecutive segments without partials are both shown.
+        // Identical consecutive segments across a tool call: pre-tool goes to
+        // activity and post-tool becomes the final answer.
         assert_eq!(
             run(&[segment("Done. "), tool_call.clone(), segment("Done. ")]),
-            "Done. Done. "
+            ("Done. ".to_owned(), vec!["Done.".to_owned()])
         );
-        // A whole-turn final aggregate after a streamed last segment adds its tail.
+        // A whole-turn final aggregate after a tool call and streamed last
+        // segment strips pre-tool narration and adds only the unseen tail.
         assert_eq!(
             run(&[
                 segment("One. "),
@@ -1591,20 +1737,20 @@ pub(crate) mod tests {
                 partial("Two."),
                 final_aggregate("One. Two. Three.")
             ]),
-            "One. Two. Three."
+            ("Two. Three.".to_owned(), vec!["One.".to_owned()])
         );
         // Korean (multi-byte) tails split on character boundaries.
         assert_eq!(
             run(&[partial("프로젝트 "), segment("프로젝트 구조를 봅니다.")]),
-            "프로젝트 구조를 봅니다."
+            ("프로젝트 구조를 봅니다.".to_owned(), vec![])
         );
         // An aggregate that does not extend the streamed text adds nothing.
         assert_eq!(
             run(&[partial("Hello there"), segment("Hello  there")]),
-            "Hello there"
+            ("Hello there".to_owned(), vec![])
         );
 
-        // A failed turn after partials reports the error without repeating text.
+        // A failed turn after partials reports the partial text and error once.
         let mut state = CursorStreamState::default();
         let mut events = normalize_event(&partial("Partial"), &mut state);
         events.extend(normalize_event(
@@ -1616,9 +1762,10 @@ pub(crate) mod tests {
         );
     }
 
-    // TC-1684 / #142: delta chunks of a first paragraph followed by a full
+    // TC-1684 / #142, #377: delta chunks of a first paragraph followed by a full
     // assistant message repeating that paragraph, a tool call, and a second
-    // paragraph must not duplicate the first paragraph.
+    // paragraph must not duplicate the first paragraph (pre-tool narration goes
+    // to activity once; final TextDelta holds only the post-tool answer).
     #[test]
     fn tc_1684_no_duplicate_first_paragraph() {
         let p1 = "Investigating repository layout and configuration.";
@@ -1676,27 +1823,31 @@ pub(crate) mod tests {
 
         let mut state = CursorStreamState::default();
         let mut text = String::new();
+        let mut activities = Vec::new();
         let mut completed = 0;
         for message in &stream {
             for event in normalize_event(message, &mut state) {
                 match event {
                     AgentEvent::TextDelta(delta) => text.push_str(&delta),
+                    AgentEvent::Activity(dmuxai::activity::ActivityItem::Thinking {
+                        text, ..
+                    }) => activities.push(text),
                     AgentEvent::Completed => completed += 1,
                     _ => {}
                 }
             }
         }
         assert_eq!(completed, 1);
-        assert_eq!(
-            text.matches(p1).count(),
-            1,
-            "p1 must appear exactly once: {text}"
+        assert_eq!(activities, vec![p1.to_owned()]);
+        assert!(
+            !text.contains(p1),
+            "p1 must not appear in final text: {text}"
         );
-        assert_eq!(text, format!("{p1}\n\n{p2}"));
+        assert_eq!(text, p2);
     }
 
-    // TC-1684 / #142: repeating assistant message arriving after the tool call
-    // must not duplicate the first paragraph.
+    // TC-1684 / #142, #377: repeating assistant message arriving after the tool
+    // call must not duplicate the first paragraph into the final text.
     #[test]
     fn tc_1684_no_duplicate_first_paragraph_after_tool_call() {
         let p1 = "Scanning project files.";
@@ -1755,31 +1906,37 @@ pub(crate) mod tests {
 
         let mut state = CursorStreamState::default();
         let mut text = String::new();
+        let mut activities = Vec::new();
         let mut completed = 0;
         for message in &stream {
             for event in normalize_event(message, &mut state) {
                 match event {
                     AgentEvent::TextDelta(delta) => text.push_str(&delta),
+                    AgentEvent::Activity(dmuxai::activity::ActivityItem::Thinking {
+                        text, ..
+                    }) => activities.push(text),
                     AgentEvent::Completed => completed += 1,
                     _ => {}
                 }
             }
         }
         assert_eq!(completed, 1);
-        assert_eq!(
-            text.matches(p1).count(),
-            1,
-            "p1 must appear exactly once: {text}"
+        assert_eq!(activities, vec![p1.to_owned()]);
+        assert!(
+            !text.contains(p1),
+            "p1 must not appear in final text: {text}"
         );
-        assert_eq!(text, format!("{p1}\n\n{p2}"));
+        assert_eq!(text, p2);
     }
 
-    // TC-1685 / #142: paragraphs separated by tool calls must have exactly one
-    // blank line ("\n\n"), collapsing any extra newlines from incoming chunks.
+    // TC-1685 / #142, #377: leading newlines after a tool call are trimmed from
+    // the final answer, and excess newlines between paragraphs within the final
+    // answer collapse to exactly one blank line ("\n\n").
     #[test]
     fn tc_1685_single_blank_line_between_paragraphs() {
         let p1 = "Analyzing dependencies.";
         let p2 = "All dependencies resolved.";
+        let p3 = "Ready to build.";
         let stream = vec![
             json!({
                 "type": "assistant",
@@ -1811,18 +1968,24 @@ pub(crate) mod tests {
                 "call_id": "call-1685",
                 "session_id": "sess-1685"
             }),
-            // Second paragraph carrying a leading newline that would cause "\n\n\n" without normalization
+            // Leading newline after tool call + extra blank line between final paragraphs
             json!({
                 "type": "assistant",
                 "session_id": "sess-1685",
                 "timestamp_ms": 20,
-                "message": {"role": "assistant", "content": [{"type": "text", "text": "\nAll dependencies resolved."}]}
+                "message": {"role": "assistant", "content": [{"type": "text", "text": "\nAll dependencies resolved.\n\n"}]}
+            }),
+            json!({
+                "type": "assistant",
+                "session_id": "sess-1685",
+                "timestamp_ms": 21,
+                "message": {"role": "assistant", "content": [{"type": "text", "text": "\nReady to build."}]}
             }),
             json!({
                 "type": "result",
                 "subtype": "success",
                 "is_error": false,
-                "result": format!("{p1}\n\n{p2}"),
+                "result": format!("{p1}\n\n{p2}\n\n{p3}"),
                 "session_id": "sess-1685"
             }),
         ];
@@ -1844,15 +2007,18 @@ pub(crate) mod tests {
             !text.contains("\n\n\n"),
             "paragraphs must not have three newlines: {text:?}"
         );
-        assert_eq!(text, format!("{p1}\n\n{p2}"));
+        assert_eq!(text, format!("{p2}\n\n{p3}"));
     }
 
-    // TC-1685 / #142: when paragraph 1 ends with a single newline and paragraph 2
-    // starts with two newlines, they collapse to exactly one blank line ("\n\n").
+    // TC-1685 / #142, #377: when paragraph 1 in the final segment ends with a
+    // single newline and paragraph 2 starts with two newlines, they collapse to
+    // exactly one blank line ("\n\n"), and leading newlines after tool calls
+    // are trimmed.
     #[test]
     fn tc_1685_single_blank_line_collapses_excess_newlines() {
         let p1 = "Compiling crate.";
         let p2 = "Build succeeded.";
+        let p3 = "All targets clean.";
         let stream = vec![
             json!({
                 "type": "assistant",
@@ -1882,13 +2048,19 @@ pub(crate) mod tests {
                 "type": "assistant",
                 "session_id": "sess-1685b",
                 "timestamp_ms": 20,
-                "message": {"role": "assistant", "content": [{"type": "text", "text": "\n\nBuild succeeded."}]}
+                "message": {"role": "assistant", "content": [{"type": "text", "text": "\n\nBuild succeeded.\n"}]}
+            }),
+            json!({
+                "type": "assistant",
+                "session_id": "sess-1685b",
+                "timestamp_ms": 21,
+                "message": {"role": "assistant", "content": [{"type": "text", "text": "\n\nAll targets clean."}]}
             }),
             json!({
                 "type": "result",
                 "subtype": "success",
                 "is_error": false,
-                "result": format!("{p1}\n\n{p2}"),
+                "result": format!("{p1}\n\n{p2}\n\n{p3}"),
                 "session_id": "sess-1685b"
             }),
         ];
@@ -1910,7 +2082,7 @@ pub(crate) mod tests {
             !text.contains("\n\n\n"),
             "paragraphs must not have three newlines: {text:?}"
         );
-        assert_eq!(text, format!("{p1}\n\n{p2}"));
+        assert_eq!(text, format!("{p2}\n\n{p3}"));
     }
 
     // TC-1686 / #142: short or prefix-matching deltas are real text and must
@@ -1933,6 +2105,13 @@ pub(crate) mod tests {
                 "timestamp_ms": 2,
                 "message": {"role": "assistant", "content": [{"type": "text", "text": "ha"}]}
             }),
+            json!({
+                "type": "result",
+                "subtype": "success",
+                "is_error": false,
+                "result": "haha",
+                "session_id": "sess-1686a"
+            }),
         ] {
             for event in normalize_event(&message, &mut state) {
                 if let AgentEvent::TextDelta(delta) = event {
@@ -1942,9 +2121,11 @@ pub(crate) mod tests {
         }
         assert_eq!(text, "haha");
 
-        // "I", a tool call, then "I will" keeps both deltas.
+        // "I", a tool call, then "I will" keeps "I" in activity and "I will"
+        // as the final text (the repeat heuristic does not drop "I will").
         let mut state = CursorStreamState::default();
         let mut text = String::new();
+        let mut activities = Vec::new();
         for message in [
             json!({
                 "type": "assistant",
@@ -1970,14 +2151,207 @@ pub(crate) mod tests {
                 "timestamp_ms": 2,
                 "message": {"role": "assistant", "content": [{"type": "text", "text": "I will"}]}
             }),
+            json!({
+                "type": "result",
+                "subtype": "success",
+                "is_error": false,
+                "result": "II will",
+                "session_id": "sess-1686b"
+            }),
         ] {
             for event in normalize_event(&message, &mut state) {
-                if let AgentEvent::TextDelta(delta) = event {
-                    text.push_str(&delta);
+                match event {
+                    AgentEvent::TextDelta(delta) => text.push_str(&delta),
+                    AgentEvent::Activity(dmuxai::activity::ActivityItem::Thinking {
+                        text, ..
+                    }) => activities.push(text),
+                    _ => {}
                 }
             }
         }
-        assert_eq!(text, "II will");
+        assert_eq!(activities, vec!["I".to_owned()]);
+        assert_eq!(text, "I will");
+    }
+
+    // TC-3872 / FR-3872, FR-3873 (#377): recorded-shape fixture with
+    // narration -> tool_call -> narration -> tool_call -> final summary ->
+    // result -> late post-completion message puts only the final summary in
+    // TextDelta and keeps pre-tool narration and late notices in Activity.
+    #[test]
+    fn tc_3872_cursor_final_text_only_and_late_message_isolated() {
+        let fixture = include_str!("../../tests/fixtures/cursor/stream-narration-tools-late.jsonl");
+        let mut state = CursorStreamState::default();
+        let mut text = String::new();
+        let mut activities = Vec::new();
+        let mut completed = 0;
+
+        for line in fixture.lines().filter(|line| !line.trim().is_empty()) {
+            let message: Value = serde_json::from_str(line).unwrap();
+            for event in normalize_event(&message, &mut state) {
+                match event {
+                    AgentEvent::TextDelta(delta) => text.push_str(&delta),
+                    AgentEvent::Activity(dmuxai::activity::ActivityItem::Thinking {
+                        text, ..
+                    }) => activities.push(text),
+                    AgentEvent::Completed => completed += 1,
+                    _ => {}
+                }
+            }
+        }
+
+        assert_eq!(
+            text,
+            "Updated `src/agent/cursor.rs` so only the final message is returned.\n\nAll tests pass."
+        );
+        assert!(
+            !text.contains("Let me inspect src/agent/cursor.rs."),
+            "narration 1 must not be in final text: {text}"
+        );
+        assert!(
+            !text.contains("Now I'll run cargo test."),
+            "narration 2 must not be in final text: {text}"
+        );
+        assert!(
+            !text.contains("Background shell job finished"),
+            "late post-completion notice must not be in final text: {text}"
+        );
+        assert_eq!(completed, 1);
+        assert_eq!(
+            activities,
+            vec![
+                "Let me inspect src/agent/cursor.rs.".to_owned(),
+                "Now I'll run cargo test.".to_owned(),
+                "Background shell job finished with exit code 0.".to_owned(),
+            ]
+        );
+    }
+
+    // TC-3873 / FR-3872, FR-3873 (#377): boundary cases for Cursor stream
+    // parsing — no post-tool text, whole-turn final aggregate stripping,
+    // result-only fallback, and deduplicated/suppressed post-result events.
+    #[test]
+    fn tc_3873_cursor_boundary_cases_no_post_tool_text_and_whole_turn_aggregate() {
+        // 1. Pre-tool narration followed by tool_call and result with no
+        //    post-tool assistant text: text stays empty and narration is in activity.
+        let mut state = CursorStreamState::default();
+        let mut text = String::new();
+        let mut activities = Vec::new();
+        let mut completed = 0;
+        for msg in [
+            json!({
+                "type": "assistant",
+                "timestamp_ms": 10,
+                "message": {"content": [{"type": "text", "text": "Only narration before tool."}]}
+            }),
+            json!({"type": "tool_call", "subtype": "started", "call_id": "c1"}),
+            json!({"type": "tool_call", "subtype": "completed", "call_id": "c1"}),
+            json!({
+                "type": "result",
+                "subtype": "success",
+                "is_error": false,
+                "result": "Only narration before tool."
+            }),
+        ] {
+            for ev in normalize_event(&msg, &mut state) {
+                match ev {
+                    AgentEvent::TextDelta(t) => text.push_str(&t),
+                    AgentEvent::Activity(dmuxai::activity::ActivityItem::Thinking {
+                        text: t,
+                        ..
+                    }) => activities.push(t),
+                    AgentEvent::Completed => completed += 1,
+                    _ => {}
+                }
+            }
+        }
+        assert!(text.is_empty(), "expected empty text, got: {text:?}");
+        assert_eq!(activities, vec!["Only narration before tool.".to_owned()]);
+        assert_eq!(completed, 1);
+
+        // 2. Whole-turn final aggregate strips pre-tool narration prefix and
+        //    duplicate post-result events never emit TextDelta or second Completed.
+        let mut state = CursorStreamState::default();
+        let mut text = String::new();
+        let mut activities = Vec::new();
+        let mut completed = 0;
+        for msg in [
+            json!({
+                "type": "assistant",
+                "timestamp_ms": 10,
+                "message": {"content": [{"type": "text", "text": "Step 1."}]}
+            }),
+            json!({"type": "tool_call", "subtype": "started", "call_id": "c2"}),
+            json!({"type": "tool_call", "subtype": "completed", "call_id": "c2"}),
+            json!({
+                "type": "assistant",
+                "timestamp_ms": 20,
+                "message": {"content": [{"type": "text", "text": "Final "}]}
+            }),
+            json!({
+                "type": "assistant",
+                "message": {"content": [{"type": "text", "text": "Step 1.Final answer."}]}
+            }),
+            json!({
+                "type": "result",
+                "subtype": "success",
+                "is_error": false,
+                "result": "Step 1.Final answer."
+            }),
+            // Duplicate late assistant notice + late duplicate result event
+            json!({
+                "type": "assistant",
+                "timestamp_ms": 30,
+                "message": {"content": [{"type": "text", "text": "Late bg job done."}]}
+            }),
+            json!({
+                "type": "assistant",
+                "timestamp_ms": 31,
+                "message": {"content": [{"type": "text", "text": "Late bg job done."}]}
+            }),
+            json!({
+                "type": "result",
+                "subtype": "success",
+                "is_error": false,
+                "result": "Late bg job done."
+            }),
+        ] {
+            for ev in normalize_event(&msg, &mut state) {
+                match ev {
+                    AgentEvent::TextDelta(t) => text.push_str(&t),
+                    AgentEvent::Activity(dmuxai::activity::ActivityItem::Thinking {
+                        text: t,
+                        ..
+                    }) => activities.push(t),
+                    AgentEvent::Completed => completed += 1,
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(text, "Final answer.");
+        assert_eq!(completed, 1);
+        assert_eq!(
+            activities,
+            vec!["Step 1.".to_owned(), "Late bg job done.".to_owned()]
+        );
+
+        // 3. Turn with no assistant events falls back to `result.result`.
+        let mut state = CursorStreamState::default();
+        let events = normalize_event(
+            &json!({
+                "type": "result",
+                "subtype": "success",
+                "is_error": false,
+                "result": "Direct result only."
+            }),
+            &mut state,
+        );
+        assert_eq!(
+            events,
+            vec![
+                AgentEvent::TextDelta("Direct result only.".to_owned()),
+                AgentEvent::Completed,
+            ]
+        );
     }
 
     // TC-2930 / FR-2930: fan-out leg worktrees flow into cursor argv and cwd.
