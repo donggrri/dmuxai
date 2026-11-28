@@ -29,6 +29,8 @@
 // FR-3857 / TC-3857 (SPEC-coordinator-observability): docs/API.md lists `runs`,
 //   `runs_list`/`runs_show`, the new board event kinds and a Manager bot loop
 //   -> `tc_3857_api_docs_runs_and_events`.
+// FR-3846 / TC-3846: SPEC-board-ux-042 FR-3420 carries the SPEC-md-viewer-chat
+//   amendment note -> `tc_3846_fr3420_amended`.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -1253,5 +1255,22 @@ fn tc_3857_api_docs_runs_and_events() {
     let manager = &board[loop_start..];
     for name in ["board_pending", "board_wait", "runs_show"] {
         assert!(manager.contains(name), "Manager bot loop mentions {name}");
+    }
+}
+
+#[test]
+fn tc_3846_fr3420_amended() {
+    let text = fs::read_to_string(Path::new(SPECS_DIR).join("SPEC-board-ux-042.md"))
+        .expect("read SPEC-board-ux-042.md");
+    let row = text
+        .lines()
+        .find(|l| l.starts_with("| FR-3420 |"))
+        .expect("FR-3420 row");
+    for needle in [
+        "Amended by SPEC-md-viewer-chat FR-3842/FR-3845",
+        "asks stay read-only",
+        "never write a decision or check",
+    ] {
+        assert!(row.contains(needle), "FR-3420 row lacks {needle:?}:\n{row}");
     }
 }
