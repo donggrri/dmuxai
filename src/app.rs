@@ -4742,7 +4742,10 @@ impl App {
             // the model availability question is unrelated to those failures.
             if matches!(
                 err.kind,
-                AgentErrorKind::Idle | AgentErrorKind::Cancelled | AgentErrorKind::Auth
+                AgentErrorKind::Idle
+                    | AgentErrorKind::Cancelled
+                    | AgentErrorKind::Auth
+                    | AgentErrorKind::RunnerNotInstalled
             ) {
                 return;
             }

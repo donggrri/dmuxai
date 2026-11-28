@@ -12,8 +12,7 @@ use tokio::{io::AsyncWriteExt, sync::mpsc, task::JoinHandle};
 use super::{
     AdapterError, Agent, AgentAdapter, AgentError, AgentEvent, AgentOutput, AgentRequest,
     ModelInfo, OutputContext, SpawnedAdapter, TurnPolicy, classify_login_failure,
-    implement_outcome::ImplementTurnTracker, map_acp_error, map_send_error,
-    prompt_with_image_tokens,
+    implement_outcome::ImplementTurnTracker, map_send_error, prompt_with_image_tokens,
 };
 use dmuxai::process::{apply_child_cwd_tokio, cursor_command};
 use dmuxai::runner_protocol::RunnerProtocol;
@@ -868,7 +867,14 @@ async fn run_turn_with_child(
         )
         .await
         .map(|outcome| outcome.session_id)
-        .map_err(|e| map_acp_error("Cursor", e));
+        .map_err(|e| {
+            super::map_acp_io_error(
+                "Cursor",
+                super::RunnerNotInstalledTarget::Cursor,
+                &program,
+                e,
+            )
+        });
     }
 
     let mut config = dmuxai::process::supervisor::SupervisorConfig::new("Cursor");
@@ -879,6 +885,11 @@ async fn run_turn_with_child(
         None => {
             let mut command = cursor_command()
                 .map_err(|e| AgentError::process_exit(format!("could not start Cursor: {e}")))?;
+            let program = command
+                .as_std()
+                .get_program()
+                .to_string_lossy()
+                .into_owned();
             configure_command(
                 &mut command,
                 request.resume_session.as_deref(),
@@ -888,8 +899,14 @@ async fn run_turn_with_child(
             );
             apply_child_cwd_tokio(&mut command, cwd);
             command.stdin(Stdio::piped()).kill_on_drop(true);
-            dmuxai::process::supervisor::spawn(command, config)
-                .map_err(|e| AgentError::process_exit(format!("could not start Cursor: {e}")))?
+            dmuxai::process::supervisor::spawn(command, config).map_err(|e| {
+                super::map_spawn_error(
+                    super::RunnerNotInstalledTarget::Cursor,
+                    "Cursor",
+                    &program,
+                    e,
+                )
+            })?
         }
     };
     if let Some(id) = supervised.pid() {

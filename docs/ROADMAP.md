@@ -1,5 +1,7 @@
 # dmuxai roadmap
 
+> **Note:** Releases after v0.3.0 are tracked in [CHANGELOG.md](../CHANGELOG.md) and [GitHub issues](https://github.com/donggrri/dmuxai/issues) rather than this file.
+
 Release history is in [CHANGELOG.md](../CHANGELOG.md). Each item links its SPEC (the contract) and its GitHub issue (status). GitHub milestones: [v0.2.1](https://github.com/donggrri/dmuxai/milestone/1) (released), [v0.2.2](https://github.com/donggrri/dmuxai/milestone/2) (released).
 
 ## v0.3.0 (release candidate, 2026-10-27)

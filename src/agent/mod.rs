@@ -163,6 +163,8 @@ pub enum AgentErrorKind {
     /// The runner's own lifecycle says the turn did not finish (FR-2532,
     /// FR-2534).
     Unfinished,
+    /// The runner executable was not found when spawning a turn (FR-3872).
+    RunnerNotInstalled,
 }
 
 impl AgentErrorKind {
@@ -180,6 +182,7 @@ impl AgentErrorKind {
             Self::SensitiveGate => "sensitive_gate",
             Self::CompactedUnfinished => "compacted_unfinished",
             Self::Unfinished => "unfinished",
+            Self::RunnerNotInstalled => "runner_not_installed",
         }
     }
 }
@@ -252,6 +255,10 @@ impl AgentError {
         Self::new(AgentErrorKind::Unfinished, message)
     }
 
+    pub fn runner_not_installed(message: impl Into<String>) -> Self {
+        Self::new(AgentErrorKind::RunnerNotInstalled, message)
+    }
+
     pub fn with_hint(mut self, hint: impl Into<String>) -> Self {
         self.hint = Some(hint.into());
         self
@@ -291,8 +298,72 @@ impl fmt::Display for AgentError {
 
 impl Error for AgentError {}
 
-/// Classifies turn failure messages indicating authentication or login is required
+/// Runner identity used to format actionable `runner_not_installed` errors (FR-3872).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunnerNotInstalledTarget<'a> {
+    Cursor,
+    Agy,
+    Codex,
+    Opencode,
+    Grok,
+    Custom { label: &'a str },
+}
+
+/// Builds an actionable [`AgentError`] of kind `runner_not_installed` when a
+/// runner executable fails to spawn with `io::ErrorKind::NotFound` (FR-3872).
+pub fn runner_not_installed_error(
+    target: RunnerNotInstalledTarget<'_>,
+    program: &str,
+) -> AgentError {
+    let has_path_sep = program.contains('/') || program.contains('\\');
+    let location = if has_path_sep {
+        format!("{program} not found")
+    } else {
+        format!("{program} not found on PATH")
+    };
+    let env_verb = if has_path_sep { "check" } else { "set" };
+    let msg = match target {
+        RunnerNotInstalledTarget::Cursor => format!(
+            "{location}; install and sign in to Cursor Agent CLI, {env_verb} DMUXAI_CURSOR_BIN, or choose another runner with --agent"
+        ),
+        RunnerNotInstalledTarget::Agy => format!(
+            "{location}; install and sign in to AGY CLI, {env_verb} DMUXAI_AGY_BIN, or choose another runner with --agent"
+        ),
+        RunnerNotInstalledTarget::Codex => format!(
+            "{location}; install and sign in to Codex CLI, {env_verb} DMUXAI_CODEX_BIN, or choose another runner with --agent"
+        ),
+        RunnerNotInstalledTarget::Opencode => format!(
+            "{location}; install opencode CLI, {env_verb} DMUXAI_OPENCODE_BIN, or choose another runner with --agent"
+        ),
+        RunnerNotInstalledTarget::Grok => format!(
+            "{location}; install and sign in to Grok CLI, {env_verb} DMUXAI_GROK_BIN, or choose another runner with --agent"
+        ),
+        RunnerNotInstalledTarget::Custom { label } => format!(
+            "{label}: {location}; install {program}, update `command` in dmuxai.toml, or choose another runner with --agent"
+        ),
+    };
+    AgentError::runner_not_installed(msg)
+}
+
+/// Maps a child-process spawn `io::Error` into an [`AgentError`]: `NotFound`
+/// becomes an actionable `runner_not_installed` error, while other OS errors
+/// remain `process_exit` (FR-3872).
+pub fn map_spawn_error(
+    target: RunnerNotInstalledTarget<'_>,
+    fallback_label: &str,
+    program: &str,
+    error: std::io::Error,
+) -> AgentError {
+    if error.kind() == std::io::ErrorKind::NotFound {
+        runner_not_installed_error(target, program)
+    } else {
+        AgentError::process_exit(format!("could not start {fallback_label}: {error}"))
+    }
+}
+
+#[allow(unused_imports)]
 pub use acp_runner::map_acp_error;
+pub use acp_runner::map_acp_io_error;
 
 /// Classifies a runner error message into an `AgentError` of kind `Auth`
 /// (FR-2836). Returns an `AgentError` of kind `Auth` with an actionable login hint
@@ -605,6 +676,7 @@ mod typed_error_tests {
             (AgentErrorKind::SensitiveGate, "sensitive_gate"),
             (AgentErrorKind::CompactedUnfinished, "compacted_unfinished"),
             (AgentErrorKind::Unfinished, "unfinished"),
+            (AgentErrorKind::RunnerNotInstalled, "runner_not_installed"),
         ];
 
         for (kind, expected) in cases {
@@ -758,5 +830,129 @@ mod tests {
             err4.message,
             "not signed in — Sign in to the Cursor CLI and retry."
         );
+    }
+
+    // TC-3872 / FR-3872 (#190): NotFound spawn errors produce actionable per-runner
+    // messages and error_kind = runner_not_installed.
+    #[test]
+    fn tc_3872_runner_not_installed_messages_and_kind() {
+        let cases: &[(RunnerNotInstalledTarget<'_>, &str, &[&str])] = &[
+            (
+                RunnerNotInstalledTarget::Cursor,
+                "cursor-agent",
+                &[
+                    "cursor-agent not found on PATH",
+                    "Cursor Agent CLI",
+                    "DMUXAI_CURSOR_BIN",
+                    "--agent",
+                ],
+            ),
+            (
+                RunnerNotInstalledTarget::Agy,
+                "agy",
+                &[
+                    "agy not found on PATH",
+                    "AGY CLI",
+                    "DMUXAI_AGY_BIN",
+                    "--agent",
+                ],
+            ),
+            (
+                RunnerNotInstalledTarget::Codex,
+                "codex",
+                &[
+                    "codex not found on PATH",
+                    "Codex CLI",
+                    "DMUXAI_CODEX_BIN",
+                    "--agent",
+                ],
+            ),
+            (
+                RunnerNotInstalledTarget::Opencode,
+                "opencode",
+                &[
+                    "opencode not found on PATH",
+                    "opencode CLI",
+                    "DMUXAI_OPENCODE_BIN",
+                    "--agent",
+                ],
+            ),
+            (
+                RunnerNotInstalledTarget::Grok,
+                "grok",
+                &[
+                    "grok not found on PATH",
+                    "Grok CLI",
+                    "DMUXAI_GROK_BIN",
+                    "--agent",
+                ],
+            ),
+            (
+                RunnerNotInstalledTarget::Custom { label: "my-cli" },
+                "my-agent-bin",
+                &[
+                    "my-cli: my-agent-bin not found on PATH",
+                    "dmuxai.toml",
+                    "--agent",
+                ],
+            ),
+        ];
+
+        for (target, program, needles) in cases {
+            let err = map_spawn_error(
+                *target,
+                "Runner",
+                program,
+                std::io::Error::from(std::io::ErrorKind::NotFound),
+            );
+            assert_eq!(err.kind, AgentErrorKind::RunnerNotInstalled);
+            assert_eq!(err.kind.as_str(), "runner_not_installed");
+            for needle in *needles {
+                assert!(
+                    err.message.contains(needle),
+                    "expected {needle:?} in message for {program}: {}",
+                    err.message
+                );
+            }
+            assert_eq!(
+                dmuxai::runner_fallback::classify_failure(err.kind.as_str(), &err.message),
+                Some(dmuxai::runner_fallback::FallbackReason::Unavailable),
+                "runner_not_installed should trigger Unavailable fallback"
+            );
+        }
+
+        // Explicit path override omits "on PATH" and tells the user to check the env var.
+        let path_err = runner_not_installed_error(
+            RunnerNotInstalledTarget::Cursor,
+            "/opt/missing/cursor-agent",
+        );
+        assert_eq!(path_err.kind, AgentErrorKind::RunnerNotInstalled);
+        assert!(
+            path_err
+                .message
+                .contains("/opt/missing/cursor-agent not found;")
+        );
+        assert!(path_err.message.contains("check DMUXAI_CURSOR_BIN"));
+        assert!(!path_err.message.contains("on PATH"));
+
+        // Non-NotFound OS errors stay process_exit.
+        let perm_err = map_spawn_error(
+            RunnerNotInstalledTarget::Cursor,
+            "Cursor",
+            "cursor-agent",
+            std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+        );
+        assert_eq!(perm_err.kind, AgentErrorKind::ProcessExit);
+        assert!(perm_err.message.contains("could not start Cursor:"));
+
+        // ACP NotFound also maps to runner_not_installed.
+        let acp_err = map_acp_io_error(
+            "grok",
+            RunnerNotInstalledTarget::Grok,
+            std::path::Path::new("grok"),
+            std::io::Error::from(std::io::ErrorKind::NotFound),
+        );
+        assert_eq!(acp_err.kind, AgentErrorKind::RunnerNotInstalled);
+        assert!(acp_err.message.contains("DMUXAI_GROK_BIN"));
     }
 }

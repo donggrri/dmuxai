@@ -647,7 +647,14 @@ async fn run_turn(
             None,
         )
         .await
-        .map_err(|e| super::map_acp_error("grok", e))?;
+        .map_err(|e| {
+            super::map_acp_io_error(
+                "grok",
+                super::RunnerNotInstalledTarget::Grok,
+                Path::new(program),
+                e,
+            )
+        })?;
         if outcome.cancelled && !user_cancel.load(std::sync::atomic::Ordering::SeqCst) {
             send(
                 event_tx,
@@ -801,10 +808,23 @@ async fn run_turn(
 
     let mut supervised =
         dmuxai::process::supervisor::spawn(command, supervisor_config).map_err(|error| {
-            AgentError::process_exit(format!(
-                "{}: failed to start {program}: {error}",
-                spec.label()
-            ))
+            if error.kind() == std::io::ErrorKind::NotFound {
+                let target = if is_builtin_opencode(spec) {
+                    super::RunnerNotInstalledTarget::Opencode
+                } else if is_builtin_grok(spec) {
+                    super::RunnerNotInstalledTarget::Grok
+                } else {
+                    super::RunnerNotInstalledTarget::Custom {
+                        label: spec.label(),
+                    }
+                };
+                super::runner_not_installed_error(target, program)
+            } else {
+                AgentError::process_exit(format!(
+                    "{}: failed to start {program}: {error}",
+                    spec.label()
+                ))
+            }
         })?;
     pgid.store(supervised.pgid(), std::sync::atomic::Ordering::SeqCst);
 
@@ -1758,7 +1778,8 @@ env = { FAKE_AGENT_FINISH_REASON = "omit" }
         assert_eq!(error_err.kind, AgentErrorKind::Provider);
     }
 
-    // TC-1820 / FR-1820: custom agent missing binary fails to spawn and returns process_exit error naming program
+    // TC-1820 / FR-1820 / FR-3872: custom agent missing binary fails to spawn with
+    // actionable runner_not_installed error naming program.
     #[tokio::test]
     async fn tc_1820_custom_agent_missing_binary_emits_agent_error() {
         let (err_res, _) = run(
@@ -1773,10 +1794,14 @@ env = { FAKE_AGENT_FINISH_REASON = "omit" }
         let err = err_res.unwrap_err();
         assert!(
             err.to_string()
-                .contains("failed to start nonexistent-binary-xyz-12345"),
+                .contains("nonexistent-binary-xyz-12345 not found on PATH"),
             "unexpected error message: {err}"
         );
-        assert_eq!(err.kind, AgentErrorKind::ProcessExit);
+        assert!(
+            err.to_string().contains("--agent"),
+            "expected actionable --agent hint: {err}"
+        );
+        assert_eq!(err.kind, AgentErrorKind::RunnerNotInstalled);
     }
 
     // TC-336 / FR-335: resume arg + env + temp config is written, passed, and removed

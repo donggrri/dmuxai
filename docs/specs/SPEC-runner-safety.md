@@ -23,6 +23,7 @@ Agy implement turns used full edit permissions on simple questions (#112). `/res
 | FR-1648 | Must | Dashboard opens a conversation | FR-1643 applies | — | TC-1648 |
 | FR-1858 | Must | A required runner executable is missing upon turn invocation or startup registration (`src/settings.rs`, `src/agent/custom.rs`) | Missing binary on send fails immediately with `<label>: failed to start <program>: <error>`. Missing executable at startup silently omits the built-in preset (`opencode`, `grok`) without error | User custom entries with missing binaries still register but fail on spawn | TC-1858 |
 | FR-1859 | Must | Active turn is cancelled via UI or API across any runner (`src/agent/cursor.rs`, `src/agent/agy.rs`, `src/agent/custom.rs`, `src/agent/acp/client.rs`) | The adapter aborts execution, terminates the child process group, and emits `AgentEvent::Cancelled` | ACP runners send `session/cancel` with 1500ms grace before kill; no orphan processes remain | TC-1859 |
+| FR-3874 | Must | Operator reads the README safety table for AGY write vs read-only turns (#215) | The AGY "User (agent)" cell states `--mode accept-edits --dangerously-skip-permissions` (no `--sandbox`) matching `src/agent/agy.rs`, and the note below explains why (headless `run_command` auto-reject; sandbox breaks `cargo`) while read-only turns stay `--mode plan --sandbox` | Does not alter runtime flags | TC-3874 |
 
 ## 5. Acceptance scenarios and test design
 
@@ -39,3 +40,4 @@ Agy implement turns used full edit permissions on simple questions (#112). `/res
 | TC-1648 | FR-1648 | `cargo test tc_1648_dashboard_load_honours_allowed_runners` |
 | TC-1858 | FR-1858 | `cargo test builtin_opencode_preset_registration` |
 | TC-1859 | FR-1859 | planned — no automated test yet (Stream B) |
+| TC-3874 | FR-3874 | `cargo test --test readme_install tc_3874_readme_safety_table_matches_agy_flags` |

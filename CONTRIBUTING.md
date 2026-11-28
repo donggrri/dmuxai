@@ -52,6 +52,8 @@ parsing and state tests must not require credentials or a live provider.
 
 ## Local build and test gates
 
+Requires **Rust 1.89+** (MSRV, matching `rust-version` in `Cargo.toml`).
+
 Run the same Rust gates as CI before opening a pull request (from the repository root):
 
 ```bash

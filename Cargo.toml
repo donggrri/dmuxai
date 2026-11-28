@@ -2,8 +2,12 @@
 name = "dmuxai"
 version = "0.5.0"
 edition = "2024"
+rust-version = "1.89"
 description = "One terminal. Multiple AI coding agents."
 license = "MIT"
+repository = "https://github.com/donggrri/dmuxai"
+homepage = "https://github.com/donggrri/dmuxai#readme"
+readme = "README.md"
 
 [dependencies]
 arboard = { version = "3.6.1", default-features = false, features = ["wayland-data-control"] }

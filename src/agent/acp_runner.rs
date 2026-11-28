@@ -10,8 +10,8 @@ use super::acp::{
     AcpLifecycle, AcpRunnerKind, AcpTurnConfig, PermissionContext, new_cancel_flag, run_acp_turn,
 };
 use super::{
-    Agent, AgentError, AgentErrorKind, AgentRequest, OutputContext, classify_login_failure,
-    prompt_with_image_tokens,
+    Agent, AgentError, AgentErrorKind, AgentRequest, OutputContext, RunnerNotInstalledTarget,
+    classify_login_failure, prompt_with_image_tokens, runner_not_installed_error,
 };
 
 /// Maps an ACP error (string or io::Error) into an [`AgentError`] (FR-2836).
@@ -22,6 +22,21 @@ pub fn map_acp_error(runner: &str, error: impl std::fmt::Display) -> AgentError 
     let msg = error.to_string();
     classify_login_failure(runner, AgentErrorKind::Provider, &msg)
         .unwrap_or_else(|| AgentError::provider(msg))
+}
+
+/// Maps an ACP turn `io::Error` into an [`AgentError`], surfacing
+/// `io::ErrorKind::NotFound` as an actionable `runner_not_installed` error
+/// (FR-3872) and delegating other errors to [`map_acp_error`].
+pub fn map_acp_io_error(
+    runner: &str,
+    target: RunnerNotInstalledTarget<'_>,
+    program: &Path,
+    error: std::io::Error,
+) -> AgentError {
+    if error.kind() == std::io::ErrorKind::NotFound {
+        return runner_not_installed_error(target, &program.to_string_lossy());
+    }
+    map_acp_error(runner, error)
 }
 
 pub fn acp_cancel_for_turn() -> Arc<AtomicBool> {
@@ -44,7 +59,7 @@ pub async fn run_agent_acp_turn(
     requested_model: Option<String>,
     session_config_model: Option<&str>,
     reasoning_effort: Option<&str>,
-) -> Result<AcpTurnResult, String> {
+) -> std::io::Result<AcpTurnResult> {
     let context = OutputContext::from(request);
     let prompt = prompt_with_image_tokens(&request.prompt, &request.image_paths);
     let config = AcpTurnConfig {
@@ -69,8 +84,7 @@ pub async fn run_agent_acp_turn(
         &context,
         config,
     )
-    .await
-    .map_err(|e| e.to_string())?;
+    .await?;
     Ok(AcpTurnResult {
         cancelled: outcome.cancelled(),
         session_id: outcome.session_id,
