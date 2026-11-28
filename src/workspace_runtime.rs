@@ -162,6 +162,8 @@ pub(crate) struct HostContext {
     pub directory: Arc<WorkspaceDirectory>,
     pub token: String,
     pub base_url: String,
+    pub opener_rx: Option<tokio::sync::mpsc::Receiver<OpenRequest>>,
+    pub closer_rx: Option<tokio::sync::mpsc::Receiver<CloseRequest>>,
 }
 
 /// The apps and result returned when a headless host ends.
@@ -181,7 +183,7 @@ pub(crate) struct HostOutcome {
 /// apps in this same local set and task loop.
 pub(crate) async fn run_headless_host(
     mut app: App,
-    ctx: Option<HostContext>,
+    mut ctx: Option<HostContext>,
     mut shutdown: Option<&mut crate::ShutdownSignals>,
 ) -> HostOutcome {
     let mut tasks = tokio::task::JoinSet::new();
@@ -189,20 +191,26 @@ pub(crate) async fn run_headless_host(
     let mut closing: HashMap<String, tokio::sync::oneshot::Sender<Result<(), OpenError>>> =
         HashMap::new();
     let mut next_id = 2u32;
-    let mut rx = match ctx.as_ref() {
-        Some(ctx) => {
-            let (tx, rx) = tokio::sync::mpsc::channel::<OpenRequest>(4);
-            ctx.directory.set_opener(tx);
-            Some(rx)
-        }
+    let mut rx = match ctx.as_mut() {
+        Some(ctx) => Some(match ctx.opener_rx.take() {
+            Some(rx) => rx,
+            None => {
+                let (tx, rx) = tokio::sync::mpsc::channel::<OpenRequest>(4);
+                ctx.directory.set_opener(tx);
+                rx
+            }
+        }),
         None => None,
     };
-    let mut close_rx = match ctx.as_ref() {
-        Some(ctx) => {
-            let (tx, rx) = tokio::sync::mpsc::channel::<CloseRequest>(4);
-            ctx.directory.set_closer(tx);
-            Some(rx)
-        }
+    let mut close_rx = match ctx.as_mut() {
+        Some(ctx) => Some(match ctx.closer_rx.take() {
+            Some(rx) => rx,
+            None => {
+                let (tx, rx) = tokio::sync::mpsc::channel::<CloseRequest>(4);
+                ctx.directory.set_closer(tx);
+                rx
+            }
+        }),
         None => None,
     };
 

@@ -828,6 +828,13 @@ fn tc_2622_wait_match_prompt_across_writes_with_ansi_and_cr() {
     ]);
     assert_eq!(out.code, 0, "banner wait failed: {out:?}");
 
+    // Capture the cursor before emitting the split prompt so `term wait`
+    // matches deterministically even if the fake board writes finish before
+    // `term wait` starts.
+    let (out, read) = sandbox.term_json(&["term", "read", "board", "--json"]);
+    assert_eq!(out.code, 0, "read failed: {out:?}");
+    let since = read["seq_to"].as_u64().expect("seq_to").to_string();
+
     // The board prints its prompt in several writes, wrapped in a title OSC,
     // CSI color sequences and CRs, so no single write contains "[#$] ".
     board.emit(b"\x1b]0;board\x07");
@@ -845,6 +852,8 @@ fn tc_2622_wait_match_prompt_across_writes_with_ansi_and_cr() {
         "board",
         "--match",
         r"[#$] ",
+        "--since",
+        &since,
         "--timeout",
         "5s",
         "--json",

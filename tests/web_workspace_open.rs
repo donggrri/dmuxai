@@ -6,6 +6,8 @@
 
 #![cfg(unix)]
 
+mod common;
+
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::process::{Child, Command, Stdio};
@@ -97,7 +99,7 @@ fn tc_1471_open_in_new_window_starts_headless_dashboard() {
 
     let quit = http(port, "POST", "/api/command", token, r#"{"command":"quit"}"#);
     assert!(quit.starts_with("HTTP/1.1 200"), "{quit}");
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + common::PROBE_DEADLINE;
     let mut child = guard.0.take().unwrap();
     loop {
         if let Some(status) = child.try_wait().unwrap() {
@@ -106,7 +108,11 @@ fn tc_1471_open_in_new_window_starts_headless_dashboard() {
         }
         if Instant::now() >= deadline {
             let _ = child.kill();
-            panic!("headless dashboard did not exit after quit");
+            let _ = child.wait();
+            panic!(
+                "headless dashboard did not exit after quit within {:?}",
+                common::PROBE_DEADLINE
+            );
         }
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -168,7 +174,7 @@ fn tc_1985_graph_continue_without_waiting_gate_errors() {
 
     let quit = http(port, "POST", "/api/command", token, r#"{"command":"quit"}"#);
     assert!(quit.starts_with("HTTP/1.1 200"), "{quit}");
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + common::PROBE_DEADLINE;
     let mut child = guard.0.take().unwrap();
     loop {
         if let Some(status) = child.try_wait().unwrap() {
@@ -177,7 +183,11 @@ fn tc_1985_graph_continue_without_waiting_gate_errors() {
         }
         if Instant::now() >= deadline {
             let _ = child.kill();
-            panic!("headless dashboard did not exit after quit");
+            let _ = child.wait();
+            panic!(
+                "headless dashboard did not exit after quit within {:?}",
+                common::PROBE_DEADLINE
+            );
         }
         std::thread::sleep(Duration::from_millis(100));
     }

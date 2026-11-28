@@ -828,6 +828,8 @@ async fn run_serve(options: WebOptions) -> Result<(), Box<dyn Error>> {
         max_workspaces: settings.web_theme.max_workspaces,
         peer_source: None,
         services,
+        workspace_opener: None,
+        workspace_closer: None,
     };
     let token = config.token.clone();
     let server = match start_server(config, hub.clone()).await {
@@ -1156,23 +1158,26 @@ async fn run_tui(
     // right after stdout cannot default-kill the process and strand the
     // discovery file behind.
     let mut shutdown = headless.then(ShutdownSignals::register);
-    let dashboard = if let Some(options) = web {
-        let dashboard = attach_web_dashboard(&mut app, &workspace_root, &settings, options).await;
+    let (dashboard, mut workspace_channels) = if let Some(options) = web {
+        let attached = attach_web_dashboard(&mut app, &workspace_root, &settings, options).await;
         // FR-1600: with no TUI to show the local notice, the URL must reach
         // stdout so scripts can find the dashboard; `serve` prints the same
         // line. This branch is always headless.
-        if let Some(server) = dashboard.as_ref() {
+        if let Some((server, _)) = attached.as_ref() {
             print_dashboard_urls(server);
             io::stdout().flush()?;
         }
-        dashboard
+        match attached {
+            Some((server, channels)) => (Some(server), Some(channels)),
+            None => (None, None),
+        }
     } else {
         // No server, but a hub still feeds the event log (FR-768).
         let workspace = dmuxai::workspace::normalize_workspace_path(&workspace_root)
             .unwrap_or_else(|_| workspace_root.display().to_string());
         let sink = cli::build_event_sink(&workspace_root, &settings);
         app.attach_dashboard(DashboardHub::new(SnapshotSource::Tui, workspace).with_events(sink));
-        None
+        (None, None)
     };
     let host_ctx = dashboard.as_ref().map(|server| {
         let (base_url, token) = server
@@ -1180,6 +1185,10 @@ async fn run_tui(
             .split_once("/?token=")
             .map(|(base, token)| (base.trim_end_matches('/').to_owned(), token.to_owned()))
             .unwrap_or_else(|| (server.url.trim_end_matches('/').to_owned(), String::new()));
+        let (opener_rx, closer_rx) = match workspace_channels.take() {
+            Some((opener_rx, closer_rx)) => (Some(opener_rx), Some(closer_rx)),
+            None => (None, None),
+        };
         workspace_runtime::HostContext {
             directory: server.workspaces(),
             token: if server.token_required {
@@ -1188,6 +1197,8 @@ async fn run_tui(
                 String::new()
             },
             base_url,
+            opener_rx,
+            closer_rx,
         }
     });
     let mut session = if headless {
@@ -1344,12 +1355,17 @@ fn exec_workspace_switch(
 ///
 /// Returns the running server so the caller can keep it alive for the whole
 /// TUI run and abort it afterwards.
+type WorkspaceHostChannels = (
+    tokio::sync::mpsc::Receiver<dmuxai::web::directory::OpenRequest>,
+    tokio::sync::mpsc::Receiver<dmuxai::web::directory::CloseRequest>,
+);
+
 async fn attach_web_dashboard(
     app: &mut App,
     workspace_root: &Path,
     settings: &DmuxSettings,
     options: WebOptions,
-) -> Option<DashboardServer> {
+) -> Option<(DashboardServer, WorkspaceHostChannels)> {
     let mut token_warning = None;
     let (token, token_required, _) =
         resolve_dashboard_credentials(settings, &options, |warning| token_warning = Some(warning));
@@ -1361,6 +1377,14 @@ async fn attach_web_dashboard(
     if let Some(warning) = token_warning {
         app.push_startup_notice(warning);
     }
+
+    // Pre-register the in-process workspace opener/closer before axum starts
+    // listening so an immediate POST /api/workspace/switch or /attach never
+    // races ahead of `run_headless_host` (#279).
+    let (opener_tx, opener_rx) =
+        tokio::sync::mpsc::channel::<dmuxai::web::directory::OpenRequest>(4);
+    let (closer_tx, closer_rx) =
+        tokio::sync::mpsc::channel::<dmuxai::web::directory::CloseRequest>(4);
 
     let config = ServerConfig {
         bind: options.bind,
@@ -1374,6 +1398,8 @@ async fn attach_web_dashboard(
         max_workspaces: settings.web_theme.max_workspaces,
         peer_source: None,
         services: parts.services,
+        workspace_opener: Some(opener_tx),
+        workspace_closer: Some(closer_tx),
     };
 
     match start_server(config, parts.hub.clone()).await {
@@ -1404,7 +1430,7 @@ async fn attach_web_dashboard(
             if let Some(warning) = server.warning.clone() {
                 app.push_startup_notice(warning);
             }
-            Some(server)
+            Some((server, (opener_rx, closer_rx)))
         }
         Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
             eprintln!("error: {error}");

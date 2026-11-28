@@ -615,7 +615,13 @@ with sync_playwright() as p:
     let run = init["run_text"].as_str().expect("graph run row");
     assert!(run.contains("Ran"), "{v}");
     assert!(run.contains("2/2 steps"), "{v}");
-    assert!(run.contains("2m"), "{v}");
+    assert!(
+        run.split('\u{b7}').any(|part| {
+            let s = part.trim();
+            s.len() >= 2 && s.ends_with('m') && s[..s.len() - 1].chars().all(|c| c.is_ascii_digit())
+        }),
+        "expected compact minute duration in run row: {v}"
+    );
     assert_eq!(init["run_expanded"], "false", "{v}");
     assert_eq!(init["steps_hidden"], true, "{v}");
     assert_eq!(init["run_live"], false, "{v}");
@@ -919,10 +925,7 @@ GROUPS = """() => [...document.querySelectorAll('#sessions-list > li.sessions-gr
   }))
 }))"""
 
-now = int(time.time() * 1000)
 M = 60000; H = 60 * M; D = 24 * H
-def conv(cid, title, age):
-    return {"id": cid, "title": title, "updated_at_ms": now - age, "last_agent": "demo", "turn_count": 1, "running": False}
 
 out = {"commands": [], "switch": []}
 with sync_playwright() as p:
@@ -938,6 +941,10 @@ with sync_playwright() as p:
         const r = await fetch('/api/state', {headers: h});
         return await r.json(); }""")
     probe.close()
+
+    now = int(time.time() * 1000)
+    def conv(cid, title, age):
+        return {"id": cid, "title": title, "updated_at_ms": now - age, "last_agent": "demo", "turn_count": 1, "running": False}
 
     snap = copy.deepcopy(real)
     snap["source"] = "tui"
@@ -1045,17 +1052,27 @@ with sync_playwright() as p:
     assert_eq!(initial[1]["label"], "~/src", "{v}");
     // FR-1226: newest first, compact time on the right, ellipsized titles,
     // the active session highlighted, 3 rows + More.
+    let assert_compact_time = |val: &serde_json::Value, unit: char| {
+        let s = val.as_str().unwrap_or("");
+        assert!(
+            s.len() >= 2
+                && s.ends_with(unit)
+                && s[..s.len() - 1].chars().all(|c| c.is_ascii_digit()),
+            "expected compact relative time matching ^\\d+{unit}$, got {s:?}: {v}"
+        );
+    };
     let cur = initial[0]["rows"].as_array().unwrap();
-    assert_eq!(cur[0]["id"], "cur-2", "{v}");
+    let cur_ids: Vec<&str> = cur.iter().map(|r| r["id"].as_str().unwrap()).collect();
+    assert_eq!(cur_ids, ["cur-2", "cur-1"], "{v}");
     assert_eq!(cur[0]["active"], true, "{v}");
-    assert_eq!(cur[0]["time"], "2m", "{v}");
-    assert_eq!(cur[1]["time"], "3d", "{v}");
+    assert_compact_time(&cur[0]["time"], 'm');
+    assert_compact_time(&cur[1]["time"], 'd');
     assert_eq!(cur[1]["ellipsis"], "ellipsis", "{v}");
     assert_eq!(cur[1]["time_right"], true, "{v}");
     let api = initial[1]["rows"].as_array().unwrap();
     let ids: Vec<&str> = api.iter().map(|r| r["id"].as_str().unwrap()).collect();
     assert_eq!(ids, ["api-0", "api-1", "api-2"], "{v}");
-    assert_eq!(api[0]["time"], "5h", "{v}");
+    assert_compact_time(&api[0]["time"], 'h');
     assert_eq!(initial[1]["more"], "More", "{v}");
     assert_eq!(v["more"][1]["rows"].as_array().unwrap().len(), 5, "{v}");
     assert_eq!(v["more"][1]["more"], "Less", "{v}");

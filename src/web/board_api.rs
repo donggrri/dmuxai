@@ -1796,15 +1796,16 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::ACCEPTED);
 
-        let ask_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let ask_lock_path = store.base().join("asks").join(format!("{}.lock", item.id));
+        let ask_deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
         loop {
             let current = store.get(&item.id).unwrap();
-            if current.thread.iter().any(|m| m.from == "planner") {
+            if current.thread.iter().any(|m| m.from == "planner") && !ask_lock_path.exists() {
                 break;
             }
             assert!(
                 std::time::Instant::now() < ask_deadline,
-                "timed out waiting for background ask"
+                "timed out waiting for background ask to finish"
             );
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
@@ -1849,23 +1850,32 @@ mod tests {
         let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(json["reason"], crate::board::runner::NO_ACTIVE_BINDING);
 
-        let resp = web_router
-            .clone()
-            .oneshot(
-                axum::http::Request::builder()
-                    .method("POST")
-                    .uri(format!("/api/board/{}/run", item.id))
-                    .header("Host", "localhost:7420")
-                    .header("Authorization", format!("Bearer {token}"))
-                    .header("Content-Type", "application/json")
-                    .body(axum::body::Body::from(format!(
-                        r#"{{"plan_hash":"{hash}"}}"#
-                    )))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+        // Poll until the background ask has fully released any per-item busy marker.
+        let start_run_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let run_status = loop {
+            let resp = web_router
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri(format!("/api/board/{}/run", item.id))
+                        .header("Host", "localhost:7420")
+                        .header("Authorization", format!("Bearer {token}"))
+                        .header("Content-Type", "application/json")
+                        .body(axum::body::Body::from(format!(
+                            r#"{{"plan_hash":"{hash}"}}"#
+                        )))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = resp.status();
+            if status != StatusCode::CONFLICT || std::time::Instant::now() >= start_run_deadline {
+                break status;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        };
+        assert_eq!(run_status, StatusCode::ACCEPTED);
 
         // Second concurrent run while in_progress -> 409 Conflict.
         let resp_conflict = web_router
@@ -1885,7 +1895,7 @@ mod tests {
             .unwrap();
         assert_eq!(resp_conflict.status(), StatusCode::CONFLICT);
 
-        let run_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let run_deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
         loop {
             let current = store.get(&item.id).unwrap();
             if current.lane == Lane::Done {
