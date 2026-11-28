@@ -101,23 +101,20 @@ fn tc_905_readme_and_changelog_mention_builtin_grok() {
         );
     }
     let changelog = read("CHANGELOG.md");
-    // Unreleased plus the newest release section (the runner ships in v0.2.2).
-    let after = changelog
-        .split("## Unreleased")
+    // The runner shipped in v0.2.2; its release section must keep stating it,
+    // however many newer releases follow.
+    let release = changelog
+        .split("\n## [0.2.2]")
         .nth(1)
-        .expect("Unreleased section");
-    let unreleased = after
-        .split("\n## [")
-        .take(2)
-        .collect::<Vec<_>>()
-        .join("\n## [");
+        .and_then(|rest| rest.split("\n## [").next())
+        .expect("CHANGELOG [0.2.2] section");
     assert!(
-        unreleased.contains("grok"),
-        "CHANGELOG must state the new runner"
+        release.contains("Built-in grok runner") && release.contains("builtin_grok"),
+        "CHANGELOG [0.2.2] must state the built-in grok runner: {release}"
     );
     assert!(
-        unreleased.to_ascii_lowercase().contains("graph"),
-        "CHANGELOG must state the graph exception"
+        release.to_ascii_lowercase().contains("graph"),
+        "CHANGELOG [0.2.2] must state the graph exception: {release}"
     );
 }
 
