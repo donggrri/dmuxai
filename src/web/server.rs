@@ -319,7 +319,11 @@ struct SkillsPostBody {
 }
 
 /// UX-1500: writes `[stages.<stage>] skills` to the workspace dmuxai.toml.
+/// FR-3761 (#386): view-only `serve` refuses writes with 403.
 async fn post_skills(Ws(ws): Ws, ApiJson(body): ApiJson<SkillsPostBody>) -> Response {
+    if !ws.services.web_attached {
+        return error_json(StatusCode::FORBIDDEN, "view-only: start dmuxai --web");
+    }
     let workspace = std::path::PathBuf::from(ws.hub.snapshot().workspace);
     let skills: Vec<String> = body
         .skills
@@ -1814,6 +1818,31 @@ fn import_error_response(error: ImportError) -> Response {
     }
 }
 
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SseTicketBody {
+    path: String,
+}
+
+/// FR-3871 (#367): mints a short-lived, single-use, path-bound SSE ticket.
+async fn post_sse_ticket(
+    State(state): State<AppState>,
+    ApiJson(body): ApiJson<SseTicketBody>,
+) -> Response {
+    let path = crate::web::access::normalize_guarded_path(&body.path);
+    if !crate::web::access::is_sse_path(&path) {
+        return error_json(StatusCode::BAD_REQUEST, "invalid sse path");
+    }
+    let ticket = state.access.sse_tickets.mint(path);
+    json_ok(
+        StatusCode::OK,
+        &serde_json::json!({
+            "ticket": ticket,
+            "expires_in_secs": crate::web::access::SSE_TICKET_TTL_SECS,
+        }),
+    )
+}
+
 async fn security_and_auth_middleware(
     State(state): State<AppState>,
     req: Request,
@@ -2601,6 +2630,7 @@ pub fn build_router_with_directory_access(
         )
         .route("/api/events", get(get_events))
         .route("/api/events/log", get(get_events_log))
+        .route("/api/sse-ticket", post(post_sse_ticket))
         .route("/api/runs", get(crate::web::runs_api::list))
         .route("/api/runs/{id}", get(crate::web::runs_api::detail))
         .route("/api/runs/{id}/stream", get(crate::web::runs_api::stream))
@@ -3226,7 +3256,7 @@ mod tests {
 
         let mut stream = tokio::net::TcpStream::connect(server.addr).await.unwrap();
         let req = format!(
-            "GET /api/events?token={token} HTTP/1.1\r\nHost: {}\r\nAccept: text/event-stream\r\n\r\n",
+            "GET /api/events HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {token}\r\nAccept: text/event-stream\r\n\r\n",
             server.addr
         );
         stream.write_all(req.as_bytes()).await.unwrap();
@@ -5332,7 +5362,7 @@ mod tests {
         let server = start_server(config, hub).await.unwrap();
         let mut stream = tokio::net::TcpStream::connect(server.addr).await.unwrap();
         let req = format!(
-            "GET /api/events?since=1&token={token} HTTP/1.1\r\nHost: {}\r\nAccept: text/event-stream\r\n\r\n",
+            "GET /api/events?since=1 HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {token}\r\nAccept: text/event-stream\r\n\r\n",
             server.addr
         );
         stream.write_all(req.as_bytes()).await.unwrap();
@@ -7885,12 +7915,28 @@ esac
         })
         .to_string();
 
+        // FR-3761 (#386): view-only serve refuses POST /api/skills with 403 and
+        // leaves dmuxai.toml untouched.
         let resp = router
             .oneshot(json_request("POST", "/api/skills", token, &body))
             .await
             .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            std::fs::read(workspace.join("dmuxai.toml")).unwrap(),
+            initial_bytes
+        );
 
+        // FR-2230 defense in depth: a save with `refresh_trust = false` never
+        // refreshes the persistent trust record for the new file hash.
+        crate::workspace_trust::update_workspace_config_refreshing_trust(
+            &env,
+            &workspace,
+            false,
+            |text| crate::stage_skills::set_stage_skills_in_toml(text, "implement", &[]),
+        )
+        .unwrap()
+        .unwrap();
         let new_bytes = std::fs::read(workspace.join("dmuxai.toml")).unwrap();
         let new_hash = content_hash(&new_bytes);
         assert!(!TrustStore::load(&env).is_trusted(&workspace, &new_hash));
@@ -9073,14 +9119,258 @@ esac
         let resp_missing = required_router.clone().oneshot(req_missing).await.unwrap();
         assert_eq!(resp_missing.status(), StatusCode::UNAUTHORIZED);
 
-        let req_with_token = axum::http::Request::builder()
+        // FR-3871 (#367): ?token= is refused on SSE when token is required;
+        // a single-use ticket from POST /api/sse-ticket is accepted.
+        let req_with_query_token = axum::http::Request::builder()
             .uri(format!("/api/board/events?since=0&token={token}"))
             .header("Host", "localhost:7420")
             .header("Accept", "text/event-stream")
             .body(axum::body::Body::empty())
             .unwrap();
-        let resp_with_token = required_router.oneshot(req_with_token).await.unwrap();
-        assert_eq!(resp_with_token.status(), StatusCode::OK);
+        let resp_with_query_token = required_router
+            .clone()
+            .oneshot(req_with_query_token)
+            .await
+            .unwrap();
+        assert_eq!(resp_with_query_token.status(), StatusCode::UNAUTHORIZED);
+
+        let ticket_resp = required_router
+            .clone()
+            .oneshot(json_request(
+                "POST",
+                "/api/sse-ticket",
+                &token,
+                r#"{"path":"/api/board/events"}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(ticket_resp.status(), StatusCode::OK);
+        let ticket_json: serde_json::Value =
+            serde_json::from_str(&read_body(ticket_resp).await).unwrap();
+        let ticket = ticket_json["ticket"].as_str().unwrap();
+
+        let req_with_ticket = axum::http::Request::builder()
+            .uri(format!("/api/board/events?since=0&ticket={ticket}"))
+            .header("Host", "localhost:7420")
+            .header("Accept", "text/event-stream")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let resp_with_ticket = required_router.oneshot(req_with_ticket).await.unwrap();
+        assert_eq!(resp_with_ticket.status(), StatusCode::OK);
+    }
+
+    // TC-3871 / FR-3871 (#367): SSE tickets are single-use, path-bound, expire,
+    // and `?token=` is refused on SSE routes when a token is required.
+    #[tokio::test]
+    async fn tc_3871_sse_ticket_single_use_expiry_path_binding_and_no_query_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = dir.path().join("board");
+        let _ = crate::board::BoardStore::open(board.clone()).unwrap();
+        let token = "sse-ticket-secret-token-3871".to_owned();
+
+        let services = DashboardServices {
+            board_base: Some(board.clone()),
+            ..Default::default()
+        };
+        let access = WebAccess::loopback(
+            token.clone(),
+            true,
+            IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            7420,
+            crate::web::local_peer::shared_peer_source(),
+        );
+        let tickets = access.sse_tickets.clone();
+        let router = build_router_with_directory_access(
+            Arc::new(WorkspaceDirectory::single(test_hub(), services)),
+            access,
+        );
+
+        // 1. POST /api/sse-ticket requires auth and rejects non-SSE paths.
+        let unauth = axum::http::Request::builder()
+            .method("POST")
+            .uri("/api/sse-ticket")
+            .header("Host", "localhost:7420")
+            .header("Content-Type", "application/json")
+            .body(axum::body::Body::from(r#"{"path":"/api/events"}"#))
+            .unwrap();
+        assert_eq!(
+            router.clone().oneshot(unauth).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        let bad_path = router
+            .clone()
+            .oneshot(json_request(
+                "POST",
+                "/api/sse-ticket",
+                &token,
+                r#"{"path":"/api/state"}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(bad_path.status(), StatusCode::BAD_REQUEST);
+
+        // 2. Mint a ticket for /api/events and verify single-use + path binding.
+        let mint_resp = router
+            .clone()
+            .oneshot(json_request(
+                "POST",
+                "/api/sse-ticket",
+                &token,
+                r#"{"path":"/api/events"}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(mint_resp.status(), StatusCode::OK);
+        let mint_json: serde_json::Value =
+            serde_json::from_str(&read_body(mint_resp).await).unwrap();
+        let ticket = mint_json["ticket"].as_str().unwrap().to_owned();
+        assert!(ticket.len() >= 32, "ticket must be random hex: {ticket}");
+        assert_eq!(mint_json["expires_in_secs"], 60);
+
+        // Wrong SSE path refused (401).
+        let wrong_sse = axum::http::Request::builder()
+            .uri(format!("/api/board/events?since=0&ticket={ticket}"))
+            .header("Host", "localhost:7420")
+            .header("Accept", "text/event-stream")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert_eq!(
+            router.clone().oneshot(wrong_sse).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        // Non-SSE path with ticket refused (401).
+        let non_sse = axum::http::Request::builder()
+            .uri(format!("/api/state?ticket={ticket}"))
+            .header("Host", "localhost:7420")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert_eq!(
+            router.clone().oneshot(non_sse).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        // Correct SSE path succeeds once.
+        let first_use = axum::http::Request::builder()
+            .uri(format!("/api/events?ticket={ticket}"))
+            .header("Host", "localhost:7420")
+            .header("Accept", "text/event-stream")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let first_resp = router.clone().oneshot(first_use).await.unwrap();
+        assert_eq!(first_resp.status(), StatusCode::OK);
+        assert!(
+            first_resp
+                .headers()
+                .get(axum::http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .contains("text/event-stream")
+        );
+
+        // Second use of the same ticket is refused (401).
+        let second_use = axum::http::Request::builder()
+            .uri(format!("/api/events?ticket={ticket}"))
+            .header("Host", "localhost:7420")
+            .header("Accept", "text/event-stream")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert_eq!(
+            router.clone().oneshot(second_use).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        // 3. Expired ticket is refused (401).
+        let expired = tickets.mint_with_ttl("/api/events".to_owned(), Duration::ZERO);
+        let expired_req = axum::http::Request::builder()
+            .uri(format!("/api/events?ticket={expired}"))
+            .header("Host", "localhost:7420")
+            .header("Accept", "text/event-stream")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert_eq!(
+            router.clone().oneshot(expired_req).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        // 4. `?token=` is refused on all SSE routes when token is required.
+        for sse_uri in [
+            format!("/api/events?token={token}"),
+            format!("/api/board/events?since=0&token={token}"),
+            format!("/api/runs/0123456789abcdef/stream?token={token}"),
+            format!("/api/global/projects/demo/runs/0123456789abcdef/stream?token={token}"),
+        ] {
+            let req = axum::http::Request::builder()
+                .uri(&sse_uri)
+                .header("Host", "localhost:7420")
+                .header("Accept", "text/event-stream")
+                .body(axum::body::Body::empty())
+                .unwrap();
+            assert_eq!(
+                router.clone().oneshot(req).await.unwrap().status(),
+                StatusCode::UNAUTHORIZED,
+                "expected 401 for ?token= on {sse_uri}"
+            );
+        }
+
+        // 5. Authorization: Bearer header still works on SSE routes.
+        let bearer_req = axum::http::Request::builder()
+            .uri("/api/events")
+            .header("Host", "localhost:7420")
+            .header("Authorization", format!("Bearer {token}"))
+            .header("Accept", "text/event-stream")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert_eq!(
+            router.clone().oneshot(bearer_req).await.unwrap().status(),
+            StatusCode::OK
+        );
+
+        // 6. Tokenless loopback SSE continues to work without a ticket or token.
+        let tokenless_router = build_router_with_directory_access(
+            Arc::new(WorkspaceDirectory::single(
+                test_hub(),
+                DashboardServices {
+                    board_base: Some(board),
+                    ..Default::default()
+                },
+            )),
+            WebAccess::loopback(
+                token,
+                false,
+                IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                7420,
+                crate::web::local_peer::shared_peer_source(),
+            ),
+        );
+        let tokenless_req = axum::http::Request::builder()
+            .uri("/api/events")
+            .header("Host", "localhost:7420")
+            .header("Accept", "text/event-stream")
+            .header("Sec-Fetch-Site", "same-origin")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert_eq!(
+            tokenless_router
+                .oneshot(tokenless_req)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+
+        // 7. Request URI sanitizer strips query strings on /api/* paths.
+        let uri_token: axum::http::Uri = "/api/state?token=supersecret".parse().unwrap();
+        let uri_ticket: axum::http::Uri = "/api/events?ticket=onetimeticket".parse().unwrap();
+        assert_eq!(
+            crate::web::access::sanitize_request_uri_for_log(&uri_token),
+            "/api/state"
+        );
+        assert_eq!(
+            crate::web::access::sanitize_request_uri_for_log(&uri_ticket),
+            "/api/events"
+        );
     }
 
     // ---- SPEC-dashboard-feature-coverage tests ---------------------------
@@ -9449,17 +9739,13 @@ esac
             ))
             .await
             .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "FR-3761: view-only serve must refuse POST /api/skills with 403"
+        );
         let after = std::fs::read_to_string(&toml_path).unwrap();
-        if resp.status() == StatusCode::FORBIDDEN {
-            assert_eq!(after, before, "a refused view-only write changes nothing");
-        } else {
-            // KNOWN-BUG: view-only `serve` still writes dmuxai.toml (FR-3761 expects 403;
-            // tc_2232 pins the current 200). Becomes a hard check once fixed.
-            println!(
-                "KNOWN-BUG: view-only POST /api/skills returned {} and wrote dmuxai.toml",
-                resp.status()
-            );
-        }
+        assert_eq!(after, before, "a refused view-only write changes nothing");
     }
 
     // TC-3758 (FR-3758): attachments API types, limits and names.

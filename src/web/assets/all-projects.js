@@ -337,33 +337,33 @@
       if (run.status === 'active' || run.status === 'running') {
         var streamUrl = '/api/global/projects/' + encodeURIComponent(repoKey) +
           '/runs/' + encodeURIComponent(runId) + '/stream';
-        var tok = getToken();
-        if (tok) {
-          streamUrl += '?token=' + encodeURIComponent(tok);
-        }
         try {
-          var es = new EventSource(streamUrl);
-          activeStream = es;
-          es.addEventListener('open', function () {
-            logOl.replaceChildren();
-          });
-          es.addEventListener('run', function (ev) {
-            try {
-              var snap = JSON.parse(ev.data);
-              if (snap && snap.status) {
-                statusEl.textContent = 'Status: ' + snap.status +
-                  (snap.resolved_runner || snap.requested_runner ? ' \u00b7 ' + (snap.resolved_runner || snap.requested_runner) : '');
+          var es = typeof window.dmuxaiOpenEventSource === 'function'
+            ? window.dmuxaiOpenEventSource(streamUrl)
+            : null;
+          if (es) {
+            activeStream = es;
+            es.addEventListener('open', function () {
+              logOl.replaceChildren();
+            });
+            es.addEventListener('run', function (ev) {
+              try {
+                var snap = JSON.parse(ev.data);
+                if (snap && snap.status) {
+                  statusEl.textContent = 'Status: ' + snap.status +
+                    (snap.resolved_runner || snap.requested_runner ? ' \u00b7 ' + (snap.resolved_runner || snap.requested_runner) : '');
+                }
+              } catch (err) { /* ignore */ }
+            });
+            es.addEventListener('progress', function (ev) {
+              if (ev && ev.data) {
+                logOl.appendChild(el('li', 'all-projects-run-log-line', ev.data));
               }
-            } catch (err) { /* ignore */ }
-          });
-          es.addEventListener('progress', function (ev) {
-            if (ev && ev.data) {
-              logOl.appendChild(el('li', 'all-projects-run-log-line', ev.data));
-            }
-          });
-          es.addEventListener('end', function () {
-            closeStream();
-          });
+            });
+            es.addEventListener('end', function () {
+              closeStream();
+            });
+          }
         } catch (err) { /* ignore */ }
       }
     }).catch(function () {

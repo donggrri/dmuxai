@@ -5,10 +5,17 @@ All notable changes to dmuxai are listed here. Versions follow
 
 ## Unreleased
 
+### Security
+
+- Settings: `[web] require_token`, `[web] trust_wsl_host`, and `[web] max_workspaces` are now user-config-only (like `[models]` and `[board]`); workspace `dmuxai.toml` entries for those keys are ignored with a warning naming the key (SPEC-web-local-access FR-3870, #356).
+- Dashboard SSE: `EventSource` connections now exchange an authenticated `POST /api/sse-ticket` call for a 60 s, single-use, path-bound `?ticket=` instead of passing `?token=` in the URL; SSE routes reject `?token=` with 401 when a token is required while keeping `Authorization: Bearer` and tokenless loopback unchanged (SPEC-web-local-access FR-3871, #367).
+
 ### Fixed
 
 - Spec-first test gate: drain stdout and stderr concurrently into a bounded 8 KiB rolling tail while `test_command` runs so large output (> 64 KiB pipe buffer) no longer deadlocks until timeout, preserve the collected tail on failure/timeout, and emit `"gate"` progress heartbeats with elapsed seconds (#378).
 - Spec-first spec gate & replan notices: allow a spec step that changed nothing to pass as `spec unchanged` (recorded on the node's `spec_gate`, in run messages, and fed to human spec review) when the prompt or plan names an existing spec under `spec_dir`, while still rejecting unnamed/missing specs and non-lite edits outside `spec_dir`; stop clipping `Replan rev N rejected: <message>` to terminal width so headless JSON `messages`/`error` keep the full validation error (#376).
+- View-only `dmuxai serve`: `POST /api/skills` now returns `403 Forbidden` without modifying `dmuxai.toml` (SPEC-dashboard-feature-coverage FR-3761, #386).
+- View-only `dmuxai serve`: write controls in the More menu panels (Memory, Skills, System prompts, Runners) are now disabled with a short view-only hint (SPEC-dashboard-feature-coverage FR-3755/FR-3763, #387).
 
 ## [0.5.0] - 2026-11-28
 

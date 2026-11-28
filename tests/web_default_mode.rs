@@ -340,7 +340,12 @@ fn tc_2973_cli_full_exits_4_and_stale_serve_takeover() {
     std::fs::create_dir_all(&state).unwrap();
     std::fs::create_dir_all(&cfg).unwrap();
 
-    std::fs::write(ws1.join("dmuxai.toml"), "[web]\nmax_workspaces = 1\n").unwrap();
+    std::fs::create_dir_all(cfg.join("dmuxai")).unwrap();
+    std::fs::write(
+        cfg.join("dmuxai").join("dmuxai.toml"),
+        "[web]\nmax_workspaces = 1\n",
+    )
+    .unwrap();
     let (_guard1, _url1) = spawn_and_read_url(&["--port", "0"], &ws1, &state, &cfg, &[]);
     let disc_path = state.join("web.json");
     let deadline = Instant::now() + Duration::from_secs(5);

@@ -315,9 +315,18 @@ dmuxai serve --port 0   # pick a free port
 On the default loopback bind, `/api/*` is **tokenless**. Send `X-Dmuxai-Client: 1`
 on writes from non-browser clients (curl, agents). Browsers use same-origin
 `Origin` / `Sec-Fetch-Site` checks. Optional `Authorization: Bearer <token>` or
-`?token=<token>` still works and is required when `token_required` is true
-(`[web] require_token`, `DMUXAI_WEB_REQUIRE_TOKEN=1`, `DMUXAI_WEB_TOKEN`, or
-non-loopback `--allow-remote`).
+`?token=<token>` still works for standard API endpoints and is required when
+`token_required` is true (`[web] require_token`, `DMUXAI_WEB_REQUIRE_TOKEN=1`,
+`DMUXAI_WEB_TOKEN`, or non-loopback `--allow-remote`).
+
+SSE routes (`/api/events`, `/api/board/events`, `/api/runs/{id}/stream`,
+`/api/global/projects/{repo_key}/runs/{run_id}/stream`) do **not** accept
+`?token=` in the query string when a token is required (`401`). Non-browser
+clients pass `Authorization: Bearer <token>`; browser `EventSource` clients call
+`POST /api/sse-ticket` with `{"path":"<sse-route>"}` (using standard API auth)
+to obtain a 60 s, single-use, path-bound ticket and open the stream with
+`?ticket=<ticket>`. Tokenless loopback SSE works without a ticket. Request
+logging never prints query strings of `/api/*` requests.
 
 Discovery:
 
@@ -344,7 +353,8 @@ Workspace: `<workspace>/.dmuxai/web.json`. User-level: `<state base>/web.json`
 | Method | Path | Request | Success | Errors |
 | --- | --- | --- | --- | --- |
 | GET | `/api/state` | — | `200` dashboard snapshot | 401, 403 |
-| GET | `/api/events` | `?since=N` | `200` SSE | 401, 403 |
+| GET | `/api/events` | `?since=N` (`?ticket=T` or Bearer when token required) | `200` SSE | 401, 403 |
+| POST | `/api/sse-ticket` | `{path}` (SSE route path) | `200` `{ticket, expires_in_secs}` (60 s, single-use, path-bound) | 400, 401, 403, 415 |
 | GET | `/api/events/log` | `?since=N&limit=M` | `200` `{events, last_seq}` | 400, 401, 403 |
 | POST | `/api/prompt` | `{text, agent?, mode?, attachments?}` | `202` `{accepted, conversation_id, agent}` | 400, 401, 403, 404, 409, 415, 504 (prompt not accepted within 10 s) |
 | POST | `/api/attachments` | raw image bytes (png, jpeg, gif or webp; ≤ 10 MiB) | `201` `{name, bytes, mime}` | 400, 401, 403, 409, 413, 415 |
@@ -436,9 +446,9 @@ TOKEN="<token>"; URL="http://127.0.0.1:7420"
 curl -s -H "Authorization: Bearer $TOKEN" "$URL/api/state"
 curl -s -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
   -X POST "$URL/api/prompt" -d '{"text":"summarize the repo","agent":"agy"}'
-curl -s "$URL/api/events/log?since=0&limit=100&token=$TOKEN"
-curl -N "$URL/api/events?since=0&token=$TOKEN"        # SSE: snapshot + state-change
-curl -s "$URL/api/todos?token=$TOKEN"
+curl -s -H "Authorization: Bearer $TOKEN" "$URL/api/events/log?since=0&limit=100"
+curl -N -H "Authorization: Bearer $TOKEN" "$URL/api/events?since=0"   # SSE: snapshot + state-change
+curl -s -H "Authorization: Bearer $TOKEN" "$URL/api/todos"
 curl -s -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
   -X POST "$URL/api/todos" -d '{"title":"Write docs"}'
 ```

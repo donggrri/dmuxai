@@ -41,6 +41,17 @@
   var root = document.getElementById('skills-popover');
   if (!toggle || !root) { return; }
 
+  var viewOnly = typeof window.dmuxaiIsViewOnly === 'function' ? !!window.dmuxaiIsViewOnly() : false;
+  var lastData = null;
+  var lastError = null;
+
+  function currentViewOnly() {
+    if (typeof window.dmuxaiIsViewOnly === 'function') {
+      viewOnly = !!window.dmuxaiIsViewOnly();
+    }
+    return viewOnly;
+  }
+
   function statusFor(rows, stage, skill) {
     for (var i = 0; i < rows.length; i++) {
       if (rows[i].stage === stage && rows[i].skill === skill) { return rows[i]; }
@@ -49,6 +60,9 @@
   }
 
   function render(data, error) {
+    lastData = data;
+    lastError = error;
+    var ro = currentViewOnly();
     root.replaceChildren();
     var heading = el('div', 'skills-title-row');
     heading.appendChild(el('h2', 'memory-title', 'Stage skills'));
@@ -59,6 +73,9 @@
     info.tabIndex = 0;
     heading.appendChild(info);
     root.appendChild(heading);
+    if (ro) {
+      root.appendChild(el('p', 'hint panel-view-only', 'View-only mode: start dmuxai --web to edit stage skills.'));
+    }
     if (error) { root.appendChild(el('p', 'memory-error', error)); }
     var rows = (data && data.rows) || [];
     var stages = (data && data.stages) || [];
@@ -72,6 +89,7 @@
       var input = el('input', 'skills-input');
       input.type = 'text';
       input.value = (entry.skills || []).join(', ');
+      input.disabled = ro;
       input.setAttribute('aria-label', 'Skills for ' + entry.stage);
       var tdIn = el('td');
       tdIn.appendChild(input);
@@ -83,7 +101,9 @@
       tr.appendChild(el('td', 'skills-status', status));
       var save = el('button', 'btn btn-secondary', 'Save');
       save.type = 'button';
+      save.disabled = ro;
       save.addEventListener('click', function () {
+        if (currentViewOnly()) { return; }
         var list = input.value.split(',').map(function (s) { return s.trim(); }).filter(Boolean);
         if (!window.confirm('Write [stages.' + entry.stage + '] skills = [' + list.join(', ') + '] to dmuxai.toml?')) { return; }
         api('POST', '/api/skills', { stage: entry.stage, skills: list })
@@ -103,7 +123,9 @@
       line.appendChild(document.createTextNode(r.skill + ': pinned commit changed or new. '));
       var btn = el('button', 'btn btn-primary', 'Approve ' + r.skill);
       btn.type = 'button';
+      btn.disabled = ro;
       btn.addEventListener('click', function () {
+        if (currentViewOnly()) { return; }
         if (!window.confirm('Approve the pinned commit of ' + r.skill + '? Its SKILL.md will be sent to agents.')) { return; }
         api('POST', '/api/skills/approve', { source: r.skill }, true)
           .then(function (d) { render(d, null); })
@@ -135,6 +157,14 @@
     var open = root.hidden;
     setOpen(open);
     if (open) { load(); root.focus(); }
+  });
+  document.addEventListener('dmuxai:snapshot', function (ev) {
+    var snap = ev && ev.detail;
+    var next = !!(snap && String(snap.source || '') === 'files');
+    if (next !== viewOnly) {
+      viewOnly = next;
+      if (!root.hidden && lastData !== null) { render(lastData, lastError); }
+    }
   });
   document.addEventListener('keydown', function (event) {
     if (event.key === 'Escape' && !root.hidden) {

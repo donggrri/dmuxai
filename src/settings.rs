@@ -917,6 +917,28 @@ impl DmuxSettings {
                             .push("[models] is only valid in the user config; ignored".to_owned());
                         parsed.models = None;
                     }
+                    // FR-3870 (#356): `[web]` security and host-limit keys are user-config-only;
+                    // workspace `dmuxai.toml` may still set visual keys (`theme`, `accent`).
+                    if let Some(web) = parsed.web.as_mut() {
+                        if web.require_token.take().is_some() {
+                            settings.config_warnings.push(
+                                "[web] require_token in workspace dmuxai.toml is ignored (user config only)"
+                                    .to_owned(),
+                            );
+                        }
+                        if web.trust_wsl_host.take().is_some() {
+                            settings.config_warnings.push(
+                                "[web] trust_wsl_host in workspace dmuxai.toml is ignored (user config only)"
+                                    .to_owned(),
+                            );
+                        }
+                        if web.max_workspaces.take().is_some() {
+                            settings.config_warnings.push(
+                                "[web] max_workspaces in workspace dmuxai.toml is ignored (user config only)"
+                                    .to_owned(),
+                            );
+                        }
+                    }
                     let sha256 = content_hash(contents.as_bytes());
                     let restricted = restricted_workspace_keys_with_user(
                         &parsed,
@@ -3441,24 +3463,106 @@ mod theme_config_tests {
     fn tc_2951_web_require_token_parsed_from_toml_and_env() {
         let _guard = test_env_lock();
         let dir = tempfile::tempdir().unwrap();
-        let cfg = dir.path().join("dmuxai.toml");
+        let ws = dir.path().join("ws");
+        let user_dir = dir.path().join("user");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&user_dir).unwrap();
+        let user_cfg = user_dir.join("dmuxai.toml");
         std::fs::write(
-            &cfg,
+            &user_cfg,
             "[web]\nrequire_token = true\ntrust_wsl_host = false\n",
         )
         .unwrap();
-        let settings = DmuxSettings::load(dir.path());
+        let settings = DmuxSettings::load_with_user_config(&ws, Some(&user_cfg));
         assert!(settings.web_theme.require_token);
         assert!(!settings.web_theme.trust_wsl_host);
+        assert!(settings.config_warnings.is_empty());
 
         let prev = std::env::var_os("DMUXAI_WEB_REQUIRE_TOKEN");
         unsafe { std::env::set_var("DMUXAI_WEB_REQUIRE_TOKEN", "1") };
-        let with_env = DmuxSettings::load(dir.path());
+        let with_env = DmuxSettings::load_with_user_config(&ws, None);
         assert!(with_env.web_theme.require_token);
         match prev {
             Some(v) => unsafe { std::env::set_var("DMUXAI_WEB_REQUIRE_TOKEN", v) },
             None => unsafe { std::env::remove_var("DMUXAI_WEB_REQUIRE_TOKEN") },
         }
+    }
+
+    // TC-3870 / FR-3870 (#356): `[web]` require_token, trust_wsl_host, and max_workspaces
+    // are user-config-only; workspace layer is ignored with warnings naming each key.
+    #[test]
+    fn tc_3870_web_security_keys_are_user_config_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let user_dir = tmp.path().join("user");
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&user_dir).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        let env = RuntimeEnv::from_process();
+        let user_cfg = user_dir.join("dmuxai.toml");
+
+        // User layer sets strict values.
+        std::fs::write(
+            &user_cfg,
+            "[web]\nrequire_token = true\ntrust_wsl_host = false\nmax_workspaces = 3\n",
+        )
+        .unwrap();
+        // Workspace layer tries to weaken them and also sets visual theme/accent.
+        std::fs::write(
+            ws.join("dmuxai.toml"),
+            "[web]\nrequire_token = false\ntrust_wsl_host = true\nmax_workspaces = 32\ntheme = \"dark\"\naccent = \"#112233\"\n",
+        )
+        .unwrap();
+
+        let settings = DmuxSettings::load_with_user_config_and_env(&ws, Some(&user_cfg), &env);
+        assert!(
+            settings.web_theme.require_token,
+            "workspace cannot turn off require_token"
+        );
+        assert!(
+            !settings.web_theme.trust_wsl_host,
+            "workspace cannot turn on trust_wsl_host"
+        );
+        assert_eq!(
+            settings.web_theme.max_workspaces, 3,
+            "workspace cannot override max_workspaces"
+        );
+        // Visual `[web]` keys in workspace config continue to work.
+        assert_eq!(settings.web_theme.theme, "dark");
+        assert_eq!(settings.web_theme.accent.as_deref(), Some("#112233"));
+
+        for key in [
+            "[web] require_token",
+            "[web] trust_wsl_host",
+            "[web] max_workspaces",
+        ] {
+            assert!(
+                settings.config_warnings.iter().any(|w| w.contains(key)),
+                "expected warning naming {key}, got: {:?}",
+                settings.config_warnings
+            );
+        }
+
+        // Even with workspace trust opt-in, these keys remain user-config-only.
+        let mut trusted_env = RuntimeEnv::from_process();
+        trusted_env.trust_workspace_config = true;
+        let trusted_settings =
+            DmuxSettings::load_with_user_config_and_env(&ws, Some(&user_cfg), &trusted_env);
+        assert!(trusted_settings.web_theme.require_token);
+        assert!(!trusted_settings.web_theme.trust_wsl_host);
+        assert_eq!(trusted_settings.web_theme.max_workspaces, 3);
+
+        // User layer alone can turn require_token off and trust_wsl_host on.
+        std::fs::write(
+            &user_cfg,
+            "[web]\nrequire_token = false\ntrust_wsl_host = true\nmax_workspaces = 12\n",
+        )
+        .unwrap();
+        std::fs::remove_file(ws.join("dmuxai.toml")).unwrap();
+        let user_only = DmuxSettings::load_with_user_config_and_env(&ws, Some(&user_cfg), &env);
+        assert!(!user_only.web_theme.require_token);
+        assert!(user_only.web_theme.trust_wsl_host);
+        assert_eq!(user_only.web_theme.max_workspaces, 12);
+        assert!(user_only.config_warnings.is_empty());
     }
 
     #[test]
@@ -7302,7 +7406,7 @@ usbipd_attach = false
         assert_eq!(defaults.web_theme.max_workspaces, 8);
         assert!(defaults.config_warnings.is_empty());
 
-        // In-range boundary values 1 and 32
+        // In-range boundary values 1 and 32 (user config only; FR-3870)
         std::fs::write(user_dir.join("dmuxai.toml"), "[web]\nmax_workspaces = 1\n").unwrap();
         let min_ok = DmuxSettings::load_with_user_config_and_env(
             &ws,
@@ -7312,7 +7416,7 @@ usbipd_attach = false
         assert_eq!(min_ok.web_theme.max_workspaces, 1);
         assert!(min_ok.config_warnings.is_empty());
 
-        std::fs::write(ws.join("dmuxai.toml"), "[web]\nmax_workspaces = 32\n").unwrap();
+        std::fs::write(user_dir.join("dmuxai.toml"), "[web]\nmax_workspaces = 32\n").unwrap();
         let max_ok = DmuxSettings::load_with_user_config_and_env(
             &ws,
             Some(&user_dir.join("dmuxai.toml")),
@@ -7321,10 +7425,10 @@ usbipd_attach = false
         assert_eq!(max_ok.web_theme.max_workspaces, 32);
         assert!(max_ok.config_warnings.is_empty());
 
-        // Out-of-range (0 and 33) warn and fall back to 8
+        // Out-of-range (0, 33, -1) in user config warn and fall back to 8
         for bad in [0, 33, -1] {
             std::fs::write(
-                ws.join("dmuxai.toml"),
+                user_dir.join("dmuxai.toml"),
                 format!("[web]\nmax_workspaces = {bad}\n"),
             )
             .unwrap();

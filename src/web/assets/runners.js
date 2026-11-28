@@ -42,6 +42,14 @@
   var rows = [];
   var loading = false;
   var error = null;
+  var viewOnly = typeof window.dmuxaiIsViewOnly === 'function' ? !!window.dmuxaiIsViewOnly() : false;
+
+  function currentViewOnly() {
+    if (typeof window.dmuxaiIsViewOnly === 'function') {
+      viewOnly = !!window.dmuxaiIsViewOnly();
+    }
+    return viewOnly;
+  }
 
   var BADGES = {
     ready: 'Ready',
@@ -103,14 +111,19 @@
     if (row.hint) { card.appendChild(el('p', 'runner-hint', row.hint)); }
     if (row.error) { card.appendChild(el('p', 'memory-error', row.error)); }
 
+    var ro = currentViewOnly();
     var switchRow = el('label', 'runner-switch');
     var input = el('input', 'runner-switch-input');
     input.type = 'checkbox';
     input.setAttribute('role', 'switch');
     input.setAttribute('aria-label', 'Enable ' + (row.label || row.id || 'runner'));
     input.checked = row.enabled !== false;
-    input.disabled = loading;
+    input.disabled = loading || ro;
     input.addEventListener('change', function () {
+      if (currentViewOnly()) {
+        input.checked = !input.checked;
+        return;
+      }
       var enabled = !!input.checked;
       input.disabled = true;
       api('POST', '/api/runners/enabled', { runner: row.id, enabled: enabled })
@@ -159,6 +172,9 @@
     });
     header.appendChild(refresh);
     root.appendChild(header);
+    if (currentViewOnly()) {
+      root.appendChild(el('p', 'hint panel-view-only', 'View-only mode: start dmuxai --web to enable or disable runners.'));
+    }
 
     if (error) { root.appendChild(el('p', 'memory-error', error)); }
     if (!rows.length && loading) {
@@ -195,6 +211,14 @@
         render();
       });
       root.focus();
+    }
+  });
+  document.addEventListener('dmuxai:snapshot', function (ev) {
+    var snap = ev && ev.detail;
+    var next = !!(snap && String(snap.source || '') === 'files');
+    if (next !== viewOnly) {
+      viewOnly = next;
+      if (!root.hidden) { render(); }
     }
   });
   document.addEventListener('keydown', function (event) {

@@ -25,18 +25,71 @@ window.dmuxaiApiUrl = apiUrl;
 window.dmuxaiApiUrlFor = function (ws, path) {
   return appendWs(path, ws);
 };
+function openEventSourceWithTicket(path) {
+  var closed = false;
+  var inner = null;
+  var listeners = [];
+  var handle = {
+    get readyState() {
+      if (closed) { return EventSource.CLOSED; }
+      return inner ? inner.readyState : EventSource.CONNECTING;
+    },
+    addEventListener: function (type, fn) {
+      if (closed) { return; }
+      listeners.push([type, fn]);
+      if (inner) { inner.addEventListener(type, fn); }
+    },
+    close: function () {
+      closed = true;
+      if (inner) {
+        try { inner.close(); } catch (err) { /* ignore */ }
+        inner = null;
+      }
+    }
+  };
+  var routePath = path.split('?')[0];
+  fetch(apiUrl('/api/sse-ticket'), {
+    method: 'POST',
+    headers: apiAuthHeaders(true),
+    body: JSON.stringify({ path: routePath }),
+    cache: 'no-store'
+  }).then(function (res) {
+    if (!res.ok) { throw new Error('HTTP ' + res.status); }
+    return res.json();
+  }).then(function (data) {
+    if (closed) { return; }
+    if (!data || !data.ticket) { throw new Error('missing ticket'); }
+    var sep = path.indexOf('?') >= 0 ? '&' : '?';
+    var url = path + sep + 'ticket=' + encodeURIComponent(data.ticket);
+    inner = new EventSource(apiUrl(url));
+    for (var i = 0; i < listeners.length; i++) {
+      inner.addEventListener(listeners[i][0], listeners[i][1]);
+    }
+  }).catch(function () {
+    if (closed) { return; }
+    closed = true;
+    for (var i = 0; i < listeners.length; i++) {
+      if (listeners[i][0] === 'error') {
+        try { listeners[i][1]({ target: handle }); } catch (err) { /* ignore */ }
+      }
+    }
+  });
+  return handle;
+}
+
 window.dmuxaiOpenEventSource = function (path) {
   if (typeof EventSource === 'undefined') { return null; }
-  var sep = path.indexOf('?') >= 0 ? '&' : '?';
-  var url = token ? (path + sep + 'token=' + encodeURIComponent(token)) : path;
   try {
-    return new EventSource(apiUrl(url));
+    return token ? openEventSourceWithTicket(path) : new EventSource(apiUrl(path));
   } catch (err) {
     return null;
   }
 };
 window.dmuxaiWorkspaceId = function () {
   return pageWs || '';
+};
+window.dmuxaiIsViewOnly = function () {
+  return isDashboardViewOnly();
 };
 
 var TICK_MS = 1000;
@@ -4659,8 +4712,14 @@ function startSse() {
   sseFailures = 0;
   setConn('connecting', 'connecting');
   try {
-    sse = new EventSource(apiUrl('/api/events' + (token ? '?token=' + encodeURIComponent(token) : '')));
+    var eventsPath = '/api/events';
+    sse = window.dmuxaiOpenEventSource(eventsPath);
   } catch (err) {
+    showMsg('dashboard: SSE unavailable, falling back to polling', true);
+    startPolling();
+    return;
+  }
+  if (!sse) {
     showMsg('dashboard: SSE unavailable, falling back to polling', true);
     startPolling();
     return;

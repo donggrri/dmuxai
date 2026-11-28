@@ -259,16 +259,27 @@ with sync_playwright() as p:
     page.wait_for_timeout(1000)
     out['save_visible'] = page.locator('#memory-popover button', has_text='Save').filter(visible=True).count()
     out['save_enabled'] = page.locator('#memory-popover button', has_text='Save').filter(visible=True).first.is_enabled() if out['save_visible'] else False
+    out['entry_enabled'] = page.locator('#memory-popover .memory-text-input').first.is_enabled() if page.locator('#memory-popover .memory-text-input').count() else False
+    out['view_only_hint'] = page.locator('#memory-popover .panel-view-only').first.inner_text() if page.locator('#memory-popover .panel-view-only').count() else ''
     browser.close()
 print(json.dumps(out))
 "##
     );
     let view_only = run_probe(&python, &chrome, &script, &[&serve_url]);
-    if view_only["save_visible"] == 0 || view_only["save_enabled"] == false {
-        println!("view-only serve hides or disables Save");
-    } else {
-        // KNOWN-BUG: the Memory panel offers an enabled Save in view-only `serve`
-        // (FR-3763 expects it hidden). Becomes a hard check once fixed.
-        println!("KNOWN-BUG: view-only serve shows an enabled Memory Save button");
-    }
+    assert!(
+        view_only["save_visible"] == 0 || view_only["save_enabled"] == false,
+        "FR-3763 (#387): view-only serve must hide or disable Memory Save: {view_only}"
+    );
+    assert_eq!(
+        view_only["entry_enabled"], false,
+        "FR-3763 (#387): view-only serve must disable Memory entry input: {view_only}"
+    );
+    assert!(
+        view_only["view_only_hint"]
+            .as_str()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .contains("view-only"),
+        "FR-3763 (#387): view-only serve must show a view-only hint in Memory panel: {view_only}"
+    );
 }
