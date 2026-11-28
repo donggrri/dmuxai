@@ -16,6 +16,8 @@ All notable changes to dmuxai are listed here. Versions follow
 - Spec-first spec gate & replan notices: allow a spec step that changed nothing to pass as `spec unchanged` (recorded on the node's `spec_gate`, in run messages, and fed to human spec review) when the prompt or plan names an existing spec under `spec_dir`, while still rejecting unnamed/missing specs and non-lite edits outside `spec_dir`; stop clipping `Replan rev N rejected: <message>` to terminal width so headless JSON `messages`/`error` keep the full validation error (#376).
 - View-only `dmuxai serve`: `POST /api/skills` now returns `403 Forbidden` without modifying `dmuxai.toml` (SPEC-dashboard-feature-coverage FR-3761, #386).
 - View-only `dmuxai serve`: write controls in the More menu panels (Memory, Skills, System prompts, Runners) are now disabled with a short view-only hint (SPEC-dashboard-feature-coverage FR-3755/FR-3763, #387).
+- Board rules panel: show the server's error message next to the rules textarea on a rejected save and clear it on the next edit or successful save (#388).
+- Dashboard attachments: add `DELETE /api/attachments/{name}` (204 on removal, 404 when missing, 400/404 on invalid or traversal names, 403 in view-only `serve`, same auth and write guard as upload) and call it when removing an attachment chip so removed uploads do not remain in `.dmuxai/attachments` (#389).
 
 ## [0.5.0] - 2026-11-28
 

@@ -379,6 +379,15 @@
     });
   }
 
+  function deleteUploadedAttachment(name) {
+    if (!name || viewOnly) { return; }
+    fetch(apiUrl('/api/attachments/' + encodeURIComponent(name)), {
+      method: 'DELETE',
+      headers: authHeaders(),
+      cache: 'no-store'
+    }).catch(function () { /* ignore cleanup errors */ });
+  }
+
   function removeAttachment(id) {
     var idx = -1;
     for (var i = 0; i < pendingAttachments.length; i++) {
@@ -386,8 +395,12 @@
     }
     if (idx < 0) { return; }
     var item = pendingAttachments.splice(idx, 1)[0];
-    if (item && item.previewUrl) {
-      try { URL.revokeObjectURL(item.previewUrl); } catch (err) { /* ignore */ }
+    if (item) {
+      item.removed = true;
+      if (item.name) { deleteUploadedAttachment(item.name); }
+      if (item.previewUrl) {
+        try { URL.revokeObjectURL(item.previewUrl); } catch (err) { /* ignore */ }
+      }
     }
     renderAttachTray();
   }
@@ -410,10 +423,15 @@
       });
     }).then(function (data) {
       if (data && data.name) { item.name = data.name; }
+      if (item.removed) {
+        if (item.name) { deleteUploadedAttachment(item.name); }
+        return;
+      }
       item.status = 'ready';
       item.error = null;
       renderAttachTray();
     }).catch(function (err) {
+      if (item.removed) { return; }
       item.status = 'error';
       item.error = err && err.message ? err.message : String(err);
       notify(item.error, true);

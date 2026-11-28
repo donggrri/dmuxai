@@ -47,12 +47,12 @@ def on_response(r):
             uploads.append({'status': r.status, 'body': r.json()})
         except Exception:
             uploads.append({'status': r.status, 'body': None})
+    if '/api/attachments/' in r.url and r.request.method == 'DELETE':
+        deletes.append({'url': r.url, 'status': r.status})
 
 def on_request(r):
     if r.url.endswith('/api/prompt') and r.method == 'POST':
         prompts.append(json.loads(r.post_data or '{}'))
-    if '/api/attachments/' in r.url and r.method == 'DELETE':
-        deletes.append(r.url)
 
 PNG = bytes([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4])
 
@@ -97,8 +97,12 @@ with sync_playwright() as p:
     out['upload_mimes'] = [(u['body'] or {}).get('mime') for u in uploads]
     names = [(u['body'] or {}).get('name') for u in uploads]
 
-    # remove the first chip
-    page.locator('#session .session-attach-remove').first.click()
+    # remove the first chip (calls DELETE /api/attachments/{name})
+    with page.expect_response(
+        lambda r: '/api/attachments/' in r.url and r.request.method == 'DELETE',
+        timeout=10000,
+    ):
+        page.locator('#session .session-attach-remove').first.click()
     page.wait_for_function(
         "() => document.querySelectorAll('#session .session-attach-item').length === 1", timeout=5000)
     out['chips_after_remove'] = chips(page)
@@ -206,20 +210,32 @@ print(json.dumps(out))
         let status = status.as_u64().unwrap_or(0);
         assert!((400..500).contains(&status), "traversal refused: {result}");
     }
-    // The stored files: the kept one exists, nothing of the refused files was stored.
+    // The stored files: the removed upload was deleted via DELETE /api/attachments/{name},
+    // only the kept upload remains, and nothing of the refused files was stored.
+    let kept_name = result["kept_name"].as_str().expect("kept_name");
+    let removed_name = result["removed_name"].as_str().expect("removed_name");
+    let deletes = result["deletes"].as_array().expect("deletes array");
+    assert_eq!(deletes.len(), 1, "chip removal must send DELETE: {result}");
+    assert_eq!(deletes[0]["status"], 204, "{result}");
+    assert!(
+        deletes[0]["url"]
+            .as_str()
+            .unwrap_or("")
+            .ends_with(&format!("/api/attachments/{removed_name}")),
+        "{result}"
+    );
     let dir = env.workspace.join(".dmuxai").join("attachments");
+    assert!(
+        !dir.join(removed_name).exists(),
+        "removed upload must be deleted from .dmuxai/attachments: {result}"
+    );
+    assert!(
+        dir.join(kept_name).is_file(),
+        "kept upload must remain in .dmuxai/attachments: {result}"
+    );
     let stored = std::fs::read_dir(&dir).map(|d| d.count()).unwrap_or(0);
     assert_eq!(
-        stored, 2,
-        "only the two uploaded images are stored: {result}"
+        stored, 1,
+        "only the kept uploaded image remains stored: {result}"
     );
-    // KNOWN-BUG: FR-3758 names `DELETE /api/attachments/{name}` for chip removal, but
-    // no such route exists; the chip is removed client-side and the file stays stored.
-    if result["deletes"].as_array().is_some_and(|d| !d.is_empty()) {
-        println!("chip removal sends DELETE");
-    } else {
-        println!(
-            "KNOWN-BUG: removing a chip sends no DELETE /api/attachments/{{name}}; the removed upload stays in .dmuxai/attachments"
-        );
-    }
 }

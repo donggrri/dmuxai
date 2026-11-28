@@ -31,8 +31,8 @@ cargo test --no-fail-fast --test 'web_*' -- --ignored --test-threads=1   # headl
 
 - View-only `serve`: `POST /api/skills` still writes the file (TC-3761).
 - View-only `serve`: More-panel write controls (e.g. Memory Save) stay enabled (TC-3755, TC-3763).
-- Board rules panel does not show the server error text on a rejected save (TC-3756).
-- No `DELETE /api/attachments/{name}` route; the chip remove is client-side only (TC-3758).
+- Board rules panel does not show the server error text on a rejected save (TC-3756) — fixed (#388).
+- No `DELETE /api/attachments/{name}` route; the chip remove is client-side only (TC-3758) — fixed (#389).
 
 ## Residual risk
 
