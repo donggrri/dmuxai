@@ -5,6 +5,8 @@ All notable changes to dmuxai are listed here. Versions follow
 
 ## Unreleased
 
+## [0.5.0] - 2026-11-28
+
 ### Added
 
 - Dashboard: Markdown file paths in agent and board messages open in a read-only viewer (workspace files, and `.md` files under your home folder).
@@ -14,40 +16,32 @@ All notable changes to dmuxai are listed here. Versions follow
 - **Board intake (SPEC-board-intake).** `dmuxai board add --prompt P|- [--detach]`, MCP `board_add` with `prompt`, and the new `POST /api/board` create an item and let the board plan it (`dmuxai run --graph --plan-only`, one planning run per item, 900 s limit); the item carries `planning` (`planning` → `planned`/`failed`) and a fallback plan shows `planner unavailable — fallback plan` in `board show`, `board pending` and the dashboard. The dashboard Board view has a **New task** form (`--web` only). `run --graph --plan-only` (MCP `run` `plan_only`) always plans and stops at the approval gate with exit 7.
 - Ask in the work session (SPEC-board-ask-resume): `dmuxai run --conversation <id> --agent A` continues a stored conversation with one agent turn. It resumes the provider session when its binding is active; otherwise it starts a fresh session whose prompt begins with a bounded, masked "Work session summary". JSON `resume {mode, agent}`; MCP `run` `conversation_id`. `board ask --resume auto|native|fresh|off` (MCP `board_ask` `resume`, HTTP ask `resume`) continues the item's work session read-only by default. During a live board run it uses a new summary-seeded conversation. The answer is tagged `[native resume · A]` / `[summary resume · A]`. The board chat has a "Work session (auto) / Fresh with summary / Item only" selector when the item has a work session.
 - Chat beside the Markdown viewer (SPEC-md-viewer-chat): in `--web`, a `.md` file opened from a board item shows the item's messages about it, an Ask/Edit toggle, the resume selector and Send. Ask sends the file as context (HTTP ask `file`, `board ask --file`; at most 64 KiB, masked). Edit (HTTP `mode: "edit"` with human headers, owner-only `board ask --edit`) runs one write turn in the work session without approval flags, lists the changed files in the thread and reloads the viewer; exit 7 shows "needs approval — not applied". MCP `board_ask` has no edit.
-
 - **Runner status and enable switch (SPEC-runner-status).** `dmuxai runners status [--json] [--agent ID]` shows, for cursor-agent and agy, whether the CLI is installed, its version and whether it is signed in (account masked, login hint), using only `--version`, `status --format json`, `models` style probes that never start a model turn. `dmuxai runners enable|disable <id>` writes `[runners.<id>] enabled` to the user config; a disabled runner is refused by `run` and graph routing. The same status is available at `GET /api/runners/status`, the MCP tool `runners_status`, and a new Runners panel in the dashboard More menu (status badge, Refresh, enable switch). Nothing is probed at startup or during runs.
-
 - **Human spec review and plan review on the board (SPEC-spec-review-gate).** With spec-first on, a run pauses after the spec step until a person approves the spec (`awaiting_spec_review`); steps after it do not start. Decide on the board (`Spec review` badge, spec links in the Markdown viewer, Approve spec / Request changes / Reject spec), in the TUI panel (`a` / `c` / `x`), or with `dmuxai spec-review list|show|approve|request-changes|reject` from a terminal. Agents, MCP and `--approve-plan` cannot approve a spec review. Settings: `[workflow] spec_review`, `spec_review_timeout_secs`, `spec_review_max_rounds`; per run `--no-spec-review` (MCP `no_spec_review`). Board items waiting on a plan show a `Plan review` badge.
 
 ### Changed
 
 - Dashboard: `POST /api/skills/approve` and `POST /api/memory/proposals/{id}/approve|reject` now require the same human browser headers as board decisions (`Sec-Fetch-Site: same-origin`, `Sec-Fetch-Mode`, `X-Dmuxai-Human: 1`); scripted calls get 403 (SPEC-dashboard-feature-coverage FR-3762).
+- Board item detail opens as a centered popup instead of a side drawer.
+- Board chat can edit from the Markdown viewer: SPEC-board-ux-042 FR-3420 is amended so asks stay read-only while owner edit turns (viewer Edit or `board ask --edit`) may change workspace files, never a decision or check.
 
 ### Fixed
 
 - Board: the plan the owner approves is now the plan that runs. `board plan --edit`, dashboard Save plan and `board add --plan-hash` store the spec-first expanded plan (spec-1 / test-1 marked `added by spec-first`), so the approved hash matches the executed graph (#374).
-
-### Tests
-
-- Board and dashboard acceptance spec (SPEC-board-dashboard-acceptance, FR/TC-3600..3610) with 11 headless-Chrome end-to-end tests (`tests/web_board_e2e.rs`, run with `--ignored`).
-
-### Changed
-
-- Board item detail opens as a centered popup instead of a side drawer.
-- Board chat can edit from the Markdown viewer: SPEC-board-ux-042 FR-3420 is amended so asks stay read-only while owner edit turns (viewer Edit or `board ask --edit`) may change workspace files, never a decision or check.
-
-### Security
-
-- Board runs (SPEC-board-approval-hardening, #354, #361, #362): the detached `board run --exec-prepared` step now needs a one-time launch token (only its SHA-256 is stored in the 0600 run lock; the token travels in the environment, never argv) and checks the owner approval or `auto` lane again; the recorded actor comes from the run lock, not `--by`. A non-owner `board move` into `in_progress` is refused unless the item is approved for its current plan or in `auto`. Custom, ACP, fan-out leg and notify hook children now carry `DMUXAI_RUN_ID`, and `term send`/`exec` from a run into a session opened outside a run exits 5 (`forbidden`).
-
-### Fixed
-
 - Headless `run --graph`: a fallback plan (judge or planner failed) at the approval gate is now saved to `graph-pending/<hash>.json` like a planner plan, and the exit-7 JSON carries `plan_hash`, `plan_source` and a masked `planner_error`, so `--approve-plan-id` and `board add --plan-hash` work for it (#375).
 - Board: a finished run no longer overwrites a newer lane or plan (it adds a `run` note instead); plan attach/edit, `POST /plan` and `ask --revise` are refused (exit 4 / 409) while a run is in progress; detached board run children are reaped and the run lock records the child pid (#361).
 - `run --read-only` without `--agent` no longer stops at the sensitive gate (exit 7), so board Ask planner works without `[board] planner` (#353).
 - Board item chat: Send now asks the planner and posts its answer ("Note only" keeps the old store-only message).
 - Board: live updates and planner answers now work on tokenless dashboards; Ask no longer sticks on "Asking planner…" (#357).
 - Board (SPEC-board-web-fixes): a Windows browser using the WSL dashboard address can approve, check, move and edit rules again instead of getting 403 (#358); Save plan keeps each step's `task` and `sensitive` and puts new steps in the first task (#359); plans with `[graph] dynamic_nodes` attach and edit with the planner's hash and keep their `dynamic_cap` (#360); a stale Approve now shows "Plan changed — reload" in the item popup (#369).
+
+### Security
+
+- Board runs (SPEC-board-approval-hardening, #354, #361, #362): the detached `board run --exec-prepared` step now needs a one-time launch token (only its SHA-256 is stored in the 0600 run lock; the token travels in the environment, never argv) and checks the owner approval or `auto` lane again; the recorded actor comes from the run lock, not `--by`. A non-owner `board move` into `in_progress` is refused unless the item is approved for its current plan or in `auto`. Custom, ACP, fan-out leg and notify hook children now carry `DMUXAI_RUN_ID`, and `term send`/`exec` from a run into a session opened outside a run exits 5 (`forbidden`).
+
+### Tests
+
+- Board and dashboard acceptance spec (SPEC-board-dashboard-acceptance, FR/TC-3600..3610) with 11 headless-Chrome end-to-end tests (`tests/web_board_e2e.rs`, run with `--ignored`).
 
 ## [0.4.1] - 2026-11-27
 
@@ -913,6 +907,7 @@ Changes since v0.1.1 (2026-08-24), PRs #1-#38.
   - the non-Windows `dmuxai-launcher` stub (#17)
   - bash-only spec-index tests are gated on Windows (#24)
 
+[0.5.0]: https://github.com/donggrri/dmuxai/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/donggrri/dmuxai/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/donggrri/dmuxai/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/donggrri/dmuxai/compare/v0.3.0...v0.3.1
