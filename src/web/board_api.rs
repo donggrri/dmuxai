@@ -761,6 +761,7 @@ struct AskBody {
 
 async fn board_ask(
     State(state): State<BoardApiState>,
+    peer: PeerInfo,
     headers: axum::http::HeaderMap,
     AxumPath(id): AxumPath<String>,
     axum::Json(body): axum::Json<AskBody>,
@@ -776,7 +777,7 @@ async fn board_ask(
         Some("edit") => true,
         Some(_) => return error_json(StatusCode::BAD_REQUEST, "mode must be ask or edit"),
     };
-    if edit && let Some(resp) = human_browser_rejection(&headers) {
+    if edit && let Some(resp) = human_browser_rejection(&state, &headers, &peer) {
         return resp;
     }
     if !valid_item_id(&id) {
@@ -3447,6 +3448,138 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::CONFLICT);
         drop(prepared);
+        unsafe { std::env::remove_var("DMUXAI_BOARD_CHILD_BIN") };
+    }
+
+    /// Edit ask as a browser on a plain-HTTP origin sends it: `Origin` and
+    /// `X-Dmuxai-Human`, no `Sec-Fetch-*`.
+    fn edit_ask_from_peer(
+        id: &str,
+        host: &str,
+        peer: std::net::SocketAddr,
+        token: Option<&str>,
+    ) -> axum::http::Request<axum::body::Body> {
+        let mut builder = axum::http::Request::builder()
+            .method("POST")
+            .uri(format!("/api/board/{id}/ask"))
+            .header("Host", host)
+            .header("Content-Type", "application/json")
+            .header("Origin", format!("http://{host}"))
+            .header("X-Dmuxai-Human", "1");
+        if let Some(token) = token {
+            builder = builder.header("Authorization", format!("Bearer {token}"));
+        }
+        let mut req = builder
+            .body(axum::body::Body::from(
+                r#"{"text":"tighten it","mode":"edit","file":"docs/spec.md"}"#,
+            ))
+            .unwrap();
+        req.extensions_mut()
+            .insert(ConnectInfo(PeerConnectInfo::new(peer)));
+        req
+    }
+
+    // TC-3842 / FR-3842 with FR-3810, FR-3811: an edit ask with the WSL
+    // fallback headers (Origin + X-Dmuxai-Human, no Sec-Fetch-*) is accepted
+    // from the trusted Windows host peer on the WSL interface listener and
+    // refused from another peer and on loopback, which keeps the strict rule.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn tc_3842_edit_turn_wsl_fallback_and_loopback_strict() {
+        use std::net::{Ipv4Addr, SocketAddr};
+        let _guard = crate::state_path::test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let board = state.join("board");
+        let ws = dir.path().join("ws");
+        fs::create_dir_all(ws.join("docs")).unwrap();
+        fs::write(ws.join("docs/spec.md"), "# Spec\n").unwrap();
+        let store = BoardStore::open(board.clone()).unwrap();
+        let item = add_ws_item(&store, &state, &ws, "edit wsl");
+        let mut link = crate::board::session::running_link(
+            crate::board::SessionKind::Run,
+            &ws,
+            crate::board::session::now_ms(),
+        );
+        link.conversation_id = Some("conv-wsl".to_owned());
+        link.agent = Some("cursor-agent".to_owned());
+        store.append_session(&item.id, link, "planner").unwrap();
+        let sessions_before = store.get(&item.id).unwrap().sessions.len();
+        let child = recording_child(dir.path());
+        unsafe { std::env::set_var("DMUXAI_BOARD_CHILD_BIN", &child) };
+        let token = "boardtesttoken";
+
+        let loopback = web_ask_router(board.clone(), state.clone(), token);
+        let resp = loopback
+            .clone()
+            .oneshot(edit_ask_from_peer(
+                &item.id,
+                "localhost:7420",
+                "127.0.0.1:50200".parse().unwrap(),
+                Some(token),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "loopback");
+
+        let wsl_ip = IpAddr::V4(Ipv4Addr::new(172, 24, 64, 5));
+        let host_peer = IpAddr::V4(Ipv4Addr::new(172, 24, 48, 1));
+        let access = crate::web::access::WebAccess::wsl_interface(
+            token.to_owned(),
+            false,
+            wsl_ip,
+            7420,
+            Some(host_peer),
+            crate::web::local_peer::shared_peer_source(),
+        );
+        let hub = DashboardHub::new(SnapshotSource::Tui, "/workspace".to_string());
+        let services = DashboardServices {
+            web_attached: true,
+            ..services_for(board.clone(), state.clone())
+        };
+        let workspaces = std::sync::Arc::new(crate::web::directory::WorkspaceDirectory::single(
+            hub, services,
+        ));
+        let wsl = crate::web::server::build_router_with_directory_access(workspaces, access);
+        let host = "172.24.64.5:7420";
+        let other_peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 24, 48, 9)), 50124);
+        let resp = wsl
+            .clone()
+            .oneshot(edit_ask_from_peer(&item.id, host, other_peer, Some(token)))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "other peer");
+        assert!(
+            !dir.path().join("argv.log").exists(),
+            "a refused edit spawns nothing"
+        );
+
+        let resp = wsl
+            .clone()
+            .oneshot(edit_ask_from_peer(
+                &item.id,
+                host,
+                SocketAddr::new(host_peer, 50123),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::ACCEPTED,
+            "{}",
+            body_string(resp).await
+        );
+        let answered = wait_for_planner(&store, &item.id, 1).await;
+        let argv = fs::read_to_string(dir.path().join("argv.log")).unwrap();
+        assert_eq!(argv.lines().count(), 1, "{argv}");
+        assert!(argv.contains("--conversation conv-wsl"), "{argv}");
+        assert!(argv.contains("--no-spec-first"), "{argv}");
+        assert!(!argv.contains("--read-only"), "{argv}");
+        assert_eq!(answered.sessions.len(), sessions_before + 1);
+        let link = answered.sessions.last().unwrap();
+        assert_eq!(link.kind, crate::board::SessionKind::Ask);
+        assert_eq!(link.mode.as_deref(), Some("edit"));
         unsafe { std::env::remove_var("DMUXAI_BOARD_CHILD_BIN") };
     }
 }

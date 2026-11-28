@@ -5143,7 +5143,7 @@ exit 0
             h.dir.path(),
             &format!("{name}.sh"),
             &format!(
-                "#!/bin/sh\ncat > \"{prompt}\"\nprintf '%s | env:%s\\n' \"$*\" \"$(env | grep -c -e DMUXAI_ALLOW_SENSITIVE -e DMUXAI_TRUST_WORKSPACE_CONFIG)\" >> \"{log}\"\n{body}",
+                "#!/bin/sh\ncat > \"{prompt}\"\nprintf '%s | run:%s item:%s | env:%s\\n' \"$*\" \"${{DMUXAI_RUN_ID:+set}}\" \"${{DMUXAI_BOARD_ITEM_ID-unset}}\" \"$(env | grep -c -e DMUXAI_ALLOW_SENSITIVE -e DMUXAI_TRUST_WORKSPACE_CONFIG)\" >> \"{log}\"\n{body}",
                 prompt = prompt.display(),
                 log = log.display()
             ),
@@ -5196,6 +5196,9 @@ exit 0
             assert!(!argv.contains(forbidden), "{forbidden}: {argv}");
         }
         assert!(argv.ends_with("env:0"), "{argv}");
+        // The edit child gets a run id but, like every ask child, no board
+        // item id (SPEC-coordinator-observability FR-3852).
+        assert!(argv.contains("| run:set item:unset |"), "{argv}");
         let last = answer.item.thread.last().unwrap();
         assert_eq!(last.from, "planner");
         assert!(
@@ -5206,6 +5209,7 @@ exit 0
             last.text
         );
         assert!(!last.text.contains("sk-secret-123456"), "{}", last.text);
+        assert_eq!(answer.item.sessions.len(), before.sessions.len() + 1);
         let link = answer.item.sessions.last().unwrap();
         assert_eq!(link.kind, SessionKind::Ask);
         assert_eq!(link.mode.as_deref(), Some("edit"));
