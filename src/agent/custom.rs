@@ -1778,7 +1778,7 @@ env = { FAKE_AGENT_FINISH_REASON = "omit" }
         assert_eq!(error_err.kind, AgentErrorKind::Provider);
     }
 
-    // TC-1820 / FR-1820 / FR-3872: custom agent missing binary fails to spawn with
+    // TC-1820 / FR-1820 / FR-3882: custom agent missing binary fails to spawn with
     // actionable runner_not_installed error naming program.
     #[tokio::test]
     async fn tc_1820_custom_agent_missing_binary_emits_agent_error() {

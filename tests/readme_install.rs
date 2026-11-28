@@ -114,9 +114,9 @@ fn tc_1312_acp_runners_are_documented_as_linux_only() {
     );
 }
 
-// TC-3874 / FR-3874 (#215): README safety table matches AGY write-turn flags and rationale.
+// TC-3884 / FR-3884 (#215): README safety table matches AGY write-turn flags and rationale.
 #[test]
-fn tc_3874_readme_safety_table_matches_agy_flags() {
+fn tc_3884_readme_safety_table_matches_agy_flags() {
     let readme = read("README.md");
     let section = readme
         .split("## Safety and platform behavior")
@@ -141,10 +141,10 @@ fn tc_3874_readme_safety_table_matches_agy_flags() {
     }
 }
 
-// TC-3875 / FR-3875 (#217): README swimlane wording, root --help env vars,
+// TC-3885 / FR-3885 (#217): README swimlane wording, root --help env vars,
 // docs/API.md `run` flags, and docs/ROADMAP.md post-v0.3.0 note.
 #[test]
-fn tc_3875_docs_and_help_match_current_code() {
+fn tc_3885_docs_and_help_match_current_code() {
     let readme = read("README.md");
     assert!(
         !readme.to_ascii_lowercase().contains("subway map"),
@@ -219,9 +219,9 @@ fn tc_3875_docs_and_help_match_current_code() {
     );
 }
 
-// TC-3876 / FR-3876 (#218): Cargo.toml metadata and MSRV in README and CONTRIBUTING.
+// TC-3886 / FR-3886 (#218): Cargo.toml metadata and MSRV in README and CONTRIBUTING.
 #[test]
-fn tc_3876_cargo_metadata_and_msrv_docs() {
+fn tc_3886_cargo_metadata_and_msrv_docs() {
     let cargo_toml = read("Cargo.toml");
     let parsed: toml::Value = toml::from_str(&cargo_toml).expect("valid Cargo.toml");
     let pkg = parsed["package"].as_table().expect("[package] table");

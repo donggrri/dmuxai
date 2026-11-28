@@ -410,7 +410,7 @@ fn parse_mcp_memory_cli(args: &[String]) -> CliAction {
 
 const TUI_INIT_HINT: &str = "run dmuxai in an interactive terminal, or use dmuxai --web / serve / run for non-interactive use";
 
-/// Readable error wrapper for interactive terminal initialisation failures (FR-3873).
+/// Readable error wrapper for interactive terminal initialisation failures (FR-3883).
 #[derive(Debug)]
 struct TerminalInitError(io::Error);
 
@@ -430,7 +430,7 @@ impl Error for TerminalInitError {
     }
 }
 
-/// Formats a top-level `main` error using `Display` (never raw `Debug`) (FR-3873).
+/// Formats a top-level `main` error using `Display` (never raw `Debug`) (FR-3883).
 fn format_main_error(error: &dyn Error) -> String {
     let message = error.to_string();
     if message.starts_with("error:") {
@@ -2004,10 +2004,10 @@ mod tests {
         assert!(USAGE.contains("[web] max_workspaces"));
     }
 
-    // TC-3871 / FR-3871 (#173): root --help lists `dmuxai skills [list|sync|approve <source>]`
+    // TC-3881 / FR-3881 (#173): root --help lists `dmuxai skills [list|sync|approve <source>]`
     // and spec/docs document `subdir` for git skill sources.
     #[test]
-    fn tc_3871_help_lists_skills_and_docs_document_subdir() {
+    fn tc_3881_help_lists_skills_and_docs_document_subdir() {
         assert!(
             USAGE.contains("dmuxai skills [list|sync|approve <source>]"),
             "root USAGE must list dmuxai skills subcommand"
@@ -2034,10 +2034,10 @@ mod tests {
         );
     }
 
-    // TC-3873 / FR-3873 (#194): terminal-initialisation errors map to a readable Display
+    // TC-3883 / FR-3883 (#194): terminal-initialisation errors map to a readable Display
     // message with hint, and top-level main errors format with Display (not Debug).
     #[test]
-    fn tc_3873_terminal_init_and_main_errors_use_display_with_hint() {
+    fn tc_3883_terminal_init_and_main_errors_use_display_with_hint() {
         let cursor_err = TerminalInitError(io::Error::other(
             "The cursor position could not be read within a normal duration",
         ));

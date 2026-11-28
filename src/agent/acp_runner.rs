@@ -26,7 +26,7 @@ pub fn map_acp_error(runner: &str, error: impl std::fmt::Display) -> AgentError 
 
 /// Maps an ACP turn `io::Error` into an [`AgentError`], surfacing
 /// `io::ErrorKind::NotFound` as an actionable `runner_not_installed` error
-/// (FR-3872) and delegating other errors to [`map_acp_error`].
+/// (FR-3882) and delegating other errors to [`map_acp_error`].
 pub fn map_acp_io_error(
     runner: &str,
     target: RunnerNotInstalledTarget<'_>,

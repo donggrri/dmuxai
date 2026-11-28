@@ -163,7 +163,7 @@ pub enum AgentErrorKind {
     /// The runner's own lifecycle says the turn did not finish (FR-2532,
     /// FR-2534).
     Unfinished,
-    /// The runner executable was not found when spawning a turn (FR-3872).
+    /// The runner executable was not found when spawning a turn (FR-3882).
     RunnerNotInstalled,
 }
 
@@ -298,7 +298,7 @@ impl fmt::Display for AgentError {
 
 impl Error for AgentError {}
 
-/// Runner identity used to format actionable `runner_not_installed` errors (FR-3872).
+/// Runner identity used to format actionable `runner_not_installed` errors (FR-3882).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunnerNotInstalledTarget<'a> {
     Cursor,
@@ -310,7 +310,7 @@ pub enum RunnerNotInstalledTarget<'a> {
 }
 
 /// Builds an actionable [`AgentError`] of kind `runner_not_installed` when a
-/// runner executable fails to spawn with `io::ErrorKind::NotFound` (FR-3872).
+/// runner executable fails to spawn with `io::ErrorKind::NotFound` (FR-3882).
 pub fn runner_not_installed_error(
     target: RunnerNotInstalledTarget<'_>,
     program: &str,
@@ -347,7 +347,7 @@ pub fn runner_not_installed_error(
 
 /// Maps a child-process spawn `io::Error` into an [`AgentError`]: `NotFound`
 /// becomes an actionable `runner_not_installed` error, while other OS errors
-/// remain `process_exit` (FR-3872).
+/// remain `process_exit` (FR-3882).
 pub fn map_spawn_error(
     target: RunnerNotInstalledTarget<'_>,
     fallback_label: &str,
@@ -832,10 +832,10 @@ mod tests {
         );
     }
 
-    // TC-3872 / FR-3872 (#190): NotFound spawn errors produce actionable per-runner
+    // TC-3882 / FR-3882 (#190): NotFound spawn errors produce actionable per-runner
     // messages and error_kind = runner_not_installed.
     #[test]
-    fn tc_3872_runner_not_installed_messages_and_kind() {
+    fn tc_3882_runner_not_installed_messages_and_kind() {
         let cases: &[(RunnerNotInstalledTarget<'_>, &str, &[&str])] = &[
             (
                 RunnerNotInstalledTarget::Cursor,

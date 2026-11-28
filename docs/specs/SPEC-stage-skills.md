@@ -78,8 +78,8 @@ Per-task override: `/plan --skills grill-me,-implement:tdd,review:local-review <
 | FR-1515 | `dmuxai skills [list\|sync\|approve <source>]` CLI and TUI `/skills [list\|sync\|approve <source>\|done]`. |
 | FR-1516 | The read-only policy of an interview round applies to that round only; later graph nodes run with their own policy. Cursor CLI keeps a chat in ask mode once a read-only turn ran in it, so after a read-only Cursor turn the next write turn starts a fresh Cursor chat and gets the transcript as context. Implement and draft steps are told they have write access, so earlier read-only replies in the context are not copied. Interview rounds tell the agent not to run shell commands (agy headless denies them in read-only mode and fails the turn). |
 | FR-1517 | Skills, overrides and interview state are per run. In one long conversation, a new `/plan` starts from the stage map again: the overrides, the interview answers and the run-skills folder of an earlier topic are not reused, while the chat context still carries over. |
-| FR-3870 | `render_map` (TUI `/skills` and `dmuxai skills list`) computes column widths from the rows with a sane maximum (truncating overlong names with `…`) so status, delivery and origin stay aligned for long skill names, and its hint lists `/skills approve <source>, /skills sync, /skills done` (#102). |
-| FR-3871 | Git skill sources document `subdir` (never `path` with `git`) in SPEC-stage-skills, README and `docs/API.md`, and root `dmuxai --help` lists `dmuxai skills [list\|sync\|approve <source>]` (#173). |
+| FR-3880 | `render_map` (TUI `/skills` and `dmuxai skills list`) computes column widths from the rows with a sane maximum (truncating overlong names with `…`) so status, delivery and origin stay aligned for long skill names, and its hint lists `/skills approve <source>, /skills sync, /skills done` (#102). |
+| FR-3881 | Git skill sources document `subdir` (never `path` with `git`) in SPEC-stage-skills, README and `docs/API.md`, and root `dmuxai --help` lists `dmuxai skills [list\|sync\|approve <source>]` (#173). |
 | UX-1500 | TUI `/skills` shows the stage→skill map with source and status (ok, missing, unpinned, oversize). The dashboard Settings page shows and edits the same map, writing `dmuxai.toml` after confirmation. |
 | UX-1501 | The plan approval card shows the skills of each step and lets the user remove or add them before approving. |
 | NFR-1500 | Skill text is treated as untrusted prompt content. It never changes runner permissions, the model policy, the allowed runners or the sandbox. |
@@ -114,8 +114,8 @@ Per-task override: `/plan --skills grill-me,-implement:tdd,review:local-review <
 | TC-1513 | Sync from a local fixture git repo (no network), approval required, a new pinned commit needs approval again (FR-1502, FR-1515). |
 | TC-1514 | Interview round cap, `/skills done`, and no stage skills on a 1-node run (FR-1512, FR-1514). |
 | TC-1515 | Interview policy is cleared after the round; a Cursor write turn after a read-only one starts a fresh chat; implement steps get the write note (FR-1516, unit). |
-| TC-3870 | `render_map` keeps the status column aligned with long and overlong skill names and lists `/skills approve <source>, /skills sync, /skills done` (FR-3870; `src/stage_skills.rs` `tc_3870_render_map_aligns_long_skill_names_and_lists_all_commands`). |
-| TC-3871 | Root `dmuxai --help` lists `dmuxai skills [list\|sync\|approve <source>]` and SPEC/README/`docs/API.md` document `subdir` for git sources (FR-3871; `src/main.rs` `tc_3871_help_lists_skills_and_docs_document_subdir`). |
+| TC-3880 | `render_map` keeps the status column aligned with long and overlong skill names and lists `/skills approve <source>, /skills sync, /skills done` (FR-3880; `src/stage_skills.rs` `tc_3880_render_map_aligns_long_skill_names_and_lists_all_commands`). |
+| TC-3881 | Root `dmuxai --help` lists `dmuxai skills [list\|sync\|approve <source>]` and SPEC/README/`docs/API.md` document `subdir` for git sources (FR-3881; `src/main.rs` `tc_3881_help_lists_skills_and_docs_document_subdir`). |
 
 Hands-on (§8): one long TUI session per agent: Grok ACP, agy headless with `gemini-3.8-flash`, Cursor legacy with composer-2.5 (non-fast only).
 

@@ -1297,7 +1297,7 @@ fn truncate_col(value: &str, max_chars: usize) -> String {
     out
 }
 
-/// Text for TUI `/skills` (UX-1500, FR-3870).
+/// Text for TUI `/skills` (UX-1500, FR-3880).
 pub fn render_map(settings: &StageSkillSettings, ctx: &SkillContext) -> String {
     let rows = map_rows(settings, ctx);
     if rows.is_empty() {
@@ -2042,9 +2042,9 @@ mod tests {
         );
     }
 
-    // TC-3870 / FR-3870 (#102): render_map aligns columns for long skill names and lists all subcommands.
+    // TC-3880 / FR-3880 (#102): render_map aligns columns for long skill names and lists all subcommands.
     #[test]
-    fn tc_3870_render_map_aligns_long_skill_names_and_lists_all_commands() {
+    fn tc_3880_render_map_aligns_long_skill_names_and_lists_all_commands() {
         let tmp = tempfile::tempdir().unwrap();
         let c = ctx(tmp.path());
         let medium_long = "very-long-custom-review-checklist"; // 33 chars (> 16, <= 40)
