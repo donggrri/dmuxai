@@ -1088,7 +1088,7 @@ struct CursorStreamState {
     /// Deduplicated text of the current assistant segment (since the last
     /// `tool_call`, or start of turn). Buffered until `result` so only the
     /// final assistant message after the last tool call reaches `TextDelta`
-    /// (SPEC-cursor-stream-dedupe FR-3872).
+    /// (SPEC-cursor-stream-dedupe FR-3892).
     segment_text: String,
     /// Text streamed as partials (`timestamp_ms`, no `model_call_id`) in the
     /// current segment, used to dedupe segment/final aggregates (FR-800).
@@ -1098,7 +1098,7 @@ struct CursorStreamState {
     last_segment_text: String,
     /// Concatenated text of earlier pre-tool segments demoted to activity,
     /// used to strip pre-tool narration from whole-turn final aggregates and
-    /// `result.result` fallbacks (FR-3872).
+    /// `result.result` fallbacks (FR-3892).
     prior_segments_text: String,
     /// Whether any `tool_call` event has been seen in this turn.
     saw_tool_call: bool,
@@ -1108,7 +1108,7 @@ struct CursorStreamState {
     segment_started_ms: Option<u64>,
     /// Last `timestamp_ms` observed in the current segment (for activity).
     segment_last_ms: Option<u64>,
-    /// Last late post-completion text reported in activity (FR-3873).
+    /// Last late post-completion text reported in activity (FR-3893).
     last_late_text: Option<String>,
 }
 
@@ -1184,12 +1184,12 @@ impl CursorStreamState {
     }
 
     /// The part of an aggregate that is not in the current segment yet
-    /// (SPEC-cursor-stream-dedupe FR-800, FR-801, FR-3872).
+    /// (SPEC-cursor-stream-dedupe FR-800, FR-801, FR-3892).
     fn aggregate_missing<'a>(&mut self, text: &'a str, is_final: bool) -> &'a str {
         let partials = std::mem::take(&mut self.segment_partials);
         if is_final {
             // Strip any pre-tool narration prefix when cursor-agent sends a
-            // whole-turn final aggregate (FR-3872).
+            // whole-turn final aggregate (FR-3892).
             let candidate = if !self.prior_segments_text.is_empty() {
                 text.strip_prefix(self.prior_segments_text.as_str())
                     .unwrap_or(text)
@@ -1259,7 +1259,7 @@ impl CursorStreamState {
 
 fn normalize_event(message: &Value, state: &mut CursorStreamState) -> Vec<AgentEvent> {
     let mut events = Vec::new();
-    // FR-3873 (#377): once the terminal `result` event has arrived, never emit
+    // FR-3893 (#377): once the terminal `result` event has arrived, never emit
     // further `TextDelta` or terminal events; report non-empty late assistant
     // notices separately in `Activity`.
     if state.terminal {
@@ -1295,7 +1295,7 @@ fn normalize_event(message: &Value, state: &mut CursorStreamState) -> Vec<AgentE
         Some("assistant") => {
             let text = extract_assistant_text(message);
             // With `--stream-partial-output`, cursor-agent sends three kinds of
-            // `assistant` events (SPEC-cursor-stream-dedupe FR-800, FR-3872):
+            // `assistant` events (SPEC-cursor-stream-dedupe FR-800, FR-3892):
             // - partial deltas (`timestamp_ms`, no `model_call_id`);
             // - a segment aggregate before each tool call (`model_call_id`,
             //   usually also `timestamp_ms`) repeating the segment's text;
@@ -1331,7 +1331,7 @@ fn normalize_event(message: &Value, state: &mut CursorStreamState) -> Vec<AgentE
             }
         }
         Some("tool_call") => {
-            // FR-3872 (#377): a tool call closes any preceding narration
+            // FR-3892 (#377): a tool call closes any preceding narration
             // segment, moving it to activity so `TextDelta` holds only the
             // final assistant message after the last tool call.
             state.saw_tool_call = true;
@@ -1559,7 +1559,7 @@ pub(crate) mod tests {
         assert_eq!(state.session_id.as_deref(), Some("session"));
     }
 
-    // TC-800 / FR-800, FR-3872: a recorded cursor-agent 2026.10.16 stream (plan
+    // TC-800 / FR-800, FR-3892: a recorded cursor-agent 2026.10.16 stream (plan
     // mode, tool calls between text segments) keeps pre-tool narration in
     // activity and yields only the final assistant summary once in TextDelta.
     #[test]
@@ -2173,12 +2173,12 @@ pub(crate) mod tests {
         assert_eq!(text, "I will");
     }
 
-    // TC-3872 / FR-3872, FR-3873 (#377): recorded-shape fixture with
+    // TC-3892 / FR-3892, FR-3893 (#377): recorded-shape fixture with
     // narration -> tool_call -> narration -> tool_call -> final summary ->
     // result -> late post-completion message puts only the final summary in
     // TextDelta and keeps pre-tool narration and late notices in Activity.
     #[test]
-    fn tc_3872_cursor_final_text_only_and_late_message_isolated() {
+    fn tc_3892_cursor_final_text_only_and_late_message_isolated() {
         let fixture = include_str!("../../tests/fixtures/cursor/stream-narration-tools-late.jsonl");
         let mut state = CursorStreamState::default();
         let mut text = String::new();
@@ -2226,11 +2226,11 @@ pub(crate) mod tests {
         );
     }
 
-    // TC-3873 / FR-3872, FR-3873 (#377): boundary cases for Cursor stream
+    // TC-3893 / FR-3892, FR-3893 (#377): boundary cases for Cursor stream
     // parsing — no post-tool text, whole-turn final aggregate stripping,
     // result-only fallback, and deduplicated/suppressed post-result events.
     #[test]
-    fn tc_3873_cursor_boundary_cases_no_post_tool_text_and_whole_turn_aggregate() {
+    fn tc_3893_cursor_boundary_cases_no_post_tool_text_and_whole_turn_aggregate() {
         // 1. Pre-tool narration followed by tool_call and result with no
         //    post-tool assistant text: text stays empty and narration is in activity.
         let mut state = CursorStreamState::default();

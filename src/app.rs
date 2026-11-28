@@ -1684,7 +1684,7 @@ pub struct App {
     headless_no_spec_review: bool,
     /// True while `run_headless` drives a run.
     headless_run: bool,
-    /// FR-3870 (#323): whether the active headless run was explicitly approved
+    /// FR-3890 (#323): whether the active headless run was explicitly approved
     /// (`--approve-plan` or `--approve-plan-id`).
     headless_approved: bool,
     /// FR-3702: the human spec review controller of the current graph run.
@@ -6909,7 +6909,7 @@ impl App {
             .flatten()
             .or_else(|| custom_spec.and_then(|spec| spec.default_model.clone()))
             .or_else(|| dmuxai::model_policy::default_model_for_runner(runner).map(str::to_owned));
-        // FR-2153, FR-3870 (#323): built-in write-turn system prompts ("edit
+        // FR-2153, FR-3890 (#323): built-in write-turn system prompts ("edit
         // files now") apply only to write turns — and in headless runs, only
         // when edits were explicitly approved (`--approve-plan` /
         // `--approve-plan-id`) and the turn is not read-only.
@@ -41720,10 +41720,10 @@ out3
         (outcome, sent_prompt)
     }
 
-    // TC-3870 / FR-3870 (#323): read-only and unapproved headless runs (without
+    // TC-3890 / FR-3890 (#323): read-only and unapproved headless runs (without
     // --approve-plan) never receive built-in "edit files" system prompts.
     #[tokio::test]
-    async fn tc_3870_headless_unapproved_and_readonly_skip_builtin_write_prompt() {
+    async fn tc_3890_headless_unapproved_and_readonly_skip_builtin_write_prompt() {
         for (agent_name, mode, approve_plan, label) in [
             ("cursor", Some("ask"), false, "cursor --read-only"),
             ("cursor", Some("plan"), false, "cursor --mode plan"),
@@ -41765,10 +41765,10 @@ out3
         }
     }
 
-    // TC-3871 / FR-3870 (#323): headless write runs with --approve-plan still
+    // TC-3891 / FR-3890 (#323): headless write runs with --approve-plan still
     // receive the runner's built-in write system prompt.
     #[tokio::test]
-    async fn tc_3871_headless_approve_plan_gets_builtin_write_prompt() {
+    async fn tc_3891_headless_approve_plan_gets_builtin_write_prompt() {
         let (agy_outcome, agy_prompt) =
             run_headless_builtin_prompt_case("agy", None, true, "Implement the requested change.")
                 .await;
