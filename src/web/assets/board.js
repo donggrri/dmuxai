@@ -223,7 +223,12 @@ function boardRenderInterview(drawer, item) {
   function say(text) { notice.textContent = text; notice.hidden = false; }
   function render(record) {
     body.textContent = '';
-    if (record.next === 'await_answers') {
+    var nextEnum = window.DMUXAI_INTERVIEW_NEXT || {
+      ANSWERS: 'answers', CONFIRM: 'confirm', WRITE_DOCS: 'write_docs', DONE: 'done', CANCELLED: 'cancelled'
+    };
+    var st = record && (typeof window.dmuxaiInterviewState === 'function'
+      ? window.dmuxaiInterviewState(record) : record.next);
+    if (st === nextEnum.ANSWERS) {
       var list = boardEl('ol', 'board-interview-questions');
       (record.questions || []).forEach(function (q) {
         var li = boardEl('li', null);
@@ -233,13 +238,20 @@ function boardRenderInterview(drawer, item) {
         list.appendChild(li);
       });
       body.appendChild(list);
-    } else if (record.next === 'await_confirmation') {
+    } else if (st === nextEnum.CONFIRM) {
       var ul = boardEl('ul', 'board-interview-decisions');
       (record.decisions || []).forEach(function (d) { ul.appendChild(boardEl('li', null, d)); });
       body.appendChild(ul);
+    } else if (st === nextEnum.DONE) {
+      body.appendChild(boardEl('p', 'board-interview-status', 'Interview complete.'));
+    } else if (st === nextEnum.CANCELLED) {
+      body.appendChild(boardEl('p', 'board-interview-status', 'Interview cancelled.'));
+    } else {
+      body.appendChild(boardEl('p', 'board-interview-status',
+        record && record.next === nextEnum.WRITE_DOCS ? 'Writing the SPEC and PLAN\u2026' : 'Interviewing\u2026'));
     }
     var ta = null;
-    if (record.next === 'await_answers') {
+    if (st === nextEnum.ANSWERS) {
       ta = document.createElement('textarea');
       ta.id = 'board-interview-answer';
       ta.rows = 2;
@@ -248,10 +260,12 @@ function boardRenderInterview(drawer, item) {
       body.appendChild(ta);
     }
     var actions = boardEl('div', 'board-spec-review-actions');
-    var specs = record.next === 'await_answers'
+    var specs = st === nextEnum.ANSWERS
       ? [['Send answers', 'answer', 'btn btn-small btn-primary'], ['Accept all recommended', 'accept', 'btn btn-small'],
-        ['Wrap up', 'wrap', 'btn btn-small']]
-      : record.next === 'await_confirmation' ? [['Confirm decisions', 'confirm', 'btn btn-small btn-primary']] : [];
+        ['Wrap up', 'wrap', 'btn btn-small'], ['Cancel', 'cancel', 'btn btn-small btn-danger']]
+      : st === nextEnum.CONFIRM
+        ? [['Confirm and write SPEC + PLAN', 'confirm', 'btn btn-small btn-primary'], ['Cancel', 'cancel', 'btn btn-small btn-danger']]
+        : [];
     specs.forEach(function (spec) {
       var btn = boardEl('button', spec[2], spec[0]);
       btn.type = 'button';
@@ -264,6 +278,9 @@ function boardRenderInterview(drawer, item) {
           payload.text = text;
         } else if (spec[1] === 'accept') {
           payload.accept_recommended = true;
+        } else if (spec[1] === 'cancel') {
+          if (!window.confirm('Cancel the interview? Nothing is planned.')) { return; }
+          action = 'cancel';
         } else {
           action = 'confirm';
           payload.wrap_up = spec[1] === 'wrap';
@@ -271,7 +288,7 @@ function boardRenderInterview(drawer, item) {
         boardFetchJson('POST', '/api/interviews/' + encodeURIComponent(id) + '/' + action, payload, true)
           .then(function (updated) {
             if (updated) { render(updated); }
-            say('Saved. Continue planning with: dmuxai interview continue ' + id);
+            say(action === 'cancel' ? 'Interview cancelled.' : 'Saved. Continue planning with: dmuxai interview continue ' + id);
           })
           .catch(function (err) {
             say(err && err.status === 403 ? 'Refused (403): answer with a click in the dashboard.'
@@ -354,12 +371,18 @@ function boardUpdateBadge() {
   }
 }
 
+function boardIsVerdictOption(label) {
+  var norm = String(label || '').trim().toLowerCase().replace(/_/g, ' ');
+  return norm === 'approve' || norm === 'reject' || norm === 'request changes';
+}
+
 function boardFilteredItems() {
   var out = [];
   for (var i = 0; i < boardItems.length; i++) {
     var item = boardItems[i];
-    if (!boardShowClosed && (item.lane === 'done' || item.lane === 'rejected')) {
-      continue;
+    if (!boardShowClosed) {
+      if (item.lane === 'rejected') { continue; }
+      if (item.lane === 'done' && item.checked) { continue; }
     }
     if (boardWorkspaceFilter) {
       var ws = item.workspace && item.workspace.path ? item.workspace.path : '';
@@ -410,6 +433,7 @@ function boardRenderMyDecisions(container, items) {
     }
     if (item.options && item.options.length) {
       for (var oi = 0; oi < item.options.length; oi++) {
+        if (boardIsVerdictOption(item.options[oi])) { continue; }
         var optBtn = boardEl('button', 'btn btn-small', item.options[oi]);
         optBtn.type = 'button';
         optBtn.setAttribute('data-board-action', 'select_option');
@@ -661,8 +685,7 @@ function boardRenderList() {
 }
 
 function boardRefreshList() {
-  var qs = boardShowClosed ? '?all=1' : '';
-  return boardFetchJson('GET', '/api/board' + qs).then(function (data) {
+  return boardFetchJson('GET', '/api/board?all=1').then(function (data) {
     if (data && typeof data.launch_allowed === 'boolean') {
       boardLaunchAllowed = data.launch_allowed;
     }
@@ -1222,6 +1245,102 @@ function boardRenderDrawer(item) {
     decisionLine = dParts.filter(Boolean).join(' · ');
   }
   drawer.appendChild(boardEl('p', 'board-decision-record', decisionLine));
+  var isOpenItem = item.lane !== 'done' && item.lane !== 'rejected';
+  if (isOpenItem) {
+    var drawerActions = boardEl('div', 'board-drawer-actions');
+    drawerActions.id = 'board-drawer-actions';
+    drawerActions.setAttribute('aria-label', 'Item actions');
+    if (item.options && item.options.length) {
+      for (var doi = 0; doi < item.options.length; doi++) {
+        if (boardIsVerdictOption(item.options[doi])) { continue; }
+        (function (optIndex, optLabel) {
+          var optBtn = boardEl('button', 'btn btn-small', optLabel);
+          optBtn.type = 'button';
+          optBtn.setAttribute('data-drawer-option', String(optIndex));
+          optBtn.addEventListener('click', function () {
+            boardDecide(item.id, 'answer', { option: optIndex });
+          });
+          drawerActions.appendChild(optBtn);
+        })(doi, item.options[doi]);
+      }
+    }
+    if (!planReview) {
+      var dApprove = boardEl('button', 'btn btn-small btn-primary', 'Approve');
+      dApprove.type = 'button';
+      dApprove.id = 'board-drawer-approve';
+      dApprove.addEventListener('click', function () { boardDecide(item.id, 'approve'); });
+      drawerActions.appendChild(dApprove);
+    }
+    var dChanges = boardEl('button', 'btn btn-small', 'Request changes');
+    dChanges.type = 'button';
+    dChanges.id = 'board-drawer-request-changes';
+    dChanges.addEventListener('click', function () {
+      var note = window.prompt('What should change?');
+      if (note && note.trim()) { boardDecide(item.id, 'request_changes', { text: note.trim() }); }
+    });
+    drawerActions.appendChild(dChanges);
+    if (!planReview) {
+      var dReject = boardEl('button', 'btn btn-small btn-danger', 'Reject');
+      dReject.type = 'button';
+      dReject.id = 'board-drawer-reject';
+      dReject.addEventListener('click', function () {
+        if (!window.confirm('Reject this item?')) { return; }
+        boardDecide(item.id, 'reject');
+      });
+      drawerActions.appendChild(dReject);
+    }
+    var laneSel = document.createElement('select');
+    laneSel.className = 'board-lane-menu board-drawer-lane';
+    laneSel.id = 'board-drawer-lane';
+    laneSel.setAttribute('aria-label', 'Move lane');
+    if (BOARD_MOVABLE_LANES.indexOf(item.lane) < 0) {
+      var dCur = document.createElement('option');
+      dCur.value = '';
+      dCur.textContent = BOARD_LANE_LABELS[item.lane] || item.lane;
+      dCur.disabled = true;
+      dCur.selected = true;
+      laneSel.appendChild(dCur);
+    }
+    for (var dmi = 0; dmi < BOARD_MOVABLE_LANES.length; dmi++) {
+      var dOpt = document.createElement('option');
+      dOpt.value = BOARD_MOVABLE_LANES[dmi];
+      dOpt.textContent = BOARD_LANE_LABELS[BOARD_MOVABLE_LANES[dmi]] || BOARD_MOVABLE_LANES[dmi];
+      if (BOARD_MOVABLE_LANES[dmi] === item.lane) { dOpt.selected = true; }
+      laneSel.appendChild(dOpt);
+    }
+    var dHintOpt = document.createElement('option');
+    dHintOpt.value = '';
+    dHintOpt.disabled = true;
+    dHintOpt.textContent = 'Approved / Rejected (use Approve or Reject)';
+    laneSel.appendChild(dHintOpt);
+    laneSel.addEventListener('change', function (ev) {
+      var sel = ev.target;
+      if (!sel.value) { return; }
+      boardFetchJson('POST', '/api/board/' + encodeURIComponent(item.id) + '/lane', { lane: sel.value }, true)
+        .then(function () { boardRefreshList(); boardOpenDrawer(item.id, true); })
+        .catch(function () { /* ignore */ });
+    });
+    drawerActions.appendChild(laneSel);
+    var dChat = boardEl('button', 'btn btn-small', 'Open in Chat');
+    dChat.type = 'button';
+    dChat.id = 'board-drawer-open-chat';
+    dChat.addEventListener('click', function () {
+      var sessions = Array.isArray(item.sessions) ? item.sessions : [];
+      var withConv = null;
+      for (var si = sessions.length - 1; si >= 0; si--) {
+        if (sessions[si] && sessions[si].conversation_id) { withConv = sessions[si]; break; }
+      }
+      if (withConv && typeof boardOpenSessionChat === 'function') {
+        boardOpenSessionChat(withConv, null);
+      } else {
+        boardCloseDrawer();
+        var chatBtn = document.querySelector('[data-view="chat"]');
+        if (chatBtn) { chatBtn.click(); }
+      }
+    });
+    drawerActions.appendChild(dChat);
+    drawer.appendChild(drawerActions);
+  }
   if ((item.lane === 'done' || item.lane === 'unknown') && !item.checked) {
     var checkWrap = boardEl('div', 'board-check-actions');
     var checkBtn = boardEl('button', 'btn btn-small btn-primary', 'Mark checked');

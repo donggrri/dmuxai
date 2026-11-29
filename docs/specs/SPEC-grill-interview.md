@@ -59,6 +59,7 @@ No implementation starts while a Must requirement depends on an unanswered quest
 | PLAN document | A file-level plan `docs/plans/PLAN-<slug>.md` plus, when the plan has more than one task, `docs/tasks/TASKS-<slug>.md`, plus a machine-readable `GraphPlan` JSON used by the existing approval gate | The planner-turn JSON of FR-938, which this flow still produces, but only *from* the confirmed interview, not instead of the markdown |
 | Interview confirmation | The user agreeing that understanding is shared and that dmuxai may now write the SPEC and PLAN | Plan review (approve the PLAN) or spec review (approve the SPEC) |
 | `awaiting_interview` | GraphRun phase (and headless / board planning state) while a round is waiting for human answers or confirmation | `awaiting_approval` (plan) and `awaiting_spec_review` (spec) |
+| Canonical `next` values | The `next` field emitted by `InterviewRecord::to_json` / `GET /api/interviews` and headless JSON: `"turn_running"`, `"answers"`, `"continue"`, `"confirm"`, `"write_docs"`, `"done"`, `"cancelled"` | Client-invented aliases such as `"await_answers"` or `"await_confirmation"` |
 
 Run phases, amending SPEC-plan-gate §3 (only the new and changed rows are normative here):
 

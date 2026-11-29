@@ -1,5 +1,26 @@
 'use strict';
 
+// Canonical interview `next` values (SPEC-grill-interview, FR-4000), matching
+// `src/graph/interview.rs::next_step_str`. Shared by session.js and board.js.
+window.DMUXAI_INTERVIEW_NEXT = Object.freeze({
+  TURN_RUNNING: 'turn_running',
+  ANSWERS: 'answers',
+  CONTINUE: 'continue',
+  CONFIRM: 'confirm',
+  WRITE_DOCS: 'write_docs',
+  DONE: 'done',
+  CANCELLED: 'cancelled'
+});
+
+window.dmuxaiInterviewState = function (record) {
+  var next = record && record.next;
+  if (next === window.DMUXAI_INTERVIEW_NEXT.ANSWERS) { return 'answers'; }
+  if (next === window.DMUXAI_INTERVIEW_NEXT.CONFIRM) { return 'confirm'; }
+  if (next === window.DMUXAI_INTERVIEW_NEXT.DONE) { return 'done'; }
+  if (next === window.DMUXAI_INTERVIEW_NEXT.CANCELLED) { return 'cancelled'; }
+  return 'running';
+};
+
 // Single place that maps dashboard API paths to URLs; appends the page's folder when set.
 var pageWs = (function () {
   try {
@@ -4334,6 +4355,25 @@ function updateRunStatus(snap, nowMs) {
       lastRunStatusKey = statusKey;
       pill.className = 'run-status run-status-awaiting-approval';
       pill.textContent = 'Waiting for approval';
+    }
+    return;
+  }
+  var graphPhase = snap && snap.graph && snap.graph.phase;
+  if (graphPhase === 'awaiting_interview') {
+    var intKey = 'awaiting_interview';
+    if (lastRunStatusKey !== intKey) {
+      lastRunStatusKey = intKey;
+      pill.className = 'run-status run-status-awaiting-approval';
+      pill.textContent = 'Waiting for interview';
+    }
+    return;
+  }
+  if (graphPhase === 'interviewing') {
+    var intRunKey = 'interviewing';
+    if (lastRunStatusKey !== intRunKey) {
+      lastRunStatusKey = intRunKey;
+      pill.className = 'run-status run-status-running';
+      pill.textContent = 'Interviewing\u2026';
     }
     return;
   }

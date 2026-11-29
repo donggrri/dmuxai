@@ -10350,4 +10350,101 @@ esac
         assert!(crate::web::assets::SESSION_JS.contains("/api/interviews/"));
         assert!(crate::web::assets::BOARD_JS.contains("/api/interviews/"));
     }
+
+    // SPEC-web-grill-card-palette-board FR-4000, FR-4001 / TC-4000
+    #[test]
+    fn tc_4000_interview_next_vocabulary_matches_server() {
+        use crate::graph::interview::{NextStep, next_step_str};
+
+        let canonical = [
+            next_step_str(NextStep::TurnRunning),
+            next_step_str(NextStep::AwaitAnswers),
+            next_step_str(NextStep::NextRound),
+            next_step_str(NextStep::AwaitConfirmation),
+            next_step_str(NextStep::WriteDocs),
+            next_step_str(NextStep::Done),
+            next_step_str(NextStep::Cancelled),
+        ];
+        // Shared helper in app.js defines every canonical value.
+        for val in canonical {
+            assert!(
+                crate::web::assets::APP_JS.contains(&format!("'{val}'")),
+                "app.js missing canonical next value {val}"
+            );
+        }
+        // Neither session.js nor board.js may use the drifted strings.
+        for asset_name_and_src in [
+            ("session.js", crate::web::assets::SESSION_JS),
+            ("board.js", crate::web::assets::BOARD_JS),
+        ] {
+            assert!(
+                !asset_name_and_src.1.contains("await_answers"),
+                "{} still references drifted 'await_answers'",
+                asset_name_and_src.0
+            );
+            assert!(
+                !asset_name_and_src.1.contains("await_confirmation"),
+                "{} still references drifted 'await_confirmation'",
+                asset_name_and_src.0
+            );
+            assert!(
+                asset_name_and_src.1.contains("dmuxaiInterviewState"),
+                "{} must use shared dmuxaiInterviewState helper",
+                asset_name_and_src.0
+            );
+        }
+    }
+
+    // SPEC-web-grill-card-palette-board FR-4000 / TC-4001
+    #[tokio::test]
+    async fn tc_4001_interviews_api_emits_canonical_next() {
+        use crate::graph::interview::{InterviewRecord, NextStep, next_step_str};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut rec = InterviewRecord::new(
+            "abcdef0123456789".to_owned(),
+            "run-tc-4001".to_owned(),
+            "conv-tc-4001".to_owned(),
+            None,
+            dir.path(),
+            "add a helper",
+            "codex",
+            5,
+        );
+        rec.apply_turn_reply("❓ **Q1** - **Scope**: Keep it small?\n\n➡️ Yes, one file.\n");
+        let json = rec.public_json(None);
+        assert_eq!(json["next"], next_step_str(NextStep::AwaitAnswers));
+        assert_eq!(json["next"], "answers");
+
+        rec.record_answers("1 yes", "dashboard").unwrap();
+        rec.apply_turn_reply("Decisions summary\nDMUXAI_INTERVIEW_DONE\n");
+        let confirm_json = rec.public_json(None);
+        assert_eq!(
+            confirm_json["next"],
+            next_step_str(NextStep::AwaitConfirmation)
+        );
+        assert_eq!(confirm_json["next"], "confirm");
+    }
+
+    // SPEC-web-grill-card-palette-board FR-4003 / TC-4003
+    #[test]
+    fn tc_4003_prompt_409_during_interview_is_actionable() {
+        let src = include_str!("../app.rs");
+        assert!(
+            src.contains("answer or cancel it in the Grill interview card"),
+            "409 message must tell the user where the interview card is and how to cancel"
+        );
+        assert!(
+            src.contains("POST /api/interviews/{id}/cancel"),
+            "409 message must name the existing cancel API endpoint"
+        );
+        assert!(
+            src.contains("dmuxai interview show <id>"),
+            "409 message must name the existing `dmuxai interview show <id>` CLI command"
+        );
+        assert!(
+            !src.contains("dmuxai interview cancel"),
+            "409 message must not reference non-existent `dmuxai interview cancel` CLI subcommand"
+        );
+    }
 }

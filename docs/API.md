@@ -44,6 +44,8 @@ The following flags can be used before or after subcommands, or with the interac
 | `dmuxai interview answer <id>` | `--text T\|-` or `--accept-recommended` (owner on a TTY); or `--relayed --source-ref REF --round N --text T\|-` (manager bot relay; `N` is the `round` of the `interview_requested` the human was shown), `--json` | Owner: the updated interview. Relay: the next round is asked right away (same output as `interview continue`) |
 | `dmuxai interview confirm <id>` | `--wrap-up`, `--json` | Owner on a TTY: writes SPEC+PLAN, then ends at plan review (exit `7`, `plan_hash`) |
 | `dmuxai interview continue <id>` | `--json` | Asks the next round (exit `8`) or writes the docs after a confirmation (exit `7`) |
+
+Canonical interview `next` values (emitted in `GET /api/interviews`, `GET /api/interviews/{id}`, and headless JSON): `"turn_running"`, `"answers"`, `"continue"`, `"confirm"`, `"write_docs"`, `"done"`, `"cancelled"`.
 | `dmuxai board` | see [Decision board](#decision-board) | Coordinator items (user-level store) |
 | `dmuxai skills` | `[list\|sync\|approve <source>]` | Stage skill map, git source sync, or commit approval |
 | `dmuxai mcp` | — | stdio MCP server (see §3) |
