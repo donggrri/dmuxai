@@ -3220,34 +3220,147 @@ fn tc_4002_web_grill_interview_card_renders() {
     let env = setup_env();
     let (_guard, url) = start_web(&env, &[]);
 
+    let run_id = "run-tc-4002";
+    let mut rec = dmuxai::graph::interview::InterviewRecord::new(
+        "abcdef0123456789".to_owned(),
+        run_id.to_owned(),
+        "conv-tc-4002".to_owned(),
+        None,
+        &env.workspace,
+        "add a helper",
+        "codex",
+        5,
+    );
+    rec.apply_turn_reply("❓ **Q1** - **Scope**: Keep it small?\n\n➡️ Yes, one file.\n");
+    let answers_json = rec.public_json(None).to_string();
+
+    rec.record_answers("1 yes", "dashboard")
+        .expect("record answers");
+    rec.apply_turn_reply("Decisions summary\nDMUXAI_INTERVIEW_DONE\n");
+    let confirm_json = rec.public_json(None).to_string();
+
     let script = format!(
         r##"{OPEN_BOARD}
+answers_rec = json.loads(sys.argv[4])
+confirm_rec = json.loads(sys.argv[5])
+run_id = answers_rec["run_id"]
+current = {{"record": answers_rec}}
+
 with sync_playwright() as p:
     browser = p.chromium.launch(executable_path=chrome, headless=True, args=["--no-sandbox"])
     page = browser.new_page(viewport={{"width": 1280, "height": 800}})
+
+    def on_events(route):
+        route.abort()
+
+    def on_snapshot(route):
+        resp = route.fetch()
+        body = json.loads(resp.text())
+        body["graph"] = {{
+            "id": run_id,
+            "phase": "awaiting_interview",
+            "title": "Grill test",
+            "nodes": [],
+        }}
+        route.fulfill(
+            status=200,
+            content_type="application/json",
+            body=json.dumps(body),
+        )
+
+    def on_interviews(route):
+        route.fulfill(
+            status=200,
+            content_type="application/json",
+            body=json.dumps({{"interviews": [current["record"]]}}),
+        )
+
+    page.route("**/api/events*", on_events)
+    page.route("**/api/state*", on_snapshot)
+    page.route("**/api/interviews*", on_interviews)
+
     page.goto(url, wait_until="domcontentloaded")
-    page.wait_for_selector("body", timeout=15000)
-    res = page.evaluate("""() => {{
-      const nextEnum = window.DMUXAI_INTERVIEW_NEXT;
-      const stAnswers = window.dmuxaiInterviewState({{ next: 'answers' }});
-      const stConfirm = window.dmuxaiInterviewState({{ next: 'confirm' }});
-      const stDone = window.dmuxaiInterviewState({{ next: 'done' }});
-      const stCancelled = window.dmuxaiInterviewState({{ next: 'cancelled' }});
-      const stRunning = window.dmuxaiInterviewState({{ next: 'turn_running' }});
-      return {{ nextEnum, stAnswers, stConfirm, stDone, stCancelled, stRunning }};
+    chat_btn = page.locator('[data-view="chat"]')
+    if chat_btn.count():
+        chat_btn.first.click()
+    page.wait_for_selector("li.chat-aux-interview .chat-aux-interview-questions", timeout=15000)
+
+    answers_state = page.evaluate("""() => {{
+      const card = document.querySelector('li.chat-aux-interview');
+      const title = card.querySelector('.chat-aux-text')?.textContent || '';
+      const hasSpinner = !!card.querySelector('.spinner');
+      const questions = Array.from(card.querySelectorAll('.chat-aux-interview-q')).map(e => e.textContent);
+      const hasTextarea = !!card.querySelector('textarea.chat-aux-interview-answer');
+      const buttons = Array.from(card.querySelectorAll('.chat-aux-actions button')).map(b => b.textContent.trim());
+      return {{ title, hasSpinner, questions, hasTextarea, buttons }};
     }}""")
+
+    current["record"] = confirm_rec
+    page.goto(url, wait_until="domcontentloaded")
+    page.wait_for_selector("li.chat-aux-interview .chat-aux-interview-confirm", timeout=15000)
+
+    confirm_state = page.evaluate("""() => {{
+      const card = document.querySelector('li.chat-aux-interview');
+      const title = card.querySelector('.chat-aux-text')?.textContent || '';
+      const hasSpinner = !!card.querySelector('.spinner');
+      const buttons = Array.from(card.querySelectorAll('.chat-aux-actions button')).map(b => b.textContent.trim());
+      return {{ title, hasSpinner, buttons }};
+    }}""")
+
     browser.close()
-    print(json.dumps({{"ok": True, "res": res}}))
+    print(json.dumps({{"ok": True, "answers": answers_state, "confirm": confirm_state}}))
 "##
     );
 
-    let result = run_probe(&python, &chrome, &script, &[&url, ""]);
+    let result = run_probe(
+        &python,
+        &chrome,
+        &script,
+        &[&url, "", &answers_json, &confirm_json],
+    );
     assert_eq!(result["ok"].as_bool(), Some(true), "{result}");
-    assert_eq!(result["res"]["stAnswers"], "answers");
-    assert_eq!(result["res"]["stConfirm"], "confirm");
-    assert_eq!(result["res"]["stDone"], "done");
-    assert_eq!(result["res"]["stCancelled"], "cancelled");
-    assert_eq!(result["res"]["stRunning"], "running");
+
+    let ans = &result["answers"];
+    assert_eq!(
+        ans["title"].as_str(),
+        Some("Grill interview \u{00b7} round 1 of 5"),
+        "{result}"
+    );
+    assert_eq!(ans["hasSpinner"].as_bool(), Some(false), "{result}");
+    assert_eq!(ans["hasTextarea"].as_bool(), Some(true), "{result}");
+    assert!(
+        !ans["questions"].as_array().unwrap().is_empty(),
+        "expected question list: {result}"
+    );
+    let ans_buttons: Vec<&str> = ans["buttons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert_eq!(
+        ans_buttons,
+        vec![
+            "Send answers",
+            "Accept all recommended",
+            "Wrap up",
+            "Cancel"
+        ],
+        "{result}"
+    );
+
+    let conf = &result["confirm"];
+    assert_eq!(conf["hasSpinner"].as_bool(), Some(false), "{result}");
+    let conf_buttons: Vec<&str> = conf["buttons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        conf_buttons.contains(&"Confirm and write SPEC + PLAN"),
+        "expected Confirm button: {result}"
+    );
 }
 
 // SPEC-web-grill-card-palette-board FR-4004, FR-4005 / TC-4004

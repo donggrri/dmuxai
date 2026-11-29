@@ -10435,8 +10435,16 @@ esac
             "409 message must tell the user where the interview card is and how to cancel"
         );
         assert!(
-            src.contains("dmuxai interview cancel"),
-            "409 message must mention CLI cancel fallback"
+            src.contains("POST /api/interviews/{id}/cancel"),
+            "409 message must name the existing cancel API endpoint"
+        );
+        assert!(
+            src.contains("dmuxai interview show <id>"),
+            "409 message must name the existing `dmuxai interview show <id>` CLI command"
+        );
+        assert!(
+            !src.contains("dmuxai interview cancel"),
+            "409 message must not reference non-existent `dmuxai interview cancel` CLI subcommand"
         );
     }
 }
