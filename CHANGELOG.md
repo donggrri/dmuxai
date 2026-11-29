@@ -16,7 +16,7 @@ All notable changes to dmuxai are listed here. Versions follow
 
 ### Changed
 
-- MISSION model policy: Cursor may run any non-fast model the user picks (Sonnet, Opus, Gemini Neon, etc.); `composer-2.5` stays the default for graph nodes, subagents, routing and repo graph files, and `*-fast` stays blocked. Docs only; the runtime policy already allowed this (SPEC-model-policy FR-310, FR-2180).
+- MISSION model policy: Cursor may run any non-fast model the user picks (Sonnet, Opus, Gemini Neon, flash models, etc.); `composer-2.5` stays the default for graph nodes, subagents, routing and repo graph files, and `*-fast` stays blocked. Docs only; the runtime policy already allowed this (SPEC-model-policy FR-310, FR-2180).
 
 ### Security
 
