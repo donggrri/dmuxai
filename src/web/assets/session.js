@@ -906,6 +906,7 @@
       case 'cancelled': return 'Run stopped';
       case 'rejected': return 'Plan rejected';
       case 'awaiting_approval': return 'Plan waiting for approval';
+      case 'awaiting_spec_review': return 'Waiting for spec review';
       default: return 'Ran';
     }
   }
@@ -913,7 +914,7 @@
   function phaseIcon(phase) {
     var p = String(phase);
     var bad = p === 'failed';
-    var neutral = p === 'cancelled' || p === 'rejected' || p === 'awaiting_approval';
+    var neutral = p === 'cancelled' || p === 'rejected' || p === 'awaiting_approval' || p === 'awaiting_spec_review';
     var icon = el('span', 'chat-aux-icon chat-aux-' + (bad ? 'failed' : neutral ? 'neutral' : 'ok'),
       bad ? '\u2717' : neutral ? '\u2013' : '\u2713');
     icon.setAttribute('aria-hidden', 'true');
@@ -1163,6 +1164,154 @@
     return li;
   }
 
+  // SPEC-spec-review-gate UX-4300, UX-4303: inline spec review card in Chat when a graph
+  // run pauses in `awaiting_spec_review`.
+  var specReviewCache = { runId: null, record: null, fetchedMs: 0, inFlight: false, drafts: {}, focused: false };
+  function refreshSpecReview(graph) {
+    var now = Date.now();
+    if (specReviewCache.inFlight) { return; }
+    if (specReviewCache.runId === graph.id && now - specReviewCache.fetchedMs < 1500) { return; }
+    specReviewCache.inFlight = true;
+    var url = '/api/spec-reviews?graph_id=' + encodeURIComponent(graph.id);
+    fetch(apiUrl(url), { headers: authHeaders(), cache: 'no-store' })
+      .then(function (res) { return res.ok ? res.json() : null; })
+      .then(function (body) {
+        var list = (body && Array.isArray(body.reviews)) ? body.reviews : [];
+        var found = null;
+        list.forEach(function (r) {
+          if (!found && r && (r.graph_id === graph.id || r.review_id === graph.id)) { found = r; }
+        });
+        if (!found && list.length === 1) { found = list[0]; }
+        var changed = specReviewCache.runId !== graph.id
+          || JSON.stringify(found) !== JSON.stringify(specReviewCache.record);
+        specReviewCache.runId = graph.id;
+        specReviewCache.record = found;
+        specReviewCache.fetchedMs = Date.now();
+        if (changed) { renderChatAux(); }
+      })
+      .catch(function () { /* the next snapshot retries */ })
+      .then(function () { specReviewCache.inFlight = false; });
+  }
+
+  function specReviewTitle(record) {
+    if (!record) { return 'Spec review'; }
+    var round = record.round || 1;
+    switch (record.status) {
+      case 'pending': return 'Spec review (round ' + round + ')';
+      case 'approved': return 'Spec review approved (round ' + round + ')';
+      case 'changes_requested': return 'Spec review: changes requested (round ' + round + ')';
+      case 'rejected': return 'Spec review rejected (round ' + round + ')';
+      case 'cancelled': return 'Spec review cancelled';
+      default: return 'Spec review: ' + String(record.status || '').replace(/_/g, ' ');
+    }
+  }
+
+  function specReviewAction(record, verdict, text) {
+    var headers = authHeaders({ 'Content-Type': 'application/json', 'X-Dmuxai-Human': '1' });
+    var payload = { verdict: verdict, spec_digest: record.spec_digest };
+    if (text) { payload.text = text; }
+    return fetch(apiUrl('/api/spec-reviews/' + encodeURIComponent(record.review_id)), {
+      method: 'POST', headers: headers, body: JSON.stringify(payload), cache: 'no-store'
+    }).then(function (res) {
+      return res.json().catch(function () { return {}; }).then(function (data) {
+        if (!res.ok) {
+          var msg = (data && data.error) || ('HTTP ' + res.status);
+          if (res.status === 403) { msg = 'Refused (403): decide with a click in the dashboard.'; }
+          else if (res.status === 409) { msg = (data && data.error) || 'Spec review changed; reload.'; }
+          notify(msg, true);
+          return;
+        }
+        specReviewCache.runId = record.graph_id || specReviewCache.runId;
+        specReviewCache.record = data;
+        specReviewCache.fetchedMs = Date.now();
+        renderChatAux();
+      });
+    }).catch(function (err) { notify(String(err && err.message || err), true); });
+  }
+
+  function specReviewRow(graph) {
+    if (!graph || graph.phase !== 'awaiting_spec_review') { return null; }
+    refreshSpecReview(graph);
+    var fetched = specReviewCache.runId === graph.id;
+    var record = fetched ? specReviewCache.record : null;
+    var li = el('li', 'chat-aux chat-aux-spec-review');
+    li.setAttribute('data-aux-key', 'spec-review:' + graph.id);
+    li.setAttribute('role', 'group');
+    li.setAttribute('aria-label', 'Spec review');
+    var head = el('div', 'chat-aux-head');
+    var pending = !record || record.status === 'pending';
+    head.appendChild(el('span', 'chat-aux-icon ' + (pending ? 'chat-aux-warn' : 'chat-aux-ok'),
+      pending ? '?' : '\u2713'));
+    var round = (record && record.round) || 1;
+    head.appendChild(el('span', 'chat-aux-text', specReviewTitle(record)));
+    li.appendChild(head);
+    if (!record) {
+      li.appendChild(el('div', 'chat-aux-note',
+        fetched ? 'No spec review record found for this run.' : 'Loading spec review\u2026'));
+      return li;
+    }
+    var paths = Array.isArray(record.spec_paths) ? record.spec_paths : [];
+    if (paths.length) {
+      var list = el('ul', 'chat-aux-spec-paths');
+      paths.forEach(function (p) {
+        var item = document.createElement('li');
+        var link = el('a', 'md-path-link', p);
+        link.href = '#';
+        link.setAttribute('data-md-path', p);
+        item.appendChild(link);
+        list.appendChild(item);
+      });
+      li.appendChild(list);
+    }
+    if (record.status !== 'pending') { return li; }
+    var ta = document.createElement('textarea');
+    ta.className = 'chat-aux-spec-feedback';
+    ta.rows = 2;
+    ta.placeholder = 'Feedback (required for Request changes)';
+    ta.setAttribute('aria-label', 'Spec review feedback');
+    ta.disabled = viewOnly;
+    var draftKey = record.review_id + ':' + round;
+    ta.value = specReviewCache.drafts[draftKey] || '';
+    ta.addEventListener('input', function () { specReviewCache.drafts[draftKey] = ta.value; });
+    if (specReviewCache.focused) {
+      setTimeout(function () {
+        if (document.body.contains(ta)) {
+          ta.focus();
+          ta.selectionStart = ta.selectionEnd = ta.value.length;
+        }
+      }, 0);
+    }
+    li.appendChild(ta);
+    var actions = el('div', 'chat-aux-actions');
+    [
+      ['Approve', 'approve', 'btn-primary'],
+      ['Request changes', 'request_changes', ''],
+      ['Reject', 'reject', 'btn-danger']
+    ].forEach(function (spec) {
+      var b = el('button', 'btn btn-small chat-aux-spec-' + spec[1].replace(/_/g, '-') + (spec[2] ? ' ' + spec[2] : ''), spec[0]);
+      b.type = 'button';
+      b.disabled = viewOnly;
+      b.addEventListener('click', function () {
+        var text = ta ? ta.value.trim() : '';
+        if (spec[1] === 'request_changes') {
+          if (!text) { notify('Type feedback first for Request changes.', true); return; }
+          specReviewAction(record, 'request_changes', text);
+        } else if (spec[1] === 'reject') {
+          if (!window.confirm('Reject the spec? The run will stop without implementing.')) { return; }
+          specReviewAction(record, 'reject', text);
+        } else {
+          specReviewAction(record, 'approve', text);
+        }
+      });
+      actions.appendChild(b);
+    });
+    li.appendChild(actions);
+    if (viewOnly) {
+      li.appendChild(el('div', 'chat-aux-note', 'View-only: start dmuxai --web to decide from the browser.'));
+    }
+    return li;
+  }
+
   // FR-1221: a pending plan is an inline card with Approve / Edit / Reject.
   function approvalRow(graph) {
     if (!graph || graph.phase !== 'awaiting_approval' || !graph.approval) { return null; }
@@ -1314,6 +1463,7 @@
     var active = document.activeElement;
     var focusKey = active && active.closest && t.contains(active) && active.getAttribute('data-aux-key');
     interviewCache.focused = !!(active && active.classList && active.classList.contains('chat-aux-interview-answer'));
+    specReviewCache.focused = !!(active && active.classList && active.classList.contains('chat-aux-spec-feedback'));
     Array.prototype.slice.call(t.querySelectorAll(':scope > li.chat-aux')).forEach(function (n) { t.removeChild(n); });
     Array.prototype.slice.call(t.querySelectorAll(':scope > li.msg-activity-grouped')).forEach(function (n) {
       n.hidden = false;
@@ -1335,7 +1485,7 @@
         var end = exchangeEnd(user);
         if (band.run_id === graph.id) {
           placed = true;
-          var apprHere = approvalRow(graph) || interviewRow(graph);
+          var apprHere = approvalRow(graph) || interviewRow(graph) || specReviewRow(graph);
           if (apprHere) { insertAfter(apprHere, end); }
           var cur = graphRunRow(graph);
           if (cur) { cur.setAttribute('data-run-id', String(graph.id)); insertAfter(cur, end); }
@@ -1347,7 +1497,7 @@
       if (!placed) {
         var anchor = graphAnchor(graph);
         var runRow = graphRunRow(graph);
-        var appr = approvalRow(graph) || interviewRow(graph);
+        var appr = approvalRow(graph) || interviewRow(graph) || specReviewRow(graph);
         if (appr) { insertAfter(appr, anchor); }
         if (runRow) { runRow.setAttribute('data-run-id', String(graph.id)); insertAfter(runRow, anchor); }
       }

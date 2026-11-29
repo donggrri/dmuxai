@@ -3536,3 +3536,184 @@ with sync_playwright() as p:
         "{result}"
     );
 }
+
+// SPEC-spec-review-gate UX-4300, UX-4301, UX-4302 / TC-4301, TC-4302 (#421, #422)
+#[test]
+#[ignore = "needs Chrome and playwright; run with --ignored"]
+fn tc_4301_web_spec_review_card_renders() {
+    let Some((chrome, python)) = prepare() else {
+        return;
+    };
+    let env = setup_env();
+    let (_guard, url) = start_web(&env, &[]);
+
+    let review_id = "graph-tc-4301";
+    let digest = "cafebabe01234567";
+    let store = dmuxai::graph::spec_review::SpecReviewStore::new(&env.state);
+    let record = dmuxai::graph::spec_review::SpecReviewRecord {
+        review_id: review_id.to_owned(),
+        graph_id: review_id.to_owned(),
+        run_id: "run-tc-4301".to_owned(),
+        workspace: env.workspace.to_string_lossy().into_owned(),
+        prompt_summary: "Spec review card e2e".to_owned(),
+        spec_paths: vec!["docs/specs/SPEC-spec-review-gate.md".to_owned()],
+        spec_digest: digest.to_owned(),
+        round: 1,
+        max_rounds: 5,
+        status: dmuxai::graph::spec_review::ReviewStatus::Pending,
+        created_ms: 1_700_000_000_000,
+        updated_ms: 1_700_000_000_000,
+        board_item_id: None,
+        verdict: None,
+        by: None,
+        feedback: None,
+        decided_ms: None,
+    };
+    store.create(&record).expect("seed spec review record");
+
+    let script = format!(
+        r##"{OPEN_BOARD}
+review_id = sys.argv[4]
+posted = []
+
+with sync_playwright() as p:
+    browser = p.chromium.launch(executable_path=chrome, headless=True, args=["--no-sandbox"])
+    page = browser.new_page(viewport={{"width": 1280, "height": 800}})
+
+    def on_events(route):
+        route.abort()
+
+    def on_snapshot(route):
+        resp = route.fetch()
+        body = json.loads(resp.text())
+        body["graph"] = {{
+            "id": review_id,
+            "phase": "awaiting_spec_review",
+            "title": "Spec review test",
+            "nodes": [],
+        }}
+        route.fulfill(
+            status=200,
+            content_type="application/json",
+            body=json.dumps(body),
+        )
+
+    def on_decide(route):
+        req = route.request
+        posted.append({{
+            "method": req.method,
+            "url": req.url,
+            "human": req.headers.get("x-dmuxai-human"),
+            "body": json.loads(req.post_data or "{{}}"),
+        }})
+        route.continue_()
+
+    page.route("**/api/events*", on_events)
+    page.route("**/api/state*", on_snapshot)
+    page.route("**/api/spec-reviews/*", on_decide)
+
+    page.goto(url, wait_until="domcontentloaded")
+    chat_btn = page.locator('[data-view="chat"]')
+    if chat_btn.count():
+        chat_btn.first.click()
+    page.wait_for_selector("li.chat-aux-spec-review .chat-aux-spec-approve", timeout=15000)
+
+    state = page.evaluate("""() => {{
+      const card = document.querySelector('li.chat-aux-spec-review');
+      const title = card.querySelector('.chat-aux-text')?.textContent || '';
+      const hasSpinner = !!card.querySelector('.spinner');
+      const paths = Array.from(card.querySelectorAll('.chat-aux-spec-paths a')).map(e => e.textContent.trim());
+      const buttons = Array.from(card.querySelectorAll('.chat-aux-actions button')).map(b => b.textContent.trim());
+      const pill = document.getElementById('run-status')?.textContent?.trim() || '';
+      return {{ title, hasSpinner, paths, buttons, pill }};
+    }}""")
+
+    page.click("li.chat-aux-spec-review .chat-aux-spec-approve")
+    page.wait_for_function(
+        """() => {{
+          const card = document.querySelector('li.chat-aux-spec-review');
+          const title = card?.querySelector('.chat-aux-text')?.textContent || '';
+          return title.includes('approved');
+        }}""",
+        timeout=10000,
+    )
+    after = page.evaluate("""() => {{
+      const card = document.querySelector('li.chat-aux-spec-review');
+      const title = card.querySelector('.chat-aux-text')?.textContent || '';
+      const note = card.querySelector('.chat-aux-note')?.textContent || '';
+      const buttons = Array.from(card.querySelectorAll('.chat-aux-actions button')).map(b => b.textContent.trim());
+      return {{ title, note, buttons }};
+    }}""")
+
+    browser.close()
+    print(json.dumps({{"ok": True, "state": state, "after": after, "posted": posted}}))
+"##
+    );
+
+    let result = run_probe(&python, &chrome, &script, &[&url, "", review_id]);
+    assert_eq!(result["ok"].as_bool(), Some(true), "{result}");
+    assert_eq!(
+        result["state"]["title"].as_str(),
+        Some("Spec review (round 1)"),
+        "{result}"
+    );
+    assert_eq!(
+        result["state"]["hasSpinner"].as_bool(),
+        Some(false),
+        "{result}"
+    );
+    assert_eq!(
+        result["state"]["paths"].as_array().map(|a| a.len()),
+        Some(1),
+        "{result}"
+    );
+    let buttons: Vec<&str> = result["state"]["buttons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert_eq!(buttons, vec!["Approve", "Request changes", "Reject"]);
+    assert_eq!(
+        result["state"]["pill"].as_str(),
+        Some("Waiting for spec review"),
+        "{result}"
+    );
+    let posted = result["posted"].as_array().unwrap();
+    assert_eq!(posted.len(), 1, "{result}");
+    assert_eq!(posted[0]["human"].as_str(), Some("1"), "{result}");
+    assert_eq!(
+        posted[0]["body"]["spec_digest"].as_str(),
+        Some(digest),
+        "{result}"
+    );
+    assert_eq!(
+        posted[0]["body"]["verdict"].as_str(),
+        Some("approve"),
+        "{result}"
+    );
+    let decided = store.load(review_id).expect("reload spec review record");
+    assert_eq!(
+        decided.status,
+        dmuxai::graph::spec_review::ReviewStatus::Approved
+    );
+    // UX-4303: after approve, card renders terminal approved state with no buttons and no "Loading…".
+    assert_eq!(
+        result["after"]["title"].as_str(),
+        Some("Spec review approved (round 1)"),
+        "{result}"
+    );
+    assert!(
+        result["after"]["buttons"]
+            .as_array()
+            .is_some_and(|b| b.is_empty()),
+        "{result}"
+    );
+    assert!(
+        !result["after"]["note"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Loading"),
+        "{result}"
+    );
+}

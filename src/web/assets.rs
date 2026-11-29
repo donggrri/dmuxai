@@ -3223,4 +3223,23 @@ mod tests {
         assert!(APP_CSS.contains(".agent-prompt-preview"));
         assert!(APP_CSS.contains("white-space: pre-wrap;"));
     }
+
+    // SPEC-spec-review-gate UX-4300, UX-4302 / TC-4302 (#421, #422)
+    #[test]
+    fn tc_4302_update_run_status_awaiting_spec_review() {
+        let start = APP_JS
+            .find("function updateRunStatus")
+            .expect("updateRunStatus in app.js");
+        let snippet = &APP_JS[start..(start + 1500).min(APP_JS.len())];
+        assert!(
+            snippet.contains("graphPhase === 'awaiting_spec_review'"),
+            "updateRunStatus must special-case awaiting_spec_review"
+        );
+        assert!(
+            snippet.contains("Waiting for spec review"),
+            "updateRunStatus must show 'Waiting for spec review'"
+        );
+        assert!(SESSION_JS.contains("/api/spec-reviews/"));
+        assert!(SESSION_JS.contains("chat-aux-spec-review"));
+    }
 }

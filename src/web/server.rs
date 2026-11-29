@@ -510,6 +510,152 @@ async fn post_interview_action(
     }
 }
 
+fn same_workspace_path(a: &str, b: &str) -> bool {
+    let pa = std::path::Path::new(a);
+    let pb = std::path::Path::new(b);
+    if pa == pb {
+        return true;
+    }
+    match (std::fs::canonicalize(pa), std::fs::canonicalize(pb)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+struct SpecReviewsQuery {
+    #[serde(default)]
+    graph_id: Option<String>,
+    #[serde(default)]
+    all: Option<String>,
+}
+
+/// SPEC-spec-review-gate FR-4300, FR-4302: list spec reviews for this workspace.
+/// Defaults to pending reviews only; `?graph_id=<id>` or `?all=1` includes decided records.
+async fn get_spec_reviews(Ws(ws): Ws, Query(query): Query<SpecReviewsQuery>) -> Response {
+    let workspace = ws.hub.snapshot().workspace;
+    let state_root = crate::web::board_api::state_root_from_services(&ws.services);
+    let graph_id = query
+        .graph_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let include_all = graph_id.is_some()
+        || matches!(
+            query.all.as_deref().map(str::trim),
+            Some("1" | "true" | "yes")
+        );
+    let reviews = crate::graph::spec_review::SpecReviewStore::new(&state_root)
+        .list(include_all)
+        .into_iter()
+        .filter(|rec| same_workspace_path(&workspace, &rec.workspace))
+        .filter(|rec| graph_id.is_none_or(|gid| rec.graph_id == gid || rec.review_id == gid))
+        .collect::<Vec<_>>();
+    json_ok(StatusCode::OK, &serde_json::json!({ "reviews": reviews }))
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+struct SpecReviewDecisionBody {
+    verdict: String,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    spec_digest: Option<String>,
+}
+
+fn spec_review_err_response(error: crate::graph::spec_review::ReviewError) -> Response {
+    use crate::graph::spec_review::ReviewError;
+    let status = match &error {
+        ReviewError::Usage(_) => StatusCode::BAD_REQUEST,
+        ReviewError::NotFound(_) => StatusCode::NOT_FOUND,
+        ReviewError::Conflict(_) => StatusCode::CONFLICT,
+        ReviewError::Forbidden(_) => StatusCode::FORBIDDEN,
+        ReviewError::Corrupt(_) | ReviewError::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    error_json(status, &error.to_string())
+}
+
+/// SPEC-spec-review-gate FR-4301: decide a pending spec review from the dashboard
+/// (chat/graph run or board-linked run). Human-only (FR-3708); view-only `serve` gets 403.
+async fn post_spec_review_decide(
+    State(state): State<AppState>,
+    peer: crate::web::board_api::PeerInfo,
+    Ws(ws): Ws,
+    headers: HeaderMap,
+    Path(review_id): Path<String>,
+    ApiJson(body): ApiJson<SpecReviewDecisionBody>,
+) -> Response {
+    if !ws.services.web_attached {
+        return error_json(StatusCode::FORBIDDEN, "view-only: start dmuxai --web");
+    }
+    if let Some(resp) = human_approval_rejection(&state, &headers, &peer) {
+        return resp;
+    }
+    let Some(verdict) = crate::graph::spec_review::Verdict::parse(&body.verdict) else {
+        return error_json(StatusCode::BAD_REQUEST, "invalid verdict");
+    };
+    let text = body
+        .text
+        .map(|t| t.trim().to_owned())
+        .filter(|t| !t.is_empty());
+    if verdict == crate::graph::spec_review::Verdict::RequestChanges && text.is_none() {
+        return error_json(
+            StatusCode::BAD_REQUEST,
+            "request changes needs non-empty feedback",
+        );
+    }
+    let by = match crate::board::resolve_actor(None, crate::board::BoardCaller::Dashboard) {
+        Ok(actor) => actor,
+        Err(error) => return error_json(StatusCode::FORBIDDEN, &error.to_string()),
+    };
+    let workspace = ws.hub.snapshot().workspace;
+    let state_root = crate::web::board_api::state_root_from_services(&ws.services);
+    let board_base = crate::web::board_api::board_base_from_services(&ws.services);
+    let result = tokio::task::spawn_blocking(
+        move || -> Result<crate::graph::spec_review::SpecReviewRecord, Box<Response>> {
+            let reviews = crate::graph::spec_review::SpecReviewStore::new(&state_root);
+            let existing = reviews
+                .load(&review_id)
+                .map_err(|e| Box::new(spec_review_err_response(e)))?;
+            if !same_workspace_path(&workspace, &existing.workspace) {
+                return Err(Box::new(error_json(
+                    StatusCode::NOT_FOUND,
+                    "spec review not found in this workspace",
+                )));
+            }
+            let record = reviews
+                .decide(
+                    &review_id,
+                    &crate::graph::spec_review::DecideRequest {
+                        verdict,
+                        text: text.as_deref(),
+                        spec_digest: body.spec_digest.as_deref(),
+                        by: &by,
+                    },
+                )
+                .map_err(|e| Box::new(spec_review_err_response(e)))?;
+            if let Some(item_id) = record.board_item_id.as_deref()
+                && let Ok(store) = crate::board::BoardStore::open(board_base)
+                && let Ok(item) = store.get(item_id)
+                && let Some(review) = item.spec_review
+            {
+                let updated = crate::board::BoardSpecReview {
+                    status: record.status,
+                    ..review
+                };
+                let _ = store.set_spec_review(item_id, updated, None);
+            }
+            Ok(record)
+        },
+    )
+    .await;
+    match result {
+        Ok(Ok(record)) => json_ok(StatusCode::OK, &record),
+        Ok(Err(resp)) => *resp,
+        Err(error) => error_json(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string()),
+    }
+}
+
 /// PR-2.5 part 4: per-agent system prompts dashboard API.
 async fn get_agent_prompts(Ws(ws): Ws) -> Response {
     let workspace = std::path::PathBuf::from(ws.hub.snapshot().workspace);
@@ -2768,6 +2914,11 @@ pub fn build_router_with_directory_access(
         .route("/api/interviews", get(get_interviews))
         .route("/api/interviews/{id}", get(get_interview))
         .route("/api/interviews/{id}/{action}", post(post_interview_action))
+        .route("/api/spec-reviews", get(get_spec_reviews))
+        .route(
+            "/api/spec-reviews/{review_id}",
+            post(post_spec_review_decide),
+        )
         .route(
             "/api/agent-prompts",
             get(get_agent_prompts).post(post_agent_prompts),
@@ -10578,5 +10729,201 @@ esac
             .filter_map(|x| x.as_str())
             .collect();
         assert_eq!(dirs, vec!["sub"]);
+    }
+
+    // SPEC-spec-review-gate FR-4300, FR-4301 / TC-4300 (#421):
+    // GET /api/spec-reviews lists pending reviews for this workspace, and
+    // POST /api/spec-reviews/{review_id} enforces human headers, view-only
+    // serve rejection, digest mismatch (409), empty request_changes feedback (400),
+    // and updates the record on approve.
+    #[tokio::test]
+    async fn tc_4300_spec_reviews_api() {
+        use crate::graph::spec_review::{ReviewStatus, SpecReviewRecord, SpecReviewStore};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_dir = tmp.path().join("ws");
+        let state_dir = tmp.path().join("state");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        std::fs::create_dir_all(&state_dir).unwrap();
+
+        let store = SpecReviewStore::new(&state_dir);
+        let review_id = "graph-tc-4300";
+        let record = SpecReviewRecord {
+            review_id: review_id.to_owned(),
+            graph_id: review_id.to_owned(),
+            run_id: "run-tc-4300".to_owned(),
+            workspace: ws_dir.to_string_lossy().into_owned(),
+            prompt_summary: "Fix dashboard spec review".to_owned(),
+            spec_paths: vec!["docs/specs/SPEC-spec-review-gate.md".to_owned()],
+            spec_digest: "deadbeef01234567".to_owned(),
+            round: 1,
+            max_rounds: 5,
+            status: ReviewStatus::Pending,
+            created_ms: 1_700_000_000_000,
+            updated_ms: 1_700_000_000_000,
+            board_item_id: None,
+            verdict: None,
+            by: None,
+            feedback: None,
+            decided_ms: None,
+        };
+        store.create(&record).unwrap();
+
+        let make_services = |web_attached: bool| DashboardServices {
+            web_attached,
+            trust_env: Some(crate::runtime_env::RuntimeEnv {
+                dmuxai_state_dir: Some(state_dir.clone()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let token = "tok-spec-review";
+        let hub = DashboardHub::new(SnapshotSource::Tui, ws_dir.to_string_lossy().into_owned());
+        let router = build_router_with(
+            hub,
+            token.to_owned(),
+            allowed_localhost(),
+            make_services(true),
+        );
+
+        // 1. GET /api/spec-reviews lists the pending review.
+        let resp = router
+            .clone()
+            .oneshot(json_request("GET", "/api/spec-reviews", token, ""))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let list_json: serde_json::Value = serde_json::from_str(&read_body(resp).await).unwrap();
+        let reviews = list_json["reviews"].as_array().unwrap();
+        assert_eq!(reviews.len(), 1);
+        assert_eq!(reviews[0]["review_id"], review_id);
+        assert_eq!(reviews[0]["spec_digest"], "deadbeef01234567");
+        assert_eq!(reviews[0]["round"], 1);
+
+        let decide_uri = format!("/api/spec-reviews/{review_id}");
+
+        // 2. Missing human headers -> 403.
+        let resp = router
+            .clone()
+            .oneshot(json_request(
+                "POST",
+                &decide_uri,
+                token,
+                r#"{"verdict":"approve","spec_digest":"deadbeef01234567"}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        let human_post = |body: &str| {
+            Request::builder()
+                .method("POST")
+                .uri(&decide_uri)
+                .header("Host", "localhost:7420")
+                .header("Origin", "http://localhost:7420")
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .header("sec-fetch-site", "same-origin")
+                .header("sec-fetch-mode", "cors")
+                .header("x-dmuxai-human", "1")
+                .body(axum::body::Body::from(body.to_owned()))
+                .unwrap()
+        };
+
+        // 3. View-only `dmuxai serve` (web_attached = false) -> 403.
+        let view_only_hub =
+            DashboardHub::new(SnapshotSource::Tui, ws_dir.to_string_lossy().into_owned());
+        let view_only_router = build_router_with(
+            view_only_hub,
+            token.to_owned(),
+            allowed_localhost(),
+            make_services(false),
+        );
+        let resp = view_only_router
+            .oneshot(human_post(
+                r#"{"verdict":"approve","spec_digest":"deadbeef01234567"}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // 4. Digest mismatch -> 409.
+        let resp = router
+            .clone()
+            .oneshot(human_post(
+                r#"{"verdict":"approve","spec_digest":"0000000000000000"}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+
+        // 5. request_changes without feedback -> 400.
+        let resp = router
+            .clone()
+            .oneshot(human_post(
+                r#"{"verdict":"request_changes","text":"   ","spec_digest":"deadbeef01234567"}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // 5b. Workspace mismatch on POST -> 404 (FR-4302).
+        let other_ws = tmp.path().join("other-ws");
+        std::fs::create_dir_all(&other_ws).unwrap();
+        let other_hub =
+            DashboardHub::new(SnapshotSource::Tui, other_ws.to_string_lossy().into_owned());
+        let other_router = build_router_with(
+            other_hub,
+            token.to_owned(),
+            allowed_localhost(),
+            make_services(true),
+        );
+        let resp = other_router
+            .oneshot(human_post(
+                r#"{"verdict":"approve","spec_digest":"deadbeef01234567"}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        assert_eq!(store.load(review_id).unwrap().status, ReviewStatus::Pending);
+
+        // 6. Valid approve -> 200 and updates record.
+        let resp = router
+            .clone()
+            .oneshot(human_post(
+                r#"{"verdict":"approve","spec_digest":"deadbeef01234567"}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let decided = store.load(review_id).unwrap();
+        assert_eq!(decided.status, ReviewStatus::Approved);
+
+        // 7. Default GET /api/spec-reviews omits decided records, while ?graph_id= returns it (FR-4302).
+        let resp = router
+            .clone()
+            .oneshot(json_request("GET", "/api/spec-reviews", token, ""))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let pending_json: serde_json::Value = serde_json::from_str(&read_body(resp).await).unwrap();
+        assert!(pending_json["reviews"].as_array().unwrap().is_empty());
+
+        let resp = router
+            .clone()
+            .oneshot(json_request(
+                "GET",
+                &format!("/api/spec-reviews?graph_id={review_id}"),
+                token,
+                "",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let decided_json: serde_json::Value = serde_json::from_str(&read_body(resp).await).unwrap();
+        let decided_reviews = decided_json["reviews"].as_array().unwrap();
+        assert_eq!(decided_reviews.len(), 1);
+        assert_eq!(decided_reviews[0]["status"], "approved");
     }
 }
