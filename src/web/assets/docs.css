@@ -1088,13 +1088,30 @@ body.sidebar-resizing .sidebar-resize-handle.is-dragging::after {
   font: inherit;
   font-size: 0.86em;
   text-align: left;
+  cursor: default;
+}
+
+.sessions-group-toggle {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
   cursor: pointer;
 }
 
-.sessions-group-head:hover,
-.sessions-group-head:focus-visible {
+.sessions-group-toggle:hover,
+.sessions-group-toggle:focus-visible {
   background: var(--bg-chip);
-  outline: none;
+  color: var(--text);
+  outline: 1px solid var(--border);
 }
 
 .sessions-group-current > .sessions-group-head {

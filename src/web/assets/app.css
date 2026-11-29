@@ -26,7 +26,7 @@
   --gate-banner-bg: #2e2410;
   --gate-banner-line: #8a6a1a;
   --gate-banner-text: #f3d38a;
-  --err: #ff5f56;
+  --err: #ff7a72;
   --skip: #7d8aa0;
   --gate: #b98cff;
   --gate-bg: #241c3d;
@@ -52,7 +52,7 @@
   --badge-completed-line: #21653f;
   --badge-failed-text: #ffc4bd;
   --badge-failed-bg: #3a1713;
-  --badge-failed-line: #7c2d24;
+  --badge-failed-line: #d45b4f;
   --badge-skipped-text: #c2cfe0;
   --badge-skipped-bg: #232b36;
   --badge-skipped-line: #4a5a70;
@@ -3069,11 +3069,27 @@ main {
 .all-projects-sub-cols {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: start;
   gap: 0.75rem;
+}
+
+.all-projects-sub-col {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  align-items: stretch;
 }
 
 .all-projects-sub-heading {
   margin: 0 0 0.35rem 0;
+}
+
+.agent-prompt-preview {
+  display: block;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  margin-top: 0.35rem;
+  line-height: 1.45;
 }
 
 .all-projects-item-detail {

@@ -482,7 +482,17 @@
 
     if (ui.sessionsToggle) {
       ui.sessionsToggle.addEventListener('click', function () {
-        setSessionsOpen(!sessionsOpen, true);
+        if (!sessionsOpen) {
+          setSessionsOpen(true, true);
+        }
+        if (ui.sessionsSidebar) {
+          var target = ui.sessionsSidebar.querySelector('.sessions-row[aria-current="true"], .sessions-row, #sessions-filter, #sessions-new');
+          if (target && typeof target.focus === 'function') {
+            target.focus();
+          } else if (typeof ui.sessionsSidebar.focus === 'function') {
+            ui.sessionsSidebar.focus();
+          }
+        }
       });
     }
     if (ui.sessionsClose) {
@@ -2732,6 +2742,14 @@
     function activateRow() {
       if (disabled || isActive) { return; }
       if (group.current) {
+        session.conversation_id = c.id;
+        session.conversation_title = c.title || null;
+        if (ui.title) {
+          ui.title.textContent = c.title
+            ? c.title + ' \u00b7 ' + String(c.id || '').slice(0, 8)
+            : String(c.id || '').slice(0, 8);
+        }
+        renderConversations();
         command({ command: 'load_conversation', id: c.id });
       } else {
         openOtherWorkspaceConversation(group, c);
@@ -2794,12 +2812,23 @@
       var isRunning = !!(folder && folder.running);
       var gli = el('li', 'sessions-group' + (group.current ? ' sessions-group-current' : '') + (isCollapsed ? ' sessions-group-collapsed' : '') + (isOpen ? ' sessions-group-open' : '') + (isRunning ? ' sessions-group-running' : ''));
       gli.setAttribute('data-workspace', path);
-      var head = el('button', 'sessions-group-head');
-      head.type = 'button';
+      var head = el('div', 'sessions-group-head');
       head.title = path;
-      head.setAttribute('aria-expanded', isCollapsed ? 'false' : 'true');
       if (isOpen) { head.classList.add('sessions-group-open'); }
       if (isRunning) { head.classList.add('sessions-group-running'); }
+      var toggleBtn = el('button', 'sessions-group-toggle');
+      toggleBtn.type = 'button';
+      toggleBtn.setAttribute('aria-expanded', isCollapsed ? 'false' : 'true');
+      toggleBtn.setAttribute('aria-label', (isCollapsed ? 'Expand ' : 'Collapse ') + (group.name || path || 'Workspace'));
+      var chevron = el('span', 'sessions-group-chevron', isCollapsed ? '\u25b8' : '\u25be');
+      chevron.setAttribute('aria-hidden', 'true');
+      toggleBtn.appendChild(chevron);
+      toggleBtn.addEventListener('click', function (e) {
+        e.stopPropagation();
+        setSessionsCollapsed(path, !isCollapsed);
+        renderConversations();
+      });
+      head.appendChild(toggleBtn);
       head.appendChild(folderIcon());
       head.appendChild(el('span', 'sessions-group-name', group.name || path || 'Workspace'));
       if (group.label) { head.appendChild(el('span', 'sessions-group-label', group.label)); }
@@ -2815,10 +2844,6 @@
         runSpin.setAttribute('aria-label', 'running in this folder');
         head.appendChild(runSpin);
       }
-      head.addEventListener('click', function () {
-        setSessionsCollapsed(path, !isCollapsed);
-        renderConversations();
-      });
       gli.appendChild(head);
 
       if (!group.current) {

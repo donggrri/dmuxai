@@ -441,6 +441,14 @@ pub fn build_reexec_args(
 /// Returns the canonicalized browse roots (FR-872): `$HOME` followed by any
 /// valid, non-denied directories from user-config `[workspace] browse_roots`.
 pub fn resolve_browse_roots() -> Vec<PathBuf> {
+    resolve_browse_roots_for(None)
+}
+
+/// Returns the canonicalized browse roots (FR-872, FR-4102): `$HOME`, any
+/// valid non-denied `[workspace] browse_roots`, plus the canonical current
+/// workspace and its parent (when non-denied) so workspaces outside `$HOME`
+/// can be browsed directly and navigated up to their parent.
+pub fn resolve_browse_roots_for(current_workspace: Option<&Path>) -> Vec<PathBuf> {
     let mut roots = Vec::new();
     if let Some(home) = home_dir()
         && let Ok(canon) = fs::canonicalize(&home)
@@ -461,6 +469,24 @@ pub fn resolve_browse_roots() -> Vec<PathBuf> {
             && !roots.contains(&canon)
         {
             roots.push(canon);
+        }
+    }
+    if let Some(ws) = current_workspace
+        && let Ok(canon) = fs::canonicalize(ws)
+        && canon.is_dir()
+        && check_workspace_denied(&canon).is_ok()
+    {
+        if !roots.contains(&canon) {
+            roots.push(canon.clone());
+        }
+        if let Some(parent) = canon.parent() {
+            let parent_buf = parent.to_path_buf();
+            if parent_buf.is_dir()
+                && check_workspace_denied(&parent_buf).is_ok()
+                && !roots.contains(&parent_buf)
+            {
+                roots.push(parent_buf);
+            }
         }
     }
     roots

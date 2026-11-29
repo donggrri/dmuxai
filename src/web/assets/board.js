@@ -1785,7 +1785,12 @@ function boardBindToolbar() {
     rulesToggle.addEventListener('click', function () {
       boardRulesOpen = !boardRulesOpen;
       rulesPanel.hidden = !boardRulesOpen;
-      if (boardRulesOpen) { boardLoadRules(rulesPanel); }
+      if (boardRulesOpen) {
+        if (typeof rulesPanel.scrollIntoView === 'function') {
+          rulesPanel.scrollIntoView({ block: 'nearest' });
+        }
+        boardLoadRules(rulesPanel);
+      }
     });
   }
   var rulesArea = document.getElementById('board-rules-json');

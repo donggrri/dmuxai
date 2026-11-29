@@ -224,6 +224,7 @@
 
   var treeDirCache = {};
   var expandedFolders = [];
+  var preFilterExpanded = null;
   var currentWorkspace = null;
   var treeIdSeq = 0;
   var pendingOpen = null;
@@ -567,7 +568,7 @@
         toggle.classList.add('expanded');
         toggle.textContent = '\u25bc';
       }
-      if (expandedFolders.indexOf(path) === -1) {
+      if (!filterText.trim() && expandedFolders.indexOf(path) === -1) {
         expandedFolders.push(path);
         saveExpandedFolders(expandedFolders);
       }
@@ -609,10 +610,12 @@
         toggle.classList.remove('expanded');
         toggle.textContent = '\u25b6';
       }
-      var idx = expandedFolders.indexOf(path);
-      if (idx !== -1) {
-        expandedFolders.splice(idx, 1);
-        saveExpandedFolders(expandedFolders);
+      if (!filterText.trim()) {
+        var idx = expandedFolders.indexOf(path);
+        if (idx !== -1) {
+          expandedFolders.splice(idx, 1);
+          saveExpandedFolders(expandedFolders);
+        }
       }
       if (group) {
         group.setAttribute('hidden', '');
@@ -672,6 +675,7 @@
     var tree = $('docs-tree');
     if (!tree) { return; }
     var focusedPath = getFocusedTreePath();
+    tree._lastSig = null;
     tree.replaceChildren();
     if (!entriesLoaded) {
       tree.appendChild(entriesError
@@ -972,7 +976,24 @@
     var input = $('docs-filter');
     if (!input) { return; }
     input.addEventListener('input', function () {
-      filterText = input.value;
+      var prevNeedle = filterText.trim();
+      var nextValue = input.value;
+      var nextNeedle = nextValue.trim();
+      if (!prevNeedle && !nextNeedle) {
+        filterText = nextValue;
+        return;
+      }
+      if (!prevNeedle && nextNeedle) {
+        preFilterExpanded = expandedFolders.slice();
+      } else if (prevNeedle && !nextNeedle) {
+        expandedFolders = preFilterExpanded !== null
+          ? preFilterExpanded.slice()
+          : loadSidebarState().expanded;
+        preFilterExpanded = null;
+        var tree = $('docs-tree');
+        if (tree) { tree._lastSig = null; }
+      }
+      filterText = nextValue;
       renderTree();
     });
   }

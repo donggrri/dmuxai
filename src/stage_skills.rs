@@ -1327,15 +1327,17 @@ pub fn prompt_with_interview(
     out
 }
 
-/// Status row for `/skills` and the dashboard (UX-1500).
+/// Status row for `/skills` and the dashboard (UX-1500, FR-4101).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct MapRow {
     pub stage: String,
     pub skill: String,
     pub status: String,
     pub origin: String,
+    pub source: String,
     pub delivery: String,
     pub optional: bool,
+    pub readonly: bool,
 }
 
 pub fn map_rows(settings: &StageSkillSettings, ctx: &SkillContext) -> Vec<MapRow> {
@@ -1359,12 +1361,49 @@ pub fn map_rows(settings: &StageSkillSettings, ctx: &SkillContext) -> Vec<MapRow
                 skill: skill.clone(),
                 status,
                 origin,
+                source: "configured".to_owned(),
                 delivery: settings.delivery(stage).as_str().to_owned(),
                 optional: cfg.optional.contains(skill),
+                readonly: false,
             });
         }
     }
     rows
+}
+
+/// Bundled built-in skill rows for `GET /api/skills` (SPEC-stage-skills FR-4101).
+pub fn builtin_map_rows(configured: &[MapRow]) -> Vec<MapRow> {
+    builtin_map_rows_from(configured, BUILTIN_GRILLING_SKILL, BUILTIN_GRILLING_LICENSE)
+}
+
+/// Testable helper for [`builtin_map_rows`] that reports a missing bundle instead of omitting it.
+pub fn builtin_map_rows_from(configured: &[MapRow], skill: &str, license: &str) -> Vec<MapRow> {
+    let bundle_ok = builtin_grilling_from(skill, license).is_ok();
+    ["interview", "plan"]
+        .into_iter()
+        .map(|stage| {
+            let overridden = configured
+                .iter()
+                .any(|row| row.stage == stage && is_builtin_grilling(&row.skill));
+            let status = if !bundle_ok {
+                "missing"
+            } else if overridden {
+                "overridden"
+            } else {
+                "ok"
+            };
+            MapRow {
+                stage: stage.to_owned(),
+                skill: "grilling".to_owned(),
+                status: status.to_owned(),
+                origin: "builtin".to_owned(),
+                source: "builtin".to_owned(),
+                delivery: "inject".to_owned(),
+                optional: false,
+                readonly: true,
+            }
+        })
+        .collect()
 }
 
 /// Truncate a single-line column to at most `max_chars` characters, appending `…`

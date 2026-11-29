@@ -290,12 +290,14 @@ struct MemoryActionResponse {
     message: String,
 }
 
-/// SPEC-stage-skills UX-1500: stage → skill map of the dashboard workspace.
+/// SPEC-stage-skills UX-1500 / FR-4101: stage → skill map of the dashboard workspace.
 async fn get_skills(Ws(ws): Ws) -> Response {
     let workspace = std::path::PathBuf::from(ws.hub.snapshot().workspace);
     let settings = crate::settings::DmuxSettings::load(&workspace);
     let ctx = crate::stage_skills::SkillContext::new(&workspace);
-    let rows = crate::stage_skills::map_rows(&settings.stage_skills, &ctx);
+    let mut rows = crate::stage_skills::map_rows(&settings.stage_skills, &ctx);
+    let builtin_rows = crate::stage_skills::builtin_map_rows(&rows);
+    rows.extend(builtin_rows);
     let stages: Vec<serde_json::Value> = crate::stage_skills::KNOWN_STAGES
         .iter()
         .map(|stage| {
@@ -2086,10 +2088,11 @@ struct WorkspaceInfoResponse {
 async fn get_workspace(Ws(ws): Ws) -> Response {
     let current = ws.hub.snapshot().workspace;
     let recent = crate::workspace::load_recent_workspaces();
-    let browse_roots = crate::workspace::resolve_browse_roots()
-        .into_iter()
-        .map(|p| p.to_string_lossy().into_owned())
-        .collect();
+    let browse_roots =
+        crate::workspace::resolve_browse_roots_for(Some(std::path::Path::new(&current)))
+            .into_iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
     let can_switch = ws.services.web_attached && is_unix_switch_supported(&ws);
     let view_only = !ws.services.web_attached;
     json_ok(
@@ -2171,15 +2174,23 @@ async fn get_workspace_dirs(Ws(ws): Ws, Query(params): Query<WorkspaceDirsQuery>
     if !ws.services.web_attached {
         return error_json(StatusCode::FORBIDDEN, "view-only: start dmuxai --web");
     }
-    let roots = crate::workspace::resolve_browse_roots();
+    let current = ws.hub.snapshot().workspace;
+    let roots = crate::workspace::resolve_browse_roots_for(Some(std::path::Path::new(&current)));
     let raw_path = params
         .path
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
+        .or_else(|| {
+            let cur = std::path::Path::new(&current);
+            std::fs::canonicalize(cur)
+                .ok()
+                .filter(|c| roots.iter().any(|r| c.starts_with(r)))
+                .map(|c| c.to_string_lossy().into_owned())
+        })
         .or_else(|| roots.first().map(|p| p.to_string_lossy().into_owned()))
-        .unwrap_or_else(|| ws.hub.snapshot().workspace);
+        .unwrap_or(current);
 
     if raw_path.as_bytes().contains(&0) || raw_path.len() > 4096 {
         return error_json(StatusCode::BAD_REQUEST, "invalid path");
@@ -9838,7 +9849,12 @@ esac
             .map(|s| s["stage"].as_str().unwrap())
             .collect();
         assert_eq!(stages, crate::stage_skills::KNOWN_STAGES.to_vec());
-        assert!(v["rows"].as_array().unwrap().is_empty());
+        // FR-4101 (#405): built-in skills are included even when no [stages] config exists.
+        let initial_rows = v["rows"].as_array().unwrap();
+        assert!(
+            initial_rows.iter().all(|row| row["source"] == "builtin"),
+            "expected only built-in rows before configuration: {v}"
+        );
         assert!(v["stages"][0]["skills"].as_array().unwrap().is_empty());
 
         // POST writes the stage skills, keeps other keys, returns the new map.
@@ -9852,7 +9868,11 @@ esac
         assert_eq!(resp.status(), StatusCode::OK);
         let v: serde_json::Value = serde_json::from_str(&read_body(resp).await).unwrap();
         let rows = v["rows"].as_array().unwrap();
-        assert_eq!(rows.len(), 2, "{v}");
+        let configured_rows: Vec<_> = rows
+            .iter()
+            .filter(|row| row["source"] == "configured")
+            .collect();
+        assert_eq!(configured_rows.len(), 2, "{v}");
         assert!(rows.iter().all(|row| row["status"] == "ok"), "{v}");
         let text = std::fs::read_to_string(&toml_path).unwrap();
         let doc: toml::Value = toml::from_str(&text).unwrap();
@@ -10446,5 +10466,116 @@ esac
             !src.contains("dmuxai interview cancel"),
             "409 message must not reference non-existent `dmuxai interview cancel` CLI subcommand"
         );
+    }
+
+    // TC-1511 / FR-4101 (#405): GET /api/skills includes built-in `grilling`
+    // as read-only rows for `interview` and `plan` even with no [stages] config;
+    // missing bundles are reported as `missing`, never silently omitted.
+    #[tokio::test]
+    async fn tc_1511_builtin_skill_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = DashboardHub::new(
+            SnapshotSource::Tui,
+            dir.path().to_string_lossy().into_owned(),
+        );
+        let token = "tok-skills-builtin";
+        let router = build_router_with(
+            hub,
+            token.to_owned(),
+            allowed_localhost(),
+            DashboardServices {
+                web_attached: true,
+                ..DashboardServices::default()
+            },
+        );
+        let resp = router
+            .oneshot(json_request("GET", "/api/skills", token, ""))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_str(&read_body(resp).await).unwrap();
+        let rows = v["rows"].as_array().unwrap();
+        for stage in ["interview", "plan"] {
+            let row = rows
+                .iter()
+                .find(|r| r["stage"] == stage && r["skill"] == "grilling")
+                .unwrap_or_else(|| panic!("expected built-in grilling row for stage {stage}"));
+            assert_eq!(row["source"], "builtin");
+            assert_eq!(row["readonly"], true);
+            assert_eq!(row["status"], "ok");
+        }
+
+        // Missing bundle is reported as `missing`, never silently omitted.
+        let missing_rows = crate::stage_skills::builtin_map_rows_from(&[], "", "");
+        assert_eq!(missing_rows.len(), 2);
+        assert!(
+            missing_rows
+                .iter()
+                .all(|r| r.status == "missing" && r.readonly)
+        );
+    }
+
+    // TC-873 / FR-4102 (#406): when the current workspace is outside $HOME,
+    // GET /api/workspace includes the canonical workspace and its parent in
+    // browse_roots, and GET /api/workspace/dirs at the workspace returns its
+    // child directories and parent.
+    #[tokio::test]
+    async fn tc_873_workspace_outside_home_browse_roots() {
+        let outer = tempfile::tempdir().unwrap();
+        let ws_dir = outer.path().join("my-workspace");
+        let child_dir = ws_dir.join("sub");
+        std::fs::create_dir_all(&child_dir).unwrap();
+        let canon_ws = std::fs::canonicalize(&ws_dir).unwrap();
+        let canon_parent = canon_ws.parent().unwrap().to_path_buf();
+
+        let hub = DashboardHub::new(SnapshotSource::Tui, canon_ws.to_string_lossy().into_owned());
+        let token = "tok-ws-outside-home";
+        let router = build_router_with(
+            hub,
+            token.to_owned(),
+            allowed_localhost(),
+            DashboardServices {
+                web_attached: true,
+                ..DashboardServices::default()
+            },
+        );
+
+        let resp = router
+            .clone()
+            .oneshot(json_request("GET", "/api/workspace", token, ""))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_str(&read_body(resp).await).unwrap();
+        let roots: Vec<&str> = v["browse_roots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|x| x.as_str())
+            .collect();
+        assert!(
+            roots.contains(&canon_ws.to_string_lossy().as_ref()),
+            "browse_roots must include canonical current workspace: {roots:?}"
+        );
+        assert!(
+            roots.contains(&canon_parent.to_string_lossy().as_ref()),
+            "browse_roots must include canonical workspace parent: {roots:?}"
+        );
+
+        let resp = router
+            .oneshot(json_request("GET", "/api/workspace/dirs", token, ""))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_str(&read_body(resp).await).unwrap();
+        assert_eq!(v["path"], canon_ws.to_string_lossy().as_ref());
+        assert_eq!(v["parent"], canon_parent.to_string_lossy().as_ref());
+        let dirs: Vec<&str> = v["dirs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|x| x.as_str())
+            .collect();
+        assert_eq!(dirs, vec!["sub"]);
     }
 }
