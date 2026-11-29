@@ -905,11 +905,26 @@ async fn get_changes(
     let Some(service) = &docs else {
         return error_json(StatusCode::NOT_FOUND, "no such open folder");
     };
+    let wt = crate::docs::git_diff::working_tree_changes(service.workspace.root());
     if service.read_only {
-        return json_ok(StatusCode::OK, &serde_json::json!({ "turns": [] }));
+        return json_ok(
+            StatusCode::OK,
+            &serde_json::json!({
+                "turns": [],
+                "working_tree": wt.files,
+                "working_tree_truncated": wt.truncated,
+            }),
+        );
     }
     let turns = service.changes.list(query.node.as_deref());
-    json_ok(StatusCode::OK, &serde_json::json!({ "turns": turns }))
+    json_ok(
+        StatusCode::OK,
+        &serde_json::json!({
+            "turns": turns,
+            "working_tree": wt.files,
+            "working_tree_truncated": wt.truncated,
+        }),
+    )
 }
 
 /// Builds the docs router. Compatible with any parent router state.
@@ -1800,6 +1815,85 @@ mod tests {
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
         let val: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(val["turns"].as_array().unwrap().len(), 0);
+    }
+
+    // TC-3921: tc_3921_changes_api_includes_working_tree (FR-3920, NFR-751)
+    #[tokio::test]
+    async fn tc_3921_changes_api_includes_working_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        if !std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+        {
+            return;
+        }
+        assert!(
+            std::process::Command::new("git")
+                .current_dir(root)
+                .args(["init", "-q"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            std::process::Command::new("git")
+                .current_dir(root)
+                .args(["config", "user.name", "t"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            std::process::Command::new("git")
+                .current_dir(root)
+                .args(["config", "user.email", "t@e"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::write(root.join("README.md"), "v1\n").unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .current_dir(root)
+                .args(["add", "."])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            std::process::Command::new("git")
+                .current_dir(root)
+                .args(["commit", "-q", "-m", "init"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::write(root.join("README.md"), "v2\n").unwrap();
+
+        let ws = Workspace::new(root).unwrap();
+        let service =
+            test_docs_service(ws, false, crate::docs::changes::ChangeLog::default(), None);
+        let token = "test-token";
+        let router = test_router(Some(service), token);
+
+        let req = axum::http::Request::builder()
+            .uri("/api/docs/changes")
+            .header("Host", "localhost:7420")
+            .header("Authorization", format!("Bearer {token}"))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let resp = router.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let val: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(val["turns"].as_array().unwrap().len(), 0);
+        let wt = val["working_tree"].as_array().unwrap();
+        assert_eq!(wt.len(), 1);
+        assert_eq!(wt[0]["path"].as_str(), Some("README.md"));
+        assert_eq!(wt[0]["change"].as_str(), Some("modified"));
     }
 
     // TC-756: tc_756_open_ticket_is_single_use

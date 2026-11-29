@@ -181,6 +181,88 @@ pub fn file_diff(ws: &Workspace, requested: &str) -> Result<FileDiff, DocsError>
     })
 }
 
+pub const MAX_WORKING_TREE_FILES: usize = 200;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WorkingTreeChanges {
+    pub files: Vec<crate::docs::changes::FileChange>,
+    pub truncated: bool,
+}
+
+/// Lists uncommitted working-tree changes (staged, unstaged, and untracked
+/// against `HEAD`) for the workspace root (FR-3920). Returns an empty list
+/// outside a git work tree or on git error.
+pub fn working_tree_changes(root: &Path) -> WorkingTreeChanges {
+    if check_inside_work_tree(root).is_err() {
+        return WorkingTreeChanges {
+            files: Vec::new(),
+            truncated: false,
+        };
+    }
+
+    let mut cmd = git_command(root);
+    cmd.args([
+        "-c",
+        "core.quotepath=false",
+        "status",
+        "--porcelain=v1",
+        "-uall",
+        "-z",
+    ]);
+    let output = match cmd.output() {
+        Ok(out) if out.status.success() => out.stdout,
+        _ => {
+            return WorkingTreeChanges {
+                files: Vec::new(),
+                truncated: false,
+            };
+        }
+    };
+
+    let mut files = Vec::new();
+    let mut truncated = false;
+    let mut seen = std::collections::HashSet::new();
+    let mut iter = output.split(|&b| b == 0).peekable();
+
+    while let Some(entry) = iter.next() {
+        if entry.len() < 4 || entry[2] != b' ' {
+            continue;
+        }
+        let x = entry[0] as char;
+        let y = entry[1] as char;
+        let raw_path = String::from_utf8_lossy(&entry[3..]);
+
+        // For renames and copies in `-z` porcelain v1, the original path follows as the next NUL token.
+        if matches!(x, 'R' | 'C') || matches!(y, 'R' | 'C') {
+            let _ = iter.next();
+        }
+
+        let Ok(path) = Workspace::normalize_relative(&raw_path) else {
+            continue;
+        };
+        if path.is_empty() || !seen.insert(path.clone()) {
+            continue;
+        }
+
+        if files.len() >= MAX_WORKING_TREE_FILES {
+            truncated = true;
+            break;
+        }
+
+        let change = if x == '?' || y == '?' || x == 'A' {
+            crate::docs::changes::ChangeKind::Created
+        } else if x == 'D' || y == 'D' {
+            crate::docs::changes::ChangeKind::Deleted
+        } else {
+            crate::docs::changes::ChangeKind::Modified
+        };
+
+        files.push(crate::docs::changes::FileChange { path, change });
+    }
+
+    WorkingTreeChanges { files, truncated }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -458,5 +540,102 @@ mod tests {
         let ws = Workspace::new(root).unwrap();
 
         assert_eq!(file_diff(&ws, "../x"), Err(DocsError::OutsideWorkspace));
+    }
+
+    // TC-3920 (FR-3920)
+    #[test]
+    fn tc_3920_working_tree_status_lists_staged_unstaged_untracked_and_deleted() {
+        if !has_git() {
+            return;
+        }
+        let non_git = tempfile::tempdir().unwrap();
+        let non_git_wt = working_tree_changes(non_git.path());
+        assert!(non_git_wt.files.is_empty());
+        assert!(!non_git_wt.truncated);
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+
+        assert!(
+            Command::new("git")
+                .current_dir(root)
+                .args(["init", "-q"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .current_dir(root)
+                .args(["config", "user.name", "t"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .current_dir(root)
+                .args(["config", "user.email", "t@e"])
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        fs::write(root.join("unstaged.txt"), "v1\n").unwrap();
+        fs::write(root.join("staged.txt"), "v1\n").unwrap();
+        fs::write(root.join("removed.txt"), "v1\n").unwrap();
+        assert!(
+            Command::new("git")
+                .current_dir(root)
+                .args(["add", "."])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .current_dir(root)
+                .args(["commit", "-q", "-m", "init"])
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        fs::write(root.join("unstaged.txt"), "v2\n").unwrap();
+        fs::write(root.join("staged.txt"), "v2\n").unwrap();
+        assert!(
+            Command::new("git")
+                .current_dir(root)
+                .args(["add", "staged.txt"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        fs::write(root.join("untracked.txt"), "new\n").unwrap();
+        fs::remove_file(root.join("removed.txt")).unwrap();
+
+        let wt = working_tree_changes(root);
+        assert!(!wt.truncated);
+        let by_path: std::collections::BTreeMap<_, _> = wt
+            .files
+            .iter()
+            .map(|f| (f.path.as_str(), f.change))
+            .collect();
+        assert_eq!(
+            by_path.get("unstaged.txt"),
+            Some(&crate::docs::changes::ChangeKind::Modified)
+        );
+        assert_eq!(
+            by_path.get("staged.txt"),
+            Some(&crate::docs::changes::ChangeKind::Modified)
+        );
+        assert_eq!(
+            by_path.get("untracked.txt"),
+            Some(&crate::docs::changes::ChangeKind::Created)
+        );
+        assert_eq!(
+            by_path.get("removed.txt"),
+            Some(&crate::docs::changes::ChangeKind::Deleted)
+        );
     }
 }

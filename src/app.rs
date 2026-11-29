@@ -4236,6 +4236,10 @@ impl App {
                                             &id, &model.id,
                                         )
                                         .is_ok()
+                                            && !dmuxai::model_policy::is_hidden_by_flash_filter(
+                                                &model.id,
+                                                &model.label,
+                                            )
                                     })
                                     .map(|model| session_model(agent, model))
                                     .collect()
@@ -4249,6 +4253,7 @@ impl App {
                                 model_offered_in_picker(&id, model)
                             } else {
                                 dmuxai::model_policy::validate_model_for_runner(&id, model).is_ok()
+                                    && !dmuxai::model_policy::is_hidden_by_flash_filter(model, "")
                             }
                         }),
                     id,
@@ -21878,9 +21883,36 @@ fn bounded_activity_detail(value: &str) -> String {
     }
 }
 
-/// F2 and dashboard pickers hide fast ids even when `[models] allow_fast` is set (FR-3008).
-fn model_offered_in_picker(runner: &str, model_id: &str) -> bool {
+/// F2 and dashboard pickers hide fast ids even when `[models] allow_fast` is set (FR-3008),
+/// and hide flash ids/labels when `[models] hide_flash = true` (FR-3921).
+fn model_offered_in_picker_with(
+    runner: &str,
+    model_id: &str,
+    label: &str,
+    hide_flash: bool,
+) -> bool {
     dmuxai::model_policy::validate_model_for_runner_with(runner, model_id, false).is_ok()
+        && !(hide_flash
+            && (dmuxai::model_policy::is_flash_model_name(model_id)
+                || dmuxai::model_policy::is_flash_model_name(label)))
+}
+
+fn model_offered_in_picker(runner: &str, model_id: &str) -> bool {
+    model_offered_in_picker_with(runner, model_id, "", dmuxai::model_policy::hide_flash())
+}
+
+fn picker_offered_models_with<'a>(
+    agent: Agent,
+    runner: &str,
+    catalog: &'a ModelCatalog,
+    hide_flash: bool,
+) -> Vec<&'a ModelInfo> {
+    debug_assert!(matches!(agent, Agent::Cursor | Agent::Agy));
+    catalog
+        .models
+        .iter()
+        .filter(|model| model_offered_in_picker_with(runner, &model.id, &model.label, hide_flash))
+        .collect()
 }
 
 fn picker_offered_models<'a>(
@@ -21888,12 +21920,7 @@ fn picker_offered_models<'a>(
     runner: &str,
     catalog: &'a ModelCatalog,
 ) -> Vec<&'a ModelInfo> {
-    debug_assert!(matches!(agent, Agent::Cursor | Agent::Agy));
-    catalog
-        .models
-        .iter()
-        .filter(|model| model_offered_in_picker(runner, &model.id))
-        .collect()
+    picker_offered_models_with(agent, runner, catalog, dmuxai::model_policy::hide_flash())
 }
 
 fn picker_selected_index(agent: Agent, runner: &str, catalog: &ModelCatalog) -> usize {
@@ -34062,6 +34089,49 @@ out3
             app.model_catalogs[&Agent::Agy].selected.as_deref(),
             Some("claude-sonnet-5-5-high")
         );
+    }
+
+    // TC-3924 / FR-3921: `[models] hide_flash` filters flash models from picker and model lists
+    #[test]
+    fn tc_3924_hide_flash_filters_picker_and_model_lists() {
+        let catalog = ModelCatalog {
+            models: vec![
+                ModelInfo::new("claude-sonnet-5-5-high", "Claude Sonnet 5.5 High"),
+                ModelInfo::new("gemini-3.8-flash-medium", "Gemini 3.8 Flash Medium"),
+                ModelInfo::new("deepseek-v4.1-speed", "DeepSeek V4.1 Flash"),
+                ModelInfo::new("composer-2.5-fast", "Composer 2.5 Fast"),
+            ],
+            ..Default::default()
+        };
+
+        let shown_default: Vec<&str> = picker_offered_models_with(
+            Agent::Cursor,
+            dmuxai::runner_id::CURSOR_RUNNER_ID,
+            &catalog,
+            false,
+        )
+        .into_iter()
+        .map(|m| m.id.as_str())
+        .collect();
+        assert_eq!(
+            shown_default,
+            vec![
+                "claude-sonnet-5-5-high",
+                "gemini-3.8-flash-medium",
+                "deepseek-v4.1-speed",
+            ]
+        );
+
+        let hidden_flash: Vec<&str> = picker_offered_models_with(
+            Agent::Cursor,
+            dmuxai::runner_id::CURSOR_RUNNER_ID,
+            &catalog,
+            true,
+        )
+        .into_iter()
+        .map(|m| m.id.as_str())
+        .collect();
+        assert_eq!(hidden_flash, vec!["claude-sonnet-5-5-high"]);
     }
 
     // Composer model menu: the session view carries the runner default model,
