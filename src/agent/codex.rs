@@ -549,12 +549,18 @@ async fn connect_for_request(
             }
         }
         Err(error) => {
+            let program = resolve_program(CODEX_BINARY_OVERRIDE, "codex")
+                .to_string_lossy()
+                .into_owned();
             send_event(
                 event_tx,
                 Some(&context),
-                AgentEvent::Error(AgentError::process_exit(format!(
-                    "could not start Codex: {error}"
-                ))),
+                AgentEvent::Error(super::map_spawn_error(
+                    super::RunnerNotInstalledTarget::Codex,
+                    "Codex",
+                    &program,
+                    error,
+                )),
             )
             .await;
             None
@@ -633,12 +639,18 @@ async fn runtime_loop(
                         }
                     },
                     Err(error) => {
+                        let program = resolve_program(CODEX_BINARY_OVERRIDE, "codex")
+                            .to_string_lossy()
+                            .into_owned();
                         send_event(
                             &event_tx,
                             None,
-                            AgentEvent::Error(AgentError::process_exit(format!(
-                                "could not start Codex: {error}"
-                            ))),
+                            AgentEvent::Error(super::map_spawn_error(
+                                super::RunnerNotInstalledTarget::Codex,
+                                "Codex",
+                                &program,
+                                error,
+                            )),
                         )
                         .await;
                     }

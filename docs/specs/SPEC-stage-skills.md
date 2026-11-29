@@ -26,8 +26,13 @@ Users can attach any Agent Skill (a folder with `SKILL.md`) to a dmuxai stage, f
 ```toml
 # dmuxai.toml (workspace) or the user config
 [skills.sources]
-grill-me = { git = "https://github.com/mattpocock/skills", path = "grill-me", rev = "<commit-sha>" }  # pinned
+grill-me = { git = "https://github.com/mattpocock/skills", subdir = "grill-me", rev = "<commit-sha>" }  # pinned
 local-review = { path = "./skills/review-checklist" }
+```
+
+Git sources set `git` and a full 40-character `rev` SHA (never `path` alongside `git`); use optional `subdir` to point at a subfolder inside the repository (or inside a local `path` source).
+
+```toml
 
 [stages.planner]          # graph pre-step
 skills = ["grill-me"]
@@ -57,7 +62,7 @@ Per-task override: `/plan --skills grill-me,-implement:tdd,review:local-review <
 |---|---|
 | FR-1500 | `[stages.<stage>] skills = [..]` is accepted for `judge`, `planner` and every `NodeRole` name. An unknown stage name is a startup config problem, not a crash. The `spec` role (SPEC-spec-first-workflow FR-3501) is a stage too. |
 | FR-1501 | A skill reference resolves in this order: an explicit `[skills.sources]` entry, then a workspace path (`./...`), then discovered dirs `.agents/skills`, `.claude/skills`, `.cursor/skills`, `.grok/skills`, then the user-level dirs `~/.agents/skills` and `~/.claude/skills`. The first match wins, and the resolved path is shown. |
-| FR-1502 | A git source needs `rev` as a full 40-character commit SHA. dmuxai never downloads an unpinned or branch-only source. A fetch is only the explicit `dmuxai skills sync` (or `/skills sync`) command, never automatic at run time; it checks out exactly that commit under `.dmuxai/skills-cache/<name>-<sha>` and verifies `HEAD`. **Every pinned commit also needs a one-time approval** (`/skills approve <source>`, stored in `.dmuxai/skill-approvals.json`); when the pin changes, the skill is blocked until approved again. |
+| FR-1502 | A git source sets `git` and `rev` as a full 40-character commit SHA (never `path` alongside `git`), and may set `subdir` for a subfolder inside the repository. dmuxai never downloads an unpinned or branch-only source. A fetch is only the explicit `dmuxai skills sync` (or `/skills sync`) command, never automatic at run time; it checks out exactly that commit under `.dmuxai/skills-cache/<name>-<sha>` and verifies `HEAD`. **Every pinned commit also needs a one-time approval** (`/skills approve <source>`, stored in `.dmuxai/skill-approvals.json`); when the pin changes, the skill is blocked until approved again. |
 | FR-1503 | Delivery `auto` uses `inject` for every runner. `native` is opt-in per runner (FR-1504). This keeps behaviour identical across Cursor, agy, Grok, opencode and codex. |
 | FR-1504 | `native` delivery copies the resolved skill folder into the per-run folder `.dmuxai/run-skills/<run>/<runner skill dir>/<id>` and the prompt only points the agent at that SKILL.md, which it reads with its own file tool. It never writes into the user's repo skill dirs or home dirs. Runners without a mapping fall back to `inject`. |
 | FR-1505 | `inject` puts the full SKILL.md body, without frontmatter, into the stage prompt inside a `<skill name=…>` block, before the task text. Referenced files are listed by path, not inlined. |
@@ -73,6 +78,8 @@ Per-task override: `/plan --skills grill-me,-implement:tdd,review:local-review <
 | FR-1515 | `dmuxai skills [list\|sync\|approve <source>]` CLI and TUI `/skills [list\|sync\|approve <source>\|done]`. |
 | FR-1516 | The read-only policy of an interview round applies to that round only; later graph nodes run with their own policy. Cursor CLI keeps a chat in ask mode once a read-only turn ran in it, so after a read-only Cursor turn the next write turn starts a fresh Cursor chat and gets the transcript as context. Implement and draft steps are told they have write access, so earlier read-only replies in the context are not copied. Interview rounds tell the agent not to run shell commands (agy headless denies them in read-only mode and fails the turn). |
 | FR-1517 | Skills, overrides and interview state are per run. In one long conversation, a new `/plan` starts from the stage map again: the overrides, the interview answers and the run-skills folder of an earlier topic are not reused, while the chat context still carries over. |
+| FR-3880 | `render_map` (TUI `/skills` and `dmuxai skills list`) computes column widths from the rows with a sane maximum (truncating overlong names with `…`) so status, delivery and origin stay aligned for long skill names, and its hint lists `/skills approve <source>, /skills sync, /skills done` (#102). |
+| FR-3881 | Git skill sources document `subdir` (never `path` with `git`) in SPEC-stage-skills, README and `docs/API.md`, and root `dmuxai --help` lists `dmuxai skills [list\|sync\|approve <source>]` (#173). |
 | UX-1500 | TUI `/skills` shows the stage→skill map with source and status (ok, missing, unpinned, oversize). The dashboard Settings page shows and edits the same map, writing `dmuxai.toml` after confirmation. |
 | UX-1501 | The plan approval card shows the skills of each step and lets the user remove or add them before approving. |
 | NFR-1500 | Skill text is treated as untrusted prompt content. It never changes runner permissions, the model policy, the allowed runners or the sandbox. |
@@ -107,6 +114,8 @@ Per-task override: `/plan --skills grill-me,-implement:tdd,review:local-review <
 | TC-1513 | Sync from a local fixture git repo (no network), approval required, a new pinned commit needs approval again (FR-1502, FR-1515). |
 | TC-1514 | Interview round cap, `/skills done`, and no stage skills on a 1-node run (FR-1512, FR-1514). |
 | TC-1515 | Interview policy is cleared after the round; a Cursor write turn after a read-only one starts a fresh chat; implement steps get the write note (FR-1516, unit). |
+| TC-3880 | `render_map` keeps the status column aligned with long and overlong skill names and lists `/skills approve <source>, /skills sync, /skills done` (FR-3880; `src/stage_skills.rs` `tc_3880_render_map_aligns_long_skill_names_and_lists_all_commands`). |
+| TC-3881 | Root `dmuxai --help` lists `dmuxai skills [list\|sync\|approve <source>]` and SPEC/README/`docs/API.md` document `subdir` for git sources (FR-3881; `src/main.rs` `tc_3881_help_lists_skills_and_docs_document_subdir`). |
 
 Hands-on (§8): one long TUI session per agent: Grok ACP, agy headless with `gemini-3.8-flash`, Cursor legacy with composer-2.5 (non-fast only).
 

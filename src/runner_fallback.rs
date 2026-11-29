@@ -272,8 +272,10 @@ static AUTH_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)unauthori[sz]ed|\b401\b|\b403\b|not (logged|signed) in|log ?in (again|required)|auth(entication)? (expired|required|failed)|(token|session|credential)s? (has )?expired|invalid api key").unwrap()
 });
 static UNAVAIL_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)could not start|no such file or directory|not found in path|command not found")
-        .unwrap()
+    Regex::new(
+        r"(?i)could not start|no such file or directory|not found (?:in|on) path|command not found",
+    )
+    .unwrap()
 });
 
 /// Error messages that report an unknown or unavailable model (FR-2126).
@@ -326,6 +328,9 @@ pub fn classify_failure(kind: &str, message: &str) -> Option<FallbackReason> {
     let kind = kind.trim().to_ascii_lowercase();
     if kind == "stalled" {
         return Some(FallbackReason::Stall);
+    }
+    if kind == "runner_not_installed" {
+        return Some(FallbackReason::Unavailable);
     }
     if matches!(
         kind.as_str(),

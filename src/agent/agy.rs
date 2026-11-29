@@ -589,6 +589,7 @@ async fn run_single_agy_process(
     user_prompt: &str,
 ) -> Result<SingleAgyOutcome, AgentError> {
     let program = resolve_program(AGY_BINARY_OVERRIDE, "agy");
+    let program_display = program.to_string_lossy().into_owned();
     let mut command = headless_command(program);
     configure_command_for_resume(&mut command, request, selected_model, mode, resume_session);
     apply_child_cwd_tokio(&mut command, cwd);
@@ -600,8 +601,14 @@ async fn run_single_agy_process(
     config.term_grace = Duration::from_millis(500);
     config.stderr_tail_bytes = 64 * 1024;
 
-    let mut supervised = dmuxai::process::supervisor::spawn(command, config)
-        .map_err(|error| AgentError::process_exit(format!("could not start AGY: {error}")))?;
+    let mut supervised = dmuxai::process::supervisor::spawn(command, config).map_err(|error| {
+        super::map_spawn_error(
+            super::RunnerNotInstalledTarget::Agy,
+            "AGY",
+            &program_display,
+            error,
+        )
+    })?;
 
     let mut stdin = supervised
         .take_stdin()

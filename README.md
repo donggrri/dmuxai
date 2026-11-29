@@ -24,7 +24,7 @@ TUI (`dmuxai` in a project directory; here AGY answering in Ask mode):
 
 Web dashboard (`dmuxai --web` for dashboard only (no TUI); the URL is printed, or `dmuxai serve` view-only).
 From the top: the Chat panel (same session as the TUI), agents, to-dos,
-documents changed by agents, the live graph run as a subway map, and memory.
+documents changed by agents, the live graph run as a horizontal swimlane timeline, and memory.
 The graph in this shot is demo data and the token is redacted:
 
 ![DmuxAI web dashboard](docs/images/web-dashboard.png)
@@ -111,19 +111,20 @@ or paste it into public issues.
 
 ### Graph view
 
-![Graph run as a subway map (demo data)](docs/images/web-graph-view.png)
+![Graph run as a horizontal swimlane timeline (demo data)](docs/images/graph-swimlane-dark.png)
 
-A graph run can be shown as a subway map instead of the step list (the
-**List / Graph** toggle is remembered per browser). Stations are laid out left
-to right by dependency depth, parallel nodes are stacked in the same column,
-and lines run from each dependency to its dependent. Completed stations show a
-check, failed ones a cross, the running station pulses (no animation with
-reduced motion), and pending ones are hollow. The bar on top shows overall
-progress; an ETA appears only when it can be computed from real node timings.
-Click a station (or focus it and press Enter) for its runner, model, status,
-attempt, elapsed time, job, last output lines, and changed files. Use the
-mouse wheel to zoom, drag to pan, and **Fit** to reset. It updates live and
-also works in `dmuxai serve`.
+A graph run can be shown as a horizontal swimlane timeline instead of the step
+list (the **List / Graph** toggle is remembered per browser). Each runner has
+its own horizontal lane with time running left to right along a time axis. Each
+step is a card placed at its start time and sized by duration (overlapping cards
+in one lane stack into sub-rows), with dependency arrows connecting cards across
+or within lanes. Completed cards show a check, failed ones a cross with attempt
+count, running cards pulse with a striped tail up to the vertical **now** line
+(no animation with reduced motion), and pending cards are dashed with estimated
+start times and durations. Click a card (or focus it and press Enter) to open
+the detail overlay drawer with its runner, model, status, attempt, elapsed time,
+job, last output lines, and changed files. Use the mouse wheel to zoom, drag to
+pan, and **Fit** to reset. It updates live and also works in `dmuxai serve`.
 
 ### To-do board
 
@@ -535,7 +536,8 @@ Native Windows is not supported for now; use WSL (Linux). See
 
 ### Build from source
 
-Rust and Cargo are required only when building from source:
+Rust **1.89+** (MSRV, matching `rust-version` in `Cargo.toml`) and Cargo are
+required only when building from source:
 
 ```bash
 cargo install --path . --locked --force
@@ -605,31 +607,23 @@ Because `--config` and `DMUXAI_CONFIG` select the config file directly, pointing
 
 ## Linux / WSL release binary
 
-Each release also has a prebuilt, statically linked (musl)
-`dmuxai-linux-x86_64.tar.gz` that runs on any x86_64 Linux distro, including
-WSL. Download it and check the checksum:
+Each release publishes bare x86_64 Linux binaries —
+`dmuxai-<version>-x86_64-linux-musl` (statically linked; runs on any x86_64
+Linux distro, including WSL) and `dmuxai-<version>-x86_64-linux-gnu` — along
+with `SHA256SUMS`. Download a pinned release version and verify its checksum:
 
 ```bash
-curl -LO https://github.com/donggrri/dmuxai/releases/latest/download/dmuxai-linux-x86_64.tar.gz
-curl -LO https://github.com/donggrri/dmuxai/releases/latest/download/dmuxai-linux-x86_64.tar.gz.sha256
-sha256sum -c dmuxai-linux-x86_64.tar.gz.sha256
+VERSION=v0.5.0   # check https://github.com/donggrri/dmuxai/releases for the latest tag
+curl -LO "https://github.com/donggrri/dmuxai/releases/download/${VERSION}/dmuxai-${VERSION}-x86_64-linux-musl"
+curl -LO "https://github.com/donggrri/dmuxai/releases/download/${VERSION}/SHA256SUMS"
+sha256sum -c --ignore-missing SHA256SUMS
 ```
 
-The archive keeps one top directory, so it does not scatter files into the
-current folder. It extracts to `dmuxai-linux-x86_64/{dmuxai,README.md,CHANGELOG.md}`.
-Extract it, then install the binary into `~/.local/bin`:
+Then install the binary into `~/.local/bin`:
 
 ```bash
 mkdir -p ~/.local/bin
-tar xzf dmuxai-linux-x86_64.tar.gz
-install -m 0755 dmuxai-linux-x86_64/dmuxai ~/.local/bin/dmuxai
-```
-
-Or do both in one step, without leaving the extracted directory behind:
-
-```bash
-mkdir -p ~/.local/bin
-tar -xzf dmuxai-linux-x86_64.tar.gz -C ~/.local/bin --strip-components=1 dmuxai-linux-x86_64/dmuxai
+install -m 0755 "dmuxai-${VERSION}-x86_64-linux-musl" ~/.local/bin/dmuxai
 ```
 
 If `~/.local/bin` is not on your `PATH`, add it, for example in `~/.bashrc`:
@@ -759,12 +753,16 @@ are not selectable from the UI.
 
 | Turn | Codex | Cursor (legacy) | Cursor (ACP, Linux) | AGY |
 | --- | --- | --- | --- | --- |
-| User (agent) | workspace-write sandbox | `--force --sandbox enabled` | `cursor-agent acp …` | `--mode accept-edits` |
+| User (agent) | workspace-write sandbox | `--force --sandbox enabled` | `cursor-agent acp …` | `--mode accept-edits --dangerously-skip-permissions` (no `--sandbox`) |
 | Internal read-only | read-only sandbox | `--mode ask` | ACP with read-only policy | `--mode plan --sandbox` |
 
-Agent turns may modify project files inside the provider workspace/sandbox.
-DmuxAI never enables Codex danger-full-access, Cursor's unsandboxed mode, or
-AGY's `--dangerously-skip-permissions` for read-only turns.
+Agent turns may modify project files (inside the provider workspace/sandbox for
+Codex and Cursor). On AGY write turns, DmuxAI adds `--dangerously-skip-permissions`
+and omits `--sandbox` because headless AGY auto-rejects tools it cannot prompt
+for (such as `run_command`), and its sandbox causes commands like `cargo` to fail
+with read-only filesystem errors. DmuxAI never enables Codex `danger-full-access`,
+Cursor's unsandboxed mode, or AGY's `--dangerously-skip-permissions` on read-only
+turns (AGY read-only turns always pass `--mode plan --sandbox`).
 
 On **Linux**, **grok** defaults to **ACP** (`[agents] grok_protocol = "acp"`).
 **Cursor** defaults to **legacy** stream-json (`[cursor] protocol = "legacy"`)
@@ -824,7 +822,8 @@ is saved `cancelled` with `approval required (headless)`, exit **7**. With
 `--approve-plan`, approve with `decided_by: cli` and run through. Sensitive gates
 save `waiting_gate` and exit **7** unless you pass `--allow-sensitive`, or you set
 `--agent` together with `--approve-plan` on a one-step explicit-agent run (both
-confirm the sensitive gate). `--graph` is a no-op. JSON output includes `triage`
+confirm the sensitive gate). `--graph` selects the graph planner (required with
+`--plan-only` and `--approve-plan-id`). JSON output includes `triage`
 and `plan`.
 
 Headless `--model M` (requires `--agent`): validated with the runner/model policy;
@@ -854,6 +853,25 @@ except the built-in opencode and grok runners (see [First run](#first-run)).
 List `opencode` or `grok` explicitly to allow that runner.
 
 User-level configuration is read first, and any keys in the workspace `dmuxai.toml` override user configuration per key. Restricted execution keys in a workspace `dmuxai.toml` require trust via `dmuxai trust` (or `DMUXAI_TRUST_WORKSPACE_CONFIG=1`).
+
+### Stage skills
+
+Map Agent Skills (folders containing `SKILL.md`) to graph stages in `dmuxai.toml`
+with `[stages.<stage>]` and optional `[skills.sources]`:
+
+```toml
+[skills.sources]
+grill-me = { git = "https://github.com/mattpocock/skills", subdir = "grill-me", rev = "<40-char-commit-sha>" }
+local-review = { path = "./skills/review-checklist" }
+
+[stages.planner]
+skills = ["grill-me"]
+```
+
+For git sources, use `git`, a full 40-character `rev` SHA, and optional `subdir`
+to point at a subfolder inside the repository (never combine `path` and `git`).
+Sync and approve pinned git sources with `dmuxai skills [list|sync|approve <source>]`
+(or `/skills` in the TUI). Details: [SPEC-stage-skills](docs/specs/SPEC-stage-skills.md).
 
 ## Custom headless agents
 

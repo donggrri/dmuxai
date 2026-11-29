@@ -28,7 +28,7 @@ The following flags can be used before or after subcommands, or with the interac
 
 | Command | Flags | stdout |
 | --- | --- | --- |
-| `dmuxai run <prompt\|->` | `--agent ID` (Cursor keyword: `cursor-agent`; `cursor` alias), `--conversation ID` (requires `--agent`; not with `--graph`/`--plan-only`), `--model M`, `--approve-plan`, `--allow-sensitive`, `--graph` (no-op), `--plan-only` (with `--graph`), `--progress`, `--json`, `--trust-workspace-config` | Final agent text, or one JSON object with `--json` |
+| `dmuxai run <prompt\|->` | `--agent ID` (Cursor keyword: `cursor-agent`; `cursor` alias), `--conversation ID` (needs `--agent`; not with `--graph`/`--plan-only`), `--agents RUNNERS`, `--write`, `--keep-worktrees`, `--judge RUNNER`, `--min-ok N`, `--model M`, `--approve-plan`, `--no-spec-first`, `--no-spec-review`, `--approve-plan-id HASH` (requires `--graph`), `--allow-sensitive`, `--graph` (use the graph planner), `--plan-only` (requires `--graph`), `--progress` (stream one JSON line per agent activity to stderr), `--json`, `--trust-workspace-config` | Final agent text, or one JSON object with `--json` |
 | `dmuxai todo add <title>` | `--body TEXT`, `--json` | The created to-do (TSV or JSON) |
 | `dmuxai todo list` | `--status open\|running\|done`, `--json` | To-dos (TSV lines or a JSON array) |
 | `dmuxai todo run <id>` | `--agent ID \| --graph`, `--model M`, `--progress`, `--json`, `--trust-workspace-config` | Same as `run`; the to-do is marked running then done/open |
@@ -41,12 +41,16 @@ The following flags can be used before or after subcommands, or with the interac
 | `dmuxai runs list` | `--status S` (repeatable), `--limit N` (default 50, max 200), `--json` | Runs with the `GET /api/runs` fields (status, runner/model, `elapsed_ms`, exit code, `error_kind`, `graph_id`, `stale`, `stalled`): one line per run, or `{runs}` with `--json` |
 | `dmuxai runs show <run_id>` | `--progress N` (default 50, max 200), `--json` | Manifest, graph view, `approval {plan_hash, hint}` when awaiting approval, last N progress lines; `--json` prints the `GET /api/runs/{id}` object with the manifest fields also at top level |
 | `dmuxai board` | see [Decision board](#decision-board) | Coordinator items (user-level store) |
+| `dmuxai skills` | `[list\|sync\|approve <source>]` | Stage skill map, git source sync, or commit approval |
 | `dmuxai mcp` | — | stdio MCP server (see §3) |
 
 Notes:
 
-- `run` accepts either `--agent` or `--graph`, not both. `--graph` is accepted as a
-  no-op (legacy scripts); it does not change judge routing. `--read-only` is an internal
+- `run` accepts either `--agent` or `--graph`, not both. `--graph` selects the
+  graph planner, conflicts with `--agent`, `--agents`, `--model`, and
+  `--conversation`, and is required for `--plan-only` and `--approve-plan-id`.
+  `--progress` streams one JSON line per agent activity/heartbeat to stderr while
+  the run works (never mixed into stdout). `--read-only` is an internal
   flag (not shown in `dmuxai --help`): runs the prompt's turn with the read-only turn
   policy. `--mode` was removed: any `--mode` on `run` or `todo run` prints a usage
   error to stderr and exits `2` (see [SPEC-acp-runners](specs/SPEC-acp-runners.md)
@@ -143,7 +147,7 @@ Notes:
 | `text` | string | Final agent text (still returned when the reply could not be saved, see exit code 4) |
 | `messages` | array | `{ role, agent, content }` per message |
 | `error` | string\|null | Failure detail when `ok` is false |
-| `error_kind` | string\|null | Stable failure category next to `error`: `provider`, `model_unavailable`, `auth` (sign-in required; no runner fallback), `process_exit`, `timeout`, `idle`, `stalled`, `cancelled`, `policy`, `sensitive_gate` (exit 7), or `conflict` (exit 4) / `internal` (exit 6); `null` when there is no error |
+| `error_kind` | string\|null | Stable failure category next to `error`: `provider`, `model_unavailable`, `auth` (sign-in required; no runner fallback), `runner_not_installed` (runner CLI not found on `PATH` or at its `DMUXAI_*_BIN` override), `process_exit`, `timeout`, `idle`, `stalled`, `cancelled`, `policy`, `sensitive_gate` (exit 7), or `conflict` (exit 4) / `internal` (exit 6); `null` when there is no error |
 | `todo` | object\|null | To-do after a `todo run` |
 | `triage` | object\|null | Judge/fallback/override verdict (`source`: `judge`, `fallback`, or `override`) when a graph run started |
 | `plan` | object\|null | `{steps, tasks}` when a plan was produced (including exit 7 awaiting approval) |
@@ -835,6 +839,23 @@ An explicit config path passed via `--config` or `DMUXAI_CONFIG` that does not e
 ```toml
 [graph]
 tasks_file = true
+```
+
+### `[skills.sources]` and `[stages.<stage>]`
+
+Map Agent Skills (`SKILL.md` folders) to graph stages (see [specs/SPEC-stage-skills.md](specs/SPEC-stage-skills.md)):
+
+| Key | Applies to | Meaning |
+| --- | --- | --- |
+| `path` | `[skills.sources.<name>]` | Local folder path containing `SKILL.md` (mutually exclusive with `git`). |
+| `git` | `[skills.sources.<name>]` | Git repository URL (mutually exclusive with `path`; requires a full 40-char `rev` SHA). |
+| `subdir` | `[skills.sources.<name>]` | Optional subfolder inside a `git` repository (or inside `path`) that holds `SKILL.md`. |
+| `rev` | `[skills.sources.<name>]` | Full 40-character commit SHA pinned for a `git` source; sync with `dmuxai skills sync` and approve with `dmuxai skills approve <source>`. |
+
+```toml
+[skills.sources]
+grill-me = { git = "https://github.com/mattpocock/skills", subdir = "grill-me", rev = "<40-char-commit-sha>" }
+local-review = { path = "./skills/review-checklist" }
 ```
 
 ### `[runners.default]` / `[runners.<id>]` / `[runners.<id>.models."<model>"]`

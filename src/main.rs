@@ -125,6 +125,7 @@ Usage:
   dmuxai term approve <id> [--json] | term list|show|resize|close|reopen ...
   dmuxai board add|list|show|…   Coordinator decision board (user-level)
   dmuxai spec-review list|show|approve|request-changes|reject   Human spec review (needs a terminal)
+  dmuxai skills [list|sync|approve <source>]
   dmuxai mcp
   dmuxai init [--workspace] [--force]
 
@@ -158,6 +159,7 @@ Options:
   fanout           Clean leftover write fan-out git worktrees
   events           Print state-change events from .dmuxai/events.jsonl
   term             Manage persistent named terminal sessions
+  skills           List, sync, or approve stage skill sources
   mcp              Serve DmuxAI as an MCP server over stdio
   init             Write a commented starter dmuxai.toml to the user config
                    (or the workspace with --workspace); --force overwrites
@@ -170,9 +172,11 @@ Configuration:
 
 Environment variables:
   DMUXAI_UI           Default mode for plain `dmuxai` (`web` or `tui`; overrides [ui] default_mode)
+  DMUXAI_CONFIG       Path to the dmuxai.toml user config file (overridden by --config)
+  DMUXAI_STATE_DIR    Custom root directory for application state and conversation history (overrides XDG_STATE_HOME)
+  XDG_STATE_HOME      Directory for application state and conversation history
   DMUXAI_FORCE_COLOR  Force color output on (1) or off (0)
   NO_COLOR            Disable color output unless forced
-  XDG_STATE_HOME      Directory for application state and conversation history
   DMUXAI_WEB_TOKEN    Fixed dashboard token (32-128 chars of A-Z a-z 0-9 _ -)
   DMUXAI_WEB_REQUIRE_TOKEN=1  Require token on loopback (same as [web] require_token)
 ";
@@ -404,7 +408,49 @@ fn parse_mcp_memory_cli(args: &[String]) -> CliAction {
     CliAction::McpMemory(options)
 }
 
-fn main() -> Result<(), Box<dyn Error>> {
+const TUI_INIT_HINT: &str = "run dmuxai in an interactive terminal, or use dmuxai --web / serve / run for non-interactive use";
+
+/// Readable error wrapper for interactive terminal initialisation failures (FR-3883).
+#[derive(Debug)]
+struct TerminalInitError(io::Error);
+
+impl std::fmt::Display for TerminalInitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "could not initialize interactive terminal: {}; {TUI_INIT_HINT}",
+            self.0
+        )
+    }
+}
+
+impl Error for TerminalInitError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+/// Formats a top-level `main` error using `Display` (never raw `Debug`) (FR-3883).
+fn format_main_error(error: &dyn Error) -> String {
+    let message = error.to_string();
+    if message.starts_with("error:") {
+        message
+    } else {
+        format!("error: {message}")
+    }
+}
+
+fn main() -> std::process::ExitCode {
+    match run_main() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{}", format_main_error(error.as_ref()));
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_main() -> Result<(), Box<dyn Error>> {
     let (workspace_flag, remaining_args) =
         match dmuxai::workspace::extract_workspace_dir_flag(std::env::args().skip(1)) {
             Ok(res) => res,
@@ -1148,7 +1194,7 @@ async fn run_tui(
         app.set_headless(true);
         None
     } else {
-        Some(TerminalSession::start()?)
+        Some(TerminalSession::start().map_err(TerminalInitError)?)
     };
     // FR-1601: SIGINT/SIGTERM also end a headless `--web` run. When a signal
     // wins, the stop flag ends the run and control continues to the shutdown
@@ -1956,5 +2002,72 @@ mod tests {
         assert!(USAGE.contains("default mode"));
         assert!(USAGE.contains("DMUXAI_UI"));
         assert!(USAGE.contains("[web] max_workspaces"));
+    }
+
+    // TC-3881 / FR-3881 (#173): root --help lists `dmuxai skills [list|sync|approve <source>]`
+    // and spec/docs document `subdir` for git skill sources.
+    #[test]
+    fn tc_3881_help_lists_skills_and_docs_document_subdir() {
+        assert!(
+            USAGE.contains("dmuxai skills [list|sync|approve <source>]"),
+            "root USAGE must list dmuxai skills subcommand"
+        );
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let spec = std::fs::read_to_string(root.join("docs/specs/SPEC-stage-skills.md")).unwrap();
+        assert!(
+            spec.contains(r#"subdir = "grill-me""#),
+            "SPEC-stage-skills must use subdir in git source example"
+        );
+        assert!(
+            !spec.contains(r#"git = "https://github.com/mattpocock/skills", path = "grill-me""#),
+            "SPEC-stage-skills must not combine git and path in example"
+        );
+        let readme = std::fs::read_to_string(root.join("README.md")).unwrap();
+        assert!(
+            readme.contains("subdir"),
+            "README.md must document subdir for git skill sources"
+        );
+        let api = std::fs::read_to_string(root.join("docs/API.md")).unwrap();
+        assert!(
+            api.contains("subdir"),
+            "docs/API.md must document subdir for git skill sources"
+        );
+    }
+
+    // TC-3883 / FR-3883 (#194): terminal-initialisation errors map to a readable Display
+    // message with hint, and top-level main errors format with Display (not Debug).
+    #[test]
+    fn tc_3883_terminal_init_and_main_errors_use_display_with_hint() {
+        let cursor_err = TerminalInitError(io::Error::other(
+            "The cursor position could not be read within a normal duration",
+        ));
+        let formatted = format_main_error(&cursor_err);
+        assert!(
+            formatted.contains("The cursor position could not be read within a normal duration"),
+            "missing root cause: {formatted}"
+        );
+        assert!(
+            formatted.contains(
+                "run dmuxai in an interactive terminal, or use dmuxai --web / serve / run for non-interactive use"
+            ),
+            "missing non-interactive hint: {formatted}"
+        );
+        assert!(
+            !formatted.contains("Custom {") && !formatted.contains("TerminalInitError("),
+            "must not leak raw Debug output: {formatted}"
+        );
+
+        let busy = dmuxai::conversation::ConversationError::Busy(
+            "The workspace conversation database is locked by another process".to_owned(),
+        );
+        let busy_formatted = format_main_error(&busy);
+        assert_eq!(
+            busy_formatted,
+            "error: The workspace conversation database is locked by another process"
+        );
+        assert!(
+            !busy_formatted.contains("Busy("),
+            "must not print Debug variant Busy(...): {busy_formatted}"
+        );
     }
 }

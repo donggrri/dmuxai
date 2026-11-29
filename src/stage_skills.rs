@@ -1282,20 +1282,65 @@ pub fn map_rows(settings: &StageSkillSettings, ctx: &SkillContext) -> Vec<MapRow
     rows
 }
 
-/// Text for TUI `/skills` (UX-1500).
+/// Truncate a single-line column to at most `max_chars` characters, appending `…`
+/// when shortened so downstream columns stay aligned.
+fn truncate_col(value: &str, max_chars: usize) -> String {
+    let count = value.chars().count();
+    if count <= max_chars {
+        return value.to_owned();
+    }
+    if max_chars <= 1 {
+        return "…".to_owned();
+    }
+    let mut out: String = value.chars().take(max_chars - 1).collect();
+    out.push('…');
+    out
+}
+
+/// Text for TUI `/skills` (UX-1500, FR-3880).
 pub fn render_map(settings: &StageSkillSettings, ctx: &SkillContext) -> String {
     let rows = map_rows(settings, ctx);
     if rows.is_empty() {
         return "No stage skills configured. Add [stages.<stage>] skills = [\"name\"] to dmuxai.toml.".to_owned();
     }
+    const MAX_SKILL_COL: usize = 40;
+    const MAX_STATUS_COL: usize = 24;
+    let stage_w = rows
+        .iter()
+        .map(|row| row.stage.chars().count())
+        .max()
+        .unwrap_or(0)
+        .max(10);
+    let skill_w = rows
+        .iter()
+        .map(|row| row.skill.chars().count())
+        .max()
+        .unwrap_or(0)
+        .clamp(16, MAX_SKILL_COL);
+    let status_w = rows
+        .iter()
+        .map(|row| row.status.chars().count())
+        .max()
+        .unwrap_or(0)
+        .clamp(15, MAX_STATUS_COL);
+    let delivery_w = rows
+        .iter()
+        .map(|row| row.delivery.chars().count())
+        .max()
+        .unwrap_or(0)
+        .max(7);
     let mut out = String::from("Stage skills:\n");
     for row in rows {
+        let skill = truncate_col(&row.skill, skill_w);
+        let status = truncate_col(&row.status, status_w);
         out.push_str(&format!(
-            "  {:<10} {:<16} {:<15} {:<7} {}\n",
-            row.stage, row.skill, row.status, row.delivery, row.origin
+            "  {:<stage_w$} {:<skill_w$} {:<status_w$} {:<delivery_w$} {}\n",
+            row.stage, skill, status, row.delivery, row.origin
         ));
     }
-    out.push_str("Commands: /skills approve <source>, /skills done (end a planning interview)");
+    out.push_str(
+        "Commands: /skills approve <source>, /skills sync, /skills done (end a planning interview)",
+    );
     out
 }
 
@@ -1994,6 +2039,85 @@ mod tests {
         assert!(
             msg.ends_with("has no SKILL.md"),
             "expected error message to end with 'has no SKILL.md', got: '{msg}'"
+        );
+    }
+
+    // TC-3880 / FR-3880 (#102): render_map aligns columns for long skill names and lists all subcommands.
+    #[test]
+    fn tc_3880_render_map_aligns_long_skill_names_and_lists_all_commands() {
+        let tmp = tempfile::tempdir().unwrap();
+        let c = ctx(tmp.path());
+        let medium_long = "very-long-custom-review-checklist"; // 33 chars (> 16, <= 40)
+        write_skill(
+            &c.workspace.join(".agents/skills/tdd"),
+            "tdd",
+            "write tests",
+        );
+        write_skill(
+            &c.workspace.join(format!(".agents/skills/{medium_long}")),
+            medium_long,
+            "review carefully",
+        );
+
+        let s = settings(&format!(
+            "[stages.implement]\nskills = [\"tdd\"]\n[stages.review]\nskills = [\"{medium_long}\"]\n"
+        ));
+        let rendered = render_map(&s, &c);
+        let row_lines: Vec<&str> = rendered
+            .lines()
+            .filter(|line| line.starts_with("  "))
+            .collect();
+        assert_eq!(row_lines.len(), 2, "rendered:\n{rendered}");
+        let col_ok_0 = row_lines[0].find("ok ").expect("status column on row 0");
+        let col_ok_1 = row_lines[1].find("ok ").expect("status column on row 1");
+        assert_eq!(
+            col_ok_0, col_ok_1,
+            "status column must align across short and long skill names:\n{rendered}"
+        );
+        assert!(
+            row_lines[1].contains(medium_long),
+            "skill name within max width should not be truncated:\n{rendered}"
+        );
+
+        // Overly long skill name (> MAX_SKILL_COL) is truncated with ellipsis so status still aligns.
+        let huge = "extremely-long-skill-name-exceeding-the-forty-character-column-cap";
+        write_skill(
+            &c.workspace.join(format!(".agents/skills/{huge}")),
+            huge,
+            "huge",
+        );
+        let s_huge = settings(&format!(
+            "[stages.implement]\nskills = [\"tdd\"]\n[stages.review]\nskills = [\"{huge}\"]\n"
+        ));
+        let rendered_huge = render_map(&s_huge, &c);
+        let huge_lines: Vec<&str> = rendered_huge
+            .lines()
+            .filter(|line| line.starts_with("  "))
+            .collect();
+        assert_eq!(huge_lines.len(), 2);
+        let huge_col_0 = huge_lines[0]
+            .chars()
+            .collect::<String>()
+            .find("ok ")
+            .map(|b| huge_lines[0][..b].chars().count())
+            .expect("status col 0");
+        let huge_col_1 = huge_lines[1]
+            .find("ok ")
+            .map(|b| huge_lines[1][..b].chars().count())
+            .expect("status col 1");
+        assert_eq!(
+            huge_col_0, huge_col_1,
+            "status column must stay aligned when skill name exceeds cap:\n{rendered_huge}"
+        );
+        assert!(
+            huge_lines[1].contains('…'),
+            "overlong skill name should be truncated with ellipsis:\n{rendered_huge}"
+        );
+
+        // Hint lists all subcommands.
+        assert!(
+            rendered.contains("/skills approve <source>, /skills sync, /skills done"),
+            "hint must list all subcommands:\n{rendered}"
         );
     }
 }
