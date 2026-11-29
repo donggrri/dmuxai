@@ -313,6 +313,7 @@ fn tc_2563_store_symlink_defense_and_outside_file_protection() {
         let config = JournalConfig {
             max_age_ms: 10,
             max_total_bytes: 1,
+            ..Default::default()
         };
         let _prune_res = store.prune(&config, 2_000_000).expect("prune execution");
         assert_eq!(
@@ -432,6 +433,7 @@ fn tc_2565_store_retention_prune_preserves_active_corrupt_and_new_schemas() {
     let config_age = JournalConfig {
         max_age_ms: 20_000,
         max_total_bytes: 10 * 1024 * 1024, // Plenty of bytes
+        ..Default::default()
     };
     let report = store.prune(&config_age, 60_000).expect("prune by age");
     assert_eq!(
@@ -464,6 +466,7 @@ fn tc_2565_store_retention_prune_preserves_active_corrupt_and_new_schemas() {
     let config_size = JournalConfig {
         max_age_ms: 1_000_000, // No age expiry
         max_total_bytes: 1,    // Force pruning terminal runs
+        ..Default::default()
     };
     let report2 = store.prune(&config_size, 60_000).expect("prune by size");
     assert_eq!(
@@ -553,6 +556,7 @@ fn tc_2567_storage_hardening_regressions() {
     let prune_cfg = JournalConfig {
         max_age_ms: 10,
         max_total_bytes: 1,
+        ..Default::default()
     };
     let report = store.prune(&prune_cfg, 5_000_000).expect("prune");
     assert_eq!(
@@ -672,6 +676,7 @@ fn tc_2567_storage_hardening_regressions() {
     let retention_cfg = JournalConfig {
         max_age_ms: 1000,
         max_total_bytes: 10 * 1024 * 1024,
+        ..Default::default()
     };
     let prune_rep = store
         .save_with_retention(&m_new_terminal, Some(&retention_cfg), 6000)

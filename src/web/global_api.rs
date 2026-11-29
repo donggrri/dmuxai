@@ -589,6 +589,7 @@ mod tests {
             diagnostics: Default::default(),
             end_summary: None,
             workspace_root: Some(ws_spoof.to_string_lossy().into_owned()),
+            diff: None,
         };
         store.save_relaxed(&spoof_manifest).unwrap();
         let real_loc = lookup_repo_key(&real_key).unwrap();

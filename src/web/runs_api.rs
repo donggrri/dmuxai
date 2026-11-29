@@ -135,6 +135,38 @@ pub(crate) async fn detail(
     detail_response(&store, Some(&workspace_root), &id, state.token())
 }
 
+pub(crate) fn patch_response(store: &JournalStore, id: &str, token: &str) -> Response {
+    match store.load_diff_patch(id) {
+        Ok(Some(mut patch)) => {
+            patch = redact_token_in_text(&patch, token);
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(
+                    axum::http::header::CONTENT_TYPE,
+                    "text/plain; charset=utf-8",
+                )
+                .body(axum::body::Body::from(patch))
+                .unwrap()
+        }
+        Ok(None) => error_json(StatusCode::NOT_FOUND, "patch not found"),
+        Err(_) => error_json(StatusCode::NOT_FOUND, "run not found"),
+    }
+}
+
+pub(crate) async fn patch(
+    State(state): State<AppState>,
+    Ws(ws): Ws,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if !valid_run_id(&id) {
+        return error_json(StatusCode::BAD_REQUEST, "invalid run id");
+    }
+    let Some((_, store)) = journal_for(&ws) else {
+        return error_json(StatusCode::NOT_FOUND, "run not found");
+    };
+    patch_response(&store, &id, state.token())
+}
+
 fn masked_event_data(record: &crate::events::EventRecord, token: &str) -> String {
     let mut value = serde_json::to_value(record).unwrap_or(serde_json::json!({}));
     mask_json_value(&mut value);
@@ -347,4 +379,77 @@ pub(crate) fn stream_response(
     Sse::new(UnboundedReceiverStream::new(rx))
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use http_body_util::BodyExt;
+    use tempfile::TempDir;
+
+    use crate::run_diff::{DiffFileEntry, RunDiff};
+    use crate::run_journal::{JournalStore, RunDiagnosticsRef, RunLinks, RunManifest};
+
+    // TC-4307 / FR-4307
+    #[tokio::test]
+    async fn tc_4307_runs_api_diff_and_patch() {
+        let tmp = TempDir::new().unwrap();
+        let store = JournalStore::new(tmp.path().join("runs"));
+        let run_id = "0123456789abcdef";
+        let manifest = RunManifest {
+            schema_version: 1,
+            run_id: run_id.to_owned(),
+            origin: "cli_headless".to_owned(),
+            status: "completed".to_owned(),
+            created_at_ms: 1,
+            completed_at_ms: Some(2),
+            duration_ms: Some(1),
+            requested_runner: None,
+            resolved_runner: None,
+            requested_model: None,
+            resolved_model: None,
+            dmuxai_version: None,
+            build_commit: None,
+            pid: None,
+            dmuxai_exit_code: Some(0),
+            child_exit_code: None,
+            child_signal: None,
+            error_kind: None,
+            error_summary: None,
+            links: RunLinks::default(),
+            diagnostics: RunDiagnosticsRef::default(),
+            end_summary: None,
+            workspace_root: None,
+            diff: Some(RunDiff {
+                files: 1,
+                file_list: vec![DiffFileEntry {
+                    path: "x.txt".into(),
+                    status: "added".into(),
+                    insertions: 1,
+                    deletions: 0,
+                    binary: false,
+                }],
+                patch_bytes: 10,
+                ..RunDiff::default()
+            }),
+        };
+        store.save_relaxed(&manifest).unwrap();
+        store
+            .write_diff_patch(run_id, "masked-patch-body", false)
+            .unwrap();
+
+        let detail = super::detail_response(&store, None, run_id, "");
+        assert_eq!(detail.status(), axum::http::StatusCode::OK);
+        let bytes = detail.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(json.get("diff").is_some() || json["manifest"]["diff"].is_object());
+
+        let patch = super::patch_response(&store, run_id, "");
+        assert_eq!(patch.status(), axum::http::StatusCode::OK);
+        let body = patch.into_body();
+        let collected = body.collect().await.unwrap().to_bytes();
+        assert_eq!(String::from_utf8_lossy(&collected), "masked-patch-body");
+
+        let missing = super::patch_response(&store, "ffffffffffffffff", "");
+        assert_eq!(missing.status(), axum::http::StatusCode::NOT_FOUND);
+    }
 }

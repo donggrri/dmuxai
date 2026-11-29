@@ -2789,6 +2789,7 @@ pub fn build_router_with_directory_access(
         .route("/api/sse-ticket", post(post_sse_ticket))
         .route("/api/runs", get(crate::web::runs_api::list))
         .route("/api/runs/{id}", get(crate::web::runs_api::detail))
+        .route("/api/runs/{id}/patch", get(crate::web::runs_api::patch))
         .route("/api/runs/{id}/stream", get(crate::web::runs_api::stream))
         .route(
             "/api/global/projects",

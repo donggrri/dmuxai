@@ -39,7 +39,7 @@ The following flags can be used before or after subcommands, or with the interac
 | `dmuxai events` | `--since N`, `--limit N`, `--follow`/`-f`, `--json` | Events (see §4); `--json` prints one object per line |
 | `dmuxai runs` | `--limit N` (default 20), `--failed`, `--json` | Recorded run manifests, newest first (TSV lines or a JSON array) |
 | `dmuxai runs list` | `--status S` (repeatable), `--limit N` (default 50, max 200), `--json` | Runs with the `GET /api/runs` fields (status, runner/model, `elapsed_ms`, exit code, `error_kind`, `graph_id`, `stale`, `stalled`): one line per run, or `{runs}` with `--json` |
-| `dmuxai runs show <run_id>` | `--progress N` (default 50, max 200), `--json` | Manifest, graph view, `approval {plan_hash, hint}` when awaiting approval, last N progress lines; `--json` prints the `GET /api/runs/{id}` object with the manifest fields also at top level |
+| `dmuxai runs show <run_id>` | `--progress N` (default 50, max 200), `--json`, `--patch` | Manifest, graph view, `approval {plan_hash, hint}` when awaiting approval, last N progress lines, and a `Changes:` diffstat block; `--json` prints the `GET /api/runs/{id}` object with the manifest fields also at top level; `--patch` prints only the masked unified diff (stdout empty when none; incompatible with `--json`, exit 2) |
 | `dmuxai interview show <id>` | `--json` | The grill interview's status, round, questions with recommended answers, decisions and the CLI hint (read-only) |
 | `dmuxai interview answer <id>` | `--text T\|-` or `--accept-recommended` (owner on a TTY); or `--relayed --source-ref REF --round N --text T\|-` (manager bot relay; `N` is the `round` of the `interview_requested` the human was shown), `--json` | Owner: the updated interview. Relay: the next round is asked right away (same output as `interview continue`) |
 | `dmuxai interview confirm <id>` | `--wrap-up`, `--json` | Owner on a TTY: writes SPEC+PLAN, then ends at plan review (exit `7`, `plan_hash`) |
@@ -360,6 +360,8 @@ on writes from non-browser clients (curl, agents). Browsers use same-origin
 `token_required` is true (`[web] require_token`, `DMUXAI_WEB_REQUIRE_TOKEN=1`,
 `DMUXAI_WEB_TOKEN`, or non-loopback `--allow-remote`).
 
+`GET /api/runs/{id}` includes manifest `diff` (diffstat metadata; patch on disk). `GET /api/runs/{id}/patch` returns the masked patch as `text/plain` (404 when absent; same auth as other `/api/runs*` routes).
+
 SSE routes (`/api/events`, `/api/board/events`, `/api/runs/{id}/stream`,
 `/api/global/projects/{repo_key}/runs/{run_id}/stream`) do **not** accept
 `?token=` in the query string when a token is required (`401`). Non-browser
@@ -529,7 +531,7 @@ Tools (`tools/list`):
 | `board_session` | `id` | Read-only `{item_id, work_session, sessions, bindings, warning?}`; `bindings` are `{agent, status}` only |
 | `board_link` | `id`, `run_id` (required); `by` | Item with a `run` session link read from that run's manifest (unknown run → exit 3) |
 | `runs_list` | `status` (string or array of run statuses), `limit` (1–200, default 50) | `{runs}` like `dmuxai runs list --json`; invalid status or limit → `exit_code: 2` |
-| `runs_show` | `run_id` (required), `progress` (0–200, default 50) | `{run, manifest, graph, approval, progress}` like `GET /api/runs/{id}`; unknown run → `exit_code: 3`, invalid id → `exit_code: 2` |
+| `runs_show` | `run_id` (required), `progress` (0–200, default 50), `include_patch` (optional) | `{run, manifest, graph, approval, progress, diff}` like `GET /api/runs/{id}`; with `include_patch: true`, also `patch` (≤256 KiB, `patch_truncated` when cut); unknown run → `exit_code: 3`, invalid id → `exit_code: 2` |
 | `interview_show` | `interview_id` (required) | The grill interview like `dmuxai interview show --json` (read-only) |
 | `interview_answer_relay` | `interview_id`, `text` (the human's verbatim answer), `source_ref` (reference to the human's message), `round` (the `round` of the `interview_requested` the human was shown) (all required) | `{relayed, continued}`: the stored interview (answer by `relay:mcp`) and the result of `interview continue` (the next round, or the board item). Refused (`isError`) without `text`, `source_ref` or `round`, with `accept_recommended`, `wrap_up` or `confirm`, for a stale `round`, and when `DMUXAI_RUN_ID` is set |
 

@@ -480,9 +480,91 @@ function runsApplyDetailPayload(data, id, gen) {
   var detail = document.getElementById('runs-detail');
   if (detail) { detail.hidden = false; }
   runsRenderDetailHeader(data);
+  runsRenderChanges(data);
   runsRenderApproval(data.approval, data.run);
   runsRenderGraphNodes(data.graph);
   return true;
+}
+
+function runsFormatDiffStatus(status) {
+  if (!status) { return ''; }
+  return String(status);
+}
+
+function runsRenderChanges(data) {
+  var section = document.getElementById('runs-changes-section');
+  var summary = document.getElementById('runs-changes-summary');
+  var files = document.getElementById('runs-changes-files');
+  var toggle = document.getElementById('runs-view-patch');
+  var pre = document.getElementById('runs-patch-pre');
+  if (!section || !summary || !files) { return; }
+  summary.textContent = '';
+  files.textContent = '';
+  if (toggle) {
+    toggle.hidden = true;
+    toggle.onclick = null;
+  }
+  if (pre) {
+    pre.hidden = true;
+    pre.textContent = '';
+  }
+  var diff = null;
+  if (data && data.manifest && data.manifest.diff) {
+    diff = data.manifest.diff;
+  } else if (data && data.diff) {
+    diff = data.diff;
+  }
+  if (!diff) {
+    section.hidden = true;
+    return;
+  }
+  section.hidden = false;
+  if (diff.skipped_reason) {
+    summary.textContent = 'Skipped: ' + String(diff.skipped_reason);
+    return;
+  }
+  var fileCount = diff.files || 0;
+  var ins = diff.insertions || 0;
+  var del = diff.deletions || 0;
+  summary.textContent = fileCount + ' files, +' + ins + ' -' + del;
+  var list = diff.file_list || [];
+  list.forEach(function (row) {
+    var li = document.createElement('li');
+    li.textContent = runsFormatDiffStatus(row.status) + ' ' + String(row.path) +
+      ' +' + String(row.insertions || 0) + ' -' + String(row.deletions || 0);
+    files.appendChild(li);
+  });
+  if (toggle && pre && runsSelectedId && (diff.patch_bytes > 0 || fileCount > 0)) {
+    toggle.hidden = false;
+    toggle.textContent = 'View patch';
+    toggle.onclick = function () {
+      if (!pre.hidden) {
+        pre.hidden = true;
+        toggle.textContent = 'View patch';
+        return;
+      }
+      toggle.textContent = 'Hide patch';
+      var tok = runsToken();
+      fetch(runsApiUrl('/api/runs/' + encodeURIComponent(runsSelectedId) + '/patch'), {
+        headers: tok ? { Authorization: 'Bearer ' + tok, 'X-Dmuxai-Client': '1' } : { 'X-Dmuxai-Client': '1' },
+        cache: 'no-store',
+      }).then(function (res) {
+        if (!res.ok) {
+          pre.textContent = res.status === 404 ? '(no patch stored)' : 'Failed to load patch';
+        } else {
+          return res.text();
+        }
+      }).then(function (text) {
+        if (text !== undefined) {
+          pre.textContent = text;
+        }
+        pre.hidden = false;
+      }).catch(function () {
+        pre.textContent = 'Failed to load patch';
+        pre.hidden = false;
+      });
+    };
+  }
 }
 
 function runsRefetchDetail(id) {
