@@ -1,6 +1,6 @@
 # SPEC: Mandatory grill interview before plan and spec creation
 
-Status: draft (open questions answered by Dongjin 2026-11-29, t805s3809)
+Status: implemented (open questions answered by Dongjin 2026-11-29, t805s3809)
 Owner: Dongjin
 Created: 2026-11-29
 Baseline: `fdffe92` (origin/main after #391..#396)

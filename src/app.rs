@@ -41,10 +41,7 @@ use dmuxai::graph::spec_review::{
     DecideRequest as SpecDecideRequest, GateOutcome, ReviewStatus, SpecReviewConfig,
     SpecReviewGate, SpecReviewStore, SpecReviewSummary, Verdict as SpecVerdict,
 };
-use dmuxai::graph::{
-    apply_interview_spec, check_interview_spec_binding, interview_spec_binding,
-    interview_spec_current_hash, rebind_interview_spec,
-};
+use dmuxai::graph::{apply_interview_spec, check_interview_spec_binding, interview_spec_binding};
 use dmuxai::{
     attachments::{
         ImageAttachmentStore, RunnerKind as AttachmentRunnerKind, image_paths_in_text,
@@ -2147,7 +2144,6 @@ impl App {
             GateOutcome::Idle => {}
             GateOutcome::Heartbeat(text) => self.emit_spec_review_progress("heartbeat", &text),
             GateOutcome::Approved { round, actions } => {
-                self.rebind_interview_spec_after_review();
                 self.remember_spec_review_summary();
                 self.emit_spec_review_progress(
                     "spec_review",
@@ -2170,18 +2166,6 @@ impl App {
                 self.dispatch_graph_actions(vec![GraphAction::Failed(message.clone())]);
                 self.push_system(message);
             }
-        }
-    }
-
-    /// SPEC-grill-interview FR-3908: execution is bound to the SPEC content a
-    /// human approved in spec review.
-    fn rebind_interview_spec_after_review(&mut self) {
-        let workspace = self.workspace_root.clone();
-        if let Some(session) = self.graph_session.as_mut()
-            && let Some(hash) = interview_spec_current_hash(&session.run().plan, &workspace)
-            && rebind_interview_spec(&mut session.run_mut().plan, &hash)
-        {
-            let _ = save_run(&workspace, session.run());
         }
     }
 
@@ -45622,6 +45606,81 @@ out3
         assert!(grill_requests(&h.sent).is_empty());
         assert!(h.app.grill.is_none());
         assert!(!plain_requests(&h.sent).is_empty(), "the direct turn ran");
+    }
+
+    // TC-3918 / NFR-3900: exempt paths (trivial, question, simple verdict,
+    // `/direct`) pay only the cheap check: with the grill on they send the
+    // same agent turns as with it off and persist no interview record.
+    #[test]
+    fn tc_3918_exempt_paths_add_no_interview_work() {
+        fn turns(grill: bool, prompt: &str, simple_verdict: bool) -> Vec<String> {
+            let mut h = grill_harness();
+            h.app.settings.workflow.grill_interview = grill;
+            h.app.settings.workflow.spec_first = SpecFirstMode::Full;
+            h.app.input = prompt.to_owned();
+            h.app.submit_prompt();
+            if simple_verdict {
+                let judge = h
+                    .sent
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|(_, r)| r.turn_id.as_str().starts_with("judge-"))
+                    .map(|(_, r)| r.clone())
+                    .expect("a judge turn");
+                h.app.apply_agent_output(triage_output(
+                    Agent::Codex,
+                    &judge,
+                    AgentEvent::TextDelta(
+                        "{\"route\":\"simple\",\"reason\":\"one edit\"}".to_owned(),
+                    ),
+                ));
+                h.app.apply_agent_output(triage_output(
+                    Agent::Codex,
+                    &judge,
+                    AgentEvent::Completed,
+                ));
+            }
+            assert!(h.app.grill.is_none(), "{prompt}");
+            let workspace = dmuxai::workspace::normalize_workspace_path(&h.app.workspace_root)
+                .unwrap_or_else(|_| h.app.workspace_root.display().to_string());
+            let store = InterviewStore::open_default().unwrap();
+            let records = std::fs::read_dir(store.dir())
+                .map(|entries| {
+                    entries
+                        .flatten()
+                        .filter_map(|e| std::fs::read(e.path()).ok())
+                        .filter_map(|bytes| serde_json::from_slice::<InterviewRecord>(&bytes).ok())
+                        .filter(|record| record.workspace == workspace)
+                        .count()
+                })
+                .unwrap_or(0);
+            assert_eq!(records, 0, "no interview record for {prompt}");
+            h.sent
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(agent, request)| {
+                    let prefix = request.turn_id.as_str().split('-').next().unwrap_or("");
+                    let kind = if prefix.chars().all(|c| c.is_ascii_hexdigit()) {
+                        "turn"
+                    } else {
+                        prefix
+                    };
+                    format!("{agent:?} {kind} {:?}", request.policy)
+                })
+                .collect()
+        }
+        for (prompt, simple_verdict) in [
+            ("안녕", false),
+            ("what does src/main.rs do?", false),
+            ("rename the helper in src/lib.rs", true),
+            ("/direct fix the typo in README", false),
+        ] {
+            let on = turns(true, prompt, simple_verdict);
+            assert!(!on.is_empty(), "{prompt}");
+            assert_eq!(on, turns(false, prompt, simple_verdict), "{prompt}");
+        }
     }
 
     // TC-3904 / FR-3903: confirm writes the docs; cancel writes none and

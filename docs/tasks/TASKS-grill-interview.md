@@ -12,4 +12,7 @@
 - [x] T10 — `runs show` and `board wait --any` see interview events (INT-3900; `cargo test --bin dmuxai tc_3917`)
 - [x] T11 — Manager-bot relay path end to end (FR-3917; `cargo test --test headless_interview tc_3919`)
 - [x] T12 — `docs/API.md`, `CHANGELOG.md`, amendment notes (`bash scripts/check-spec.sh` on changed specs, `cargo test --test spec_index`)
+- [x] T14 — Board path FR-3917 (4)–(5): `board run` refused before Plan review, waits on Spec review, implement bound to the approved SPEC hash, a later SPEC edit fails closed; the gate binds only reviewed SPEC content (FR-3907, FR-3908, FR-3917; `cargo test --test headless_interview tc_3919`, `cargo test --lib tc_3909`)
+- [x] T15 — Relays require `--round` / MCP `round` (missing → exit 2, stale → exit 4); `interview_requested` carries the round (FR-3917, INT-3900; `cargo test --test headless_interview tc_3919`, `cargo test --bin dmuxai tc_3915`)
+- [x] T16 — Exempt paths add no interview record or turn (NFR-3900; `cargo test --bin dmuxai tc_3918`); bench vs #301 not run (see review)
 - [x] T13 — `cargo fmt --check`, `cargo clippy --all-targets --all-features -- -D warnings`, `cargo test --lib`, `cargo test --bin dmuxai`

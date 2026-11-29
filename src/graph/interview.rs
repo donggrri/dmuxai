@@ -500,21 +500,20 @@ impl InterviewRecord {
     }
 
     /// Records the human's verbatim answer relayed by a manager bot (FR-3917):
-    /// stored with `by: "relay:<bot>"` and the human message reference. A
-    /// `round` other than the waiting one is a stale relay.
+    /// stored with `by: "relay:<bot>"` and the human message reference.
+    /// `round` is the round the human was shown (`interview_requested`); any
+    /// other round, or a round that is no longer waiting, is a stale relay.
     pub fn record_relayed_answers(
         &mut self,
         text: &str,
         bot: &str,
         source_ref: &str,
-        round: Option<u32>,
+        round: u32,
     ) -> Result<(), String> {
         if !valid_source_ref(source_ref) {
             return Err("a relayed answer needs a source reference".to_owned());
         }
-        if let Some(round) = round
-            && (round != self.round || self.next_step() != NextStep::AwaitAnswers)
-        {
+        if round != self.round || self.next_step() != NextStep::AwaitAnswers {
             return Err(format!(
                 "round {round} is not waiting for answers (current round {})",
                 self.round

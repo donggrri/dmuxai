@@ -20,6 +20,9 @@ use serde_json::Value;
 
 const PLAN_JSON: &str = r#"{"tasks":[{"id":"task-1","title":"Implement","done_check":"change applied","areas":[],"size":"small","depends_on":[]}],"steps":[{"id":"step-1","role":"implement","job":"Apply the requested change","runner":"fake","depends_on":[],"task":"task-1"}]}"#;
 
+/// The board-run plan of TC-3919: two implement steps, then a test step.
+const BOARD_PLAN_JSON: &str = r#"{"tasks":[{"id":"task-1","title":"Export","done_check":"export works","areas":[],"size":"small","depends_on":[]}],"steps":[{"id":"step-1","role":"implement","job":"Add the export button","runner":"fake","depends_on":[],"task":"task-1"},{"id":"step-2","role":"implement","job":"Add the export endpoint","runner":"fake","depends_on":["step-1"],"task":"task-1"},{"id":"step-3","role":"test","job":"Run the export tests","runner":"fake","depends_on":["step-2"],"task":"task-1"}]}"#;
+
 const ROUND: &str = "❓ **Q1** - **Storage**: Keep the export in CSV?\n\n➡️ Yes, CSV\n\n---\n❓ **Q2** - **Scope**: Only the admin page?\n\n➡️ Yes, admin only\n\n---\n";
 const ROUND2: &str = "❓ **Q1** - **Format**: Which file format for large reports?\n\n➡️ CSV, gzip above 10 MB\n\n---\n";
 const DONE: &str =
@@ -58,7 +61,7 @@ impl Sandbox {
         fs::write(
             &script,
             format!(
-                "#!/bin/sh\nfor last; do :; done\ncase \"$last\" in\n  *'Write only these files'*) mkdir -p '{ws}/docs/specs' '{ws}/docs/plans'; printf '# SPEC: demo flow\\n\\nFR-1 export\\n' > '{ws}/docs/specs/SPEC-demo-flow.md'; printf '# PLAN: demo flow\\n\\n1. FR-1\\n' > '{ws}/docs/plans/PLAN-demo-flow.md'; cat '{root}/plan.json' ;;\n  *'dmuxai grill interview'*) n=$(cat '{root}/grill-count' 2>/dev/null || echo 0); n=$((n+1)); echo $n > '{root}/grill-count'; if [ $n -le {rounds} ]; then cat \"{root}/round$n.txt\"; else cat '{root}/done.txt'; fi ;;\n  *'DmuxAI triage judge'*) echo '{{\"route\":\"complex\",\"reason\":\"several steps\"}}' ;;\n  *'DmuxAI planner'*) cat '{root}/plan.json' ;;\n  *) printf '%s\\n---\\n' \"$last\" >> '{log}'; echo done ;;\nesac\n",
+                "#!/bin/sh\nfor last; do :; done\ncase \"$last\" in\n  *'Write only these files'*) mkdir -p '{ws}/docs/specs' '{ws}/docs/plans'; printf '# SPEC: demo flow\\n\\nFR-1 export\\n' > '{ws}/docs/specs/SPEC-demo-flow.md'; printf '# PLAN: demo flow\\n\\n1. FR-1\\n' > '{ws}/docs/plans/PLAN-demo-flow.md'; cat '{root}/plan.json' ;;\n  *'dmuxai grill interview'*) n=$(cat '{root}/grill-count' 2>/dev/null || echo 0); n=$((n+1)); echo $n > '{root}/grill-count'; if [ $n -le {rounds} ]; then cat \"{root}/round$n.txt\"; else cat '{root}/done.txt'; fi ;;\n  *'DmuxAI triage judge'*) echo '{{\"route\":\"complex\",\"reason\":\"several steps\"}}' ;;\n  *'DmuxAI planner'*) cat '{root}/plan.json' ;;\n  *) printf '%s\\n---\\n' \"$last\" >> '{log}'; if [ -f '{root}/edit-spec-once' ]; then rm -f '{root}/edit-spec-once'; printf 'Edited outside the review.\\n' >> '{ws}/docs/specs/SPEC-demo-flow.md'; fi; echo done ;;\nesac\n",
                 ws = workspace.display(),
                 root = root.display(),
                 log = exec_log.display(),
@@ -91,7 +94,7 @@ timeout_secs = 60
         if user_config {
             let notify = root.join("notify.jsonl");
             config.push_str(&format!(
-                "\n[board]\nnotify_command = [\"/bin/sh\", \"-c\", \"cat >> '{notify}'; echo >> '{notify}'\"]\n",
+                "\n[board]\nauto_run_on_approve = false\nnotify_command = [\"/bin/sh\", \"-c\", \"cat >> '{notify}'; echo >> '{notify}'\"]\n",
                 notify = notify.display()
             ));
             fs::create_dir_all(root.join("cfg/dmuxai")).unwrap();
@@ -121,6 +124,25 @@ timeout_secs = 60
     /// Runs the CLI with pipes (stdin/stdout are not a TTY).
     fn run(&self, args: &[&str], stdin: &str, run_id: Option<&str>) -> Output {
         use std::io::Write as _;
+        let mut child = self.command(args, run_id).spawn().expect("spawn dmuxai");
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(stdin.as_bytes())
+            .unwrap();
+        child.wait_with_output().expect("wait dmuxai")
+    }
+
+    /// Starts the CLI with pipes and returns at once; the output is collected
+    /// on a thread.
+    fn spawn(&self, args: &[&str]) -> std::thread::JoinHandle<Output> {
+        let mut child = self.command(args, None).spawn().expect("spawn dmuxai");
+        drop(child.stdin.take());
+        std::thread::spawn(move || child.wait_with_output().expect("wait dmuxai"))
+    }
+
+    fn command(&self, args: &[&str], run_id: Option<&str>) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_dmuxai"));
         cmd.args(args).current_dir(&self.workspace);
         for (key, value) in self.env_pairs() {
@@ -141,18 +163,22 @@ timeout_secs = 60
         if let Some(run_id) = run_id {
             cmd.env("DMUXAI_RUN_ID", run_id);
         }
-        let mut child = cmd.spawn().expect("spawn dmuxai");
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(stdin.as_bytes())
-            .unwrap();
-        child.wait_with_output().expect("wait dmuxai")
+        cmd
     }
 
     /// Runs the CLI on a pseudo terminal; returns the exit code and output.
     fn run_tty(&self, args: &[&str], run_id: Option<&str>) -> (i32, String) {
+        self.run_tty_input(args, run_id, None)
+    }
+
+    /// [`Self::run_tty`] typing `input` on the terminal (an owner
+    /// confirmation prompt).
+    fn run_tty_input(
+        &self,
+        args: &[&str],
+        run_id: Option<&str>,
+        input: Option<&str>,
+    ) -> (i32, String) {
         let pair = native_pty_system()
             .openpty(PtySize {
                 rows: 40,
@@ -181,6 +207,11 @@ timeout_secs = 60
         }
         let mut child = pair.slave.spawn_command(cmd).expect("spawn on pty");
         drop(pair.slave);
+        if let Some(input) = input {
+            use std::io::Write as _;
+            let mut writer = pair.master.take_writer().expect("pty writer");
+            writer.write_all(input.as_bytes()).expect("type on the pty");
+        }
         let mut reader = pair.master.try_clone_reader().expect("pty reader");
         let output = std::thread::spawn(move || {
             let mut text = String::new();
@@ -588,13 +619,19 @@ fn board_item(sandbox: &Sandbox, item_id: &str) -> Value {
 // and the questions with recommended answers. A relayed answer (MCP, then
 // CLI) is stored as `relay:<bot>` with its source reference, shows on the
 // board thread and asks the next round, notified again. A relay without a
-// source or text is exit 2, with --accept-recommended or confirm exit 5, a
-// stale round exit 4. Only the owner's TTY confirm writes SPEC+PLAN,
+// source, text or round is exit 2, with --accept-recommended or confirm exit
+// 5, a stale round exit 4. Only the owner's TTY confirm writes SPEC+PLAN,
 // attaches the plan (planned), links the docs and emits
-// `interview_confirmed`; nothing executes.
+// `interview_confirmed`; nothing executes. Then (FR-3907, FR-3908) `board
+// run` is refused before the owner approves Plan review; after it, the run
+// waits on the Spec review of the interview SPEC without implementing;
+// after the Spec approval implement runs bound to the approved SPEC hash; a
+// SPEC edited after the approval fails the next implement start closed and
+// re-opens the Spec review; once re-approved, implement and test finish.
 #[test]
 fn tc_3919_board_intake_grill_end_to_end() {
     let sandbox = Sandbox::with(2, true);
+    fs::write(sandbox.root.join("plan.json"), BOARD_PLAN_JSON).unwrap();
     let workspace = sandbox.workspace.to_string_lossy().into_owned();
     let add = sandbox.run(
         &[
@@ -759,6 +796,38 @@ fn tc_3919_board_intake_grill_end_to_end() {
             "",
             2,
         ),
+        // A relay must name the round the human was shown.
+        (
+            &[
+                "interview",
+                "answer",
+                id.as_str(),
+                "--relayed",
+                "--source-ref",
+                "slack:1",
+                "--text",
+                "1 yes",
+            ][..],
+            "",
+            2,
+        ),
+        // A round not asked yet is stale too.
+        (
+            &[
+                "interview",
+                "answer",
+                id.as_str(),
+                "--relayed",
+                "--source-ref",
+                "slack:1",
+                "--round",
+                "2",
+                "--text",
+                "1 yes",
+            ][..],
+            "",
+            4,
+        ),
         (
             &[
                 "interview",
@@ -799,6 +868,8 @@ fn tc_3919_board_intake_grill_end_to_end() {
             "--relayed",
             "--source-ref",
             "slack:1",
+            "--round",
+            "1",
             "--text",
             "1 yes",
         ],
@@ -808,7 +879,9 @@ fn tc_3919_board_intake_grill_end_to_end() {
     assert_eq!(in_run.status.code(), Some(5), "{}", describe(&in_run));
     for arguments in [
         serde_json::json!({ "interview_id": id, "text": "1 yes" }),
-        serde_json::json!({ "interview_id": id, "text": "", "source_ref": "slack:1" }),
+        serde_json::json!({ "interview_id": id, "text": "1 yes", "source_ref": "slack:1" }),
+        serde_json::json!({ "interview_id": id, "text": "1 yes", "source_ref": "slack:1", "round": 2 }),
+        serde_json::json!({ "interview_id": id, "text": "", "source_ref": "slack:1", "round": 1 }),
         serde_json::json!({ "interview_id": id, "text": "1 yes", "source_ref": "slack:1", "accept_recommended": true }),
     ] {
         let refused = mcp_call(&sandbox, "interview_answer_relay", arguments);
@@ -961,4 +1034,132 @@ fn tc_3919_board_intake_grill_end_to_end() {
         sandbox.executed().is_empty(),
         "nothing executed before approvals"
     );
+
+    // FR-3917 (4)-(5). Before the owner approves Plan review, `board run`
+    // is refused and nothing runs.
+    let plan_hash = item["plan"]["hash"].as_str().unwrap().to_owned();
+    let spec_path = "docs/specs/SPEC-demo-flow.md";
+    let spec_hash = item["planning"]["interview_docs"]["spec_hash"]
+        .as_str()
+        .expect("spec hash on the item")
+        .to_owned();
+    let early = sandbox.run(&["board", "run", &item_id, "--by", "bot:grok"], "", None);
+    assert_eq!(early.status.code(), Some(4), "{}", describe(&early));
+    assert!(
+        sandbox.executed().is_empty(),
+        "no implement before approvals"
+    );
+
+    // The owner approves Plan review for the attached plan hash.
+    let (code, text) = sandbox.run_tty_input(
+        &[
+            "board",
+            "decide",
+            &item_id,
+            "approve",
+            "--plan-hash",
+            &plan_hash,
+            "--json",
+        ],
+        None,
+        Some(&format!("{item_id}\n")),
+    );
+    assert_eq!(code, 0, "{text}");
+
+    // `board run` executes the approved plan; it stops at the Spec review of
+    // the interview SPEC without starting implement.
+    fs::write(sandbox.root.join("edit-spec-once"), "").unwrap();
+    let run = sandbox.spawn(&["board", "run", &item_id, "--by", "bot:grok", "--json"]);
+    let review = wait_for_review(&sandbox, 1);
+    let review_id = review["review_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        review["spec_paths"],
+        serde_json::json!([spec_path]),
+        "{review}"
+    );
+    assert!(
+        sandbox.executed().is_empty(),
+        "no implement while the Spec review is pending: {}",
+        sandbox.executed()
+    );
+    assert_eq!(
+        board_item(&sandbox, &item_id)["spec_review"]["status"],
+        "pending"
+    );
+
+    // The owner approves the Spec review: implement runs against the
+    // approved SPEC. The first implement step edits the SPEC (an edit outside
+    // the review), so the next implement start fails closed and re-opens the
+    // Spec review instead of running.
+    let (code, text) = sandbox.run_tty(&["spec-review", "approve", &review_id], None);
+    assert_eq!(code, 0, "{text}");
+    wait_for_review(&sandbox, 2);
+    let executed = sandbox.executed();
+    assert!(executed.contains("Add the export button"), "{executed}");
+    assert!(
+        executed.contains(&format!(
+            "Follow the approved SPEC {spec_path} (sha256 {spec_hash})"
+        )),
+        "implement is bound to the approved SPEC hash: {executed}"
+    );
+    assert!(
+        !executed.contains("Add the export endpoint") && !executed.contains("Run the export tests"),
+        "the edited SPEC blocks the next implement: {executed}"
+    );
+
+    // Re-approved: the rest of the plan runs bound to the new hash.
+    let (code, text) = sandbox.run_tty(&["spec-review", "approve", &review_id], None);
+    assert_eq!(code, 0, "{text}");
+    let out = run.join().expect("board run");
+    assert_eq!(out.status.code(), Some(0), "{}", describe(&out));
+    let executed = sandbox.executed();
+    let requests: Vec<&str> = executed
+        .split("\n---\n")
+        .map(|prompt| {
+            prompt
+                .rsplit_once("Current request:")
+                .map_or(prompt, |(_, own)| own)
+        })
+        .collect();
+    let endpoint = requests
+        .iter()
+        .find(|request| request.contains("Add the export endpoint"))
+        .unwrap_or_else(|| panic!("step-2 ran: {executed}"));
+    assert!(
+        endpoint.contains(&format!("Follow the approved SPEC {spec_path} (sha256 ")),
+        "{endpoint}"
+    );
+    assert!(
+        !endpoint.contains(&spec_hash),
+        "rebound to the re-approved SPEC: {endpoint}"
+    );
+    assert!(
+        requests
+            .iter()
+            .any(|request| request.contains("Run the export tests")),
+        "{executed}"
+    );
+    let item = board_item(&sandbox, &item_id);
+    assert_eq!(item["spec_review"]["status"], "approved", "{item}");
+}
+
+/// Waits until the spec review is pending in `round`; returns its JSON.
+fn wait_for_review(sandbox: &Sandbox, round: u64) -> Value {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let out = sandbox.run(&["spec-review", "list", "--json"], "", None);
+        if out.status.code() == Some(0)
+            && let Some(review) = stdout_json(&out)["reviews"]
+                .as_array()
+                .and_then(|list| list.iter().find(|r| r["round"] == round).cloned())
+        {
+            return review;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no pending spec review round {round}\nexecuted:\n{}",
+            sandbox.executed()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
 }

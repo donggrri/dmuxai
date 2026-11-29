@@ -819,7 +819,7 @@ fn spec_review_record_json(
 pub const INTERVIEW_USAGE: &str = "\
 Usage: dmuxai interview show <id> [--json]
        dmuxai interview answer <id> (--text <answers> | --text - | --accept-recommended) [--json]
-       dmuxai interview answer <id> --relayed --source-ref <ref> (--text <answers> | --text -) [--round N] [--json]
+       dmuxai interview answer <id> --relayed --source-ref <ref> --round N (--text <answers> | --text -) [--json]
        dmuxai interview confirm <id> [--wrap-up] [--json]
        dmuxai interview continue <id> [--json]
 
@@ -842,7 +842,8 @@ Options:
   --relayed                answer: the text is a human's answer relayed by a manager bot
                            (stored as by \"relay:coordinator\"; the next round runs right after)
   --source-ref REF         answer --relayed: reference to the human's message (required)
-  --round N                answer --relayed: refuse (exit 4) unless round N is waiting
+  --round N                answer --relayed: the round the human was shown (required;
+                           from interview_requested); exit 4 unless round N is waiting
   --wrap-up                confirm: end the interview early with the answers so far
   --json                   Print machine-readable JSON on stdout
   -h, --help               Print help information
@@ -937,6 +938,8 @@ pub enum InterviewCommand {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InterviewRelay {
     pub source_ref: String,
+    /// The round the human was shown; `None` only with the refused
+    /// `--accept-recommended`.
     pub round: Option<u32>,
 }
 
@@ -1005,6 +1008,14 @@ fn parse_interview(rest: &[String]) -> Result<InterviewCommand, String> {
                     .transpose()?;
                 if text.is_none() && !accept_recommended {
                     return Err("a relayed answer needs --text <answers> or --text -".to_owned());
+                }
+                // A relayed --accept-recommended is refused as forbidden (exit 5)
+                // whatever its round.
+                if round.is_none() && !accept_recommended {
+                    return Err(
+                        "a relayed answer needs --round N (the round of interview_requested)"
+                            .to_owned(),
+                    );
                 }
                 Some(InterviewRelay { source_ref, round })
             } else if source_ref.is_some() || round.is_some() {
@@ -1207,13 +1218,18 @@ fn execute_interview_offline(command: &InterviewCommand) -> Option<i32> {
                 }
                 Err(error) => return Some(fail(error, *json)),
             };
+            let Some(round) = relay.round else {
+                return Some(fail(
+                    ApiError::new(
+                        exit::USAGE,
+                        "a relayed answer needs --round N (the round of interview_requested)"
+                            .to_owned(),
+                    ),
+                    *json,
+                ));
+            };
             let result = store.update(&id, |record| {
-                record.record_relayed_answers(
-                    &text,
-                    INTERVIEW_RELAY_BOT,
-                    &relay.source_ref,
-                    relay.round,
-                )
+                record.record_relayed_answers(&text, INTERVIEW_RELAY_BOT, &relay.source_ref, round)
             });
             match result {
                 Ok(record) => {
@@ -10437,7 +10453,7 @@ mod tests {
             accept_recommended: accept,
             relay: Some(InterviewRelay {
                 source_ref: "slack:C1/p1".to_owned(),
-                round: None,
+                round: Some(1),
             }),
             json: true,
         };

@@ -41,7 +41,7 @@ The following flags can be used before or after subcommands, or with the interac
 | `dmuxai runs list` | `--status S` (repeatable), `--limit N` (default 50, max 200), `--json` | Runs with the `GET /api/runs` fields (status, runner/model, `elapsed_ms`, exit code, `error_kind`, `graph_id`, `stale`, `stalled`): one line per run, or `{runs}` with `--json` |
 | `dmuxai runs show <run_id>` | `--progress N` (default 50, max 200), `--json` | Manifest, graph view, `approval {plan_hash, hint}` when awaiting approval, last N progress lines; `--json` prints the `GET /api/runs/{id}` object with the manifest fields also at top level |
 | `dmuxai interview show <id>` | `--json` | The grill interview's status, round, questions with recommended answers, decisions and the CLI hint (read-only) |
-| `dmuxai interview answer <id>` | `--text T\|-` or `--accept-recommended` (owner on a TTY); or `--relayed --source-ref REF --text T\|-` `[--round N]` (manager bot relay), `--json` | Owner: the updated interview. Relay: the next round is asked right away (same output as `interview continue`) |
+| `dmuxai interview answer <id>` | `--text T\|-` or `--accept-recommended` (owner on a TTY); or `--relayed --source-ref REF --round N --text T\|-` (manager bot relay; `N` is the `round` of the `interview_requested` the human was shown), `--json` | Owner: the updated interview. Relay: the next round is asked right away (same output as `interview continue`) |
 | `dmuxai interview confirm <id>` | `--wrap-up`, `--json` | Owner on a TTY: writes SPEC+PLAN, then ends at plan review (exit `7`, `plan_hash`) |
 | `dmuxai interview continue <id>` | `--json` | Asks the next round (exit `8`) or writes the docs after a confirmation (exit `7`) |
 | `dmuxai board` | see [Decision board](#decision-board) | Coordinator items (user-level store) |
@@ -103,7 +103,7 @@ Notes:
   the interview fields below. `dmuxai interview show|answer|confirm|continue
   <id>` drives it: answers come from the owner on a TTY (`--text`, or
   `--accept-recommended` for the recommended set) or as a manager bot relay of
-  the human's verbatim words (`--relayed --source-ref REF`, see
+  the human's verbatim words (`--relayed --source-ref REF --round N`, see
   [Manager bot: grill interview loop](#manager-bot-grill-interview-loop)).
   `continue` asks the next round (exit `8` again) or, after the owner's
   `confirm`, writes `docs/specs/SPEC-<slug>.md` and `docs/plans/PLAN-<slug>.md`
@@ -529,7 +529,7 @@ Tools (`tools/list`):
 | `runs_list` | `status` (string or array of run statuses), `limit` (1–200, default 50) | `{runs}` like `dmuxai runs list --json`; invalid status or limit → `exit_code: 2` |
 | `runs_show` | `run_id` (required), `progress` (0–200, default 50) | `{run, manifest, graph, approval, progress}` like `GET /api/runs/{id}`; unknown run → `exit_code: 3`, invalid id → `exit_code: 2` |
 | `interview_show` | `interview_id` (required) | The grill interview like `dmuxai interview show --json` (read-only) |
-| `interview_answer_relay` | `interview_id`, `text` (the human's verbatim answer), `source_ref` (reference to the human's message) (required); `round` | `{relayed, continued}`: the stored interview (answer by `relay:mcp`) and the result of `interview continue` (the next round, or the board item). Refused (`isError`) without `text` or `source_ref`, with `accept_recommended`, `wrap_up` or `confirm`, for a stale `round`, and when `DMUXAI_RUN_ID` is set |
+| `interview_answer_relay` | `interview_id`, `text` (the human's verbatim answer), `source_ref` (reference to the human's message), `round` (the `round` of the `interview_requested` the human was shown) (all required) | `{relayed, continued}`: the stored interview (answer by `relay:mcp`) and the result of `interview continue` (the next round, or the board item). Refused (`isError`) without `text`, `source_ref` or `round`, with `accept_recommended`, `wrap_up` or `confirm`, for a stale `round`, and when `DMUXAI_RUN_ID` is set |
 
 `run` spawns a child `dmuxai run --json` (or `dmuxai todo run <id> --json`), adding
 the forwarded flags, and blocks until it finishes, so the result is final. Tool
@@ -711,6 +711,8 @@ bot relays between dmuxai and the human; it never answers on its own.
 3. Relay the human's words verbatim with a reference to their message:
    `dmuxai interview answer <id> --relayed --source-ref <message-link> --round <n> --text -`
    (stdin), or MCP `interview_answer_relay {interview_id, text, source_ref, round}`.
+   `<n>` is required: it is the `round` of the `interview_requested` whose
+   questions the human answered, so a late reply never lands on a newer round.
    The answer is stored as `relay:coordinator` (CLI) or `relay:mcp` (MCP) with
    `source_ref`, and a "Relayed answer for round N" message is posted on the item
    thread. dmuxai then asks the next round at once: a new `interview_requested`
@@ -722,10 +724,11 @@ bot relays between dmuxai and the human; it never answers on its own.
 5. From here the normal loop applies: the owner approves Plan review and Spec
    review, and `board run` implements against the approved hashes.
 
-Refusals: a relay without `--source-ref` or with empty text is exit `2`; a relay
-with `--accept-recommended`, `interview confirm --relayed`, or any relay from an
-agent run (`DMUXAI_RUN_ID` set) is exit `5`; a relay for a round that is no
-longer waiting (`--round` stale) is exit `4`. Over MCP the same cases return
+Refusals: a relay without `--source-ref`, without `--round`, or with empty text
+is exit `2`; a relay with `--accept-recommended`, `interview confirm --relayed`,
+or any relay from an agent run (`DMUXAI_RUN_ID` set) is exit `5`; a relay for a
+round that is not the waiting one (already answered, or not asked yet) is exit
+`4`. Over MCP the same cases return
 `isError: true`.
 
 Dashboard HTTP (user-level, same Bearer token; `serve` and `--web`):

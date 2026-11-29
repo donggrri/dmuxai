@@ -307,6 +307,7 @@ fn parse_child_interview(value: Option<&Value>) -> Option<ChildInterview> {
         interview_id,
         round: value
             .get("interview_round")
+            .or_else(|| value.get("round"))
             .and_then(Value::as_u64)
             .and_then(|n| u32::try_from(n).ok()),
         hint: child_str_field(Some(value), "hint"),

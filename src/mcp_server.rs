@@ -419,9 +419,9 @@ pub(crate) fn tool_definitions() -> Value {
                     "interview_id": { "type": "string", "description": "16 lowercase hex characters" },
                     "text": { "type": "string", "description": "The human's answer, verbatim" },
                     "source_ref": { "type": "string", "description": "Reference to the human's message (e.g. a chat message link)" },
-                    "round": { "type": "integer", "minimum": 1, "description": "The round being answered; a stale round is refused" }
+                    "round": { "type": "integer", "minimum": 1, "description": "The round the human was shown (from interview_requested); a stale round is refused" }
                 },
-                "required": ["interview_id", "text", "source_ref"]
+                "required": ["interview_id", "text", "source_ref", "round"]
             }
         }
     ])
@@ -480,15 +480,12 @@ fn interview_answer_relay_tool(backend: &dyn McpBackend, args: &Value) -> Result
     let source_ref = str_arg(args, "source_ref")
         .filter(|r| valid_source_ref(r))
         .ok_or("source_ref is required: a reference to the human's message")?;
-    let round = match args.get("round") {
-        None | Some(Value::Null) => None,
-        Some(value) => Some(
-            value
-                .as_u64()
-                .filter(|n| (1..=u64::from(u32::MAX)).contains(n))
-                .ok_or("round must be a positive integer")? as u32,
-        ),
-    };
+    let round = args
+        .get("round")
+        .and_then(Value::as_u64)
+        .filter(|n| (1..=u64::from(u32::MAX)).contains(n))
+        .ok_or("round is required: the positive round number of interview_requested")?
+        as u32;
     let store = InterviewStore::open_default()
         .map_err(|error| format!("the interview store is unavailable: {error}"))?;
     let record = store
