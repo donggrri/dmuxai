@@ -1,0 +1,17 @@
+{"type": "system", "subtype": "init", "model": "Composer 2.5", "session_id": "00000000-0000-4000-8000-000000000377"}
+{"type": "user", "message": {"role": "user", "content": [{"type": "text", "text": "Fix the cursor stream parser and run tests."}]}, "session_id": "00000000-0000-4000-8000-000000000377"}
+{"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "Let me inspect "}]}, "session_id": "00000000-0000-4000-8000-000000000377", "timestamp_ms": 1000}
+{"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "src/agent/cursor.rs."}]}, "session_id": "00000000-0000-4000-8000-000000000377", "timestamp_ms": 1005}
+{"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "Let me inspect src/agent/cursor.rs."}]}, "session_id": "00000000-0000-4000-8000-000000000377", "model_call_id": "mc-1", "timestamp_ms": 1010}
+{"type": "tool_call", "subtype": "started", "call_id": "tool_1", "session_id": "00000000-0000-4000-8000-000000000377"}
+{"type": "tool_call", "subtype": "completed", "call_id": "tool_1", "session_id": "00000000-0000-4000-8000-000000000377"}
+{"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "Now I'll run "}]}, "session_id": "00000000-0000-4000-8000-000000000377", "timestamp_ms": 2000}
+{"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "cargo test."}]}, "session_id": "00000000-0000-4000-8000-000000000377", "timestamp_ms": 2005}
+{"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "Now I'll run cargo test."}]}, "session_id": "00000000-0000-4000-8000-000000000377", "model_call_id": "mc-2", "timestamp_ms": 2010}
+{"type": "tool_call", "subtype": "started", "call_id": "tool_2", "session_id": "00000000-0000-4000-8000-000000000377"}
+{"type": "tool_call", "subtype": "completed", "call_id": "tool_2", "session_id": "00000000-0000-4000-8000-000000000377"}
+{"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "Updated `src/agent/cursor.rs` so only the final message is returned.\n\n"}]}, "session_id": "00000000-0000-4000-8000-000000000377", "timestamp_ms": 3000}
+{"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "All tests pass."}]}, "session_id": "00000000-0000-4000-8000-000000000377", "timestamp_ms": 3005}
+{"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "Updated `src/agent/cursor.rs` so only the final message is returned.\n\nAll tests pass."}]}, "session_id": "00000000-0000-4000-8000-000000000377"}
+{"type": "result", "subtype": "success", "duration_ms": 3100, "duration_api_ms": 3000, "is_error": false, "result": "Let me inspect src/agent/cursor.rs.Now I'll run cargo test.Updated `src/agent/cursor.rs` so only the final message is returned.\n\nAll tests pass.", "session_id": "00000000-0000-4000-8000-000000000377"}
+{"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "Background shell job finished with exit code 0."}]}, "session_id": "00000000-0000-4000-8000-000000000377", "timestamp_ms": 4000}

@@ -28,6 +28,10 @@ All notable changes to dmuxai are listed here. Versions follow
 - README Linux / WSL release binary install steps: replace 404 tarball URLs with the real bare binary assets (`dmuxai-<version>-x86_64-linux-musl`, `dmuxai-<version>-x86_64-linux-gnu`) and `SHA256SUMS` verification (`sha256sum -c --ignore-missing SHA256SUMS`) (#320).
 - Web (`--web`): register the in-process workspace opener/closer before the HTTP server starts accepting connections so early `POST /api/workspace/switch` requests do not race onto the re-exec 202 path; `TC-876` also accepts 200 or 202 and polls until the new workspace is served (#279).
 
+- Headless `dmuxai run` without `--approve-plan` (including read-only and unapproved runs) no longer injects built-in write-turn system prompts telling the agent to edit files now; `--approve-plan` write runs continue to receive them (#323).
+- Cursor runner: turn `text` now contains only the final assistant message after the last tool call (keeping mid-turn narration in activity instead of concatenating it into `text`), and late post-completion messages after `result` are reported in activity instead of being appended to the final answer (#377).
+
+
 ### Tests
 
 - `tests/term_cli.rs`: pass an explicit `--since` cursor taken before emitting split ANSI/CR prompt writes in `tc_2622_wait_match_prompt_across_writes_with_ansi_and_cr` (#335).
@@ -36,7 +40,6 @@ All notable changes to dmuxai are listed here. Versions follow
 - `tests/web_runs_view.rs`: wait deterministically for the initial runs default check (`data-default-settled`) in `tc_2811_no_runs_keeps_chat_default` (#339) and use atomic manifest writes plus deadline waits for stream/approval/graph/exit state in `tc_2813_run_detail_live_and_approval` (#344).
 - `src/web/board_api.rs`: wait for background ask lock release and poll `POST /api/board/{id}/run` past transient 409 responses in `board_http_ask_and_run_view_only_vs_web` (#351).
 - `tests/web_workspace_open.rs`: use `common::PROBE_DEADLINE` for clean quit exit in `tc_1985_graph_continue_without_waiting_gate_errors` and `tc_1471_open_in_new_window_starts_headless_dashboard` (#352).
-
 ## [0.5.0] - 2026-11-28
 
 ### Added
