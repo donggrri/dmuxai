@@ -8308,6 +8308,42 @@ impl App {
                         stale_awaiting += 1;
                     }
                 }
+                GraphRunPhase::AwaitingSpecReview
+                | GraphRunPhase::Active
+                | GraphRunPhase::WaitingGate => {
+                    let was_spec_review = run.phase == GraphRunPhase::AwaitingSpecReview;
+                    let mut cancelled = run;
+                    let run_id = cancelled.plan.id.clone();
+                    cancelled.phase = GraphRunPhase::Cancelled;
+                    if let Some(triage) = &mut cancelled.triage {
+                        triage.reason = "interrupted by restart".to_owned();
+                    }
+                    if let Ok(reviews) = SpecReviewStore::open_default() {
+                        let review_id = cancelled
+                            .spec_review
+                            .as_ref()
+                            .map(|summary| summary.review_id.as_str())
+                            .unwrap_or(&run_id);
+                        if let Ok(closed) =
+                            reviews.close_if_open(review_id, ReviewStatus::Cancelled)
+                        {
+                            cancelled.spec_review = Some(closed.summary());
+                        }
+                    }
+                    if let Err(error) = save_run(&self.workspace_root, &cancelled) {
+                        self.push_system(format!(
+                            "Could not save interrupted graph run {run_id}: {error}"
+                        ));
+                    } else if was_spec_review {
+                        self.push_system(format!(
+                            "Graph {run_id} was interrupted by a restart while waiting for spec review; start it again with /plan."
+                        ));
+                    } else {
+                        self.push_system(format!(
+                            "Graph {run_id} was interrupted by a restart; start it again with /plan."
+                        ));
+                    }
+                }
                 _ => {}
             }
         }
@@ -45903,6 +45939,204 @@ out3
             after.iter().any(|r| r.prompt.contains("ship")),
             "implement starts after both gates: {after:?}"
         );
+    }
+
+    // TC-4303 / FR-4301, FR-3704: a LIVE run waiting for spec review resumes
+    // and dispatches the dependent implement step after the record is decided
+    // through the same path the dashboard POST uses (`SpecReviewStore::decide`
+    // with `by = "owner"`) followed by `poll_spec_review()`.
+    #[test]
+    fn tc_4303_live_spec_review_resumes_after_dashboard_decide() {
+        let (mut app, sent) = test_app();
+        let ws = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(ws.path().join("docs/specs")).unwrap();
+        std::fs::write(ws.path().join("docs/specs/SPEC-x.md"), "spec v1").unwrap();
+        app.workspace_root = ws.path().to_path_buf();
+        let node = |id: &str, role: NodeRole| GraphNode {
+            id: id.to_owned(),
+            role,
+            job: format!("job {id}"),
+            runner: "codex".to_owned(),
+            model_id: "gpt-5.5".to_owned(),
+            skill: None,
+            requires_gate: false,
+            status: GraphNodeStatus::Pending,
+            attempt: 0,
+            task: None,
+            started_at_ms: None,
+            finished_at_ms: None,
+            test_gate: None,
+            spec_gate: None,
+        };
+        let mut session = GraphRunSession::new(GraphRun {
+            plan: GraphPlan {
+                id: "tc-4303-live-review".to_owned(),
+                user_prompt: "live spec review".to_owned(),
+                nodes: vec![
+                    node("spec-1", NodeRole::Spec),
+                    node("step-1", NodeRole::Implement),
+                ],
+                edges: vec![GraphEdge {
+                    from: "spec-1".to_owned(),
+                    to: "step-1".to_owned(),
+                }],
+                ..Default::default()
+            },
+            conversation_id: app.conversation_id.as_str().to_owned(),
+            phase: GraphRunPhase::Active,
+            ..Default::default()
+        });
+        assert!(session.enable_spec_review());
+        let _ = session.schedule();
+        let store = SpecReviewStore::new(state.path());
+        let mut gate = SpecReviewGate::new(
+            store.clone(),
+            SpecReviewConfig {
+                timeout: Duration::from_secs(3600),
+                max_rounds: 3,
+                poll_interval: Duration::ZERO,
+                heartbeat_interval: Duration::from_secs(3600),
+            },
+            ws.path().to_path_buf(),
+            "tc-4303-live-review".to_owned(),
+            "run-tc-4303".to_owned(),
+            "live spec review".to_owned(),
+            "docs/specs",
+        );
+        gate.add_spec_paths(["docs/specs/SPEC-x.md".to_owned()]);
+        let _ = session.on_node_finished("spec-1", true);
+        assert!(
+            gate.after_node_finished(&mut session, Instant::now())
+                .unwrap()
+                .is_some()
+        );
+        app.graph_session = Some(session);
+        app.spec_review_gate = Some(gate);
+
+        assert_eq!(
+            app.graph_session.as_ref().unwrap().run().phase,
+            GraphRunPhase::AwaitingSpecReview
+        );
+        let before = sent.lock().unwrap().len();
+
+        let review_id = app
+            .spec_review_gate
+            .as_ref()
+            .unwrap()
+            .review_id()
+            .to_owned();
+        let record = store.load(&review_id).unwrap();
+        store
+            .decide(
+                &review_id,
+                &dmuxai::graph::spec_review::DecideRequest {
+                    verdict: dmuxai::graph::spec_review::Verdict::Approve,
+                    text: None,
+                    spec_digest: Some(&record.spec_digest),
+                    by: "owner",
+                },
+            )
+            .unwrap();
+
+        app.poll_spec_review();
+
+        let requests = sent.lock().unwrap();
+        assert!(
+            requests.len() > before,
+            "implement step should be dispatched after dashboard approve"
+        );
+        assert!(
+            requests[before..]
+                .iter()
+                .any(|(_, req)| req.prompt.contains("job step-1")),
+            "expected implement step-1 to run: {:?}",
+            &requests[before..]
+        );
+    }
+
+    // TC-4304 / FR-4303: on restart, a stored run in `AwaitingSpecReview` with
+    // a pending record is marked `Cancelled` ("interrupted by restart"), its
+    // pending spec review record is cancelled (never approved), and the user
+    // gets a clear system notice.
+    #[test]
+    fn tc_4304_restart_cancels_orphaned_awaiting_spec_review() {
+        let (mut app, _sent) = test_app();
+        let ws = tempfile::tempdir().unwrap();
+        app.workspace_root = ws.path().to_path_buf();
+        let review_id = format!("tc-4304-restart-{}", std::process::id());
+        let store = SpecReviewStore::open_default().unwrap();
+        let record = dmuxai::graph::spec_review::SpecReviewRecord {
+            review_id: review_id.clone(),
+            graph_id: review_id.clone(),
+            run_id: "run-tc-4304".to_owned(),
+            workspace: ws.path().to_string_lossy().into_owned(),
+            prompt_summary: "Restart spec review test".to_owned(),
+            spec_paths: vec!["docs/specs/SPEC-x.md".to_owned()],
+            spec_digest: "deadbeef01234567".to_owned(),
+            round: 1,
+            max_rounds: 5,
+            status: ReviewStatus::Pending,
+            created_ms: 1_700_000_000_000,
+            updated_ms: 1_700_000_000_000,
+            board_item_id: None,
+            verdict: None,
+            by: None,
+            feedback: None,
+            decided_ms: None,
+        };
+        store.create(&record).unwrap();
+
+        let run = GraphRun {
+            plan: GraphPlan {
+                id: review_id.clone(),
+                user_prompt: "build feature".to_owned(),
+                ..Default::default()
+            },
+            conversation_id: app.conversation_id.as_str().to_owned(),
+            phase: GraphRunPhase::AwaitingSpecReview,
+            triage: Some(dmuxai::graph::Triage {
+                route: dmuxai::graph::Route::Simple,
+                reason: "needs spec".to_owned(),
+                source: dmuxai::graph::TriageSource::Fallback,
+                cause: None,
+                override_kind: None,
+                runner: "codex".to_owned(),
+                model: "gpt-5.5".to_owned(),
+                elapsed_ms: 0,
+            }),
+            spec_review: Some(record.summary()),
+            ..Default::default()
+        };
+        save_run(&app.workspace_root, &run).unwrap();
+
+        app.restore_graph_runs_on_startup();
+
+        let reloaded = GraphStore::new(&app.workspace_root)
+            .list_runs()
+            .into_iter()
+            .find(|r| r.plan.id == review_id)
+            .expect("stored run exists");
+        assert_eq!(reloaded.phase, GraphRunPhase::Cancelled);
+        assert_eq!(
+            reloaded.triage.as_ref().map(|t| t.reason.as_str()),
+            Some("interrupted by restart")
+        );
+
+        let updated_record = store.load(&review_id).unwrap();
+        assert_eq!(updated_record.status, ReviewStatus::Cancelled);
+
+        assert!(
+            app.messages.iter().any(|m| {
+                m.content.contains(&review_id)
+                    && m.content
+                        .contains("interrupted by a restart while waiting for spec review")
+                    && m.content.contains("/plan")
+            }),
+            "expected restart notice in system messages"
+        );
+
+        let _ = std::fs::remove_file(store.dir().join(format!("{review_id}.json")));
     }
 
     // TC-3910 / FR-3909, UX-3900: numbered answers, `yes` accepts all,

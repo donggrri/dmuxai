@@ -3629,10 +3629,24 @@ with sync_playwright() as p:
     }}""")
 
     page.click("li.chat-aux-spec-review .chat-aux-spec-approve")
-    page.wait_for_timeout(800)
+    page.wait_for_function(
+        """() => {{
+          const card = document.querySelector('li.chat-aux-spec-review');
+          const title = card?.querySelector('.chat-aux-text')?.textContent || '';
+          return title.includes('approved');
+        }}""",
+        timeout=10000,
+    )
+    after = page.evaluate("""() => {{
+      const card = document.querySelector('li.chat-aux-spec-review');
+      const title = card.querySelector('.chat-aux-text')?.textContent || '';
+      const note = card.querySelector('.chat-aux-note')?.textContent || '';
+      const buttons = Array.from(card.querySelectorAll('.chat-aux-actions button')).map(b => b.textContent.trim());
+      return {{ title, note, buttons }};
+    }}""")
 
     browser.close()
-    print(json.dumps({{"ok": True, "state": state, "posted": posted}}))
+    print(json.dumps({{"ok": True, "state": state, "after": after, "posted": posted}}))
 "##
     );
 
@@ -3682,5 +3696,24 @@ with sync_playwright() as p:
     assert_eq!(
         decided.status,
         dmuxai::graph::spec_review::ReviewStatus::Approved
+    );
+    // UX-4303: after approve, card renders terminal approved state with no buttons and no "Loading…".
+    assert_eq!(
+        result["after"]["title"].as_str(),
+        Some("Spec review approved (round 1)"),
+        "{result}"
+    );
+    assert!(
+        result["after"]["buttons"]
+            .as_array()
+            .is_some_and(|b| b.is_empty()),
+        "{result}"
+    );
+    assert!(
+        !result["after"]["note"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Loading"),
+        "{result}"
     );
 }

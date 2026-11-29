@@ -1164,7 +1164,7 @@
     return li;
   }
 
-  // SPEC-spec-review-gate UX-4300: inline spec review card in Chat when a graph
+  // SPEC-spec-review-gate UX-4300, UX-4303: inline spec review card in Chat when a graph
   // run pauses in `awaiting_spec_review`.
   var specReviewCache = { runId: null, record: null, fetchedMs: 0, inFlight: false, drafts: {}, focused: false };
   function refreshSpecReview(graph) {
@@ -1172,7 +1172,8 @@
     if (specReviewCache.inFlight) { return; }
     if (specReviewCache.runId === graph.id && now - specReviewCache.fetchedMs < 1500) { return; }
     specReviewCache.inFlight = true;
-    fetch(apiUrl('/api/spec-reviews'), { headers: authHeaders(), cache: 'no-store' })
+    var url = '/api/spec-reviews?graph_id=' + encodeURIComponent(graph.id);
+    fetch(apiUrl(url), { headers: authHeaders(), cache: 'no-store' })
       .then(function (res) { return res.ok ? res.json() : null; })
       .then(function (body) {
         var list = (body && Array.isArray(body.reviews)) ? body.reviews : [];
@@ -1181,7 +1182,8 @@
           if (!found && r && (r.graph_id === graph.id || r.review_id === graph.id)) { found = r; }
         });
         if (!found && list.length === 1) { found = list[0]; }
-        var changed = JSON.stringify(found) !== JSON.stringify(specReviewCache.record);
+        var changed = specReviewCache.runId !== graph.id
+          || JSON.stringify(found) !== JSON.stringify(specReviewCache.record);
         specReviewCache.runId = graph.id;
         specReviewCache.record = found;
         specReviewCache.fetchedMs = Date.now();
@@ -1189,6 +1191,19 @@
       })
       .catch(function () { /* the next snapshot retries */ })
       .then(function () { specReviewCache.inFlight = false; });
+  }
+
+  function specReviewTitle(record) {
+    if (!record) { return 'Spec review'; }
+    var round = record.round || 1;
+    switch (record.status) {
+      case 'pending': return 'Spec review (round ' + round + ')';
+      case 'approved': return 'Spec review approved (round ' + round + ')';
+      case 'changes_requested': return 'Spec review: changes requested (round ' + round + ')';
+      case 'rejected': return 'Spec review rejected (round ' + round + ')';
+      case 'cancelled': return 'Spec review cancelled';
+      default: return 'Spec review: ' + String(record.status || '').replace(/_/g, ' ');
+    }
   }
 
   function specReviewAction(record, verdict, text) {
@@ -1206,6 +1221,7 @@
           notify(msg, true);
           return;
         }
+        specReviewCache.runId = record.graph_id || specReviewCache.runId;
         specReviewCache.record = data;
         specReviewCache.fetchedMs = Date.now();
         renderChatAux();
@@ -1216,7 +1232,8 @@
   function specReviewRow(graph) {
     if (!graph || graph.phase !== 'awaiting_spec_review') { return null; }
     refreshSpecReview(graph);
-    var record = specReviewCache.runId === graph.id ? specReviewCache.record : null;
+    var fetched = specReviewCache.runId === graph.id;
+    var record = fetched ? specReviewCache.record : null;
     var li = el('li', 'chat-aux chat-aux-spec-review');
     li.setAttribute('data-aux-key', 'spec-review:' + graph.id);
     li.setAttribute('role', 'group');
@@ -1226,13 +1243,11 @@
     head.appendChild(el('span', 'chat-aux-icon ' + (pending ? 'chat-aux-warn' : 'chat-aux-ok'),
       pending ? '?' : '\u2713'));
     var round = (record && record.round) || 1;
-    var title = !record ? 'Spec review'
-      : record.status === 'pending' ? 'Spec review (round ' + round + ')'
-      : 'Spec review: ' + String(record.status || '').replace(/_/g, ' ');
-    head.appendChild(el('span', 'chat-aux-text', title));
+    head.appendChild(el('span', 'chat-aux-text', specReviewTitle(record)));
     li.appendChild(head);
     if (!record) {
-      li.appendChild(el('div', 'chat-aux-note', 'Loading spec review\u2026'));
+      li.appendChild(el('div', 'chat-aux-note',
+        fetched ? 'No spec review record found for this run.' : 'Loading spec review\u2026'));
       return li;
     }
     var paths = Array.isArray(record.spec_paths) ? record.spec_paths : [];

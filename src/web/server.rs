@@ -522,14 +522,34 @@ fn same_workspace_path(a: &str, b: &str) -> bool {
     }
 }
 
-/// SPEC-spec-review-gate FR-4300: list pending spec reviews for this workspace.
-async fn get_spec_reviews(Ws(ws): Ws) -> Response {
+#[derive(Debug, Default, serde::Deserialize)]
+struct SpecReviewsQuery {
+    #[serde(default)]
+    graph_id: Option<String>,
+    #[serde(default)]
+    all: Option<String>,
+}
+
+/// SPEC-spec-review-gate FR-4300, FR-4302: list spec reviews for this workspace.
+/// Defaults to pending reviews only; `?graph_id=<id>` or `?all=1` includes decided records.
+async fn get_spec_reviews(Ws(ws): Ws, Query(query): Query<SpecReviewsQuery>) -> Response {
     let workspace = ws.hub.snapshot().workspace;
     let state_root = crate::web::board_api::state_root_from_services(&ws.services);
+    let graph_id = query
+        .graph_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let include_all = graph_id.is_some()
+        || matches!(
+            query.all.as_deref().map(str::trim),
+            Some("1" | "true" | "yes")
+        );
     let reviews = crate::graph::spec_review::SpecReviewStore::new(&state_root)
-        .list(false)
+        .list(include_all)
         .into_iter()
         .filter(|rec| same_workspace_path(&workspace, &rec.workspace))
+        .filter(|rec| graph_id.is_none_or(|gid| rec.graph_id == gid || rec.review_id == gid))
         .collect::<Vec<_>>();
     json_ok(StatusCode::OK, &serde_json::json!({ "reviews": reviews }))
 }
@@ -588,11 +608,21 @@ async fn post_spec_review_decide(
         Ok(actor) => actor,
         Err(error) => return error_json(StatusCode::FORBIDDEN, &error.to_string()),
     };
+    let workspace = ws.hub.snapshot().workspace;
     let state_root = crate::web::board_api::state_root_from_services(&ws.services);
     let board_base = crate::web::board_api::board_base_from_services(&ws.services);
     let result = tokio::task::spawn_blocking(
         move || -> Result<crate::graph::spec_review::SpecReviewRecord, Box<Response>> {
             let reviews = crate::graph::spec_review::SpecReviewStore::new(&state_root);
+            let existing = reviews
+                .load(&review_id)
+                .map_err(|e| Box::new(spec_review_err_response(e)))?;
+            if !same_workspace_path(&workspace, &existing.workspace) {
+                return Err(Box::new(error_json(
+                    StatusCode::NOT_FOUND,
+                    "spec review not found in this workspace",
+                )));
+            }
             let record = reviews
                 .decide(
                     &review_id,
@@ -10837,6 +10867,26 @@ esac
             .unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 
+        // 5b. Workspace mismatch on POST -> 404 (FR-4302).
+        let other_ws = tmp.path().join("other-ws");
+        std::fs::create_dir_all(&other_ws).unwrap();
+        let other_hub =
+            DashboardHub::new(SnapshotSource::Tui, other_ws.to_string_lossy().into_owned());
+        let other_router = build_router_with(
+            other_hub,
+            token.to_owned(),
+            allowed_localhost(),
+            make_services(true),
+        );
+        let resp = other_router
+            .oneshot(human_post(
+                r#"{"verdict":"approve","spec_digest":"deadbeef01234567"}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        assert_eq!(store.load(review_id).unwrap().status, ReviewStatus::Pending);
+
         // 6. Valid approve -> 200 and updates record.
         let resp = router
             .clone()
@@ -10848,5 +10898,31 @@ esac
         assert_eq!(resp.status(), StatusCode::OK);
         let decided = store.load(review_id).unwrap();
         assert_eq!(decided.status, ReviewStatus::Approved);
+
+        // 7. Default GET /api/spec-reviews omits decided records, while ?graph_id= returns it (FR-4302).
+        let resp = router
+            .clone()
+            .oneshot(json_request("GET", "/api/spec-reviews", token, ""))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let pending_json: serde_json::Value = serde_json::from_str(&read_body(resp).await).unwrap();
+        assert!(pending_json["reviews"].as_array().unwrap().is_empty());
+
+        let resp = router
+            .clone()
+            .oneshot(json_request(
+                "GET",
+                &format!("/api/spec-reviews?graph_id={review_id}"),
+                token,
+                "",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let decided_json: serde_json::Value = serde_json::from_str(&read_body(resp).await).unwrap();
+        let decided_reviews = decided_json["reviews"].as_array().unwrap();
+        assert_eq!(decided_reviews.len(), 1);
+        assert_eq!(decided_reviews[0]["status"], "approved");
     }
 }
