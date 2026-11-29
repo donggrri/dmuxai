@@ -2752,6 +2752,26 @@ function renderApprovalPanel(graph) {
   if (!panel) { return; }
   resetPlanGateUiIfContextChanged(graph);
 
+  if (graph && graph.phase === 'awaiting_spec_review') {
+    var srPanelKey = 'spec-review:' + (graph.id || '');
+    if (srPanelKey !== approvalPanelLastKey) {
+      approvalPanelLastKey = srPanelKey;
+      panel.hidden = false;
+      panel.replaceChildren();
+      var srHead = el('div', 'graph-approval-head');
+      srHead.appendChild(el('strong', null, 'Waiting for spec review'));
+      var srBtn = el('button', 'btn btn-small btn-primary', 'Review spec in Chat');
+      srBtn.type = 'button';
+      srBtn.addEventListener('click', function () {
+        var chatTab = document.querySelector('[data-view="chat"]');
+        if (chatTab) { chatTab.click(); }
+      });
+      srHead.appendChild(srBtn);
+      panel.appendChild(srHead);
+    }
+    syncSessionPlanGateButtons();
+    return;
+  }
   if (!graph || graph.phase !== 'awaiting_approval' || !graph.approval) {
     panel.hidden = true;
     panel.replaceChildren();
@@ -4374,6 +4394,15 @@ function updateRunStatus(snap, nowMs) {
       lastRunStatusKey = intRunKey;
       pill.className = 'run-status run-status-running';
       pill.textContent = 'Interviewing\u2026';
+    }
+    return;
+  }
+  if (graphPhase === 'awaiting_spec_review') {
+    var srKey = 'awaiting_spec_review';
+    if (lastRunStatusKey !== srKey) {
+      lastRunStatusKey = srKey;
+      pill.className = 'run-status run-status-awaiting-approval';
+      pill.textContent = 'Waiting for spec review';
     }
     return;
   }
