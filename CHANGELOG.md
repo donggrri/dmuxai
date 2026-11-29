@@ -5,6 +5,11 @@ All notable changes to dmuxai are listed here. Versions follow
 
 ## Unreleased
 
+### Fixed
+
+- Spec-first test gate: drain stdout and stderr concurrently into a bounded 8 KiB rolling tail while `test_command` runs so large output (> 64 KiB pipe buffer) no longer deadlocks until timeout, preserve the collected tail on failure/timeout, and emit `"gate"` progress heartbeats with elapsed seconds (#378).
+- Spec-first spec gate & replan notices: allow a spec step that changed nothing to pass as `spec unchanged` (recorded on the node's `spec_gate`, in run messages, and fed to human spec review) when the prompt or plan names an existing spec under `spec_dir`, while still rejecting unnamed/missing specs and non-lite edits outside `spec_dir`; stop clipping `Replan rev N rejected: <message>` to terminal width so headless JSON `messages`/`error` keep the full validation error (#376).
+
 ## [0.5.0] - 2026-11-28
 
 ### Added

@@ -345,6 +345,7 @@ pub fn validate_add_nodes(
             started_at_ms: None,
             finished_at_ms: None,
             test_gate: None,
+            spec_gate: None,
         });
     }
 
@@ -381,6 +382,7 @@ mod tests {
                 started_at_ms: None,
                 finished_at_ms: None,
                 test_gate: None,
+                spec_gate: None,
             }],
             edges: vec![],
             limits: GraphLimits {
@@ -518,6 +520,7 @@ mod tests {
             started_at_ms: None,
             finished_at_ms: None,
             test_gate: None,
+            spec_gate: None,
         });
         let mut dep_failed = parsed_ok.clone();
         dep_failed[0].depends_on = vec!["step-failed".to_string()];

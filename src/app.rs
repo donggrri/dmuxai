@@ -64,18 +64,20 @@ use dmuxai::{
         NodeAssignment, NodeRole, NodeTurnPolicy, OverrideKind, PanelLine, PanelLineKind,
         PlanChange, PlanChangeKind, PlanChangeTrigger, PlanContext, PlanDoc, PlanPromptMode,
         PlanPromptRequest, PlanRevision, PlanStep, PlanTask, PlannerCalls, PlannerIo,
-        PlannerIoKind, QUESTION_ANSWER_HINT, ReplanDoc, ReplanTrigger, Route, SpecGateResult,
-        TaskEdit, Triage, TriageSource, WorkflowSnapshot, apply_replan, apply_spec_first,
-        approval_panel_lines_with_skills, budget_allows, build_judge_prompt, build_plan_prompt,
-        build_replan_prompt, cap_plan_response_excerpt, cap_replan_step_summary, cap_revision_raw,
-        changed_spec_paths, check_marker_gate, check_spec_gate, diff_plan_steps, diff_plan_tasks,
+        PlannerIoKind, QUESTION_ANSWER_HINT, ReplanDoc, ReplanTrigger, Route, SpecGate,
+        SpecGateResult, TEST_GATE_HEARTBEAT_INTERVAL, TaskEdit, Triage, TriageSource,
+        WorkflowSnapshot, apply_replan, apply_spec_first, approval_panel_lines_with_skills,
+        budget_allows, build_judge_prompt, build_plan_prompt, build_replan_prompt,
+        cap_plan_response_excerpt, cap_replan_step_summary, cap_revision_raw, changed_spec_paths,
+        check_marker_gate, check_spec_gate_with_refs, diff_plan_steps, diff_plan_tasks,
         ensure_spec_dir, fallback_plan, graph_plan_from_revision_steps, heuristic_route,
         is_question_prompt, is_trivial_prompt, judge_line_text, judging_line_text, lite_directive,
         next_plan_change_rev, node_turn_policy, parse_add_nodes_marker, parse_plan, parse_replan,
         parse_replan_marker, parse_verdict, pin_graph_plan_runners, plan_json_for_edit,
-        replan_allowed, replan_revision_steps, revision_needs_approval, run_test_command, save_run,
-        spec_snapshot_in, strip_add_nodes_marker, strip_replan_marker, task_counter_text,
-        three_step_plan, validate_add_nodes, validate_plan_with_limit, write_tasks_file_if_enabled,
+        plan_spec_references, replan_allowed, replan_revision_steps, revision_needs_approval,
+        run_test_command_with_heartbeat, save_run, spec_snapshot_in, strip_add_nodes_marker,
+        strip_replan_marker, task_counter_text, three_step_plan, validate_add_nodes,
+        validate_plan_with_limit, write_tasks_file_if_enabled,
     },
     mcp::config::ResolvedMcpServer,
     mcp::registry::McpRegistry,
@@ -1805,6 +1807,7 @@ pub struct App {
     agent_availability: HashMap<Agent, Option<String>>,
     pub(crate) progress_tracker: crate::progress::ProgressTracker,
     pub(crate) progress_sink: Option<ProgressSink>,
+    test_gate_heartbeat_interval: Duration,
     headless_meta_sink: Option<HeadlessMetaSink>,
     headless_last_meta: HeadlessRunMeta,
     last_tool_progress_state: HashMap<(Agent, String), String>,
@@ -2557,6 +2560,7 @@ impl App {
             agent_availability: HashMap::new(),
             progress_tracker: crate::progress::ProgressTracker::new(),
             progress_sink: None,
+            test_gate_heartbeat_interval: TEST_GATE_HEARTBEAT_INTERVAL,
             headless_meta_sink: None,
             headless_last_meta: HeadlessRunMeta::default(),
             last_tool_progress_state: HashMap::new(),
@@ -9033,6 +9037,7 @@ impl App {
                 started_at_ms: Some(started_ms),
                 finished_at_ms: Some(finished_ms),
                 test_gate: None,
+                spec_gate: None,
             },
         );
     }
@@ -9286,6 +9291,41 @@ impl App {
             .collect()
     }
 
+    fn emit_gate_progress(&mut self, summary: &str) {
+        let Some(sink) = self.progress_sink.as_mut() else {
+            return;
+        };
+        let masked = dmuxai::run_journal::mask_sensitive_tokens(summary);
+        let summary = crate::progress::sanitize_summary(&masked, 240);
+        let line = crate::progress::ProgressLine::new(unix_ms_now(), "dmuxai", "gate", summary);
+        sink(&line.to_json());
+    }
+
+    fn effective_test_gate_heartbeat_interval(&self) -> Duration {
+        if let Ok(raw) = std::env::var("DMUXAI_TEST_GATE_HEARTBEAT_MS")
+            && let Ok(ms) = raw.trim().parse::<u64>()
+            && ms > 0
+        {
+            return Duration::from_millis(ms);
+        }
+        self.test_gate_heartbeat_interval
+    }
+
+    fn record_node_spec_gate(&mut self, node_id: &str, gate: SpecGate) {
+        if let Some(session) = self.graph_session.as_mut() {
+            if let Some(node) = session
+                .run_mut()
+                .plan
+                .nodes
+                .iter_mut()
+                .find(|n| n.id == node_id)
+            {
+                node.spec_gate = Some(gate);
+            }
+            let _ = save_run(&self.workspace_root, session.run());
+        }
+    }
+
     fn apply_spec_first_node_gates(
         &mut self,
         node_id: &str,
@@ -9311,19 +9351,61 @@ impl App {
                 .and_then(|entry| entry.clone());
             let spec_dir = snap.spec_dir.clone();
             let lite = snap.lite;
-            match check_spec_gate(before.as_ref(), &self.workspace_root, &spec_dir, lite) {
+            let referenced_specs = self
+                .graph_session
+                .as_ref()
+                .map(|session| {
+                    plan_spec_references(&session.run().plan, &self.workspace_root, &spec_dir)
+                })
+                .unwrap_or_default();
+            match check_spec_gate_with_refs(
+                before.as_ref(),
+                &self.workspace_root,
+                &spec_dir,
+                lite,
+                &referenced_specs,
+            ) {
                 SpecGateResult::Ok => {
+                    let paths =
+                        changed_spec_paths(before.as_ref(), &self.workspace_root, &spec_dir);
+                    self.record_node_spec_gate(
+                        node_id,
+                        SpecGate {
+                            outcome: "changed".to_owned(),
+                            paths: paths.clone(),
+                        },
+                    );
                     if role == NodeRole::Spec
                         && let Some(gate) = self.spec_review_gate.as_mut()
                     {
-                        gate.add_spec_paths(changed_spec_paths(
-                            before.as_ref(),
-                            &self.workspace_root,
-                            &spec_dir,
-                        ));
+                        gate.add_spec_paths(paths);
                     }
                 }
-                SpecGateResult::Skipped(note) => self.push_system(note.to_owned()),
+                SpecGateResult::Unchanged(paths) => {
+                    self.record_node_spec_gate(
+                        node_id,
+                        SpecGate {
+                            outcome: "unchanged".to_owned(),
+                            paths: paths.clone(),
+                        },
+                    );
+                    if role == NodeRole::Spec
+                        && let Some(gate) = self.spec_review_gate.as_mut()
+                    {
+                        gate.add_spec_paths(paths.clone());
+                    }
+                    self.push_system(format!("spec unchanged: {}", paths.join(", ")));
+                }
+                SpecGateResult::Skipped(note) => {
+                    self.record_node_spec_gate(
+                        node_id,
+                        SpecGate {
+                            outcome: "skipped".to_owned(),
+                            paths: Vec::new(),
+                        },
+                    );
+                    self.push_system(note.to_owned());
+                }
                 SpecGateResult::Failed(message) => return (false, Some(message)),
             }
         }
@@ -9335,8 +9417,36 @@ impl App {
         let test_cmd = snap.test_command.clone();
         let require_tests = snap.require_tests;
         let gate_result = if !test_cmd.trim().is_empty() {
-            self.push_system(format!("test gate: running {test_cmd}"));
-            let (gate, result) = run_test_command(&self.workspace_root, test_cmd.trim(), timeout);
+            let trimmed_cmd = test_cmd.trim();
+            self.push_system(format!("test gate: running {trimmed_cmd}"));
+            self.emit_gate_progress(&format!("test gate: running {trimmed_cmd}"));
+            let heartbeat_interval = self.effective_test_gate_heartbeat_interval();
+            let (gate, result) = {
+                let mut progress_sink = self.progress_sink.take();
+                let res = run_test_command_with_heartbeat(
+                    &self.workspace_root,
+                    trimmed_cmd,
+                    timeout,
+                    heartbeat_interval,
+                    |elapsed| {
+                        if let Some(sink) = progress_sink.as_mut() {
+                            let secs = elapsed.as_secs();
+                            let raw = format!("test gate: running {trimmed_cmd} ({secs}s)");
+                            let masked = dmuxai::run_journal::mask_sensitive_tokens(&raw);
+                            let summary = crate::progress::sanitize_summary(&masked, 240);
+                            let line = crate::progress::ProgressLine::new(
+                                unix_ms_now(),
+                                "dmuxai",
+                                "gate",
+                                summary,
+                            );
+                            sink(&line.to_json());
+                        }
+                    },
+                );
+                self.progress_sink = progress_sink;
+                res
+            };
             if let Some(session) = self.graph_session.as_mut() {
                 if let Some(node) = session
                     .run_mut()
@@ -11446,7 +11556,9 @@ impl App {
         } else {
             format!("Replan rev {rev} rejected: {message}")
         };
-        self.push_system(self.cut_system_line(&line));
+        // FR-3516 (#376): keep the full rejection reason instead of clipping to
+        // terminal width (which is 0 -> 40 cols in headless runs).
+        self.push_system(line);
     }
 
     fn push_replan_needs_approval_notice(&mut self, rev: u32) {
@@ -21185,6 +21297,7 @@ mod tests {
                     started_at_ms: None,
                     finished_at_ms: None,
                     test_gate: None,
+                    spec_gate: None,
                 },
                 dmuxai::graph::GraphNode {
                     id: "step-2".to_owned(),
@@ -21200,6 +21313,7 @@ mod tests {
                     started_at_ms: None,
                     finished_at_ms: None,
                     test_gate: None,
+                    spec_gate: None,
                 },
             ],
             edges: vec![dmuxai::graph::GraphEdge {
@@ -21628,6 +21742,7 @@ mod tests {
             started_at_ms: None,
             finished_at_ms: None,
             test_gate: None,
+            spec_gate: None,
         };
         dmuxai::graph::GraphPlan {
             schema: "dmuxai.graph/v1".to_owned(),
@@ -21751,6 +21866,7 @@ mod tests {
                     started_at_ms: None,
                     finished_at_ms: None,
                     test_gate: None,
+                    spec_gate: None,
                 },
                 dmuxai::graph::GraphNode {
                     id: "step-b".to_owned(),
@@ -21766,6 +21882,7 @@ mod tests {
                     started_at_ms: None,
                     finished_at_ms: None,
                     test_gate: None,
+                    spec_gate: None,
                 },
             ],
             edges: Vec::new(),
@@ -21980,6 +22097,7 @@ mod tests {
             started_at_ms: None,
             finished_at_ms: None,
             test_gate: None,
+            spec_gate: None,
         }];
         nodes.extend(extra_nodes);
         app.start_graph_run(dmuxai::graph::GraphPlan {
@@ -22023,6 +22141,7 @@ mod tests {
                 started_at_ms: None,
                 finished_at_ms: None,
                 test_gate: None,
+                spec_gate: None,
             }],
         );
 
@@ -22065,6 +22184,7 @@ mod tests {
                 started_at_ms: None,
                 finished_at_ms: None,
                 test_gate: None,
+                spec_gate: None,
             }],
         );
         assert!(app.graph_assignment_line.contains(&format!(
@@ -22119,6 +22239,7 @@ mod tests {
                     started_at_ms: None,
                     finished_at_ms: None,
                     test_gate: None,
+                    spec_gate: None,
                 }],
                 edges: vec![],
             },
@@ -22238,6 +22359,7 @@ mod tests {
                     started_at_ms: Some(1_000),
                     finished_at_ms: (phase == GraphRunPhase::Completed).then_some(61_000),
                     test_gate: None,
+                    spec_gate: None,
                 }],
                 edges: Vec::new(),
             },
@@ -22861,6 +22983,7 @@ mod tests {
                     started_at_ms: None,
                     finished_at_ms: None,
                     test_gate: None,
+                    spec_gate: None,
                 }],
                 edges: vec![],
             },
@@ -23018,6 +23141,7 @@ mod tests {
                     started_at_ms: None,
                     finished_at_ms: None,
                     test_gate: None,
+                    spec_gate: None,
                 }],
                 edges: vec![],
             },
@@ -23110,6 +23234,7 @@ out3
                     started_at_ms: None,
                     finished_at_ms: None,
                     test_gate: None,
+                    spec_gate: None,
                 }],
                 edges: vec![],
             },
@@ -23171,6 +23296,7 @@ out3
                         started_at_ms: None,
                         finished_at_ms: None,
                         test_gate: None,
+                        spec_gate: None,
                     },
                     dmuxai::graph::GraphNode {
                         id: "node-b".to_owned(),
@@ -23186,6 +23312,7 @@ out3
                         started_at_ms: None,
                         finished_at_ms: None,
                         test_gate: None,
+                        spec_gate: None,
                     },
                 ],
                 edges: vec![],
@@ -23276,6 +23403,7 @@ out3
                     started_at_ms: None,
                     finished_at_ms: None,
                     test_gate: None,
+                    spec_gate: None,
                 }],
                 edges: vec![],
             },
@@ -24030,6 +24158,7 @@ out3
                     started_at_ms: None,
                     finished_at_ms: None,
                     test_gate: None,
+                    spec_gate: None,
                 },
                 dmuxai::graph::GraphNode {
                     id: "node-b".to_owned(),
@@ -24045,6 +24174,7 @@ out3
                     started_at_ms: None,
                     finished_at_ms: None,
                     test_gate: None,
+                    spec_gate: None,
                 },
             ],
             edges: vec![],
@@ -24240,6 +24370,7 @@ out3
                     started_at_ms: None,
                     finished_at_ms: None,
                     test_gate: None,
+                    spec_gate: None,
                 },
                 dmuxai::graph::GraphNode {
                     id: "step-1".to_owned(),
@@ -24255,6 +24386,7 @@ out3
                     started_at_ms: None,
                     finished_at_ms: None,
                     test_gate: None,
+                    spec_gate: None,
                 },
                 dmuxai::graph::GraphNode {
                     id: "step-2".to_owned(),
@@ -24270,6 +24402,7 @@ out3
                     started_at_ms: None,
                     finished_at_ms: None,
                     test_gate: None,
+                    spec_gate: None,
                 },
                 dmuxai::graph::GraphNode {
                     id: "step-3".to_owned(),
@@ -24285,6 +24418,7 @@ out3
                     started_at_ms: None,
                     finished_at_ms: None,
                     test_gate: None,
+                    spec_gate: None,
                 },
                 dmuxai::graph::GraphNode {
                     id: "step-4".to_owned(),
@@ -24300,6 +24434,7 @@ out3
                     started_at_ms: None,
                     finished_at_ms: None,
                     test_gate: None,
+                    spec_gate: None,
                 },
             ],
             edges: vec![],
@@ -28076,6 +28211,7 @@ out3
                 started_at_ms: None,
                 finished_at_ms: None,
                 test_gate: None,
+                spec_gate: None,
             }],
             edges: Vec::new(),
             limits: dmuxai::graph::default_limits(),
@@ -28342,6 +28478,7 @@ out3
                 started_at_ms: None,
                 finished_at_ms: None,
                 test_gate: None,
+                spec_gate: None,
             }],
             edges: Vec::new(),
             limits: dmuxai::graph::default_limits(),
@@ -34983,6 +35120,7 @@ out3
                 started_at_ms: None,
                 finished_at_ms: None,
                 test_gate: None,
+                spec_gate: None,
             }],
             edges: vec![],
             tasks: vec![],
@@ -38184,6 +38322,7 @@ out3
             started_at_ms: None,
             finished_at_ms: None,
             test_gate: None,
+            spec_gate: None,
         };
         let mut session = GraphRunSession::new(GraphRun {
             plan: GraphPlan {
@@ -40980,6 +41119,7 @@ out3
                     started_at_ms: None,
                     finished_at_ms: None,
                     test_gate: None,
+                    spec_gate: None,
                 },
                 dmuxai::graph::GraphNode {
                     id: "step-b".to_owned(),
@@ -40995,6 +41135,7 @@ out3
                     started_at_ms: None,
                     finished_at_ms: None,
                     test_gate: None,
+                    spec_gate: None,
                 },
             ],
             edges: Vec::new(),
@@ -41871,6 +42012,7 @@ out3
                 started_at_ms: None,
                 finished_at_ms: None,
                 test_gate: None,
+                spec_gate: None,
             }],
             edges: Vec::new(),
             limits: dmuxai::graph::default_limits(),
@@ -43291,6 +43433,176 @@ out3
         assert_eq!(run.plan.nodes.len(), 1);
         assert!(run.plan.nodes[0].job.contains("docs/specs"));
         assert!(run.plan.workflow.as_ref().is_some_and(|w| w.lite));
+    }
+
+    // TC-3516 / FR-3515 (#376): a spec step that edits nothing passes as
+    // "spec unchanged" when the prompt names an existing spec under spec_dir,
+    // recording the outcome on the node and in messages.
+    #[test]
+    fn tc_3516_spec_step_unchanged_passes_and_records_outcome() {
+        let dir = tempfile::tempdir().unwrap();
+        for args in [
+            vec!["init", "-q"],
+            vec!["config", "user.email", "t@t.com"],
+            vec!["config", "user.name", "t"],
+        ] {
+            assert!(
+                std::process::Command::new("git")
+                    .args(&args)
+                    .current_dir(dir.path())
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let spec = dir.path().join("docs/specs/SPEC-existing.md");
+        std::fs::create_dir_all(spec.parent().unwrap()).unwrap();
+        std::fs::write(&spec, "# Existing spec\n").unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args(["add", "."])
+                .current_dir(dir.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            std::process::Command::new("git")
+                .args(["commit", "-q", "-m", "init"])
+                .current_dir(dir.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let mut h = plan_gate_harness_in_workspace(dir.path().to_path_buf(), &[]);
+        h.app.settings.workflow.spec_first = SpecFirstMode::Full;
+        h.app.settings.workflow.spec_review = Some(false);
+        h.app.settings.workflow.test_command = "true".to_owned();
+        h.app.submit_direct_run(
+            "implement FR-1 in docs/specs/SPEC-existing.md".into(),
+            Agent::Codex,
+            OverrideKind::Direct,
+        );
+        // Complete spec-1 without changing any file on disk.
+        complete_sent_graph_turn(&mut h.app, &h.sent, 0);
+        let session = h.app.graph_session.as_ref().expect("graph session active");
+        let spec_node = session
+            .run()
+            .plan
+            .nodes
+            .iter()
+            .find(|n| n.id == "spec-1")
+            .expect("spec-1");
+        assert_eq!(spec_node.status, GraphNodeStatus::Completed);
+        assert_eq!(
+            spec_node.spec_gate,
+            Some(SpecGate {
+                outcome: "unchanged".to_owned(),
+                paths: vec!["docs/specs/SPEC-existing.md".to_owned()],
+            })
+        );
+        let msg = system_containing(&h.app, "spec unchanged");
+        assert!(
+            msg.contains("docs/specs/SPEC-existing.md"),
+            "expected spec path in message: {msg}"
+        );
+        // Implementation step was started next.
+        assert_eq!(h.sent.lock().unwrap().len(), 2);
+    }
+
+    // TC-3517 / FR-3516 (#376): replan rejection notices are never truncated to
+    // 40 cols in headless runs (`terminal_area.width == 0`).
+    #[test]
+    fn tc_3517_replan_rejected_notice_not_truncated_in_headless() {
+        let mut h = plan_gate_test_app();
+        h.app.set_headless(true);
+        h.app.terminal_area = Rect::default();
+        assert_eq!(h.app.terminal_area.width, 0);
+        start_approved_three_step_run(&mut h);
+
+        let bad_task_replan = r#"{"reason":"retry","steps":[
+            {"id":"spec-2","role":"spec","job":"re-check","runner":"codex","model":"composer-2.5","depends_on":["step-2"],"task":"task-missing-for-spec-2"}
+        ]}"#;
+        let _ = h.app.request_replan("retry", DecisionBy::Tui);
+        finish_replan_steps(&mut h, bad_task_replan);
+
+        let notice = system_containing(&h.app, "Replan rev 2 rejected");
+        assert!(
+            !notice.ends_with('…'),
+            "replan rejection must not be truncated: {notice}"
+        );
+        assert!(
+            notice.contains("task-missing-for-spec-2"),
+            "full validation error missing: {notice}"
+        );
+        let mapped = h.app.mapped_headless_messages(0);
+        assert!(
+            mapped
+                .iter()
+                .any(|m| m.role == "system" && m.content == notice),
+            "headless messages must carry full rejection reason: {mapped:?}"
+        );
+    }
+
+    // TC-3518 / FR-3517 (#378): test gate emits "gate" progress lines with
+    // elapsed-second heartbeats through the App progress sink.
+    #[test]
+    fn tc_3518_test_gate_emits_gate_progress_heartbeats() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(dir.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+        let mut h = plan_gate_harness_in_workspace(dir.path().to_path_buf(), &[]);
+        h.app.settings.workflow.spec_first = SpecFirstMode::Full;
+        h.app.settings.workflow.spec_review = Some(false);
+        h.app.settings.workflow.test_command = "sleep 0.25".to_owned();
+        h.app.test_gate_heartbeat_interval = Duration::from_millis(50);
+
+        let progress_lines: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink_buf = Arc::clone(&progress_lines);
+        h.app.set_progress_sink(Box::new(move |line: &str| {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(line) {
+                sink_buf.lock().unwrap().push(val);
+            }
+        }));
+
+        h.app
+            .submit_direct_run("fix".into(), Agent::Codex, OverrideKind::Direct);
+        let spec = dir.path().join("docs/specs/x.md");
+        std::fs::create_dir_all(spec.parent().unwrap()).unwrap();
+        std::fs::write(&spec, "spec").unwrap();
+        complete_sent_graph_turn(&mut h.app, &h.sent, 0);
+        complete_sent_graph_turn(&mut h.app, &h.sent, 1);
+        complete_sent_graph_turn_with_text(&mut h.app, &h.sent, 2, "tests done");
+
+        let lines = progress_lines.lock().unwrap();
+        let gate_lines: Vec<&serde_json::Value> =
+            lines.iter().filter(|v| v["kind"] == "gate").collect();
+        assert!(
+            gate_lines.len() >= 3,
+            "expected start + >=2 heartbeats of kind 'gate', got {gate_lines:?}"
+        );
+        assert!(
+            gate_lines[0]["summary"]
+                .as_str()
+                .is_some_and(|s| s.contains("test gate: running sleep 0.25")),
+            "unexpected initial gate line: {:?}",
+            gate_lines[0]
+        );
+        assert!(
+            gate_lines[1..].iter().any(|v| {
+                v["summary"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("test gate: running") && s.contains("s)"))
+            }),
+            "expected elapsed-seconds heartbeat in gate lines: {gate_lines:?}"
+        );
     }
 }
 
