@@ -7,6 +7,8 @@ All notable changes to dmuxai are listed here. Versions follow
 
 ### Added
 
+- Run diff artifact (SPEC-run-diff-artifact, #328): headless runs record workspace changes as `diff.patch` plus manifest `diff` (diffstat, capped file list, optional masked patch); disable with `[runs] capture_diff = false`. `dmuxai runs show` gains a `Changes:` block and `--patch`; MCP `runs_show` accepts `include_patch`; HTTP adds `diff` on `GET /api/runs/{id}` and `GET /api/runs/{id}/patch` (`text/plain`); dashboard Runs detail shows Changes with a View patch toggle.
+
 - Web model menu & TUI picker: add user-config-only `[models] hide_flash = true` (default `false`) to hide flash models from the model menu (including after **Load models**) and TUI F2 picker without changing the existing fast-model block policy (SPEC-open-model-lists FR-3921, #400).
 - Web Diff view: `GET /api/docs/changes` now includes uncommitted `working_tree` changes (staged, unstaged, and untracked against `HEAD`), and the Diff view displays a separate **Working tree (uncommitted)** section instead of "no agent changes yet" when uncommitted edits exist (SPEC-docs-preview FR-3920, #404).
 

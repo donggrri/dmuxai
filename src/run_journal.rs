@@ -154,6 +154,8 @@ pub struct RunManifest {
     pub end_summary: Option<serde_json::Value>,
     #[serde(default)]
     pub workspace_root: Option<String>,
+    #[serde(default)]
+    pub diff: Option<crate::run_diff::RunDiff>,
 }
 
 /// Normalizes legacy `"cursor"` `"agent"` / `"runner"` fields inside one JSONL
@@ -241,6 +243,13 @@ impl From<io::Error> for JournalError {
 pub struct JournalConfig {
     pub max_age_ms: u64,
     pub max_total_bytes: u64,
+    /// When false, headless runs skip git diff capture (SPEC-run-diff-artifact FR-4304).
+    #[serde(default = "default_capture_diff")]
+    pub capture_diff: bool,
+}
+
+fn default_capture_diff() -> bool {
+    true
 }
 
 impl Default for JournalConfig {
@@ -248,6 +257,7 @@ impl Default for JournalConfig {
         Self {
             max_age_ms: 90 * 86_400 * 1000,      // 90 days
             max_total_bytes: 1024 * 1024 * 1024, // 1 GiB
+            capture_diff: true,
         }
     }
 }
@@ -1196,6 +1206,89 @@ impl JournalStore {
         self.open_progress_copy(id)?.append_line(line)
     }
 
+    /// Atomically writes `diff.patch` with 0600 permissions (SPEC-run-diff-artifact FR-4301).
+    pub fn write_diff_patch(
+        &self,
+        id: &str,
+        content: &str,
+        durable: bool,
+    ) -> Result<(), JournalError> {
+        if !valid_run_id(id) {
+            return Err(JournalError::InvalidId(id.to_owned()));
+        }
+        verify_no_symlinks(&self.root)?;
+        let run_dir = self.root.join(id);
+        if is_symlink(&run_dir)? {
+            return Err(JournalError::SymlinkDetected(run_dir));
+        }
+        #[cfg(unix)]
+        {
+            if !run_dir.exists() {
+                fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(&run_dir)?;
+            }
+        }
+        #[cfg(not(unix))]
+        if !run_dir.exists() {
+            fs::create_dir_all(&run_dir)?;
+        }
+        let patch_path = run_dir.join("diff.patch");
+        if is_symlink(&patch_path)? {
+            return Err(JournalError::SymlinkDetected(patch_path));
+        }
+        let tmp_name = format!(".diff-patch-{}.tmp", uuid::Uuid::new_v4().simple());
+        let tmp_path = run_dir.join(tmp_name);
+        let write_res = (|| -> io::Result<()> {
+            let mut tmp = open_file_write_nofollow(&tmp_path, true)?;
+            tmp.write_all(content.as_bytes())?;
+            if durable {
+                tmp.sync_all()?;
+            }
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(JournalError::Io(e));
+        }
+        if let Err(e) = fs::rename(&tmp_path, &patch_path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(JournalError::Io(e));
+        }
+        if durable {
+            sync_dir(&run_dir)?;
+        }
+        Ok(())
+    }
+
+    /// Reads masked patch from disk; rejects symlinks (FR-4308).
+    pub fn load_diff_patch(&self, id: &str) -> Result<Option<String>, JournalError> {
+        if !valid_run_id(id) {
+            return Err(JournalError::InvalidId(id.to_owned()));
+        }
+        verify_no_symlinks(&self.root)?;
+        let run_dir = self.root.join(id);
+        if is_symlink(&run_dir)? {
+            return Err(JournalError::SymlinkDetected(run_dir));
+        }
+        let patch_path = run_dir.join("diff.patch");
+        if is_symlink(&patch_path)? {
+            return Err(JournalError::SymlinkDetected(patch_path));
+        }
+        if !patch_path.exists() {
+            return Ok(None);
+        }
+        let mut file = open_file_read_nofollow(&patch_path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Ok(None);
+        }
+        let mut buf = Vec::new();
+        Read::read_to_end(&mut file, &mut buf).map_err(JournalError::Io)?;
+        Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
+    }
+
     /// Loads the last `max_lines` from `<root>/<id>/progress.jsonl`,
     /// bounded to reading at most the last 1 MiB.
     pub fn load_progress_tail(
@@ -1443,8 +1536,10 @@ fn safe_delete_run_dir(dir: &Path) -> io::Result<()> {
             let name_lossy = fname.to_string_lossy();
             if name_lossy == "manifest.json"
                 || name_lossy == "diagnostics.txt"
+                || name_lossy == "diff.patch"
                 || name_lossy.starts_with(".manifest-")
                 || name_lossy.starts_with(".diagnostics-")
+                || name_lossy.starts_with(".diff-patch-")
             {
                 to_delete.push(path);
             } else {
@@ -1606,6 +1701,7 @@ mod tests {
             diagnostics: RunDiagnosticsRef::default(),
             end_summary: None,
             workspace_root: None,
+            diff: None,
         };
         store.save_relaxed(&fresh).unwrap();
         let saved_raw = std::fs::read_to_string(dir.path().join(fresh_id).join("manifest.json"))

@@ -73,11 +73,12 @@ pub enum AgentCommand {
         limit: usize,
         json: bool,
     },
-    /// `runs show <id> [--progress N] [--json]` (FR-2562, FR-3856).
+    /// `runs show <id> [--progress N] [--json] [--patch]` (FR-2562, FR-3856, FR-4305).
     RunsShow {
         id: String,
         progress: usize,
         json: bool,
+        patch: bool,
     },
     /// `runners [--json]` (FR-2831).
     Runners {
@@ -598,7 +599,7 @@ Options:
 pub const RUNS_USAGE: &str = "\
 Usage: dmuxai runs [--limit N] [--failed] [--json]
        dmuxai runs list [--status S]... [--limit N] [--json]
-       dmuxai runs show <id> [--progress N] [--json]
+       dmuxai runs show <id> [--progress N] [--json] [--patch]
 
 List or inspect recorded execution runs.
 
@@ -2178,6 +2179,11 @@ pub const RUNS_SHOW_FLAGS: &[FlagSpec] = &[
         hidden: false,
     },
     FlagSpec {
+        names: &["--patch"],
+        takes_value: false,
+        hidden: false,
+    },
+    FlagSpec {
         names: &["--json"],
         takes_value: false,
         hidden: false,
@@ -2551,10 +2557,16 @@ pub fn parse(args: &[String]) -> Result<AgentCommand, String> {
                         dmuxai::runs_view::PROGRESS_MAX
                     )
                 })?;
+                let patch = parsed.flags.contains_key("--patch");
+                let json = parsed.flags.contains_key("--json");
+                if patch && json {
+                    return Err("--patch cannot be used with --json".to_owned());
+                }
                 return Ok(AgentCommand::RunsShow {
                     id,
                     progress,
-                    json: parsed.flags.contains_key("--json"),
+                    json,
+                    patch,
                 });
             }
             if rest.first().map(String::as_str) == Some("list") {
@@ -5485,9 +5497,12 @@ pub async fn execute(command: AgentCommand) -> i32 {
             limit,
             json,
         } => execute_runs_list(&workspace_root, &statuses, limit, json),
-        AgentCommand::RunsShow { id, progress, json } => {
-            execute_runs_show(&workspace_root, &id, progress, json)
-        }
+        AgentCommand::RunsShow {
+            id,
+            progress,
+            json,
+            patch,
+        } => execute_runs_show(&workspace_root, &id, progress, json, patch),
         AgentCommand::Runners { json } => {
             let settings = DmuxSettings::load(&workspace_root);
             let val = agent_api::runners_json(&settings);
@@ -6157,17 +6172,40 @@ fn execute_runs_list(workspace_root: &Path, statuses: &[String], limit: usize, j
 }
 
 /// Executes `dmuxai runs show <id>` (FR-2562, FR-3856).
-fn execute_runs_show(workspace_root: &Path, id: &str, progress: usize, json: bool) -> i32 {
+fn execute_runs_show(
+    workspace_root: &Path,
+    id: &str,
+    progress: usize,
+    json: bool,
+    patch: bool,
+) -> i32 {
+    if patch && json {
+        return fail(
+            ApiError::new(exit::USAGE, "--patch cannot be used with --json".to_owned()),
+            true,
+        );
+    }
     let store = match runs_store(workspace_root) {
         Ok(store) => store,
         Err(code) => return code,
     };
-    match runs_show_output(&store, Some(workspace_root), id, progress, json) {
-        Ok(out) => {
-            print!("{out}");
-            exit::OK
+    if patch {
+        match store.load_diff_patch(id) {
+            Ok(Some(text)) => {
+                print!("{text}");
+                exit::OK
+            }
+            Ok(None) => exit::OK,
+            Err(error) => fail(ApiError::new(exit::INTERNAL, error.to_string()), json),
         }
-        Err(error) => fail(error, json),
+    } else {
+        match runs_show_output(&store, Some(workspace_root), id, progress, json) {
+            Ok(out) => {
+                print!("{out}");
+                exit::OK
+            }
+            Err(error) => fail(error, json),
+        }
     }
 }
 
@@ -6331,6 +6369,14 @@ fn runs_show_output(
         for line in lines {
             out.push_str(&format!("  {line}\n"));
         }
+    }
+    if let Some(diff_val) = detail
+        .get("manifest")
+        .and_then(|m| m.get("diff"))
+        .or_else(|| detail.get("diff"))
+        && let Ok(diff) = serde_json::from_value::<dmuxai::run_diff::RunDiff>(diff_val.clone())
+    {
+        out.push_str(&dmuxai::run_diff::format_changes_block(&Some(diff)));
     }
     Ok(out)
 }
@@ -6611,6 +6657,7 @@ fn start_headless_journal(
             dmuxai::workspace::normalize_workspace_path(workspace_root)
                 .unwrap_or_else(|_| workspace_root.display().to_string()),
         ),
+        diff: None,
     };
     if let Err(e) = store.save_relaxed(&manifest) {
         eprintln!("warning: run journal unavailable: {e}");
@@ -6913,6 +6960,9 @@ async fn run_headless(
         .unwrap_or_else(|_| workspace_root.display().to_string());
     let hub = headless_dashboard_hub(workspace, sink.clone());
 
+    let capture_diff = settings.runs.capture_diff && !options.read_only;
+    let git_capture_opts = dmuxai::run_diff::GitCaptureOptions::default();
+
     let mut app = App::new(engine, workspace_root.to_path_buf(), settings)
         .map_err(|error| conversation_open_error(&error))?;
     app.attach_dashboard(hub);
@@ -6924,7 +6974,14 @@ async fn run_headless(
         app.attach_todo_store(Arc::new(store));
     }
 
-    let journal_pair = start_headless_journal(workspace_root, options, &run_id);
+    let mut journal_pair = start_headless_journal(workspace_root, options, &run_id);
+    if capture_diff && let Some((store, manifest)) = journal_pair.as_mut() {
+        manifest.diff = Some(dmuxai::run_diff::capture_start(
+            workspace_root,
+            &git_capture_opts,
+        ));
+        let _ = store.save_relaxed(manifest);
+    }
     let progress_warned = Arc::new(AtomicBool::new(false));
     let progress_copy = journal_pair.as_ref().and_then(|(store, manifest)| {
         match store.open_progress_copy(&manifest.run_id) {
@@ -7056,6 +7113,11 @@ async fn run_headless(
                 manifest.completed_at_ms = Some(now_ms);
                 manifest.duration_ms = Some(now_ms.saturating_sub(manifest.created_at_ms));
                 manifest.dmuxai_exit_code = Some(130);
+                if let Some(mut diff) = manifest.diff.take() {
+                    diff.skipped_reason = Some("cancelled".to_owned());
+                    diff.end_tree = None;
+                    manifest.diff = Some(diff);
+                }
                 if let Err(err) = store.save_relaxed(&manifest) {
                     eprintln!("warning: run journal unavailable: {err}");
                 }
@@ -7132,6 +7194,23 @@ async fn run_headless(
                 interview.round,
                 &interview.hint,
                 interview.interview_docs.as_ref(),
+            ));
+        }
+        if outcome.exit_code == exit::USAGE {
+            manifest.diff = None;
+        } else if capture_diff
+            && outcome.exit_code != 130
+            && let Some(started) = manifest.diff.take()
+        {
+            let concurrent =
+                dmuxai::run_diff::count_concurrent_active_runs(&store, &manifest.run_id);
+            manifest.diff = Some(dmuxai::run_diff::capture_finish(
+                workspace_root,
+                &store,
+                &manifest.run_id,
+                started,
+                concurrent,
+                &git_capture_opts,
             ));
         }
         if let Err(err) = store.save_relaxed(&manifest) {
@@ -10304,10 +10383,16 @@ mod tests {
             "2",
             "--json",
         ])) {
-            Ok(AgentCommand::RunsShow { id, progress, json }) => {
+            Ok(AgentCommand::RunsShow {
+                id,
+                progress,
+                json,
+                patch,
+            }) => {
                 assert_eq!(id, "00000000000000aa");
                 assert_eq!(progress, 2);
                 assert!(json);
+                assert!(!patch);
             }
             other => panic!("unexpected parse: {other:?}"),
         }
@@ -10316,6 +10401,7 @@ mod tests {
             Ok(AgentCommand::RunsShow {
                 progress: 50,
                 json: false,
+                patch: false,
                 ..
             })
         ));

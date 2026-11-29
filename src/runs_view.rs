@@ -494,9 +494,14 @@ pub fn run_detail(
             .as_deref()
             .and_then(|gid| load_graph_view(root, gid))
     });
+    let diff = manifest
+        .diff
+        .as_ref()
+        .map(|d| serde_json::to_value(d).unwrap_or(Value::Null));
     Ok(json!({
         "run": run_item_from_manifest(store, &manifest),
         "manifest": manifest_to_json(&manifest),
+        "diff": diff,
         "graph": graph,
         "approval": approval_for(&manifest),
         "interview": interview_for(&manifest),
@@ -562,11 +567,35 @@ pub fn mcp_invoke_in(
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_owned();
+            let include_patch = args
+                .get("include_patch")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             limit_arg(args, "progress", PROGRESS_DEFAULT, 0, PROGRESS_MAX).and_then(|progress| {
                 if id.is_empty() {
                     return Err(usage("run_id is required"));
                 }
-                run_detail(store, workspace_root, &id, progress).map_err(|e| e.to_api_error(&id))
+                run_detail(store, workspace_root, &id, progress)
+                    .map(|mut detail| {
+                        if include_patch {
+                            match store.load_diff_patch(&id) {
+                                Ok(Some(patch)) => {
+                                    let (body, truncated) = crate::run_diff::patch_for_api(&patch);
+                                    detail["patch"] = json!(body);
+                                    if truncated {
+                                        detail["patch_truncated"] = json!(true);
+                                    }
+                                }
+                                Ok(None) => {}
+                                Err(err) => {
+                                    detail["patch_error"] =
+                                        json!(mask_sensitive_tokens(&err.to_string()));
+                                }
+                            }
+                        }
+                        detail
+                    })
+                    .map_err(|e| e.to_api_error(&id))
             })
         }
         other => Err(usage(format!("unknown tool: {other}"))),
@@ -585,5 +614,88 @@ pub fn mcp_invoke(workspace_root: &Path, name: &str, args: &Value) -> Value {
     match crate::run_journal::repo_runs_dir(workspace_root) {
         Ok(dir) => mcp_invoke_in(&JournalStore::new(dir), Some(workspace_root), name, args),
         Err(error) => ApiError::new(exit::INTERNAL, error.to_string()).to_json(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::run_diff::{DiffFileEntry, RunDiff};
+    use crate::run_journal::{JournalStore, RunDiagnosticsRef, RunLinks, RunManifest};
+
+    // TC-4306 / FR-4306
+    #[test]
+    fn tc_4306_mcp_runs_show_diff_and_patch() {
+        let tmp = TempDir::new().unwrap();
+        let store = JournalStore::new(tmp.path().join("runs"));
+        let run_id = "0123456789abcdef";
+        let manifest = RunManifest {
+            schema_version: 1,
+            run_id: run_id.to_owned(),
+            origin: "cli_headless".to_owned(),
+            status: "completed".to_owned(),
+            created_at_ms: 1,
+            completed_at_ms: Some(2),
+            duration_ms: Some(1),
+            requested_runner: None,
+            resolved_runner: None,
+            requested_model: None,
+            resolved_model: None,
+            dmuxai_version: None,
+            build_commit: None,
+            pid: None,
+            dmuxai_exit_code: Some(0),
+            child_exit_code: None,
+            child_signal: None,
+            error_kind: None,
+            error_summary: None,
+            links: RunLinks::default(),
+            diagnostics: RunDiagnosticsRef::default(),
+            end_summary: None,
+            workspace_root: None,
+            diff: Some(RunDiff {
+                files: 1,
+                insertions: 1,
+                deletions: 0,
+                file_list: vec![DiffFileEntry {
+                    path: "a.rs".into(),
+                    status: "modified".into(),
+                    insertions: 1,
+                    deletions: 0,
+                    binary: false,
+                }],
+                ..RunDiff::default()
+            }),
+        };
+        store.save_relaxed(&manifest).unwrap();
+        store
+            .write_diff_patch(run_id, &"@@ diff\n".repeat(20_000), false)
+            .unwrap();
+
+        let base = mcp_invoke_in(
+            &store,
+            None,
+            "runs_show",
+            &json!({"run_id": run_id, "progress": 0}),
+        );
+        assert_eq!(base["ok"], true);
+        assert!(base.get("diff").is_some() || base["manifest"]["diff"].is_object());
+        assert!(base.get("patch").is_none());
+
+        let with_patch = mcp_invoke_in(
+            &store,
+            None,
+            "runs_show",
+            &json!({"run_id": run_id, "progress": 0, "include_patch": true}),
+        );
+        assert_eq!(with_patch["ok"], true);
+        let patch = with_patch["patch"].as_str().expect("patch");
+        assert!(patch.len() <= crate::run_diff::MCP_PATCH_MAX_BYTES + 1);
+        if patch.len() >= crate::run_diff::MCP_PATCH_MAX_BYTES {
+            assert_eq!(with_patch["patch_truncated"], true);
+        }
     }
 }

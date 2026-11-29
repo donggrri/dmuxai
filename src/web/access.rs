@@ -643,6 +643,7 @@ pub fn all_api_get_routes() -> Vec<&'static str> {
         "/api/runs",
         "/api/runs/{id}",
         "/api/runs/{id}/stream",
+        "/api/runs/{id}/patch",
         "/api/global/projects",
         "/api/global/projects/{repo_key}/conversations",
         "/api/global/projects/{repo_key}/conversations/{id}",

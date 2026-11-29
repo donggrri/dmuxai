@@ -548,6 +548,7 @@ struct RunsToml {
     retention_bytes: Option<u64>,
     max_age_ms: Option<u64>,
     max_total_bytes: Option<u64>,
+    capture_diff: Option<bool>,
 }
 
 /// `[workflow]` (SPEC-spec-first-workflow FR-3500).
@@ -1486,6 +1487,9 @@ impl DmuxSettings {
             }
             if let Some(bytes) = runs.retention_bytes.or(runs.max_total_bytes) {
                 self.runs.max_total_bytes = bytes;
+            }
+            if let Some(capture) = runs.capture_diff {
+                self.runs.capture_diff = capture;
             }
         }
         if let Some(terminal) = parsed.terminal {

@@ -23,6 +23,7 @@ pub mod memory_mcp;
 pub mod model_policy;
 pub mod notify;
 pub mod process;
+pub mod run_diff;
 pub mod run_journal;
 pub mod runner_fallback;
 pub mod runner_id;

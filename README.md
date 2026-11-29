@@ -323,7 +323,8 @@ dmuxai run "summarize this repo" --agent agy --json   # one-shot; add --progress
 dmuxai todo add "Write docs" --body "API.md first"
 dmuxai events --follow --json                         # tail .dmuxai/events.jsonl (agent, activity, node, graph, todo)
 dmuxai runs list --status failed --json               # recorded runs (same fields as GET /api/runs)
-dmuxai runs show <run_id> --json                      # manifest, graph view, approval hint, progress tail
+dmuxai runs show <run_id> --json                      # manifest, graph view, approval hint, progress tail, diff
+dmuxai runs show <run_id> --patch                     # masked unified diff only (when captured)
 ```
 
 MCP over stdio exposes the same operations as tools; most clients take a

@@ -394,7 +394,8 @@ pub(crate) fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "run_id": { "type": "string", "description": "16 lowercase hex characters" },
-                    "progress": { "type": "integer", "minimum": 0, "maximum": 200, "description": "Progress lines to return (default 50)" }
+                    "progress": { "type": "integer", "minimum": 0, "maximum": 200, "description": "Progress lines to return (default 50)" },
+                    "include_patch": { "type": "boolean", "description": "When true, include the masked unified diff (max 256 KiB, may set patch_truncated)" }
                 },
                 "required": ["run_id"]
             }
