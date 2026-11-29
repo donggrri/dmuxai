@@ -14,6 +14,10 @@ All notable changes to dmuxai are listed here. Versions follow
 
 - Grill interview before planning (SPEC-grill-interview FR-3900..FR-3917): every graph run that enters planning (complex verdict, `/plan`, `--plan-only`, board intake) first interviews the human in the Matt Pocock `grilling` style (built-in skill, MIT, at most 5 rounds), then writes `docs/specs/SPEC-<slug>.md` and `docs/plans/PLAN-<slug>.md` from the confirmed answers; Plan review and Spec review approve those docs and execution is bound to their hashes. TUI panel and `/interview`, dashboard card (`/api/interviews`, human headers required to answer or confirm; view-only in `serve`), headless exit `8` (`error_kind: "interview_required"`) with `dmuxai interview show|answer|confirm|continue`, `run --interview <id>`, `--no-grill` and `[workflow] grill_interview = "on"|"off"`. Board intake keeps `planning.state = interviewing` on exit 8, emits `interview_requested` / `interview_confirmed` (with the round's questions and recommended answers) and links the written docs on the item; `runs show` prints the interview hint and SPEC/PLAN links. Manager bots relay the human's verbatim answers with `dmuxai interview answer <id> --relayed --source-ref <ref>` or MCP `interview_answer_relay` (stored as `relay:<bot>`, shown on the board thread; the next round is asked at once); MCP adds read-only `interview_show`, and accepting recommendations, wrapping up and confirming stay human-only.
 
+### Changed
+
+- MISSION model policy: Cursor may run any non-fast model the user picks (Sonnet, Opus, Gemini Neon, flash models, etc.); `composer-2.5` stays the default for graph nodes, subagents, routing and repo graph files, and `*-fast` stays blocked. Docs only; the runtime policy already allowed this (SPEC-model-policy FR-310, FR-2180).
+
 ### Security
 
 - Settings: `[web] require_token`, `[web] trust_wsl_host`, and `[web] max_workspaces` are now user-config-only (like `[models]` and `[board]`); workspace `dmuxai.toml` entries for those keys are ignored with a warning naming the key (SPEC-web-local-access FR-3870, #356).
