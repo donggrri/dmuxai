@@ -283,6 +283,7 @@ with sync_playwright() as p:
     out["buttons"] = {{t: state('#' + t) for t in ['sessions-toggle', 'memory-toggle', 'skills-toggle', 'agent-prompts-toggle', 'runners-toggle', 'graph-toggle', 'all-projects-toggle']}}
     page.keyboard.press('Escape')
     panels = {{}}
+    hints = {{}}
     for t, sel in [('memory-toggle', '#memory-popover'), ('skills-toggle', '#skills-popover'),
                    ('agent-prompts-toggle', '#agent-prompts-popover'), ('runners-toggle', '#runners-popover')]:
         open_more(page)
@@ -292,10 +293,12 @@ with sync_playwright() as p:
         panels[t] = page.evaluate('''(sel) => [...document.querySelectorAll(sel + ' button, ' + sel + ' input, ' + sel + ' textarea, ' + sel + ' select')].map(e => ({{
           tag: e.tagName, label: (e.getAttribute('aria-label') || e.textContent || e.className || '').trim().slice(0, 40),
           shown: !!(e.offsetWidth || e.offsetHeight), disabled: !!e.disabled }}))''', sel)
+        hints[t] = page.evaluate('''(sel) => {{ const h = document.querySelector(sel + ' .panel-view-only'); return h && !h.hidden ? (h.textContent || '').trim() : ''; }}''', sel)
         page.keyboard.press('Escape')
         if menu_open(page):
             page.keyboard.press('Escape')
     out["panels"] = panels
+    out["hints"] = hints
     out["view_only_banner"] = page.evaluate("() => document.body.innerText.toLowerCase().includes('view-only') || document.body.innerText.toLowerCase().includes('read-only')")
     out["composer_disabled"] = page.evaluate("() => {{ const t = document.querySelector('#session textarea.session-input'); return !t || t.disabled; }}")
     browser.close()
@@ -305,34 +308,34 @@ print(json.dumps(out))
     let view_only = run_probe(&python, &chrome, &script, &[&serve_url]);
     assert_eq!(view_only["more_opens"], true, "{view_only}");
     assert_eq!(view_only["composer_disabled"], true, "{view_only}");
-    // Entries that change files (Save/Clear in System prompts and Skills, the
-    // runner enable switches) must be hidden or disabled in view-only `serve`.
+    // FR-3755 (#387): every write control in More panels (Save/Clear/inputs/selects
+    // in System prompts, Skills, Memory and runner enable switches) must be hidden
+    // or disabled in view-only `serve`, with a short view-only hint.
     let mut writable = Vec::new();
     for (panel, controls) in view_only["panels"].as_object().unwrap() {
         for control in controls.as_array().unwrap() {
             let label = control["label"].as_str().unwrap_or("");
-            let writes = matches!(label, "Save" | "Clear") || label.starts_with("Enable ");
+            let tag = control["tag"].as_str().unwrap_or("");
+            let is_readonly_btn = tag == "BUTTON" && label == "Refresh";
+            let writes = !is_readonly_btn
+                && (matches!(tag, "INPUT" | "TEXTAREA" | "SELECT")
+                    || matches!(label, "Save" | "Clear" | "Approve" | "Reject")
+                    || label.starts_with("Enable ")
+                    || label.starts_with("Approve "));
             if writes && control["shown"] == true && control["disabled"] == false {
                 writable.push(format!("{panel}:{label}"));
             }
         }
     }
-    if writable.is_empty() {
-        println!("view-only serve hides or disables every write control");
-    } else {
-        // KNOWN-BUG: view-only `serve` leaves the write controls of the System
-        // prompts, Skills and Runners panels enabled (FR-3755). The server side
-        // is covered by TC-3761 (POST /api/skills is not refused either). This
-        // becomes a hard assert once the panels honor view-only.
-        println!(
-            "KNOWN-BUG: view-only serve leaves {} write controls enabled in More panels (e.g. {})",
-            writable.len(),
-            writable
-                .iter()
-                .take(3)
-                .cloned()
-                .collect::<Vec<_>>()
-                .join(", ")
+    assert!(
+        writable.is_empty(),
+        "FR-3755 (#387): view-only serve must disable every write control in More panels, still enabled: {writable:?}\n{view_only}"
+    );
+    for panel in ["skills-toggle", "agent-prompts-toggle", "runners-toggle"] {
+        let hint = view_only["hints"][panel].as_str().unwrap_or("");
+        assert!(
+            hint.to_ascii_lowercase().contains("view-only"),
+            "FR-3755 (#387): expected view-only hint in {panel}, got {hint:?}\n{view_only}"
         );
     }
 }

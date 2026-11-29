@@ -1,18 +1,140 @@
 //! Host allowlist, CSRF guards, and peer checks (SPEC-web-local-access FR-2952..FR-2955).
 
+use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use axum::http::header::ORIGIN;
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 
-use crate::web::auth::token_matches;
+use crate::web::auth::{generate_token, token_matches};
 use crate::web::local_peer::{LocalPeerSource, peer_uid_for_connection};
 use crate::web::peer_connect::PeerConnectInfo;
 
 pub const CLIENT_HEADER: &str = "x-dmuxai-client";
 pub const FETCH_SITE_HEADER: &str = "sec-fetch-site";
+pub const SSE_TICKET_TTL_SECS: u64 = 60;
+const MAX_SSE_TICKETS: usize = 256;
+
+struct SseTicketEntry {
+    path: String,
+    expires_at: Instant,
+}
+
+#[derive(Default)]
+struct SseTicketStoreInner {
+    tickets: HashMap<String, SseTicketEntry>,
+    order: VecDeque<String>,
+}
+
+impl SseTicketStoreInner {
+    fn cleanup(&mut self, now: Instant) {
+        self.tickets.retain(|_, v| v.expires_at > now);
+        self.order.retain(|id| self.tickets.contains_key(id));
+    }
+}
+
+/// Short-lived, single-use, path-bound tickets for SSE `EventSource` connections (FR-3871).
+#[derive(Default)]
+pub struct SseTicketStore {
+    inner: Mutex<SseTicketStoreInner>,
+}
+
+impl SseTicketStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Mints a random single-use ticket valid for `SSE_TICKET_TTL_SECS` bound to `path`.
+    pub fn mint(&self, path: String) -> String {
+        self.mint_with_ttl(path, Duration::from_secs(SSE_TICKET_TTL_SECS))
+    }
+
+    pub(crate) fn mint_with_ttl(&self, path: String, ttl: Duration) -> String {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        inner.cleanup(now);
+        while inner.order.len() >= MAX_SSE_TICKETS {
+            if let Some(old) = inner.order.pop_front() {
+                inner.tickets.remove(&old);
+            }
+        }
+        let ticket = generate_token();
+        let expires_at = now + ttl;
+        inner
+            .tickets
+            .insert(ticket.clone(), SseTicketEntry { path, expires_at });
+        inner.order.push_back(ticket.clone());
+        ticket
+    }
+
+    /// Consumes `ticket` if it exists, has not expired, and is bound to `expected_path`.
+    pub fn consume(&self, ticket: &str, expected_path: &str) -> bool {
+        if ticket.is_empty() {
+            return false;
+        }
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        inner.cleanup(now);
+        let matches_path = inner
+            .tickets
+            .get(ticket)
+            .is_some_and(|entry| entry.path == expected_path && now <= entry.expires_at);
+        if !matches_path {
+            return false;
+        }
+        inner.tickets.remove(ticket);
+        inner.order.retain(|id| id != ticket);
+        true
+    }
+}
+
+/// Returns `true` when `path` is one of the dashboard's SSE routes (FR-3871).
+pub fn is_sse_path(path: &str) -> bool {
+    let normalized = normalize_guarded_path(path);
+    if normalized.contains('?')
+        || normalized.contains('#')
+        || normalized.contains('\0')
+        || normalized.contains("..")
+    {
+        return false;
+    }
+    if normalized == "/api/events" || normalized == "/api/board/events" {
+        return true;
+    }
+    if let Some(id) = normalized
+        .strip_prefix("/api/runs/")
+        .and_then(|rest| rest.strip_suffix("/stream"))
+    {
+        return !id.is_empty() && !id.contains('/');
+    }
+    if let Some(rest) = normalized
+        .strip_prefix("/api/global/projects/")
+        .and_then(|rest| rest.strip_suffix("/stream"))
+    {
+        let mut parts = rest.split('/');
+        let repo_key = parts.next().unwrap_or_default();
+        let runs_seg = parts.next().unwrap_or_default();
+        let run_id = parts.next().unwrap_or_default();
+        return !repo_key.is_empty()
+            && runs_seg == "runs"
+            && !run_id.is_empty()
+            && parts.next().is_none();
+    }
+    false
+}
+
+/// Formats a request URI for logging without query strings on `/api/*` paths (FR-3871).
+#[allow(dead_code)]
+pub fn sanitize_request_uri_for_log(uri: &axum::http::Uri) -> String {
+    let path = uri.path();
+    if is_guarded_path(path) {
+        return path.to_owned();
+    }
+    path.to_owned()
+}
 
 /// Effective OS user id for peer-uid checks (FR-2955); skipped on non-Unix builds.
 pub fn effective_server_uid() -> u32 {
@@ -49,6 +171,7 @@ pub struct WebAccess {
     pub server_uid: u32,
     pub peer_source: Arc<dyn LocalPeerSource>,
     pub token: Arc<String>,
+    pub sse_tickets: Arc<SseTicketStore>,
 }
 
 impl WebAccess {
@@ -63,6 +186,7 @@ impl WebAccess {
                 server_uid: effective_server_uid(),
                 peer_source: crate::web::local_peer::shared_peer_source(),
                 token: Arc::new(token),
+                sse_tickets: Arc::new(SseTicketStore::new()),
             },
             Some(hosts) => Self {
                 token_required: true,
@@ -72,6 +196,7 @@ impl WebAccess {
                 server_uid: effective_server_uid(),
                 peer_source: crate::web::local_peer::shared_peer_source(),
                 token: Arc::new(token),
+                sse_tickets: Arc::new(SseTicketStore::new()),
             },
         }
     }
@@ -85,6 +210,7 @@ impl WebAccess {
             server_uid: effective_server_uid(),
             peer_source,
             token: Arc::new(token),
+            sse_tickets: Arc::new(SseTicketStore::new()),
         }
     }
 
@@ -103,6 +229,7 @@ impl WebAccess {
             server_uid: effective_server_uid(),
             peer_source,
             token: Arc::new(token),
+            sse_tickets: Arc::new(SseTicketStore::new()),
         }
     }
 
@@ -129,6 +256,7 @@ impl WebAccess {
             server_uid: effective_server_uid(),
             peer_source,
             token: Arc::new(token),
+            sse_tickets: Arc::new(SseTicketStore::new()),
         }
     }
 }
@@ -195,12 +323,7 @@ pub fn is_guarded_path(path: &str) -> bool {
     path.starts_with("/api/") || path == "/api" || path.contains("/api/")
 }
 
-pub fn classify_provided_token(
-    headers: &HeaderMap,
-    query: Option<&str>,
-    expected: &str,
-) -> ProvidedToken {
-    let mut rejected = false;
+fn classify_bearer_header(headers: &HeaderMap, expected: &str) -> ProvidedToken {
     if let Some(auth_val) = headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -211,31 +334,55 @@ pub fn classify_provided_token(
         if scheme.eq_ignore_ascii_case("bearer") {
             let tok = tok.trim();
             if tok.is_empty() {
-                rejected = true;
+                return ProvidedToken::Invalid;
             } else if token_matches(expected, tok) {
                 return ProvidedToken::Valid;
             } else {
-                rejected = true;
+                return ProvidedToken::Invalid;
             }
         } else {
-            rejected = true;
+            return ProvidedToken::Invalid;
         }
     }
-    if let Some(query) = query {
-        for pair in query.split('&') {
-            if let Some((k, v)) = pair.split_once('=')
-                && k == "token"
-            {
-                if v.is_empty() {
-                    rejected = true;
-                } else if token_matches(expected, v) {
-                    return ProvidedToken::Valid;
-                } else {
-                    rejected = true;
-                }
-                break;
-            }
+    ProvidedToken::Absent
+}
+
+fn extract_query_param<'a>(query: Option<&'a str>, key: &str) -> Option<&'a str> {
+    let query = query?;
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && k == key
+        {
+            return Some(v);
         }
+    }
+    None
+}
+
+fn classify_query_token(query: Option<&str>, expected: &str) -> ProvidedToken {
+    match extract_query_param(query, "token") {
+        Some("") => ProvidedToken::Invalid,
+        Some(v) if token_matches(expected, v) => ProvidedToken::Valid,
+        Some(_) => ProvidedToken::Invalid,
+        None => ProvidedToken::Absent,
+    }
+}
+
+pub fn classify_provided_token(
+    headers: &HeaderMap,
+    query: Option<&str>,
+    expected: &str,
+) -> ProvidedToken {
+    let mut rejected = false;
+    match classify_bearer_header(headers, expected) {
+        ProvidedToken::Valid => return ProvidedToken::Valid,
+        ProvidedToken::Invalid => rejected = true,
+        ProvidedToken::Absent => {}
+    }
+    match classify_query_token(query, expected) {
+        ProvidedToken::Valid => return ProvidedToken::Valid,
+        ProvidedToken::Invalid => rejected = true,
+        ProvidedToken::Absent => {}
     }
     if rejected {
         ProvidedToken::Invalid
@@ -396,11 +543,41 @@ pub fn check_guarded_request(
         return Ok(());
     }
 
-    let token_state = classify_provided_token(headers, query, access.token.as_str());
-    if token_state == ProvidedToken::Invalid {
-        return Err(unauthorized());
-    }
-    let has_valid = token_state == ProvidedToken::Valid;
+    let has_valid = if is_sse_path(&path) {
+        // FR-3871 (#367): SSE routes accept `Authorization: Bearer <token>` or a
+        // single-use path-bound `?ticket=`; `?token=` is refused when a token is required.
+        match classify_bearer_header(headers, access.token.as_str()) {
+            ProvidedToken::Valid => true,
+            ProvidedToken::Invalid => return Err(unauthorized()),
+            ProvidedToken::Absent => match extract_query_param(query, "ticket") {
+                Some(raw_ticket) => {
+                    let ticket = decode_query_component(raw_ticket);
+                    if access.sse_tickets.consume(&ticket, &path) {
+                        true
+                    } else {
+                        return Err(unauthorized());
+                    }
+                }
+                None => {
+                    let peer_ip = peer.map(|p| p.addr.ip());
+                    if effective_token_required(access, peer_ip, false) {
+                        return Err(unauthorized());
+                    }
+                    if classify_query_token(query, access.token.as_str()) == ProvidedToken::Invalid
+                    {
+                        return Err(unauthorized());
+                    }
+                    false
+                }
+            },
+        }
+    } else {
+        let token_state = classify_provided_token(headers, query, access.token.as_str());
+        if token_state == ProvidedToken::Invalid {
+            return Err(unauthorized());
+        }
+        token_state == ProvidedToken::Valid
+    };
 
     let peer_ip = peer.map(|p| p.addr.ip());
     if effective_token_required(access, peer_ip, has_valid) {
@@ -847,6 +1024,7 @@ mod tests {
             server_uid,
             peer_source: peer_src,
             token: Arc::new("tok".to_owned()),
+            sse_tickets: Arc::new(SseTicketStore::new()),
         };
         let peer: SocketAddr = "127.0.0.1:50001".parse().unwrap();
         let server_local: SocketAddr = "127.0.0.1:50000".parse().unwrap();
@@ -916,6 +1094,7 @@ mod tests {
             server_uid,
             peer_source: root_src,
             token: Arc::new("tok".to_owned()),
+            sse_tickets: Arc::new(SseTicketStore::new()),
         };
         let root_peer = PeerConnectInfo::with_local(peer, Some(server_local));
         assert!(
@@ -959,6 +1138,7 @@ mod tests {
                 reads: AtomicUsize::new(0),
             }) as Arc<dyn LocalPeerSource>,
             token: Arc::new("sekrit".to_owned()),
+            sse_tickets: Arc::new(SseTicketStore::new()),
         };
         let mut with_token = headers.clone();
         with_token.insert(

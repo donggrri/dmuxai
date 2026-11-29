@@ -780,18 +780,14 @@ function runsConnectStream(id) {
   runsStreamLines = 0;
   runsStreamTextSummaries = [];
   runsStreamStickBottom = true;
-  if (typeof EventSource === 'undefined') { return; }
-  var tok = runsToken();
+  if (typeof window.dmuxaiOpenEventSource !== 'function') { return; }
   var path = '/api/runs/' + encodeURIComponent(id) + '/stream';
-  if (tok) { path += '?token=' + encodeURIComponent(tok); }
-  try {
-    runsStreamSse = new EventSource(runsApiUrl(path));
-  } catch (err) {
-    return;
-  }
+  var stream = window.dmuxaiOpenEventSource(path);
+  if (!stream) { return; }
+  runsStreamSse = stream;
 
-  runsStreamSse.addEventListener('open', function (e) {
-    if (e.target !== runsStreamSse) { return; }
+  stream.addEventListener('open', function () {
+    if (stream !== runsStreamSse) { return; }
     runsResetStreamBackoff();
   });
 
@@ -858,8 +854,8 @@ function runsConnectStream(id) {
     runsStopStream();
   });
 
-  runsStreamSse.addEventListener('error', function (e) {
-    if (e.target !== runsStreamSse) { return; }
+  stream.addEventListener('error', function () {
+    if (stream !== runsStreamSse) { return; }
     if (!runsDetailRun || !runsIsActive(runsDetailRun.status)) {
       runsStopStream();
       return;

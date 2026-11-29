@@ -3120,4 +3120,37 @@ mod tests {
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(bytes.as_ref(), MD_VIEWER_JS.as_bytes());
     }
+
+    // TC-3871 (FR-3871, #367) + FR-3755/FR-3763 (#387): SSE EventSource uses
+    // short-lived tickets instead of `?token=` in URLs, and More panels disable
+    // write controls with a view-only hint.
+    #[test]
+    fn tc_3871_assets_use_sse_tickets_not_query_tokens() {
+        assert!(APP_JS.contains("/api/sse-ticket"));
+        assert!(APP_JS.contains("'ticket='"));
+        assert!(!APP_JS.contains("'token='"));
+        assert!(!APP_JS.contains("'?token=' + encodeURIComponent(token)"));
+        assert!(!BOARD_JS.contains("token="));
+        assert!(!RUNS_JS.contains("?token="));
+        assert!(RUNS_JS.contains("dmuxaiOpenEventSource"));
+        assert!(!ALL_PROJECTS_JS.contains("?token="));
+        assert!(ALL_PROJECTS_JS.contains("dmuxaiOpenEventSource"));
+
+        assert!(APP_JS.contains("window.dmuxaiIsViewOnly"));
+        for (name, js) in [
+            ("memory.js", MEMORY_JS),
+            ("skills.js", SKILLS_JS),
+            ("agent-prompts.js", AGENT_PROMPTS_JS),
+            ("runners.js", RUNNERS_JS),
+        ] {
+            assert!(
+                js.contains("panel-view-only"),
+                "{name} must render a view-only hint"
+            );
+            assert!(
+                js.contains("dmuxai:snapshot"),
+                "{name} must react to snapshot view-only transitions"
+            );
+        }
+    }
 }

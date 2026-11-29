@@ -122,7 +122,9 @@
   /** @type {'none'|'no-token'|'disabled'|'enabled'} */
   var uiMode = 'none';
   var inFlight = 0;
+  var viewOnly = typeof window.dmuxaiIsViewOnly === 'function' ? !!window.dmuxaiIsViewOnly() : false;
 
+  var viewOnlyHintEl = null;
   var statusEl = null;
   var nameField = null;
   var nameInput = null;
@@ -135,17 +137,27 @@
   var saveBtn = null;
   var refreshTimer = null;
 
+  function syncViewOnlyState() {
+    if (viewOnlyHintEl) {
+      viewOnlyHintEl.hidden = !viewOnly;
+    }
+    if (targetSelect) { targetSelect.disabled = viewOnly; }
+    if (nameInput) { nameInput.disabled = viewOnly; }
+    if (textInput) { textInput.disabled = viewOnly; }
+    setBusy();
+  }
+
   function setBusy() {
     var busy = inFlight > 0;
     if (saveBtn) {
-      saveBtn.disabled = busy;
+      saveBtn.disabled = busy || viewOnly;
       saveBtn.textContent = busy ? 'Saving…' : 'Save';
       saveBtn.classList.toggle('is-busy', busy);
     }
     if (!pendingMount) { return; }
     var buttons = pendingMount.querySelectorAll('.memory-action-btn');
     for (var i = 0; i < buttons.length; i++) {
-      buttons[i].disabled = busy;
+      buttons[i].disabled = busy || viewOnly;
     }
   }
 
@@ -188,6 +200,7 @@
 
   function renderNoToken() {
     root.textContent = '';
+    viewOnlyHintEl = null;
     statusEl = null;
     metaEl = null;
     pendingMount = null;
@@ -206,6 +219,7 @@
 
   function renderMemoryOff() {
     root.textContent = '';
+    viewOnlyHintEl = null;
     statusEl = null;
     metaEl = null;
     pendingMount = null;
@@ -223,6 +237,7 @@
   }
 
   function proposalAction(path, busyLabel, doneLabel) {
+    if (viewOnly) { return Promise.resolve(); }
     setStatus(busyLabel, false);
     return withRequest(
       api('POST', path, undefined, true)
@@ -287,8 +302,14 @@
   function mountEnabledShell() {
     root.textContent = '';
     uiMode = 'enabled';
+    if (typeof window.dmuxaiIsViewOnly === 'function') {
+      viewOnly = !!window.dmuxaiIsViewOnly();
+    }
 
     root.appendChild(el('p', 'memory-popover-title', 'Memory'));
+    viewOnlyHintEl = el('p', 'hint panel-view-only', 'View-only mode: start dmuxai --web to save notes or review proposals.');
+    viewOnlyHintEl.hidden = !viewOnly;
+    root.appendChild(viewOnlyHintEl);
     metaEl = el('p', 'memory-meta');
     root.appendChild(metaEl);
 
@@ -366,9 +387,11 @@
     root.appendChild(contextDetails);
 
     onTargetChange();
+    syncViewOnlyState();
   }
 
   function onSaveClick() {
+    if (viewOnly) { return; }
     var text = textInput ? textInput.value.trim() : '';
     if (!text) {
       setStatus('Entry is empty', true);
@@ -451,6 +474,15 @@
     if (refreshTimer) { window.clearInterval(refreshTimer); }
     refreshTimer = window.setInterval(tickRefresh, REFRESH_MS);
   }
+
+  document.addEventListener('dmuxai:snapshot', function (ev) {
+    var snap = ev && ev.detail;
+    var next = !!(snap && String(snap.source || '') === 'files');
+    if (next !== viewOnly) {
+      viewOnly = next;
+      syncViewOnlyState();
+    }
+  });
 
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', start);

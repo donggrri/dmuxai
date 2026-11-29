@@ -39,11 +39,28 @@
   var root = document.getElementById('agent-prompts-popover');
   if (!toggle || !root) { return; }
 
+  var viewOnly = typeof window.dmuxaiIsViewOnly === 'function' ? !!window.dmuxaiIsViewOnly() : false;
+  var lastData = null;
+  var lastError = null;
+
+  function currentViewOnly() {
+    if (typeof window.dmuxaiIsViewOnly === 'function') {
+      viewOnly = !!window.dmuxaiIsViewOnly();
+    }
+    return viewOnly;
+  }
+
   function rowClass(row) { return 'agent-prompt-row system-prompt-row'; }
 
   function render(data, error) {
+    lastData = data;
+    lastError = error;
+    var ro = currentViewOnly();
     root.replaceChildren();
     root.appendChild(el('h2', 'memory-title', 'System prompts'));
+    if (ro) {
+      root.appendChild(el('p', 'hint panel-view-only', 'View-only mode: start dmuxai --web to edit system prompts.'));
+    }
     if (error) { root.appendChild(el('p', 'memory-error', error)); }
     var runners = (data && data.runners) || [];
     var def = (data && data.default) || null;
@@ -69,8 +86,10 @@
       if (row.set && row.preview) {
         ta.placeholder = 'Current: ' + row.preview;
       }
+      ta.disabled = ro;
       ta.setAttribute('aria-label', 'System prompt for ' + row.runner);
       var sel = el('select', 'agent-prompt-inject');
+      sel.disabled = ro;
       ['session', 'always'].forEach(function (v) {
         var opt = el('option', '', v);
         opt.value = v;
@@ -79,9 +98,12 @@
       });
       var save = el('button', 'btn btn-primary', 'Save');
       save.type = 'button';
+      save.disabled = ro;
       var clear = el('button', 'btn btn-secondary', 'Clear');
       clear.type = 'button';
+      clear.disabled = ro;
       save.addEventListener('click', function () {
+        if (currentViewOnly()) { return; }
         api('POST', '/api/agent-prompts', {
           runner: row.runner,
           system_prompt: ta.value,
@@ -90,6 +112,7 @@
           .catch(function (err) { render(data, String(err.message || err)); });
       });
       clear.addEventListener('click', function () {
+        if (currentViewOnly()) { return; }
         api('POST', '/api/agent-prompts', {
           runner: row.runner,
           system_prompt: null,
@@ -126,6 +149,14 @@
     var open = root.hidden;
     setOpen(open);
     if (open) { load(); root.focus(); }
+  });
+  document.addEventListener('dmuxai:snapshot', function (ev) {
+    var snap = ev && ev.detail;
+    var next = !!(snap && String(snap.source || '') === 'files');
+    if (next !== viewOnly) {
+      viewOnly = next;
+      if (!root.hidden && lastData !== null) { render(lastData, lastError); }
+    }
   });
   document.addEventListener('keydown', function (event) {
     if (event.key === 'Escape' && !root.hidden) {

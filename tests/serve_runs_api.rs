@@ -386,15 +386,14 @@ fn tc_2808_run_stream_sse() {
     append_event_line(&events_path, 2, Some("0000000000000001"));
 
     let path = format!("/api/runs/{run_id}/stream");
-    let full_path = with_token(&path, Some(&fixture.token));
 
     let mut stream = TcpStream::connect(&fixture.authority).expect("connect");
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
         .expect("timeout");
     let req = format!(
-        "GET {full_path} HTTP/1.1\r\nHost: {}\r\nAccept: text/event-stream\r\nConnection: close\r\n\r\n",
-        fixture.authority
+        "GET {path} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nAccept: text/event-stream\r\nConnection: close\r\n\r\n",
+        fixture.authority, fixture.token
     );
     stream.write_all(req.as_bytes()).expect("write sse");
 
@@ -510,14 +509,13 @@ fn tc_2809_runs_api_read_only_and_masked() {
     );
 
     let path = format!("/api/runs/{run_id}/stream");
-    let full_path = with_token(&path, Some(&fixture.token));
     let mut stream = TcpStream::connect(&fixture.authority).expect("connect");
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
         .expect("timeout");
     let req = format!(
-        "GET {full_path} HTTP/1.1\r\nHost: {}\r\nAccept: text/event-stream\r\nConnection: close\r\n\r\n",
-        fixture.authority
+        "GET {path} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nAccept: text/event-stream\r\nConnection: close\r\n\r\n",
+        fixture.authority, fixture.token
     );
     stream.write_all(req.as_bytes()).expect("write sse");
 
@@ -602,14 +600,13 @@ fn tc_2816_approved_run_has_no_hint() {
 
     // Stream: approved is terminal, so the stream drains and ends (bounded wait).
     let path = format!("/api/runs/{approved_id}/stream");
-    let full_path = with_token(&path, Some(&fixture.token));
     let mut stream = TcpStream::connect(&fixture.authority).expect("connect");
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
         .expect("timeout");
     let req = format!(
-        "GET {full_path} HTTP/1.1\r\nHost: {}\r\nAccept: text/event-stream\r\nConnection: close\r\n\r\n",
-        fixture.authority
+        "GET {path} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nAccept: text/event-stream\r\nConnection: close\r\n\r\n",
+        fixture.authority, fixture.token
     );
     stream.write_all(req.as_bytes()).expect("write sse");
 
