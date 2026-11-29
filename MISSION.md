@@ -18,7 +18,7 @@ DmuxAI is a **Rust + Ratatui** terminal orchestrator. It does not scrape ANSI te
 
 6. **Platforms** — **Linux only** (WSL counts as Linux and keeps working). Native **Windows** support was dropped on 2026-10-22 (see [docs/plans/PLAN-drop-windows.md](docs/plans/PLAN-drop-windows.md)); the removal is revertable in one commit.
 
-7. **Model policy** — **Only `composer-2.5`** may be used or defaulted for any graph node, subagent, or DmuxAI routing default. No haiku, grok, sonnet, gpt, gemini, or `*-fast` models. Guards/tests enforce this in-repo. Exception (2026-10-17, dogfooding): a model the user picks with F2 for a non-Cursor runner is honored under that runner's policy (AGY `gemini-*-flash-*`; custom agents' `allowed_models`); graph defaults stay `composer-2.5`.
+7. **Model policy** — `composer-2.5` is the default for every graph node, subagent and DmuxAI routing default; repo graph definitions (`docs/dmuxai-graph.yaml`, `.cursor/agents/*`) stay `composer-2.5`. A model the user picks (F2, the dashboard model menu, `--model`) is honored under that runner's policy (2026-11-29): Cursor (cursor-agent) may use any non-fast model it offers, such as Sonnet, Opus or Gemini Neon; AGY any non-fast model; opencode `*-free`; custom agents their `allowed_models`. `*-fast` models are blocked in code for every runner (`[models] allow_fast` is a user-config opt-in for Cursor and AGY only). Flash models are never a default and can be hidden from pickers with `[models] hide_flash = true`.
 
 8. **Custom headless runners** — DmuxAI must be able to run **any headless agent CLI declared in config** (`[[agents.custom]]` in `dmuxai.toml`), not only the built-in primaries (see [docs/agents/custom-agents.md](docs/agents/custom-agents.md)).
 

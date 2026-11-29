@@ -46,7 +46,7 @@ Repository graph definitions, subagents and DmuxAI routing defaults use only `co
 
 | ID | Priority | Preconditions / trigger | Required observable result | Failure or boundary behavior | Evidence |
 | --- | --- | --- | --- | --- | --- |
-| FR-310 | Must | Repo graph/agent definitions and MISSION are scanned. | Only composer-2.5 appears as a model. | Any haiku/grok/sonnet/gpt/gemini/`*-fast` model fails the test. | TC-310 |
+| FR-310 | Must | Repo graph/agent definitions and MISSION are scanned. | Only composer-2.5 appears as a model in `docs/dmuxai-graph.yaml` and `.cursor/agents/*`; MISSION names composer-2.5 as the default and cursor-agent as the primary CLI. MISSION may name runtime models a user can pick on Cursor (any non-fast id, FR-2180). | Any haiku/grok/sonnet/gpt/gemini/`*-fast` model in a graph or agent definition fails the test. | TC-310 |
 | FR-311 | Must | Model id validated for graph roles. | Only `composer-2.5` accepted. | Ids containing `fast` or foreign models rejected. | TC-311 |
 | FR-312 | Must | User picked a model with F2 for the selected agent; planner proposes composer-2.5. | Request uses the F2 model. | — | TC-312 |
 | FR-313 | Must | No F2 selection; graph default composer-2.5. | Applied only when the runner is Cursor; AGY/others use provider default. | — | TC-313 |
