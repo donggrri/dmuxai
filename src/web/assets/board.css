@@ -524,6 +524,20 @@ body.board-modal-open {
   display: none;
 }
 
+.board-rules-json.board-rules-error {
+  border-color: var(--error-text);
+}
+
+.board-rules-error-text {
+  color: var(--error-text);
+  font-size: 0.8rem;
+  margin: 0.35rem 0;
+}
+
+.board-rules-error-text[hidden] {
+  display: none;
+}
+
 #board-badge.view-indicator,
 .board-badge.view-indicator {
   display: inline-block;

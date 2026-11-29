@@ -2272,14 +2272,16 @@ with sync_playwright() as p:
     reopened = json.loads(page.input_value('#board-rules-json'))
     out['reopened_shows_saved'] = reopened.get('rules') == edited['rules']
 
-    # Invalid rule: nothing changes on the server; the box is flagged.
+    # Invalid rule: nothing changes on the server; the box is flagged and the error text is shown.
     saved = server_rules(page)
     bad = dict(saved)
     bad['default_lane'] = 'nope'
     page.fill('#board-rules-json', json.dumps(bad))
     page.click('#board-rules-save')
     page.wait_for_function(
-        "() => document.getElementById('board-rules-json').classList.contains('board-rules-error')",
+        "() => document.getElementById('board-rules-json').classList.contains('board-rules-error')"
+        " && !document.getElementById('board-rules-error').hidden"
+        " && (document.getElementById('board-rules-error').textContent || '').trim().length > 0",
         timeout=10000)
     out['invalid_flagged'] = True
     out['server_unchanged_after_invalid'] = server_rules(page) == saved
@@ -2291,9 +2293,36 @@ with sync_playwright() as p:
       return {status: r.status, error: (await r.json()).error};
     }""")
     out['server_error'] = server_error
-    panel_text = page.inner_text('#board-rules-panel')
-    out['panel_shows_server_error'] = bool(server_error.get('error')) and server_error['error'] in (
-        panel_text + ' ' + page.inner_text('#board-notice'))
+    err_el_text = page.inner_text('#board-rules-error')
+    out['error_el_visible'] = page.locator('#board-rules-error').is_visible()
+    out['panel_shows_server_error'] = bool(server_error.get('error')) and server_error['error'] in err_el_text
+
+    # Editing the textarea clears the error text and error styling.
+    page.fill('#board-rules-json', json.dumps(bad, indent=2))
+    out['cleared_on_edit'] = (
+        not page.locator('#board-rules-error').is_visible()
+        and (page.text_content('#board-rules-error') or '') == ''
+        and not page.evaluate("() => document.getElementById('board-rules-json').classList.contains('board-rules-error')")
+    )
+
+    # Re-trigger error, then save valid rules: error text clears on successful save too.
+    page.click('#board-rules-save')
+    page.wait_for_function(
+        "() => !document.getElementById('board-rules-error').hidden",
+        timeout=10000)
+    page.evaluate(
+        "(v) => { document.getElementById('board-rules-json').value = v; }",
+        json.dumps(saved, indent=2),
+    )
+    page.click('#board-rules-save')
+    page.wait_for_function(
+        "() => document.getElementById('board-rules-error').hidden"
+        " && !document.getElementById('board-rules-json').classList.contains('board-rules-error')",
+        timeout=10000)
+    out['cleared_on_save'] = (
+        not page.locator('#board-rules-error').is_visible()
+        and (page.text_content('#board-rules-error') or '') == ''
+    )
 
     # Scripted PUT without the human headers is refused (403) and saves nothing.
     scripted = page.evaluate("""async () => {
@@ -2322,18 +2351,12 @@ print(json.dumps(out))
     assert_eq!(result["invalid_flagged"], true, "{result}");
     assert_eq!(result["server_unchanged_after_invalid"], true, "{result}");
     assert_eq!(result["server_error"]["status"], 400, "{result}");
+    assert_eq!(result["error_el_visible"], true, "{result}");
+    assert_eq!(result["panel_shows_server_error"], true, "{result}");
+    assert_eq!(result["cleared_on_edit"], true, "{result}");
+    assert_eq!(result["cleared_on_save"], true, "{result}");
     assert_eq!(result["scripted_status"], 403, "{result}");
     assert_eq!(result["server_unchanged_after_scripted"], true, "{result}");
-    if result["panel_shows_server_error"] == true {
-        println!("rules panel shows the server's error");
-    } else {
-        // KNOWN-BUG: an invalid rule only turns the textarea red; the server's
-        // error text ({}) is not shown (FR-3756). Becomes a hard check once fixed.
-        println!(
-            "KNOWN-BUG: board rules panel does not show the server error: {}",
-            result["server_error"]["error"]
-        );
-    }
 }
 
 // TC-3757 (FR-3757): board changes made outside the page show up without a reload.

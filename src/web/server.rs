@@ -1717,6 +1717,29 @@ async fn get_attachment(Ws(ws): Ws, Path(name): Path<String>) -> Response {
     }
 }
 
+async fn delete_attachment(Ws(ws): Ws, Path(name): Path<String>) -> Response {
+    if !ws.services.web_attached {
+        return error_json(StatusCode::FORBIDDEN, "view-only: start dmuxai --web");
+    }
+    let workspace = ws.hub.snapshot().workspace;
+    if workspace.is_empty() {
+        return error_json(StatusCode::CONFLICT, "no workspace");
+    }
+    let workspace_path = std::path::Path::new(&workspace);
+    match crate::web::attachments_api::delete_web_attachment(workspace_path, &name) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(crate::web::attachments_api::DeleteError::InvalidName) => {
+            error_json(StatusCode::BAD_REQUEST, "invalid attachment name")
+        }
+        Err(crate::web::attachments_api::DeleteError::NotFound) => {
+            error_json(StatusCode::NOT_FOUND, "attachment not found")
+        }
+        Err(crate::web::attachments_api::DeleteError::Io(_)) => {
+            error_json(StatusCode::INTERNAL_SERVER_ERROR, "internal")
+        }
+    }
+}
+
 /// `POST /api/command`: picker and lifecycle actions (SPEC-dashboard-parity
 /// FR-781). Answers with the updated session.
 async fn post_command(Ws(ws): Ws, ApiJson(command): ApiJson<SessionCommand>) -> Response {
@@ -2673,7 +2696,10 @@ pub fn build_router_with_directory_access(
                 crate::web::attachments_api::MAX_WEB_IMAGE_BYTES + 64 * 1024,
             )),
         )
-        .route("/api/attachments/{name}", get(get_attachment))
+        .route(
+            "/api/attachments/{name}",
+            get(get_attachment).delete(delete_attachment),
+        )
         .route("/api/prompt", post(post_prompt))
         .route("/api/command", post(post_command))
         .merge(crate::web::docs_api::router(state.workspaces.clone()))
@@ -9862,29 +9888,212 @@ esac
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
 
-        // FR-3758 names `DELETE /api/attachments/{name}` for chip removal. The
-        // route does not exist yet (the chip is removed client-side only).
-        let delete = axum::http::Request::builder()
-            .method("DELETE")
-            .uri(format!("/api/attachments/{first_name}"))
-            .header("Host", "localhost:7420")
-            .header("Origin", "http://localhost:7420")
-            .header("Authorization", format!("Bearer {token}"))
-            .body(axum::body::Body::empty())
-            .unwrap();
-        let resp = router.clone().oneshot(delete).await.unwrap();
+        // FR-3758: `DELETE /api/attachments/{name}` removes the stored upload
+        // and returns 204; a second delete or subsequent GET returns 404.
+        let delete = |name: &str| {
+            axum::http::Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/attachments/{name}"))
+                .header("Host", "localhost:7420")
+                .header("Origin", "http://localhost:7420")
+                .header("Authorization", format!("Bearer {token}"))
+                .body(axum::body::Body::empty())
+                .unwrap()
+        };
+        let resp = router.clone().oneshot(delete(&first_name)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
         let file = workspace
             .join(".dmuxai")
             .join("attachments")
             .join(&first_name);
-        if resp.status().is_success() {
-            assert!(!file.exists(), "DELETE must remove the stored attachment");
-        } else {
-            println!(
-                "KNOWN-BUG: DELETE /api/attachments/{{name}} returned {} (route missing; chip removal is client-side only)",
-                resp.status()
-            );
-            assert!(file.is_file());
+        assert!(!file.exists(), "DELETE must remove the stored attachment");
+        let resp = router.clone().oneshot(delete(&first_name)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        let resp = router
+            .clone()
+            .oneshot(get(format!("/api/attachments/{first_name}")))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    // TC-3758 (FR-3758): DELETE /api/attachments/{name} rejects traversal and bad names.
+    #[tokio::test]
+    async fn tc_3758_attachment_delete_rejects_traversal() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = std::fs::canonicalize(dir.path()).unwrap();
+        let outside = workspace.join("keep.txt");
+        std::fs::write(&outside, b"do not delete").unwrap();
+        let token = "att-del-trav".to_owned();
+        let hub = DashboardHub::new(SnapshotSource::Tui, workspace.display().to_string());
+        let services = DashboardServices {
+            web_attached: true,
+            ..DashboardServices::default()
+        };
+        let router = build_router_with(hub, token.clone(), allowed_localhost(), services);
+
+        let resp = router
+            .clone()
+            .oneshot(raw_request("POST", "/api/attachments", &token, make_png()))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let v: serde_json::Value = serde_json::from_str(&read_body(resp).await).unwrap();
+        let saved_name = v["name"].as_str().unwrap().to_owned();
+        let saved_file = workspace
+            .join(".dmuxai")
+            .join("attachments")
+            .join(&saved_name);
+
+        let del = |uri: &str| {
+            axum::http::Request::builder()
+                .method("DELETE")
+                .uri(uri)
+                .header("Host", "localhost:7420")
+                .header("Origin", "http://localhost:7420")
+                .header("Authorization", format!("Bearer {token}"))
+                .body(axum::body::Body::empty())
+                .unwrap()
+        };
+
+        for bad_uri in [
+            "/api/attachments/..",
+            "/api/attachments/..%2F..%2Fetc%2Fpasswd",
+            "/api/attachments/%2e%2e%2fkeep.txt",
+            "/api/attachments/sub%2Fweb-x.png",
+            "/api/attachments/a%5Cb.png",
+            "/api/attachments/web-x.png",
+        ] {
+            let resp = router.clone().oneshot(del(bad_uri)).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{bad_uri}");
         }
+        // Multi-segment traversal does not match the single-segment route (404).
+        let resp = router
+            .clone()
+            .oneshot(del("/api/attachments/../../etc/passwd"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+        // Well-formed but nonexistent attachment name returns 404.
+        let missing = "/api/attachments/web-0123456789abcdef0123456789abcdef.png";
+        let resp = router.clone().oneshot(del(missing)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+        assert!(outside.is_file(), "outside file must not be touched");
+        assert!(saved_file.is_file(), "valid upload must remain untouched");
+    }
+
+    // TC-3758 (FR-3758): DELETE /api/attachments/{name} enforces view-only (403),
+    // token auth (401), and tokenless write guard (403).
+    #[tokio::test]
+    async fn tc_3758_attachment_delete_view_only_and_auth() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = std::fs::canonicalize(dir.path()).unwrap();
+        let saved =
+            crate::web::attachments_api::save_web_attachment(&workspace, &make_png()).unwrap();
+        let token = "att-del-auth".to_owned();
+
+        // View-only `serve` refuses DELETE with 403 and keeps the file.
+        let view_only_router = build_router_with(
+            DashboardHub::new(SnapshotSource::Tui, workspace.display().to_string()),
+            token.clone(),
+            allowed_localhost(),
+            DashboardServices {
+                web_attached: false,
+                ..DashboardServices::default()
+            },
+        );
+        let resp = view_only_router
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/attachments/{}", saved.name))
+                    .header("Host", "localhost:7420")
+                    .header("Origin", "http://localhost:7420")
+                    .header("Authorization", format!("Bearer {token}"))
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert!(saved.path.is_file());
+
+        // Token-required `--web` refuses missing/wrong token with 401.
+        let web_router = build_router_with(
+            DashboardHub::new(SnapshotSource::Tui, workspace.display().to_string()),
+            token.clone(),
+            allowed_localhost(),
+            DashboardServices {
+                web_attached: true,
+                ..DashboardServices::default()
+            },
+        );
+        let resp = web_router
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/attachments/{}", saved.name))
+                    .header("Host", "localhost:7420")
+                    .header("Origin", "http://localhost:7420")
+                    .header("Authorization", "Bearer wrong")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        assert!(saved.path.is_file());
+
+        // Tokenless loopback `--web` enforces the same write guard as upload.
+        let tokenless_access = WebAccess::loopback(
+            token.clone(),
+            false,
+            IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            7420,
+            crate::web::local_peer::shared_peer_source(),
+        );
+        let tokenless_router = build_router_with_directory_access(
+            Arc::new(WorkspaceDirectory::single(
+                DashboardHub::new(SnapshotSource::Tui, workspace.display().to_string()),
+                DashboardServices {
+                    web_attached: true,
+                    ..DashboardServices::default()
+                },
+            )),
+            tokenless_access,
+        );
+        // Without Origin or X-Dmuxai-Client -> 403.
+        let resp = tokenless_router
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/attachments/{}", saved.name))
+                    .header("Host", "localhost:7420")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert!(saved.path.is_file());
+
+        // With X-Dmuxai-Client: 1 -> 204 and file removed.
+        let resp = tokenless_router
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/attachments/{}", saved.name))
+                    .header("Host", "localhost:7420")
+                    .header("X-Dmuxai-Client", "1")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+        assert!(!saved.path.exists());
     }
 }

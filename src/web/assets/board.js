@@ -1572,6 +1572,12 @@ function boardBindToolbar() {
       if (boardRulesOpen) { boardLoadRules(rulesPanel); }
     });
   }
+  var rulesArea = document.getElementById('board-rules-json');
+  if (rulesArea) {
+    rulesArea.addEventListener('input', function () {
+      boardSetRulesError(rulesPanel, '');
+    });
+  }
   var saveRules = document.getElementById('board-rules-save');
   if (saveRules) {
     saveRules.addEventListener('click', function () {
@@ -1592,7 +1598,26 @@ function boardBindToolbar() {
   }
 }
 
+function boardSetRulesError(panel, message) {
+  if (!panel) { return; }
+  var area = panel.querySelector('#board-rules-json');
+  var errEl = panel.querySelector('#board-rules-error');
+  var text = message ? String(message) : '';
+  if (area) {
+    if (text) {
+      area.classList.add('board-rules-error');
+    } else {
+      area.classList.remove('board-rules-error');
+    }
+  }
+  if (errEl) {
+    errEl.textContent = text;
+    errEl.hidden = !text;
+  }
+}
+
 function boardLoadRules(panel) {
+  boardSetRulesError(panel, '');
   boardFetchJson('GET', '/api/board/rules').then(function (rules) {
     var area = panel.querySelector('#board-rules-json');
     if (area) {
@@ -1607,12 +1632,12 @@ function boardSaveRules(panel) {
   try {
     var body = JSON.parse(area.value);
     boardFetchJson('PUT', '/api/board/rules', body, true).then(function () {
-      area.classList.remove('board-rules-error');
-    }).catch(function () {
-      area.classList.add('board-rules-error');
+      boardSetRulesError(panel, '');
+    }).catch(function (err) {
+      boardSetRulesError(panel, (err && err.message) ? err.message : 'Failed to save rules');
     });
   } catch (err) {
-    area.classList.add('board-rules-error');
+    boardSetRulesError(panel, (err && err.message) ? err.message : 'Invalid JSON');
   }
 }
 
