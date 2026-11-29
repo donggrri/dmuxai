@@ -26,6 +26,16 @@ All notable changes to dmuxai are listed here. Versions follow
 - Documentation and root `--help` alignment: update README Graph view wording/screenshot from subway map to horizontal swimlane timeline, add `DMUXAI_STATE_DIR` and `DMUXAI_CONFIG` to `dmuxai --help`, align `docs/API.md` `dmuxai run` flags (including `--progress` details and accurate `--graph` docs) with `dmuxai run --help`, and note in `docs/ROADMAP.md` that post-v0.3.0 releases are tracked in `CHANGELOG.md` and GitHub issues (#217).
 - Package metadata and MSRV: set `rust-version = "1.89"`, `repository`, `homepage`, and `readme = "README.md"` in `Cargo.toml`, and document Rust 1.89+ in `README.md` and `CONTRIBUTING.md` (#218).
 - README Linux / WSL release binary install steps: replace 404 tarball URLs with the real bare binary assets (`dmuxai-<version>-x86_64-linux-musl`, `dmuxai-<version>-x86_64-linux-gnu`) and `SHA256SUMS` verification (`sha256sum -c --ignore-missing SHA256SUMS`) (#320).
+- Web (`--web`): register the in-process workspace opener/closer before the HTTP server starts accepting connections so early `POST /api/workspace/switch` requests do not race onto the re-exec 202 path; `TC-876` also accepts 200 or 202 and polls until the new workspace is served (#279).
+
+### Tests
+
+- `tests/term_cli.rs`: pass an explicit `--since` cursor taken before emitting split ANSI/CR prompt writes in `tc_2622_wait_match_prompt_across_writes_with_ansi_and_cr` (#335).
+- `tests/web_dashboard_fullwidth.rs`: assert compact relative time format and ordering instead of exact `"2m"` values in `tc_1224_sessions_grouped_by_workspace_in_headless_chrome` and `tc_1211_inline_activity_rows_in_headless_chrome` (#255).
+- `tests/web_session_sidebar.rs`: isolate per-invocation temp state/data/config directories (`XDG_STATE_HOME`, `XDG_DATA_HOME`, `DMUXAI_STATE_DIR`, `DMUXAI_DATA_DIR`, `XDG_CONFIG_HOME`, `HOME`) (#288) and use auto-re-resolving Playwright locators instead of detached `query_selector` handles (#204).
+- `tests/web_runs_view.rs`: wait deterministically for the initial runs default check (`data-default-settled`) in `tc_2811_no_runs_keeps_chat_default` (#339) and use atomic manifest writes plus deadline waits for stream/approval/graph/exit state in `tc_2813_run_detail_live_and_approval` (#344).
+- `src/web/board_api.rs`: wait for background ask lock release and poll `POST /api/board/{id}/run` past transient 409 responses in `board_http_ask_and_run_view_only_vs_web` (#351).
+- `tests/web_workspace_open.rs`: use `common::PROBE_DEADLINE` for clean quit exit in `tc_1985_graph_continue_without_waiting_gate_errors` and `tc_1471_open_in_new_window_starts_headless_dashboard` (#352).
 
 ## [0.5.0] - 2026-11-28
 

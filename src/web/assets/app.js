@@ -4640,10 +4640,16 @@ function maybeAbortServeRunsDefault(snap) {
   }
 }
 
+function markServeRunsDefaultSettled() {
+  var panel = $('runs');
+  if (panel) { panel.setAttribute('data-default-settled', '1'); }
+}
+
 function tryServeRunsDefault(snap) {
   if (serveRunsDefaultDone) { return; }
   if (String(snap.source || '') !== 'files' || readCenterView() || centerView) {
     serveRunsDefaultDone = true;
+    markServeRunsDefaultSettled();
     return;
   }
   serveRunsDefaultDone = true;
@@ -4652,17 +4658,23 @@ function tryServeRunsDefault(snap) {
   var fetchList = window.dmuxaiFetchRunsList;
   if (typeof fetchList !== 'function') {
     serveRunsDefaultPending = false;
+    markServeRunsDefaultSettled();
     return;
   }
   fetchList().then(function (runs) {
     serveRunsDefaultPending = false;
-    if (serveRunsDefaultAborted || centerView || readCenterView()) { return; }
+    if (serveRunsDefaultAborted || centerView || readCenterView()) {
+      markServeRunsDefaultSettled();
+      return;
+    }
     if (runs && runs.length > 0) {
       setCenterView('runs', { persist: false, focus: false });
       runsAutoOpened = true;
     }
+    markServeRunsDefaultSettled();
   }).catch(function () {
     serveRunsDefaultPending = false;
+    markServeRunsDefaultSettled();
   });
 }
 

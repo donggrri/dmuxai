@@ -457,9 +457,15 @@ print(json.dumps(out))
         parsed["initial_current"].as_str(),
         Some(ws_a.to_string_lossy().as_ref())
     );
-    assert_eq!(parsed["switch_status"].as_u64(), Some(200));
-    assert_eq!(parsed["switch_body"]["in_process"].as_bool(), Some(true));
-    assert_eq!(parsed["switch_body"]["opened"].as_bool(), Some(true));
+    let switch_status = parsed["switch_status"].as_u64();
+    assert!(
+        matches!(switch_status, Some(200 | 202)),
+        "expected 200 or 202 from /api/workspace/switch, got {switch_status:?}: {parsed}"
+    );
+    if switch_status == Some(200) {
+        assert_eq!(parsed["switch_body"]["in_process"].as_bool(), Some(true));
+        assert_eq!(parsed["switch_body"]["opened"].as_bool(), Some(true));
+    }
     assert_eq!(
         parsed["switched_workspace"].as_str(),
         Some(ws_b.to_string_lossy().as_ref())

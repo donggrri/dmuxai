@@ -114,6 +114,8 @@ pub struct ServerConfig {
     pub max_workspaces: usize,
     pub peer_source: Option<Arc<dyn LocalPeerSource>>,
     pub services: DashboardServices,
+    pub workspace_opener: Option<tokio::sync::mpsc::Sender<crate::web::directory::OpenRequest>>,
+    pub workspace_closer: Option<tokio::sync::mpsc::Sender<crate::web::directory::CloseRequest>>,
 }
 
 impl ServerConfig {
@@ -130,6 +132,8 @@ impl ServerConfig {
             max_workspaces: crate::web::directory::DEFAULT_MAX_WORKSPACES,
             peer_source: None,
             services,
+            workspace_opener: None,
+            workspace_closer: None,
         }
     }
 }
@@ -2808,6 +2812,12 @@ pub async fn start_server(
         config.services,
         config.max_workspaces,
     ));
+    if let Some(opener) = config.workspace_opener {
+        workspaces.set_opener(opener);
+    }
+    if let Some(closer) = config.workspace_closer {
+        workspaces.set_closer(closer);
+    }
     let loopback_router =
         build_router_with_directory_access(workspaces.clone(), primary_access.clone());
     let loopback_make = loopback_router
@@ -2995,6 +3005,8 @@ mod tests {
             max_workspaces: crate::web::directory::DEFAULT_MAX_WORKSPACES,
             peer_source: Some(mock.clone()),
             services: DashboardServices::default(),
+            workspace_opener: None,
+            workspace_closer: None,
         };
         let extra = wsl_extra_listener_access(&config, 7420, mock);
         let (listen_ip, access) = extra.expect("extra listener in nat mode");
@@ -3031,6 +3043,8 @@ mod tests {
             max_workspaces: crate::web::directory::DEFAULT_MAX_WORKSPACES,
             peer_source: Some(bind_mock),
             services: DashboardServices::default(),
+            workspace_opener: None,
+            workspace_closer: None,
         };
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {

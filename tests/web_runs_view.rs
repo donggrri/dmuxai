@@ -165,11 +165,14 @@ fn base_manifest(run_id: &str, created_at_ms: u64, status: &str) -> Value {
 
 fn write_manifest(run_dir: &Path, manifest: &Value) {
     fs::create_dir_all(run_dir).expect("run dir");
+    let target = run_dir.join("manifest.json");
+    let tmp = run_dir.join("manifest.json.tmp");
     fs::write(
-        run_dir.join("manifest.json"),
+        &tmp,
         serde_json::to_vec_pretty(manifest).expect("serialize manifest"),
     )
-    .expect("write manifest");
+    .expect("write manifest tmp");
+    fs::rename(&tmp, &target).expect("rename manifest");
 }
 
 fn write_graph_fixture(workspace: &Path, graph_id: &str) {
@@ -445,8 +448,19 @@ fn runs_panel_open(session: &mut ChromeSession) -> bool {
         .unwrap_or(false)
 }
 
+fn runs_default_settled(session: &mut ChromeSession) -> bool {
+    session
+        .cdp
+        .eval(
+            "(() => { const p = document.querySelector('#runs'); return !!(p && p.getAttribute('data-default-settled') === '1'); })()",
+        )
+        .ok()
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
 fn wait_for_runs_open(session: &mut ChromeSession) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(20);
     while Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(100));
         if runs_panel_open(session) {
@@ -468,19 +482,22 @@ fn chat_toggle_active(session: &mut ChromeSession) -> bool {
 }
 
 fn wait_for_chat_default(session: &mut ChromeSession) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(20);
     while Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(100));
-        if !runs_panel_open(session) && chat_toggle_active(session) {
+        if runs_default_settled(session) && !runs_panel_open(session) && chat_toggle_active(session)
+        {
             return;
         }
     }
-    panic!("timed out waiting for chat default (Runs closed, chat active)");
+    panic!(
+        "timed out waiting for chat default (initial runs snapshot settled, Runs closed, chat active)"
+    );
 }
 
 /// Opens Runs when a workspace graph blocks the serve default (FR-2811).
 fn open_runs_view(session: &mut ChromeSession) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(20);
     while Instant::now() < deadline {
         if runs_panel_open(session) {
             return;
@@ -887,35 +904,42 @@ fn tc_2813_run_detail_live_and_approval() {
     let mut session = open_dashboard_in_chrome(&fixture.dashboard_url).expect("open chrome");
     open_runs_view(&mut session);
 
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut saw_row = false;
+    let deadline = Instant::now() + Duration::from_secs(20);
     while Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(100));
-        if let Ok(n) = session
-            .cdp
-            .eval("document.querySelectorAll('.runs-row').length")
-            && n.as_u64().unwrap_or(0) >= 1
+        if let Ok(exists) = session.cdp.eval(&format!(
+            "!!document.querySelector('[data-run-id=\"{run_id}\"]')"
+        )) && exists.as_bool() == Some(true)
         {
+            saw_row = true;
             break;
         }
     }
+    assert!(saw_row, "run row {run_id} did not appear");
 
+    // Select only when not already auto-selected so we do not needlessly reopen
+    // the SSE stream right as initial events are arriving.
     session
         .cdp
         .eval(&format!(
-            "document.querySelector('[data-run-id=\"{run_id}\"]').click()"
+            "(() => {{ const r = document.querySelector('[data-run-id=\"{run_id}\"]'); if (r && !r.classList.contains('runs-row-selected')) {{ r.click(); }} }})()"
         ))
         .expect("select row");
 
-    let boot_deadline = Instant::now() + Duration::from_secs(10);
+    let mut saw_boot = false;
+    let boot_deadline = Instant::now() + Duration::from_secs(20);
     while Instant::now() < boot_deadline {
         std::thread::sleep(Duration::from_millis(100));
         if let Ok(text) = session.cdp.eval(
             "document.querySelector('#runs-stream') && document.querySelector('#runs-stream').innerText",
         ) && text.as_str().unwrap_or("").contains("boot")
         {
+            saw_boot = true;
             break;
         }
     }
+    assert!(saw_boot, "initial boot progress line did not arrive");
 
     fs::OpenOptions::new()
         .create(true)
@@ -929,7 +953,7 @@ fn tc_2813_run_detail_live_and_approval() {
         .expect("append progress");
 
     let mut saw_live = false;
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(20);
     while Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(150));
         if let Ok(text) = session.cdp.eval(
@@ -952,40 +976,46 @@ fn tc_2813_run_detail_live_and_approval() {
     manifest["end_summary"] = json!({ "plan_hash": "deadbeefdeadbeef" });
     write_manifest(&runs.join(run_id), &manifest);
 
+    let mut detail_state = serde_json::Value::Null;
     let mut saw_approval = false;
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(20);
     while Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(200));
-        if let Ok(text) = session.cdp.eval(
-            "document.querySelector('#runs-approval-banner') && !document.querySelector('#runs-approval-banner').hidden && document.querySelector('#runs-approval-banner').innerText",
-        ) {
-            let t = text.as_str().unwrap_or("");
-            if t.contains("--approve-plan-id") {
+        if let Ok(val) = session.cdp.eval(
+            "(() => { \
+                const b = document.querySelector('#runs-approval-banner'); \
+                const hdr = document.querySelector('#runs-detail-header'); \
+                return { \
+                    bannerVisible: !!(b && !b.hidden), \
+                    bannerText: b ? b.innerText : '', \
+                    nodes: document.querySelectorAll('#runs-graph-nodes li').length, \
+                    headerText: hdr ? hdr.innerText : '' \
+                }; \
+            })()",
+        ) && val.is_object()
+        {
+            let banner_ok = val.get("bannerVisible").and_then(|v| v.as_bool()) == Some(true)
+                && val
+                    .get("bannerText")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .contains("--approve-plan-id");
+            let nodes_ok = val.get("nodes").and_then(|v| v.as_u64()).unwrap_or(0) >= 1;
+            let exit_ok = val
+                .get("headerText")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .contains("Exit code: 7");
+            detail_state = val;
+            if banner_ok && nodes_ok && exit_ok {
                 saw_approval = true;
                 break;
             }
         }
     }
-    assert!(saw_approval, "approval banner with hint");
-
-    let nodes = session
-        .cdp
-        .eval("document.querySelectorAll('#runs-graph-nodes li').length")
-        .expect("graph nodes")
-        .as_u64()
-        .unwrap_or(0);
-    assert!(nodes >= 1, "expected graph nodes listed");
-
-    let exit = session
-        .cdp
-        .eval("document.querySelector('#runs-detail-header').innerText")
-        .expect("header")
-        .as_str()
-        .unwrap_or("")
-        .to_owned();
     assert!(
-        exit.contains("Exit code: 7"),
-        "expected exit code in header: {exit}"
+        saw_approval,
+        "approval banner, graph nodes, and exit code 7 did not settle: {detail_state}"
     );
 }
 

@@ -64,6 +64,7 @@ fn tc_863_session_sidebar_renders_in_headless_chrome() {
     let home = tempfile::tempdir().expect("temp home");
     let config_home = tempfile::tempdir().expect("temp config");
     let state = tempfile::tempdir().expect("temp state");
+    let data_home = tempfile::tempdir().expect("temp data");
     let config = format!(
         "{}{}",
         dmuxai::settings::WORKFLOW_SPEC_FIRST_OFF_TOML,
@@ -90,7 +91,10 @@ prompt_via = "arg"
             .current_dir(workspace.path())
             .env("HOME", home.path())
             .env("XDG_CONFIG_HOME", config_home.path())
+            .env("XDG_STATE_HOME", state.path())
+            .env("XDG_DATA_HOME", data_home.path())
             .env("DMUXAI_STATE_DIR", state.path())
+            .env("DMUXAI_DATA_DIR", data_home.path())
             .env("DMUXAI_TRUST_WORKSPACE_CONFIG", "1")
             .env_remove("DMUXAI_CONFIG")
             .env_remove("DMUXAI_WORKSPACE")
@@ -119,20 +123,26 @@ workspace_dir = sys.argv[3]
 home_dir = sys.argv[4]
 config_home = sys.argv[5]
 state_dir = sys.argv[6]
-port = int(sys.argv[7])
-token = sys.argv[8]
-screenshot_path = sys.argv[9]
+data_home = sys.argv[7]
+port = int(sys.argv[8])
+token = sys.argv[9]
+screenshot_path = sys.argv[10]
 
 pid, master_fd = pty.fork()
 if pid == 0:
     os.chdir(workspace_dir)
     os.environ["HOME"] = home_dir
     os.environ["XDG_CONFIG_HOME"] = config_home
+    os.environ["XDG_STATE_HOME"] = state_dir
+    os.environ["XDG_DATA_HOME"] = data_home
     os.environ["DMUXAI_STATE_DIR"] = state_dir
+    os.environ["DMUXAI_DATA_DIR"] = data_home
     os.environ["TERM"] = "xterm-256color"
     os.environ["DMUXAI_WEB_TOKEN"] = token
     os.environ.pop("DMUXAI_CONFIG", None)
     os.environ.pop("DMUXAI_WORKSPACE", None)
+    os.environ.pop("DMUXAI_WEB_REQUIRE_TOKEN", None)
+    os.environ.pop("DMUXAI_WEB_TOKEN_REQUIRED", None)
     winsize = struct.pack("HHHH", 40, 120, 0, 0)
     try:
         fcntl.ioctl(sys.stdout.fileno(), termios.TIOCSWINSZ, winsize)
@@ -222,7 +232,7 @@ try:
         out["initial_rows"] = initial_rows
 
         second_id = initial_rows[1]["id"]
-        pg.locator("#sessions-list .sessions-row").nth(1).click()
+        pg.locator(f'#sessions-list .sessions-row[data-id="{second_id}"]').click()
         try:
             pg.wait_for_function(
                 """expectedId => {
@@ -241,19 +251,23 @@ try:
         out["after_switch_rows"] = rows_snapshot(pg)
 
         prev_count = len(out["after_switch_rows"])
-        pg.click("#sessions-new")
+        pg.locator("#sessions-new").click()
         pg.wait_for_function(
             f"{TOTAL_ROWS} === {prev_count + 1}",
             timeout=15000,
         )
-        more_btn = pg.query_selector("#sessions-list .sessions-more-btn[aria-expanded='false']")
-        if more_btn:
-            more_btn.click()
+        more_btn = pg.locator("#sessions-list .sessions-more-btn[aria-expanded='false']")
+        if more_btn.count() > 0:
+            more_btn.first.click()
+            pg.wait_for_function(
+                f"document.querySelectorAll('#sessions-list .sessions-row').length === {prev_count + 1}",
+                timeout=15000,
+            )
         out["after_new_rows"] = rows_snapshot(pg)
 
         pg.screenshot(path=screenshot_path)
 
-        pg.click("#sessions-close")
+        pg.locator("#sessions-close").click()
         pg.wait_for_function(
             "!document.querySelector('#sessions-sidebar').classList.contains('open')",
             timeout=15000,
@@ -290,12 +304,16 @@ print(json.dumps(out))
         .arg(home.path())
         .arg(config_home.path())
         .arg(state.path())
+        .arg(data_home.path())
         .arg(port.to_string())
         .arg(token)
         .arg(&screenshot_file)
         .env("DMUXAI_TRUST_WORKSPACE_CONFIG", "1")
         .env("XDG_CONFIG_HOME", config_home.path())
+        .env("XDG_STATE_HOME", state.path())
+        .env("XDG_DATA_HOME", data_home.path())
         .env("DMUXAI_STATE_DIR", state.path())
+        .env("DMUXAI_DATA_DIR", data_home.path())
         .env_remove("DMUXAI_CONFIG")
         .env_remove("DMUXAI_WORKSPACE")
         .stdout(Stdio::piped())
