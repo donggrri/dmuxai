@@ -3218,10 +3218,10 @@ impl App {
                 "workspace switch in progress".to_owned(),
             ));
         }
-        // SPEC-grill-interview FR-3910: answers need the human interview card.
+        // SPEC-grill-interview FR-3910, FR-4003: answers need the human interview card.
         if self.grill.is_some() {
             return Err(RunTodoError::Busy(
-                "a grill interview is open; answer it in the interview card or the TUI".to_owned(),
+                "a grill interview is open; answer or cancel it in the Grill interview card above the chat composer (or run `dmuxai interview cancel <id>` / use the TUI)".to_owned(),
             ));
         }
         let display_text = text.clone();

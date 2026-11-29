@@ -1056,16 +1056,31 @@
     li.setAttribute('aria-label', 'Grill interview');
     li.setAttribute('data-parity', 'interview');
     var head = el('div', 'chat-aux-head');
-    var waiting = record && (record.next === 'await_answers' || record.next === 'await_confirmation');
-    head.appendChild(waiting ? el('span', 'chat-aux-icon chat-aux-warn', '?') : el('span', 'spinner'));
+    var nextEnum = window.DMUXAI_INTERVIEW_NEXT || {
+      ANSWERS: 'answers', CONFIRM: 'confirm', WRITE_DOCS: 'write_docs', DONE: 'done', CANCELLED: 'cancelled'
+    };
+    var st = record && (typeof window.dmuxaiInterviewState === 'function'
+      ? window.dmuxaiInterviewState(record) : record.next);
+    var waiting = st === nextEnum.ANSWERS || st === nextEnum.CONFIRM;
+    var terminal = st === nextEnum.DONE || st === nextEnum.CANCELLED;
+    if (waiting) {
+      head.appendChild(el('span', 'chat-aux-icon chat-aux-warn', '?'));
+    } else if (terminal) {
+      head.appendChild(el('span', 'chat-aux-icon ' + (st === nextEnum.DONE ? 'chat-aux-ok' : 'chat-aux-neutral'),
+        st === nextEnum.DONE ? '\u2713' : '\u2013'));
+    } else {
+      head.appendChild(el('span', 'spinner'));
+    }
     var title = !record ? 'Interviewing\u2026'
-      : record.next === 'await_confirmation' ? 'Confirm the interview decisions'
-      : record.next === 'await_answers' ? 'Grill interview \u00b7 round ' + record.round + ' of ' + record.max_rounds
-      : record.next === 'write_docs' ? 'Writing the SPEC and PLAN\u2026' : 'Interviewing\u2026';
+      : st === nextEnum.CONFIRM ? 'Confirm the interview decisions'
+      : st === nextEnum.ANSWERS ? 'Grill interview \u00b7 round ' + record.round + ' of ' + record.max_rounds
+      : record.next === nextEnum.WRITE_DOCS ? 'Writing the SPEC and PLAN\u2026'
+      : st === nextEnum.DONE ? 'Interview complete'
+      : st === nextEnum.CANCELLED ? 'Interview cancelled' : 'Interviewing\u2026';
     head.appendChild(el('span', 'chat-aux-text', title));
     li.appendChild(head);
     if (!record) { return li; }
-    if (record.next === 'await_answers') {
+    if (st === nextEnum.ANSWERS) {
       var list = el('ol', 'chat-aux-interview-questions');
       (record.questions || []).forEach(function (q) {
         var item = el('li', 'chat-aux-interview-q');
@@ -1075,7 +1090,7 @@
         list.appendChild(item);
       });
       li.appendChild(list);
-    } else if (record.next === 'await_confirmation') {
+    } else if (st === nextEnum.CONFIRM) {
       var decisions = el('ul', 'chat-aux-interview-decisions');
       (record.decisions || []).forEach(function (d) { decisions.appendChild(el('li', null, d)); });
       li.appendChild(decisions);
@@ -1083,7 +1098,7 @@
     if (record.error) { li.appendChild(el('div', 'chat-aux-note', record.error)); }
     if (!waiting) { return li; }
     var ta = null;
-    if (record.next === 'await_answers') {
+    if (st === nextEnum.ANSWERS) {
       ta = document.createElement('textarea');
       ta.className = 'chat-aux-interview-answer';
       ta.rows = 2;
@@ -1105,7 +1120,7 @@
       li.appendChild(ta);
     }
     var actions = el('div', 'chat-aux-actions');
-    var specs = record.next === 'await_answers'
+    var specs = st === nextEnum.ANSWERS
       ? [['Send answers', 'answer', 'btn-primary'], ['Accept all recommended', 'accept', ''],
         ['Wrap up', 'wrap', ''], ['Cancel', 'cancel', 'btn-danger']]
       : [['Confirm and write SPEC + PLAN', 'confirm', 'btn-primary'], ['Cancel', 'cancel', 'btn-danger']];
@@ -3017,13 +3032,20 @@
     var entries = session.commands.map(function (c) {
       return { value: c.name, label: c.name, hint: c.description, parity: PARITY_IDS[c.name] };
     });
-    showOverlay('Commands', entries, function (v) {
+    showOverlay('Commands', entries, function (v, args) {
+      if (fromSlash && args) {
+        sendPrompt(v + ' ' + args);
+        return;
+      }
       var action = ACTIONS[v];
       if (action) { action(); } else { sendPrompt(v); }
-    }, filter, true, fromSlash ? function () {
-      // Esc after typing "/" keeps the slash so a raw command can be typed.
-      ui.input.value = '/';
-    } : null);
+    }, filter, true, fromSlash ? function (rawQuery) {
+      // FR-4005: Esc/close after typing "/" restores the full typed text.
+      var restored = '/' + (rawQuery || '');
+      ui.input.value = restored;
+      ui.input.selectionStart = ui.input.selectionEnd = restored.length;
+      autoGrowInput();
+    } : null, !!fromSlash);
   }
 
   function ask(title, entries, onPick) {
@@ -3058,7 +3080,7 @@
     input.focus();
   }
 
-  function showOverlay(title, entries, onPick, filter, withFilter, onEscape) {
+  function showOverlay(title, entries, onPick, filter, withFilter, onEscape, fromSlash) {
     closePalette();
     var overlay = el('div', 'session-overlay');
     overlay.setAttribute('data-parity', 'escape');
@@ -3077,10 +3099,24 @@
     var cursor = 0;
     var visible = [];
 
+    function splitSlashQuery() {
+      var raw = input.value;
+      var trimmed = raw.trim();
+      var sp = trimmed.search(/\s/);
+      if (sp < 0) { return { cmd: trimmed.toLowerCase(), args: '' }; }
+      return { cmd: trimmed.slice(0, sp).toLowerCase(), args: trimmed.slice(sp + 1).trim() };
+    }
+
     function draw() {
-      var q = input.value.trim().toLowerCase();
+      var q = fromSlash ? splitSlashQuery().cmd : input.value.trim().toLowerCase();
       visible = entries.filter(function (e) {
-        return !q || e.label.toLowerCase().indexOf(q) >= 0 || (e.hint || '').toLowerCase().indexOf(q) >= 0;
+        if (!q) { return true; }
+        var label = e.label.toLowerCase();
+        if (fromSlash) {
+          var bare = label.charAt(0) === '/' ? label.slice(1) : label;
+          return label.indexOf(q) >= 0 || bare.indexOf(q) >= 0;
+        }
+        return label.indexOf(q) >= 0 || (e.hint || '').toLowerCase().indexOf(q) >= 0;
       });
       if (cursor >= visible.length) { cursor = Math.max(0, visible.length - 1); }
       list.textContent = '';
@@ -3098,9 +3134,19 @@
     }
 
     function pick(entry) {
-      if (!entry || entry.disabled) { return; }
+      if (!entry) {
+        if (fromSlash && onEscape) {
+          var raw = input.value;
+          closePalette();
+          onEscape(raw);
+          ui.input.focus();
+        }
+        return;
+      }
+      if (entry.disabled) { return; }
+      var args = fromSlash ? splitSlashQuery().args : '';
       closePalette();
-      onPick(entry.value);
+      onPick(entry.value, args);
     }
 
     input.addEventListener('input', function () { cursor = 0; draw(); });
@@ -3108,15 +3154,22 @@
       if (e.isComposing || e.keyCode === 229) { return; }
       if (e.key === 'Escape') {
         e.preventDefault();
+        var raw = input.value;
         closePalette();
-        if (onEscape) { onEscape(); }
+        if (onEscape) { onEscape(raw); }
         ui.input.focus();
       }
       else if (e.key === 'ArrowDown') { e.preventDefault(); cursor = Math.min(cursor + 1, visible.length - 1); draw(); }
       else if (e.key === 'ArrowUp') { e.preventDefault(); cursor = Math.max(cursor - 1, 0); draw(); }
       else if (e.key === 'Enter') { e.preventDefault(); pick(visible[cursor]); }
     });
-    overlay.addEventListener('click', function (e) { if (e.target === overlay) { closePalette(); } });
+    overlay.addEventListener('click', function (e) {
+      if (e.target === overlay) {
+        var raw = input.value;
+        closePalette();
+        if (fromSlash && onEscape) { onEscape(raw); }
+      }
+    });
     overlay.appendChild(box);
     document.body.appendChild(overlay);
     palette = overlay;

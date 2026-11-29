@@ -3592,4 +3592,18 @@ mod tests {
         assert_eq!(link.mode.as_deref(), Some("edit"));
         unsafe { std::env::remove_var("DMUXAI_BOARD_CHILD_BIN") };
     }
+
+    // SPEC-web-grill-card-palette-board FR-4006, FR-4007, FR-4008 / TC-4005
+    #[test]
+    fn tc_4005_board_drawer_actions_and_dedupe() {
+        let js = crate::web::assets::BOARD_JS;
+        assert!(js.contains("board-drawer-actions"));
+        assert!(js.contains("board-drawer-approve"));
+        assert!(js.contains("board-drawer-request-changes"));
+        assert!(js.contains("board-drawer-reject"));
+        assert!(js.contains("board-drawer-lane"));
+        assert!(js.contains("board-drawer-open-chat"));
+        assert!(js.contains("boardIsVerdictOption"));
+        assert!(js.contains("Approved / Rejected (use Approve or Reject)"));
+    }
 }

@@ -3209,3 +3209,217 @@ with sync_playwright() as p:
         "{after}"
     );
 }
+
+// SPEC-web-grill-card-palette-board FR-4000, FR-4001, FR-4002 / TC-4002
+#[test]
+#[ignore = "needs Chrome and playwright; run with --ignored"]
+fn tc_4002_web_grill_interview_card_renders() {
+    let Some((chrome, python)) = prepare() else {
+        return;
+    };
+    let env = setup_env();
+    let (_guard, url) = start_web(&env, &[]);
+
+    let script = format!(
+        r##"{OPEN_BOARD}
+with sync_playwright() as p:
+    browser = p.chromium.launch(executable_path=chrome, headless=True, args=["--no-sandbox"])
+    page = browser.new_page(viewport={{"width": 1280, "height": 800}})
+    page.goto(url, wait_until="domcontentloaded")
+    page.wait_for_selector("body", timeout=15000)
+    res = page.evaluate("""() => {{
+      const nextEnum = window.DMUXAI_INTERVIEW_NEXT;
+      const stAnswers = window.dmuxaiInterviewState({{ next: 'answers' }});
+      const stConfirm = window.dmuxaiInterviewState({{ next: 'confirm' }});
+      const stDone = window.dmuxaiInterviewState({{ next: 'done' }});
+      const stCancelled = window.dmuxaiInterviewState({{ next: 'cancelled' }});
+      const stRunning = window.dmuxaiInterviewState({{ next: 'turn_running' }});
+      return {{ nextEnum, stAnswers, stConfirm, stDone, stCancelled, stRunning }};
+    }}""")
+    browser.close()
+    print(json.dumps({{"ok": True, "res": res}}))
+"##
+    );
+
+    let result = run_probe(&python, &chrome, &script, &[&url, ""]);
+    assert_eq!(result["ok"].as_bool(), Some(true), "{result}");
+    assert_eq!(result["res"]["stAnswers"], "answers");
+    assert_eq!(result["res"]["stConfirm"], "confirm");
+    assert_eq!(result["res"]["stDone"], "done");
+    assert_eq!(result["res"]["stCancelled"], "cancelled");
+    assert_eq!(result["res"]["stRunning"], "running");
+}
+
+// SPEC-web-grill-card-palette-board FR-4004, FR-4005 / TC-4004
+#[test]
+#[ignore = "needs Chrome and playwright; run with --ignored"]
+fn tc_4004_web_composer_slash_plan_args_and_esc() {
+    let Some((chrome, python)) = prepare() else {
+        return;
+    };
+    let env = setup_env();
+    let (_guard, url) = start_web(&env, &[]);
+
+    let script = format!(
+        r##"{OPEN_BOARD}
+with sync_playwright() as p:
+    browser = p.chromium.launch(executable_path=chrome, headless=True, args=["--no-sandbox"])
+    page = browser.new_page(viewport={{"width": 1280, "height": 800}})
+    prompts = []
+    def on_route(route):
+        if route.request.method == "POST" and "/api/prompt" in route.request.url:
+            prompts.append(route.request.post_data or "")
+            route.fulfill(status=200, content_type="application/json", body='{{"ok":true}}')
+        else:
+            route.continue_()
+    page.route("**/api/prompt*", on_route)
+    page.goto(url, wait_until="domcontentloaded")
+    chat_btn = page.locator('[data-view="chat"]')
+    if chat_btn.count():
+        chat_btn.first.click()
+    page.wait_for_selector("textarea.session-input", timeout=15000)
+    inp = page.locator("textarea.session-input")
+    inp.click()
+    page.keyboard.type("/unknown foo", delay=15)
+    page.keyboard.press("Escape")
+    restored = inp.input_value()
+    inp.fill("")
+    inp.click()
+    page.keyboard.type("/plan add a div function", delay=15)
+    page.keyboard.press("Enter")
+    page.wait_for_timeout(400)
+    browser.close()
+    print(json.dumps({{"ok": True, "restored": restored, "prompts": prompts}}))
+"##
+    );
+
+    let result = run_probe(&python, &chrome, &script, &[&url, ""]);
+    assert_eq!(result["ok"].as_bool(), Some(true), "{result}");
+    assert_eq!(result["restored"], "/unknown foo", "{result}");
+    let prompts = result["prompts"].as_array().unwrap();
+    assert!(
+        !prompts.is_empty(),
+        "expected /plan prompt to be sent: {result}"
+    );
+    assert!(
+        prompts[0]
+            .as_str()
+            .unwrap_or("")
+            .contains("/plan add a div function"),
+        "{result}"
+    );
+}
+
+// SPEC-web-grill-card-palette-board FR-4006, FR-4007, FR-4009 / TC-4006
+#[test]
+#[ignore = "needs Chrome and playwright; run with --ignored"]
+fn tc_4006_board_drawer_actions_dedupe_and_done_lane() {
+    let Some((chrome, python)) = prepare() else {
+        return;
+    };
+    let env = setup_env();
+    let out = board_cli(
+        &env,
+        &[
+            "board",
+            "add",
+            "--title",
+            "Decision item 401",
+            "--summary",
+            "Summary 401",
+            "--kind",
+            "feature",
+            "--lane",
+            "needs_decision",
+            "--recommend",
+            "Approve",
+            "--option",
+            "Approve",
+            "--option",
+            "Reject",
+            "--option",
+            "Custom option",
+            "--json",
+        ],
+    );
+    assert!(out.status.success(), "{out:?}");
+    let dec: serde_json::Value = serde_json::from_slice(&out.stdout).expect("parse dec json");
+    let dec_id = dec["id"].as_str().expect("dec id").to_owned();
+
+    let _done = board_add(&env, "Done item 401", "Already done", "done");
+    let (_guard, url) = start_web(&env, &[]);
+
+    let script = format!(
+        r##"{OPEN_BOARD}
+with sync_playwright() as p:
+    browser = p.chromium.launch(executable_path=chrome, headless=True, args=["--no-sandbox"])
+    page = browser.new_page(viewport={{"width": 1280, "height": 800}})
+    open_board(page)
+    page.wait_for_selector(f'.board-decision-card[data-item-id="{{item_id}}"]', timeout=15000)
+    done_visible = page.evaluate("""() => {{
+      const cards = [...document.querySelectorAll('#board-lane-done .board-card-title')];
+      return cards.some(c => c.textContent.includes('Done item 401'));
+    }}""")
+    card_rejects = page.evaluate("""(id) => {{
+      const card = document.querySelector('.board-decision-card[data-item-id="' + id + '"]');
+      return [...card.querySelectorAll('button')].filter(b => b.textContent.trim() === 'Reject').length;
+    }}""", item_id)
+    open_item(page)
+    page.wait_for_selector("#board-drawer-actions", timeout=15000)
+    drawer_state = page.evaluate("""() => {{
+      const act = document.getElementById('board-drawer-actions');
+      return {{
+        hasApprove: !!document.getElementById('board-drawer-approve'),
+        hasReject: !!document.getElementById('board-drawer-reject'),
+        hasChanges: !!document.getElementById('board-drawer-request-changes'),
+        hasLane: !!document.getElementById('board-drawer-lane'),
+        hasOpenChat: !!document.getElementById('board-drawer-open-chat'),
+        rejectCount: [...act.querySelectorAll('button')].filter(b => b.textContent.trim() === 'Reject').length,
+        hasCustom: [...act.querySelectorAll('button')].some(b => b.textContent.trim() === 'Custom option'),
+      }};
+    }}""")
+    browser.close()
+    print(json.dumps({{"ok": True, "done_visible": done_visible, "card_rejects": card_rejects, "drawer": drawer_state}}))
+"##
+    );
+
+    let result = run_probe(&python, &chrome, &script, &[&url, &dec_id]);
+    assert_eq!(result["ok"].as_bool(), Some(true), "{result}");
+    assert_eq!(result["done_visible"].as_bool(), Some(true), "{result}");
+    assert_eq!(result["card_rejects"].as_i64(), Some(1), "{result}");
+    assert_eq!(
+        result["drawer"]["hasApprove"].as_bool(),
+        Some(true),
+        "{result}"
+    );
+    assert_eq!(
+        result["drawer"]["hasReject"].as_bool(),
+        Some(true),
+        "{result}"
+    );
+    assert_eq!(
+        result["drawer"]["hasChanges"].as_bool(),
+        Some(true),
+        "{result}"
+    );
+    assert_eq!(
+        result["drawer"]["hasLane"].as_bool(),
+        Some(true),
+        "{result}"
+    );
+    assert_eq!(
+        result["drawer"]["hasOpenChat"].as_bool(),
+        Some(true),
+        "{result}"
+    );
+    assert_eq!(
+        result["drawer"]["rejectCount"].as_i64(),
+        Some(1),
+        "{result}"
+    );
+    assert_eq!(
+        result["drawer"]["hasCustom"].as_bool(),
+        Some(true),
+        "{result}"
+    );
+}
