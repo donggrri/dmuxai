@@ -1844,6 +1844,9 @@ pub struct App {
     /// shown as read-only history in `last_graph_run`. Live node details are
     /// keyed by node id only, so they are not applied to it.
     graph_history_run_id: Option<String>,
+    /// FR-4303: plan ids for which the interrupted-during-spec-review notice
+    /// has already been emitted in this process.
+    interrupted_spec_review_notified: HashSet<String>,
     pub(crate) dirty: bool,
     todos: TodoLinks,
     dashboard_commands: Option<mpsc::Receiver<DashboardCommand>>,
@@ -2662,6 +2665,7 @@ impl App {
             judge_reason_line: None,
             graph_approval_stale: None,
             graph_history_run_id: None,
+            interrupted_spec_review_notified: HashSet::new(),
             dirty: false,
             todos: TodoLinks::default(),
             dashboard_commands: None,
@@ -8308,42 +8312,6 @@ impl App {
                         stale_awaiting += 1;
                     }
                 }
-                GraphRunPhase::AwaitingSpecReview
-                | GraphRunPhase::Active
-                | GraphRunPhase::WaitingGate => {
-                    let was_spec_review = run.phase == GraphRunPhase::AwaitingSpecReview;
-                    let mut cancelled = run;
-                    let run_id = cancelled.plan.id.clone();
-                    cancelled.phase = GraphRunPhase::Cancelled;
-                    if let Some(triage) = &mut cancelled.triage {
-                        triage.reason = "interrupted by restart".to_owned();
-                    }
-                    if let Ok(reviews) = SpecReviewStore::open_default() {
-                        let review_id = cancelled
-                            .spec_review
-                            .as_ref()
-                            .map(|summary| summary.review_id.as_str())
-                            .unwrap_or(&run_id);
-                        if let Ok(closed) =
-                            reviews.close_if_open(review_id, ReviewStatus::Cancelled)
-                        {
-                            cancelled.spec_review = Some(closed.summary());
-                        }
-                    }
-                    if let Err(error) = save_run(&self.workspace_root, &cancelled) {
-                        self.push_system(format!(
-                            "Could not save interrupted graph run {run_id}: {error}"
-                        ));
-                    } else if was_spec_review {
-                        self.push_system(format!(
-                            "Graph {run_id} was interrupted by a restart while waiting for spec review; start it again with /plan."
-                        ));
-                    } else {
-                        self.push_system(format!(
-                            "Graph {run_id} was interrupted by a restart; start it again with /plan."
-                        ));
-                    }
-                }
                 _ => {}
             }
         }
@@ -8394,6 +8362,16 @@ impl App {
             let display = if self.preserve_live_graph_history_run(&run) {
                 run
             } else {
+                if run.phase == GraphRunPhase::AwaitingSpecReview
+                    && self
+                        .interrupted_spec_review_notified
+                        .insert(run.plan.id.clone())
+                {
+                    self.push_system(format!(
+                        "Graph {} was interrupted by a restart while waiting for spec review; start it again with /plan.",
+                        run.plan.id
+                    ));
+                }
                 Self::graph_history_display(run)
             };
             self.last_graph_run = Some(display);
@@ -8405,6 +8383,7 @@ impl App {
             phase,
             GraphRunPhase::Active
                 | GraphRunPhase::WaitingGate
+                | GraphRunPhase::AwaitingSpecReview
                 | GraphRunPhase::Triage
                 | GraphRunPhase::Planning
         )
@@ -8421,7 +8400,11 @@ impl App {
 
     fn preserve_live_graph_history_run(&self, run: &GraphRun) -> bool {
         Self::graph_run_looks_in_progress_on_disk(run.phase)
-            && self.conversation_has_live_graph_turn(run.conversation_id.as_str())
+            && (self
+                .graph_session
+                .as_ref()
+                .is_some_and(|session| session.run().plan.id == run.plan.id)
+                || self.conversation_has_live_graph_turn(run.conversation_id.as_str()))
     }
 
     /// FR-1666 / FR-1667: keep the displayed conversation's graph snapshot in
@@ -8461,6 +8444,7 @@ impl App {
             run.phase,
             GraphRunPhase::Active
                 | GraphRunPhase::WaitingGate
+                | GraphRunPhase::AwaitingSpecReview
                 | GraphRunPhase::Triage
                 | GraphRunPhase::Planning
         ) {
@@ -46055,88 +46039,94 @@ out3
         );
     }
 
-    // TC-4304 / FR-4303: on restart, a stored run in `AwaitingSpecReview` with
-    // a pending record is marked `Cancelled` ("interrupted by restart"), its
-    // pending spec review record is cancelled (never approved), and the user
-    // gets a clear system notice.
+    // TC-4304 / FR-4303: a stored `AwaitingSpecReview` run with no live owner
+    // is displayed as `Cancelled` (file on disk untouched) and emits the
+    // restart notice once per run id; a live waiting run held in
+    // `graph_session` is preserved and never shown as cancelled.
     #[test]
-    fn tc_4304_restart_cancels_orphaned_awaiting_spec_review() {
+    fn tc_4304_restart_displays_orphaned_awaiting_spec_review_cancelled() {
         let (mut app, _sent) = test_app();
         let ws = tempfile::tempdir().unwrap();
         app.workspace_root = ws.path().to_path_buf();
-        let review_id = format!("tc-4304-restart-{}", std::process::id());
-        let store = SpecReviewStore::open_default().unwrap();
-        let record = dmuxai::graph::spec_review::SpecReviewRecord {
-            review_id: review_id.clone(),
-            graph_id: review_id.clone(),
-            run_id: "run-tc-4304".to_owned(),
-            workspace: ws.path().to_string_lossy().into_owned(),
-            prompt_summary: "Restart spec review test".to_owned(),
-            spec_paths: vec!["docs/specs/SPEC-x.md".to_owned()],
-            spec_digest: "deadbeef01234567".to_owned(),
-            round: 1,
-            max_rounds: 5,
-            status: ReviewStatus::Pending,
-            created_ms: 1_700_000_000_000,
-            updated_ms: 1_700_000_000_000,
-            board_item_id: None,
-            verdict: None,
-            by: None,
-            feedback: None,
-            decided_ms: None,
-        };
-        store.create(&record).unwrap();
-
+        let run_id = format!("tc-4304-restart-{}", std::process::id());
         let run = GraphRun {
             plan: GraphPlan {
-                id: review_id.clone(),
+                id: run_id.clone(),
                 user_prompt: "build feature".to_owned(),
                 ..Default::default()
             },
             conversation_id: app.conversation_id.as_str().to_owned(),
             phase: GraphRunPhase::AwaitingSpecReview,
-            triage: Some(dmuxai::graph::Triage {
-                route: dmuxai::graph::Route::Simple,
-                reason: "needs spec".to_owned(),
-                source: dmuxai::graph::TriageSource::Fallback,
-                cause: None,
-                override_kind: None,
-                runner: "codex".to_owned(),
-                model: "gpt-5.5".to_owned(),
-                elapsed_ms: 0,
-            }),
-            spec_review: Some(record.summary()),
             ..Default::default()
         };
         save_run(&app.workspace_root, &run).unwrap();
 
         app.restore_graph_runs_on_startup();
 
+        // Displayed history run is Cancelled, while the stored file is untouched.
+        assert_eq!(
+            app.last_graph_run.as_ref().map(|r| r.phase),
+            Some(GraphRunPhase::Cancelled)
+        );
         let reloaded = GraphStore::new(&app.workspace_root)
             .list_runs()
             .into_iter()
-            .find(|r| r.plan.id == review_id)
+            .find(|r| r.plan.id == run_id)
             .expect("stored run exists");
-        assert_eq!(reloaded.phase, GraphRunPhase::Cancelled);
-        assert_eq!(
-            reloaded.triage.as_ref().map(|t| t.reason.as_str()),
-            Some("interrupted by restart")
-        );
+        assert_eq!(reloaded.phase, GraphRunPhase::AwaitingSpecReview);
 
-        let updated_record = store.load(&review_id).unwrap();
-        assert_eq!(updated_record.status, ReviewStatus::Cancelled);
+        let notice_count = |app: &App| {
+            app.messages
+                .iter()
+                .filter(|m| {
+                    m.content.contains(&run_id)
+                        && m.content
+                            .contains("interrupted by a restart while waiting for spec review")
+                        && m.content.contains("/plan")
+                })
+                .count()
+        };
+        assert_eq!(notice_count(&app), 1, "expected restart notice once");
+
+        // A second restore (even after clearing last_graph_run as on a conversation switch)
+        // must not push the notice again.
+        app.last_graph_run = None;
+        app.restore_graph_runs_on_startup();
+        assert_eq!(
+            app.last_graph_run.as_ref().map(|r| r.phase),
+            Some(GraphRunPhase::Cancelled)
+        );
+        assert_eq!(notice_count(&app), 1, "notice must not be duplicated");
+
+        // Live waiting run held in `graph_session` is NOT shown as cancelled.
+        let (mut live_app, _sent2) = test_app();
+        live_app.workspace_root = ws.path().to_path_buf();
+        let live_run = GraphRun {
+            plan: GraphPlan {
+                id: format!("tc-4304-live-{}", std::process::id()),
+                user_prompt: "live feature".to_owned(),
+                ..Default::default()
+            },
+            conversation_id: live_app.conversation_id.as_str().to_owned(),
+            phase: GraphRunPhase::AwaitingSpecReview,
+            ..Default::default()
+        };
+        save_run(&live_app.workspace_root, &live_run).unwrap();
+        live_app.graph_session = Some(GraphRunSession::new(live_run.clone()));
 
         assert!(
-            app.messages.iter().any(|m| {
-                m.content.contains(&review_id)
-                    && m.content
-                        .contains("interrupted by a restart while waiting for spec review")
-                    && m.content.contains("/plan")
-            }),
-            "expected restart notice in system messages"
+            live_app.preserve_live_graph_history_run(&live_run),
+            "live waiting run in graph_session must be preserved"
         );
-
-        let _ = std::fs::remove_file(store.dir().join(format!("{review_id}.json")));
+        live_app.restore_graph_runs_on_startup();
+        assert_eq!(
+            live_app.graph_session.as_ref().map(|s| s.run().phase),
+            Some(GraphRunPhase::AwaitingSpecReview)
+        );
+        assert!(
+            live_app.last_graph_run.is_none(),
+            "live graph_session wins over history snapshot"
+        );
     }
 
     // TC-3910 / FR-3909, UX-3900: numbered answers, `yes` accepts all,
