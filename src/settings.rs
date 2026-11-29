@@ -466,6 +466,8 @@ pub struct DmuxSettings {
     pub terminal_serial_usbipd_attach: Option<bool>,
     /// User-level `[models] allow_fast` (FR-3003); workspace values are ignored.
     pub models_allow_fast: bool,
+    /// User-level `[models] hide_flash` (FR-3921); workspace values are ignored.
+    pub models_hide_flash: bool,
     /// Trust status of workspace configuration.
     pub workspace_trust: WorkspaceTrustStatus,
     /// Resolved `[workflow]` settings (SPEC-spec-first-workflow FR-3500).
@@ -530,12 +532,14 @@ struct DmuxToml {
 #[derive(Debug, Default, Deserialize)]
 struct ModelsToml {
     allow_fast: Option<bool>,
+    hide_flash: Option<bool>,
 }
 
-/// Applies the user-level fast-model opt-in once per process (FR-3003); value
-/// comes only from the user config, not workspace `dmuxai.toml`.
+/// Applies the user-level model policy switches once per process (FR-3003, FR-3921); values
+/// come only from the user config, not workspace `dmuxai.toml`.
 pub fn wire_model_policy_switch(settings: &DmuxSettings) {
     crate::model_policy::set_allow_fast(settings.models_allow_fast);
+    crate::model_policy::set_hide_flash(settings.models_hide_flash);
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -864,10 +868,13 @@ impl DmuxSettings {
                         }
                         settings.board = board;
                     }
-                    if let Some(models) = parsed.models.take()
-                        && let Some(allow_fast) = models.allow_fast
-                    {
-                        settings.models_allow_fast = allow_fast;
+                    if let Some(models) = parsed.models.take() {
+                        if let Some(allow_fast) = models.allow_fast {
+                            settings.models_allow_fast = allow_fast;
+                        }
+                        if let Some(hide_flash) = models.hide_flash {
+                            settings.models_hide_flash = hide_flash;
+                        }
                     }
                     if let Some(runners) = parsed.runners.take() {
                         let base_dir = match user_path.parent() {
@@ -2639,6 +2646,7 @@ impl Default for DmuxSettings {
             terminal: crate::term::policy::TerminalSettings::default(),
             terminal_serial_usbipd_attach: None,
             models_allow_fast: false,
+            models_hide_flash: false,
             workspace_trust: WorkspaceTrustStatus::NoWorkspaceConfig,
             workflow: WorkflowSettings::default(),
         }
@@ -5906,6 +5914,52 @@ allow_fast = true
         let empty = tempfile::tempdir().unwrap();
         let settings_default = DmuxSettings::load_with_user_config(empty.path(), None);
         assert!(!settings_default.models_allow_fast);
+    }
+
+    // TC-3923 / FR-3921: `[models] hide_flash` is user-config only
+    #[test]
+    fn tc_3923_hide_flash_is_user_config_only() {
+        let user_dir = tempfile::tempdir().unwrap();
+        let user_toml = user_dir.path().join("user.toml");
+        std::fs::write(
+            &user_toml,
+            r#"
+[models]
+hide_flash = true
+"#,
+        )
+        .unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        let settings_user = DmuxSettings::load_with_user_config(ws.path(), Some(&user_toml));
+        assert!(settings_user.models_hide_flash);
+        assert!(
+            !settings_user
+                .config_warnings
+                .iter()
+                .any(|w| w.contains("unknown") && w.contains("hide_flash"))
+        );
+
+        let ws_only = tempfile::tempdir().unwrap();
+        std::fs::write(
+            ws_only.path().join("dmuxai.toml"),
+            r#"
+[models]
+hide_flash = true
+"#,
+        )
+        .unwrap();
+        let settings_ws = DmuxSettings::load_with_user_config(ws_only.path(), None);
+        assert!(!settings_ws.models_hide_flash);
+        assert!(
+            settings_ws
+                .config_warnings
+                .iter()
+                .any(|w| w.contains("[models]") && w.contains("user config"))
+        );
+
+        let empty = tempfile::tempdir().unwrap();
+        let settings_default = DmuxSettings::load_with_user_config(empty.path(), None);
+        assert!(!settings_default.models_hide_flash);
     }
 
     // TC-1754 / FR-1731: default ignored, custom accepted, unknown dropped

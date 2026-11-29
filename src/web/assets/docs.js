@@ -987,43 +987,64 @@
   // Turn changes (FR-748 over GET /api/docs/changes) + INT-754 module hook.
   // -----------------------------------------------------------------------
 
-  function changes(nodeId) {
+  function fetchChangesPayload(nodeId) {
     var url = '/api/docs/changes';
     if (nodeId) {
       url += '?node=' + encodeURIComponent(String(nodeId));
     }
     return api('GET', url).then(function (payload) {
-      return payload && Array.isArray(payload.turns) ? payload.turns : [];
+      return {
+        turns: payload && Array.isArray(payload.turns) ? payload.turns : [],
+        workingTree: payload && Array.isArray(payload.working_tree) ? payload.working_tree : [],
+        workingTreeTruncated: Boolean(payload && payload.working_tree_truncated),
+      };
+    });
+  }
+
+  function changes(nodeId) {
+    return fetchChangesPayload(nodeId).then(function (data) {
+      return data.turns;
     });
   }
 
   var lastChangesSig = null;
 
-  function changesSignature(turns) {
-    if (!Array.isArray(turns)) { return ''; }
+  function changesSignature(turns, workingTree) {
     var parts = [];
-    for (var i = 0; i < turns.length; i++) {
-      var t = turns[i] || {};
-      var fileSig = [];
-      var files = Array.isArray(t.files) ? t.files : [];
-      for (var j = 0; j < files.length; j++) {
-        var f = files[j] || {};
-        fileSig.push(String(f.path || '') + ':' + String(f.change || ''));
+    if (Array.isArray(turns)) {
+      for (var i = 0; i < turns.length; i++) {
+        var t = turns[i] || {};
+        var fileSig = [];
+        var files = Array.isArray(t.files) ? t.files : [];
+        for (var j = 0; j < files.length; j++) {
+          var f = files[j] || {};
+          fileSig.push(String(f.path || '') + ':' + String(f.change || ''));
+        }
+        parts.push(fileSig.join(','));
       }
-      parts.push(fileSig.join(','));
+    }
+    if (Array.isArray(workingTree)) {
+      var wtSig = [];
+      for (var k = 0; k < workingTree.length; k++) {
+        var wf = workingTree[k] || {};
+        wtSig.push(String(wf.path || '') + ':' + String(wf.change || ''));
+      }
+      parts.push('wt:' + wtSig.join(','));
     }
     return parts.join(';');
   }
 
   function refreshChanges() {
-    changes(null)
-      .then(function (turns) {
-        var sig = changesSignature(turns);
+    fetchChangesPayload(null)
+      .then(function (data) {
+        var turns = data.turns;
+        var workingTree = data.workingTree;
+        var sig = changesSignature(turns, workingTree);
         var changed = (lastChangesSig !== null && sig !== lastChangesSig);
         lastChangesSig = sig;
         // The panel always re-renders so a running turn's output tail stays
         // fresh; the signature only decides whether the tree is invalidated.
-        renderChanges(turns);
+        renderChanges(turns, workingTree, data.workingTreeTruncated);
         if (changed) {
           treeDirCache = {};
           var tree = $('docs-tree');
@@ -1360,18 +1381,43 @@
     setDocsCount(shown);
   }
 
-  function renderChanges(turns) {
+  function workingTreeRow(files, truncated) {
+    var row = el('div', 'doc-turn doc-working-tree');
+    var head = el('div', 'doc-turn-head');
+    head.appendChild(el('span', 'doc-turn-agent', 'Working tree (uncommitted)'));
+    var countText = files.length + (files.length === 1 ? ' file' : ' files') + (truncated ? ' (truncated)' : '');
+    head.appendChild(el('span', 'doc-turn-time', countText));
+    row.appendChild(head);
+    var ul = el('ul', 'doc-turn-files');
+    for (var i = 0; i < files.length; i++) {
+      var f = files[i] || {};
+      var li = el('li', 'doc-turn-file');
+      var kind = String(f.change || 'modified');
+      li.appendChild(el('span', 'doc-kind doc-kind-' + kind, kind));
+      li.appendChild(docLinkDiff(String(f.path || '')));
+      ul.appendChild(li);
+    }
+    row.appendChild(ul);
+    return row;
+  }
+
+  function renderChanges(turns, workingTree, workingTreeTruncated) {
     var wrap = $('docs-changes');
     if (!wrap) { return; }
     wrap.replaceChildren();
-    if (turns.length === 0) {
+    var wt = Array.isArray(workingTree) ? workingTree : [];
+    var t = Array.isArray(turns) ? turns : [];
+    if (t.length === 0 && wt.length === 0) {
       wrap.appendChild(el('p', 'empty', 'no agent changes yet'));
       syncChatLinks();
       return;
     }
     var frag = document.createDocumentFragment();
-    for (var i = 0; i < turns.length; i++) {
-      frag.appendChild(changesRow(turns[i] || {}));
+    if (wt.length > 0) {
+      frag.appendChild(workingTreeRow(wt, Boolean(workingTreeTruncated)));
+    }
+    for (var i = 0; i < t.length; i++) {
+      frag.appendChild(changesRow(t[i] || {}));
     }
     wrap.appendChild(frag);
     syncChatLinks();

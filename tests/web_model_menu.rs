@@ -396,3 +396,127 @@ async fn tc_3752_model_menu_search_keyboard_and_no_fast_in_headless_chrome() {
     );
     assert!(!log.to_ascii_lowercase().contains("fast"), "{log}");
 }
+
+// TC-3925 (FR-3921): `[models] hide_flash = true` hides flash models in the web model menu.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "launches headless Chrome via Playwright"]
+async fn tc_3925_hide_flash_hides_flash_models_in_web_menu() {
+    let Some(chrome) = find_chrome() else {
+        eprintln!("SKIP: no Chrome/Chromium binary found");
+        return;
+    };
+    let has_pw = Command::new("python3")
+        .args(["-c", "import playwright"])
+        .status()
+        .is_ok_and(|s| s.success());
+    if !has_pw {
+        eprintln!("SKIP: python3 playwright not installed");
+        return;
+    }
+
+    let ws = tempfile::tempdir().expect("temp workspace");
+    let state = tempfile::tempdir().expect("temp state");
+    let config_dir = state.path().join("dmuxai");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    std::fs::write(
+        config_dir.join("dmuxai.toml"),
+        "[models]\nhide_flash = true\n",
+    )
+    .unwrap();
+
+    // Fake cursor-agent binary that prints a flash model and a non-flash model.
+    let bin_dir = tempfile::tempdir().expect("temp bin");
+    let fake_cursor = bin_dir.path().join("cursor-agent");
+    std::fs::write(
+        &fake_cursor,
+        "#!/bin/sh\necho 'Available models'\necho 'composer-2.5 - Composer 2.5 (default)'\necho 'gemini-3.8-flash-medium - Gemini 3.8 Flash Medium'\necho 'claude-sonnet-5-5-high - Claude Sonnet 5.5 High'\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake_cursor, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let path_env = format!(
+        "{}:{}",
+        bin_dir.path().display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_dmuxai"));
+    cmd.args(["--web", "--port", "0"])
+        .current_dir(ws.path())
+        .env_remove("DMUXAI_WORKSPACE")
+        .env("DMUXAI_STATE_DIR", state.path())
+        .env("XDG_CONFIG_HOME", state.path())
+        .env("PATH", path_env)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd.spawn().expect("spawn dmuxai --web");
+    let stdout = child.stdout.take().expect("stdout");
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        use std::io::{BufRead, BufReader};
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        while reader.read_line(&mut line).unwrap_or(0) > 0 {
+            if let Some(pos) = line.find("http://") {
+                let rest = &line[pos..];
+                let url = rest.split_whitespace().next().unwrap_or(rest).to_owned();
+                let _ = tx.send(url);
+                break;
+            }
+            line.clear();
+        }
+    });
+
+    let url = rx
+        .recv_timeout(Duration::from_secs(15))
+        .expect("timed out waiting for dmuxai --web URL");
+
+    let script = r##"
+import sys
+from playwright.sync_api import sync_playwright
+
+chrome_path, url = sys.argv[1], sys.argv[2]
+with sync_playwright() as p:
+    browser = p.chromium.launch(executable_path=chrome_path, headless=True)
+    page = browser.new_page()
+    page.goto(url, wait_until="networkidle")
+    page.wait_for_selector("#session:not([hidden]) .session-agent-picker:not([disabled])", timeout=15000)
+    page.click(".session-agent-picker")
+    page.wait_for_selector(".session-agent-popover", timeout=10000)
+    load_btns = page.locator(".session-agent-popover button:has-text('Load models')")
+    if load_btns.count() > 0:
+        load_btns.first.click()
+    page.wait_for_selector(".session-agent-popover :text('Claude Sonnet 5.5 High')", timeout=10000)
+    menu_text = page.locator(".session-agent-popover").inner_text()
+    print("HAS_SONNET:" + str("Claude Sonnet 5.5 High" in menu_text or "claude-sonnet-5-5-high" in menu_text))
+    print("HAS_FLASH:" + str("flash" in menu_text.lower()))
+    browser.close()
+"##;
+
+    let output = tokio::time::timeout(
+        Duration::from_secs(45),
+        tokio::task::spawn_blocking(move || {
+            Command::new("python3")
+                .arg("-c")
+                .arg(script)
+                .arg(&chrome)
+                .arg(&url)
+                .output()
+                .expect("run playwright")
+        }),
+    )
+    .await
+    .expect("playwright timed out")
+    .expect("join playwright");
+
+    let _ = child.kill();
+    let _ = child.wait();
+
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("HAS_SONNET:True"), "{text}");
+    assert!(text.contains("HAS_FLASH:False"), "{text}");
+}

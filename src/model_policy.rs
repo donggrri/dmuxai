@@ -3,6 +3,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 static ALLOW_FAST: AtomicBool = AtomicBool::new(false);
+static HIDE_FLASH: AtomicBool = AtomicBool::new(false);
 
 /// Process-wide fast-model opt-in, set once from user config at startup (FR-3003).
 pub fn set_allow_fast(value: bool) {
@@ -11,6 +12,25 @@ pub fn set_allow_fast(value: bool) {
 
 pub fn allow_fast() -> bool {
     ALLOW_FAST.load(Ordering::Relaxed)
+}
+
+/// Process-wide flash-model menu filter, set once from user config at startup (FR-3921).
+pub fn set_hide_flash(value: bool) {
+    HIDE_FLASH.store(value, Ordering::Relaxed);
+}
+
+pub fn hide_flash() -> bool {
+    HIDE_FLASH.load(Ordering::Relaxed)
+}
+
+/// Returns true when a model id or label names a flash variant (case-insensitive).
+pub fn is_flash_model_name(name: &str) -> bool {
+    name.to_ascii_lowercase().contains("flash")
+}
+
+/// Returns true when a model should be hidden from model menus/pickers by `[models] hide_flash` (FR-3921).
+pub fn is_hidden_by_flash_filter(model_id: &str, label: &str) -> bool {
+    hide_flash() && (is_flash_model_name(model_id) || is_flash_model_name(label))
 }
 
 pub const ALLOWED_MODEL: &str = "composer-2.5";

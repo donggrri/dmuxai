@@ -971,6 +971,7 @@ Model policy (SPEC-open-model-lists): `cursor-agent` (`cursor`) and `agy` accept
 ```toml
 [models]
 allow_fast = true   # user config only; a workspace dmuxai.toml [models] table is ignored
+hide_flash = true   # user config only (default false); hides flash models from web model menu and TUI F2 picker
 ```
 
 

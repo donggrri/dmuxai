@@ -485,3 +485,155 @@ with sync_playwright() as p:
         "missing binary files differ line in blob diff:\n{blob_diff}"
     );
 }
+
+// TC-3922 (FR-3920): Diff view shows uncommitted working-tree changes when no agent turns exist.
+#[test]
+#[ignore = "launches headless Chrome via Playwright"]
+fn tc_3922_diff_view_shows_working_tree_changes_in_headless_chrome() {
+    let Some(chrome) = find_chrome() else {
+        eprintln!("SKIP: no Chrome/Chromium binary found");
+        return;
+    };
+    let has_pw = Command::new("python3")
+        .args(["-c", "import playwright"])
+        .status()
+        .is_ok_and(|s| s.success());
+    if !has_pw {
+        eprintln!("SKIP: python3 playwright not installed");
+        return;
+    }
+
+    let ws = tempfile::tempdir().expect("temp workspace");
+    let root = ws.path();
+    assert!(
+        Command::new("git")
+            .current_dir(root)
+            .args(["init", "-q"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .current_dir(root)
+            .args(["config", "user.name", "t"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .current_dir(root)
+            .args(["config", "user.email", "t@e"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    std::fs::write(root.join("README.md"), "before\n").unwrap();
+    assert!(
+        Command::new("git")
+            .current_dir(root)
+            .args(["add", "."])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .current_dir(root)
+            .args(["commit", "-q", "-m", "init"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    std::fs::write(root.join("README.md"), "after\n").unwrap();
+
+    let state = tempfile::tempdir().expect("temp state");
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_dmuxai"));
+    cmd.args(["serve", "--port", "0"])
+        .current_dir(root)
+        .env_remove("DMUXAI_WORKSPACE")
+        .env("DMUXAI_STATE_DIR", state.path())
+        .env("XDG_CONFIG_HOME", state.path())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = ChildGuard(Some(cmd.spawn().expect("spawn dmuxai serve")));
+    let stdout = child.0.as_mut().unwrap().stdout.take().expect("stdout");
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        while reader.read_line(&mut line).unwrap_or(0) > 0 {
+            if let Some(pos) = line.find("http://") {
+                let rest = &line[pos..];
+                let url = rest.split_whitespace().next().unwrap_or(rest).to_owned();
+                let _ = tx.send(url);
+                break;
+            }
+            line.clear();
+        }
+    });
+
+    let url = rx
+        .recv_timeout(Duration::from_secs(15))
+        .expect("timed out waiting for dmuxai serve URL");
+
+    let script = r##"
+import sys
+from playwright.sync_api import sync_playwright
+
+chrome_path, url = sys.argv[1], sys.argv[2]
+with sync_playwright() as p:
+    browser = p.chromium.launch(executable_path=chrome_path, headless=True)
+    page = browser.new_page()
+    page.goto(url, wait_until="networkidle")
+    page.click("#diff-toggle")
+    page.wait_for_selector("#docs-changes .doc-working-tree", timeout=10000)
+    wt_text = page.locator("#docs-changes").inner_text()
+    print("WT_HEADER:" + str("Working tree (uncommitted)" in wt_text))
+    print("WT_HAS_README:" + str("README.md" in wt_text))
+    print("WT_NO_EMPTY:" + str("no agent changes yet" not in wt_text))
+    page.click("#docs-changes .doc-working-tree a.doc-link")
+    page.wait_for_selector("pre.doc-diff", timeout=10000)
+    diff_text = page.locator("pre.doc-diff").inner_text()
+    print("DIFF_HAS_BEFORE:" + str("-before" in diff_text))
+    print("DIFF_HAS_AFTER:" + str("+after" in diff_text))
+    browser.close()
+"##;
+
+    let mut py_child = Command::new("python3")
+        .arg("-c")
+        .arg(script)
+        .arg(&chrome)
+        .arg(&url)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn playwright");
+    let (tx_out, rx_out) = mpsc::channel();
+    let mut py_stdout = py_child.stdout.take().expect("py stdout");
+    std::thread::spawn(move || {
+        use std::io::Read;
+        let mut out = Vec::new();
+        let _ = py_stdout.read_to_end(&mut out);
+        let _ = tx_out.send(out);
+    });
+    let out_bytes = match rx_out.recv_timeout(Duration::from_secs(45)) {
+        Ok(b) => {
+            let _ = py_child.wait();
+            b
+        }
+        Err(_) => {
+            let _ = py_child.kill();
+            let _ = py_child.wait();
+            panic!("playwright execution timed out after 45s");
+        }
+    };
+    let output = String::from_utf8_lossy(&out_bytes);
+    assert!(output.contains("WT_HEADER:True"), "{output}");
+    assert!(output.contains("WT_HAS_README:True"), "{output}");
+    assert!(output.contains("WT_NO_EMPTY:True"), "{output}");
+    assert!(output.contains("DIFF_HAS_BEFORE:True"), "{output}");
+    assert!(output.contains("DIFF_HAS_AFTER:True"), "{output}");
+}
