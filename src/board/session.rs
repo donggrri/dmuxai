@@ -272,6 +272,7 @@ fn status_from_exit(exit_code: i32) -> SessionStatus {
     match exit_code {
         0 => SessionStatus::Completed,
         7 => SessionStatus::AwaitingApproval,
+        8 => SessionStatus::AwaitingInterview,
         130 => SessionStatus::Cancelled,
         _ => SessionStatus::Failed,
     }
@@ -283,6 +284,7 @@ fn status_from_manifest(status: &str) -> Option<SessionStatus> {
         "failed" => Some(SessionStatus::Failed),
         "cancelled" => Some(SessionStatus::Cancelled),
         "awaiting_approval" => Some(SessionStatus::AwaitingApproval),
+        "awaiting_interview" => Some(SessionStatus::AwaitingInterview),
         "active" | "running" => Some(SessionStatus::Running),
         _ => None,
     }

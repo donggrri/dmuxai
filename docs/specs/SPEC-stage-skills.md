@@ -5,6 +5,7 @@ Owner: donggrri
 Created: 2026-10-22
 Baseline: `1b9861a` (origin/main)
 Related: SPEC-plan-gate (judge, plan, approval), SPEC-agent-graph-orchestration (NodeRole), SPEC-acp-runners, SPEC-grok-runner, SPEC-model-policy, `src/skills.rs`, design note `ACP-DEFAULT-AND-QUESTIONS` (question card)
+Amended: [SPEC-grill-interview](SPEC-grill-interview.md) FR-3915 replaces FR-1512's "only if a question skill is attached" trigger on the complex path with the mandatory built-in grill interview; the 5-round cap (`max_rounds`) is kept.
 
 ## 1. Decision summary
 

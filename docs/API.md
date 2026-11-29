@@ -28,7 +28,7 @@ The following flags can be used before or after subcommands, or with the interac
 
 | Command | Flags | stdout |
 | --- | --- | --- |
-| `dmuxai run <prompt\|->` | `--agent ID` (Cursor keyword: `cursor-agent`; `cursor` alias), `--conversation ID` (needs `--agent`; not with `--graph`/`--plan-only`), `--agents RUNNERS`, `--write`, `--keep-worktrees`, `--judge RUNNER`, `--min-ok N`, `--model M`, `--approve-plan`, `--no-spec-first`, `--no-spec-review`, `--approve-plan-id HASH` (requires `--graph`), `--allow-sensitive`, `--graph` (use the graph planner), `--plan-only` (requires `--graph`), `--progress` (stream one JSON line per agent activity to stderr), `--json`, `--trust-workspace-config` | Final agent text, or one JSON object with `--json` |
+| `dmuxai run <prompt\|->` | `--agent ID` (Cursor keyword: `cursor-agent`; `cursor` alias), `--conversation ID` (needs `--agent`; not with `--graph`/`--plan-only`), `--agents RUNNERS`, `--write`, `--keep-worktrees`, `--judge RUNNER`, `--min-ok N`, `--model M`, `--approve-plan`, `--no-spec-first`, `--no-spec-review`, `--approve-plan-id HASH` (requires `--graph`), `--allow-sensitive`, `--graph` (use the graph planner), `--plan-only` (requires `--graph`), `--no-grill` (skip the grill interview), `--interview ID` (continue grill interview `ID`; requires `--graph`), `--progress` (stream one JSON line per agent activity to stderr), `--json`, `--trust-workspace-config` | Final agent text, or one JSON object with `--json` |
 | `dmuxai todo add <title>` | `--body TEXT`, `--json` | The created to-do (TSV or JSON) |
 | `dmuxai todo list` | `--status open\|running\|done`, `--json` | To-dos (TSV lines or a JSON array) |
 | `dmuxai todo run <id>` | `--agent ID \| --graph`, `--model M`, `--progress`, `--json`, `--trust-workspace-config` | Same as `run`; the to-do is marked running then done/open |
@@ -40,6 +40,10 @@ The following flags can be used before or after subcommands, or with the interac
 | `dmuxai runs` | `--limit N` (default 20), `--failed`, `--json` | Recorded run manifests, newest first (TSV lines or a JSON array) |
 | `dmuxai runs list` | `--status S` (repeatable), `--limit N` (default 50, max 200), `--json` | Runs with the `GET /api/runs` fields (status, runner/model, `elapsed_ms`, exit code, `error_kind`, `graph_id`, `stale`, `stalled`): one line per run, or `{runs}` with `--json` |
 | `dmuxai runs show <run_id>` | `--progress N` (default 50, max 200), `--json` | Manifest, graph view, `approval {plan_hash, hint}` when awaiting approval, last N progress lines; `--json` prints the `GET /api/runs/{id}` object with the manifest fields also at top level |
+| `dmuxai interview show <id>` | `--json` | The grill interview's status, round, questions with recommended answers, decisions and the CLI hint (read-only) |
+| `dmuxai interview answer <id>` | `--text T\|-` or `--accept-recommended` (owner on a TTY); or `--relayed --source-ref REF --text T\|-` `[--round N]` (manager bot relay), `--json` | Owner: the updated interview. Relay: the next round is asked right away (same output as `interview continue`) |
+| `dmuxai interview confirm <id>` | `--wrap-up`, `--json` | Owner on a TTY: writes SPEC+PLAN, then ends at plan review (exit `7`, `plan_hash`) |
+| `dmuxai interview continue <id>` | `--json` | Asks the next round (exit `8`) or writes the docs after a confirmation (exit `7`) |
 | `dmuxai board` | see [Decision board](#decision-board) | Coordinator items (user-level store) |
 | `dmuxai skills` | `[list\|sync\|approve <source>]` | Stage skill map, git source sync, or commit approval |
 | `dmuxai mcp` | — | stdio MCP server (see §3) |
@@ -91,6 +95,28 @@ Notes:
   `awaiting_approval`). With `--approve-plan`, `--approve-plan-id`, `--agent` or
   `--agents`, or without `--graph`, it is a usage error (exit `2`). See
   [SPEC-board-intake](specs/SPEC-board-intake.md) FR-3866.
+- Grill interview ([SPEC-grill-interview](specs/SPEC-grill-interview.md)): with
+  `[workflow] grill_interview = "on"` (the default), a `run --graph` that enters
+  planning (complex verdict, `--plan-only`) first interviews the human in the
+  Matt Pocock `grilling` style. Headless runs stop at each human step with exit
+  `8` (`error_kind: "interview_required"`) instead of planning; the JSON adds
+  the interview fields below. `dmuxai interview show|answer|confirm|continue
+  <id>` drives it: answers come from the owner on a TTY (`--text`, or
+  `--accept-recommended` for the recommended set) or as a manager bot relay of
+  the human's verbatim words (`--relayed --source-ref REF`, see
+  [Manager bot: grill interview loop](#manager-bot-grill-interview-loop)).
+  `continue` asks the next round (exit `8` again) or, after the owner's
+  `confirm`, writes `docs/specs/SPEC-<slug>.md` and `docs/plans/PLAN-<slug>.md`
+  and ends at plan review (exit `7` with `plan_hash`). A later
+  `run --graph --plan-only --interview <id>` reuses the confirmed interview
+  without re-grilling. `--approve-plan` and `--approve-plan-id` never answer,
+  confirm or skip an interview (a waiting interview still exits `8`;
+  `--approve-plan --no-grill` is exit `2`). `--no-grill` (or
+  `[workflow] grill_interview = "off"`) skips the interview for automation that
+  already has approved docs; the opt-out is recorded on the run. Answers,
+  wrap-ups and confirmations from a caller with `DMUXAI_RUN_ID` set, or without
+  a TTY (except the relayed answer), exit `5`; a malformed interview id exits
+  `2`, an unknown one `3`, and an answer the interview is not waiting for `4`.
 - Every exit-`7` plan, including a fallback plan when the judge or planner
   failed, is saved to `graph-pending/<hash>.json` and can be run with
   `--approve-plan-id <hash>` (FR-3860, #375).
@@ -147,7 +173,7 @@ Notes:
 | `text` | string | Final agent text (still returned when the reply could not be saved, see exit code 4) |
 | `messages` | array | `{ role, agent, content }` per message |
 | `error` | string\|null | Failure detail when `ok` is false |
-| `error_kind` | string\|null | Stable failure category next to `error`: `provider`, `model_unavailable`, `auth` (sign-in required; no runner fallback), `runner_not_installed` (runner CLI not found on `PATH` or at its `DMUXAI_*_BIN` override), `process_exit`, `timeout`, `idle`, `stalled`, `cancelled`, `policy`, `sensitive_gate` (exit 7), or `conflict` (exit 4) / `internal` (exit 6); `null` when there is no error |
+| `error_kind` | string\|null | Stable failure category next to `error`: `provider`, `model_unavailable`, `auth` (sign-in required; no runner fallback), `runner_not_installed` (runner CLI not found on `PATH` or at its `DMUXAI_*_BIN` override), `process_exit`, `timeout`, `idle`, `stalled`, `cancelled`, `policy`, `sensitive_gate` (exit 7), `interview_required` (exit 8), or `conflict` (exit 4) / `internal` (exit 6); `null` when there is no error |
 | `todo` | object\|null | To-do after a `todo run` |
 | `triage` | object\|null | Judge/fallback/override verdict (`source`: `judge`, `fallback`, or `override`) when a graph run started |
 | `plan` | object\|null | `{steps, tasks}` when a plan was produced (including exit 7 awaiting approval) |
@@ -157,6 +183,14 @@ Notes:
 | `events` | object | `first_seq`/`last_seq` written for this run; both `null` when the run wrote no events |
 | `fallbacks` | array | Optional list of handovers: `{from_runner, from_model, reason, detail, to_runner, to_model}` (`to_*` null when the chain is exhausted); omitted when empty |
 | `resume` | object | Only for `run --conversation`: `{mode: "native"\|"summary", agent}` |
+| `interview_id` | string | Grill interview of this run (exit `8`, and exit `7` after an interview); omitted otherwise |
+| `interview_status` | string | `interviewing`, `awaiting_interview`, `confirmed` or `cancelled` |
+| `round` / `interview_round` | int | Current round (1-based; at most 5) |
+| `confirmation_due` | bool | `true` when the agent reports the frontier empty and the owner must confirm |
+| `questions` | array | The round's open questions: `{n, title, body, recommended, ungrillable}` |
+| `hint` | string | The CLI to continue (`dmuxai interview answer <id> …`, `confirm`, or `continue`) |
+| `interview_path` | string | Path of the persisted record `<state base>/graph-interview/<id>.json` |
+| `interview_docs` | object | After the docs are written: `{slug, spec_path, spec_hash, plan_path, plan_hash, tasks_path?, tasks_hash?}` |
 
 Failures with `--json` print `{ "ok": false, "exit_code": <n>, "error": "<message>", "error_kind": "<kind>|null" }`, where `error_kind` is `sensitive_gate` for a headless sensitive gate, `conflict` for exit 4 and `internal` for exit 6.
 
@@ -172,6 +206,7 @@ Failures with `--json` print `{ "ok": false, "exit_code": <n>, "error": "<messag
 | 5 | Runner not in `[graph] allowed_runners` |
 | 6 | Internal error (including a non-busy conversation-database error while saving the agent reply, which exits 6 rather than 4) |
 | 7 | Plan approval, sensitive gate, or an agent that stopped at its own plan review (headless); `--approve-plan` for plans and for a headless `--agent` run that must edit files; `--allow-sensitive` or `--agent` + `--approve-plan` for sensitive gates |
+| 8 | Grill interview waiting for a human (`error_kind: "interview_required"`): answer, confirm or continue with `dmuxai interview …`; never skipped by `--approve-plan` |
 | 130 | Cancelled (Ctrl+C) |
 
 A locked workspace conversation database is retried with a bounded backoff
@@ -483,7 +518,7 @@ Tools (`tools/list`):
 | `board_update` | `id`, optional fields, `if_version` | Updated item |
 | `board_move` | `id`, `lane` | Updated item |
 | `board_plan` | `id`, `hash` or `steps` (+ optional `tasks`) | Item with plan revision |
-| `board_pending` | `workspace` (optional) | `{items, count}` waiting for human action (`needs_decision`, `unknown`, unchecked `done`) |
+| `board_pending` | `workspace` (optional) | `{items, count}` waiting for human action (`needs_decision`, `unknown`, unchecked `done`, a grill interview: `reason: "interview"` with `interview {interview_id, round, questions}`) |
 | `board_say` | `id`, `text`, `from` | Item with thread |
 | `board_wait` | `id` or global wait, `since_version`, `since_seq`, `timeout_secs` (≤300), `wait_for` | Item or `{timed_out:true,version}` |
 | `board_prompt` | `id`, optional `hash` | `{prompt}` unmasked text from `graph-pending/` |
@@ -493,6 +528,8 @@ Tools (`tools/list`):
 | `board_link` | `id`, `run_id` (required); `by` | Item with a `run` session link read from that run's manifest (unknown run → exit 3) |
 | `runs_list` | `status` (string or array of run statuses), `limit` (1–200, default 50) | `{runs}` like `dmuxai runs list --json`; invalid status or limit → `exit_code: 2` |
 | `runs_show` | `run_id` (required), `progress` (0–200, default 50) | `{run, manifest, graph, approval, progress}` like `GET /api/runs/{id}`; unknown run → `exit_code: 3`, invalid id → `exit_code: 2` |
+| `interview_show` | `interview_id` (required) | The grill interview like `dmuxai interview show --json` (read-only) |
+| `interview_answer_relay` | `interview_id`, `text` (the human's verbatim answer), `source_ref` (reference to the human's message) (required); `round` | `{relayed, continued}`: the stored interview (answer by `relay:mcp`) and the result of `interview continue` (the next round, or the board item). Refused (`isError`) without `text` or `source_ref`, with `accept_recommended`, `wrap_up` or `confirm`, for a stale `round`, and when `DMUXAI_RUN_ID` is set |
 
 `run` spawns a child `dmuxai run --json` (or `dmuxai todo run <id> --json`), adding
 the forwarded flags, and blocks until it finishes, so the result is final. Tool
@@ -500,7 +537,9 @@ results use `content: [{type:"text", text:"<json>"}]` with `isError: true` on
 failure; unknown tools return JSON-RPC `-32602`. A child exit code `7` (plan
 approval, sensitive gate, or a plan-only agent reply) is always an `isError: true`
 result whose `structuredContent` keeps `exit_code: 7`, the CLI error note and
-`plan`/`text`, and adds `approval_required: true`.
+`plan`/`text`, and adds `approval_required: true`. There is no MCP tool to
+answer as the owner, accept recommended answers, wrap up or confirm a grill
+interview; those stay human-only (TTY or dashboard).
 
 Client configuration (generic):
 
@@ -522,7 +561,7 @@ the owner through `dmuxai board …` or MCP `board_*` tools.
 
 Typical loop (see [SPEC-decision-board](specs/SPEC-decision-board.md) §7):
 
-1. One-call intake: `dmuxai board add -C <repo> --title … --kind feature --prompt - --bot coordinator --json` (prompt on stdin; add `--detach` to return at once). The board runs `dmuxai -C <repo> run --graph --plan-only --json -` (limit 900 s, one planning run per item) and attaches the plan; `planning.state` goes `planning` → `planned` or `failed`. A fallback plan carries the warning `planner unavailable — fallback plan` in `board show`, `board pending` and the dashboard ([SPEC-board-intake](specs/SPEC-board-intake.md)).
+1. One-call intake: `dmuxai board add -C <repo> --title … --kind feature --prompt - --bot coordinator --json` (prompt on stdin; add `--detach` to return at once). The board runs `dmuxai -C <repo> run --graph --plan-only --json -` (limit 900 s, one planning run per item) and attaches the plan; `planning.state` goes `planning` → `planned` or `failed`, or `interviewing` while the planner child waits on a grill interview (exit `8`, see [Manager bot: grill interview loop](#manager-bot-grill-interview-loop)). A fallback plan carries the warning `planner unavailable — fallback plan` in `board show`, `board pending` and the dashboard ([SPEC-board-intake](specs/SPEC-board-intake.md)).
 2. Two-call alternative: `dmuxai -C <repo> run --graph --json -` — on exit `7`, take `plan_hash` — then `dmuxai board add -C <repo> --title … --kind feature --plan-hash <hash> --bot coordinator --json`. `--prompt` and `--plan-hash` are mutually exclusive (exit `2`); with `--key`, an existing item is returned without a second planning run.
 3. Lane `auto`: `dmuxai board run <id>` (replaces the manual `board prompt` pipe).
 4. Lane `needs_decision`: `dmuxai board wait <id> --for any` (or `board wait --any`); on `approve`, the board starts the run itself (moving the item to `in_progress`), so only call `dmuxai board run <id>` if `[board] auto_run_on_approve = false` or the lane is still `approved`; on `request_changes` or messages, revise with `dmuxai board ask <id> --revise --text …` (or `board plan --edit`) and reply with `board say`. A failed run moves to `unknown` and can be retried with the same hash from `<state base>/board/plans/<hash>.json`.
@@ -620,7 +659,7 @@ auto_run_on_approve = true
 notify_command = ["notify-send", "dmuxai-board"]
 notify_webhook_url = "https://hooks.example.test/board"
 notify_webhook_secret_env = "DMUXAI_BOARD_SECRET"
-notify_events = ["needs_decision", "decision", "message", "run_finished", "run_started", "awaiting_approval", "spec_review_requested"]
+notify_events = ["needs_decision", "decision", "message", "run_finished", "run_started", "awaiting_approval", "spec_review_requested", "interview_requested", "interview_confirmed"]
 ```
 
 Board event kinds (`board events`, `board wait --any`, MCP `board_wait`, SSE
@@ -631,6 +670,8 @@ deliver all of them):
 | --- | --- | --- |
 | `run_started` | `board run` moved the item to `in_progress` and starts the child | `plan_hash` |
 | `awaiting_approval` | An item with a plan enters `needs_decision`, or gets a new plan revision there (once per revision; items without a plan only emit `needs_decision`) | `plan_hash`, `plan_revision` |
+| `interview_requested` | A board intake (or a run linked to the item) waits on a grill interview round or confirmation; once per round. The item's `planning` holds `state: "interviewing"`, `interview_id`, `interview_round` and `interview_questions`, and a `grill_interview` thread message carries the hint | `interview_id`, `round`, `hint`, `questions` (≤20; `{n, title, body, recommended}`, each masked and at most 300 characters) |
+| `interview_confirmed` | The owner confirmed and the SPEC+PLAN were written; the docs are linked on the item (`planning.interview_docs`, ask session `md_paths`) | `interview_id`, `round`, `spec_paths` |
 | `spec_review_requested` | A run paused for a human spec review (`awaiting_spec_review`): the gate calls `board::notify_spec_review_requested` once each time a review becomes pending (each round), for the `in_progress` item named by the review's board item id / `DMUXAI_BOARD_ITEM_ID` (agent children do not inherit it) or for a run listed in the item's `run_ids`; a `spec_review` thread message is added next to the `planner` "Spec review requested" message. It is the only notification for a pending review; the older name `spec_review` in `notify_events` selects it | `review_id`, `spec_paths` (≤20, workspace-relative) |
 
 `wait_for any` wakes on these kinds (even when written by another bot); the
@@ -652,6 +693,40 @@ A manager bot can follow every workspace without polling each item:
    `approval.hint` from `runs_show` is the approve command); approval itself stays
    human-only.
 5. Repeat from step 2 with the new `since_seq`.
+
+### Manager bot: grill interview loop
+
+When intake planning reaches the grill interview
+([SPEC-grill-interview](specs/SPEC-grill-interview.md) FR-3917), the manager
+bot relays between dmuxai and the human; it never answers on its own.
+
+1. `dmuxai board add -C <repo> --title … --kind feature --prompt - --bot grok --json`
+   returns the item with `planning.state = "interviewing"`, `interview_id`,
+   `interview_round` and `interview_questions` (each with its `recommended`
+   answer). The `interview_requested` notification, `board show`,
+   `board pending` (`reason: "interview"`) and MCP `board_wait` carry the same
+   `item_id`, `interview_id`, `round` and `questions`.
+2. Show the questions and recommended answers to the human and wait for the
+   reply. Never invent or summarize an answer.
+3. Relay the human's words verbatim with a reference to their message:
+   `dmuxai interview answer <id> --relayed --source-ref <message-link> --round <n> --text -`
+   (stdin), or MCP `interview_answer_relay {interview_id, text, source_ref, round}`.
+   The answer is stored as `relay:coordinator` (CLI) or `relay:mcp` (MCP) with
+   `source_ref`, and a "Relayed answer for round N" message is posted on the item
+   thread. dmuxai then asks the next round at once: a new `interview_requested`
+   follows (back to step 2), or the confirmation is due.
+4. Confirmation is human-only: ask the owner to run
+   `dmuxai interview confirm <id>` on a terminal (or confirm in the dashboard).
+   dmuxai writes SPEC+PLAN, attaches the plan (`planning.state = "planned"`),
+   links the docs on the item, and emits `interview_confirmed`.
+5. From here the normal loop applies: the owner approves Plan review and Spec
+   review, and `board run` implements against the approved hashes.
+
+Refusals: a relay without `--source-ref` or with empty text is exit `2`; a relay
+with `--accept-recommended`, `interview confirm --relayed`, or any relay from an
+agent run (`DMUXAI_RUN_ID` set) is exit `5`; a relay for a round that is no
+longer waiting (`--round` stale) is exit `4`. Over MCP the same cases return
+`isError: true`.
 
 Dashboard HTTP (user-level, same Bearer token; `serve` and `--web`):
 
@@ -829,6 +904,17 @@ The user config file is located using the following precedence:
 4. `~/.config/dmuxai/dmuxai.toml` (via `HOME`)
 
 An explicit config path passed via `--config` or `DMUXAI_CONFIG` that does not exist exits with status `2` (`config file not found: <path>`). Specifying a config file directly avoids changing `XDG_CONFIG_HOME`, keeping credential files intact. See `dmuxai init` for a commented starter file.
+
+### `[workflow] grill_interview`
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `grill_interview` | `"on"` | `"on"` / `"off"` (or `true` / `false`). When on, every graph run that enters planning (complex verdict, `/plan`, `--plan-only`, board intake) first runs the built-in grill interview and writes SPEC+PLAN from the confirmed answers ([SPEC-grill-interview](specs/SPEC-grill-interview.md)). `/direct`, `--agent` runs and simple verdicts never interview. Other values are ignored with a config warning. `--no-grill` turns it off for one run. |
+
+```toml
+[workflow]
+grill_interview = "on"
+```
 
 ### `[graph]`
 

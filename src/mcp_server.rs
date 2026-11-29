@@ -41,6 +41,12 @@ pub trait McpBackend {
     fn board_tool(&self, name: &str, args: &Value) -> Result<Value, String>;
     /// `runs_list` / `runs_show` over the workspace run journal (FR-3855, FR-3856).
     fn runs_tool(&self, name: &str, args: &Value) -> Result<Value, String>;
+    /// SPEC-grill-interview FR-3917: after a relayed answer, ask the next
+    /// round (`dmuxai interview continue <id> --json`).
+    fn interview_continue(&self, interview_id: &str) -> Result<Value, String> {
+        let _ = interview_id;
+        Ok(Value::Null)
+    }
 }
 
 pub(crate) fn tool_definitions() -> Value {
@@ -403,6 +409,20 @@ pub(crate) fn tool_definitions() -> Value {
                 },
                 "required": ["interview_id"]
             }
+        },
+        {
+            "name": "interview_answer_relay",
+            "description": "Relay a human's verbatim answer to the waiting grill interview round (manager bot, FR-3917). Stored as answered by relay:mcp with the human message reference; the next round is then asked. A relay cannot accept recommended answers, wrap up, or confirm: those stay human-only (TTY or dashboard).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "interview_id": { "type": "string", "description": "16 lowercase hex characters" },
+                    "text": { "type": "string", "description": "The human's answer, verbatim" },
+                    "source_ref": { "type": "string", "description": "Reference to the human's message (e.g. a chat message link)" },
+                    "round": { "type": "integer", "minimum": 1, "description": "The round being answered; a stale round is refused" }
+                },
+                "required": ["interview_id", "text", "source_ref"]
+            }
         }
     ])
 }
@@ -424,6 +444,75 @@ fn interview_show_tool(args: &Value) -> Result<Value, String> {
         }
         Err(error) => Err(format!("could not read interview '{id}': {error}")),
     }
+}
+
+/// The bot name of answers relayed over MCP (`by: "relay:mcp"`).
+const MCP_RELAY_BOT: &str = "mcp";
+
+/// SPEC-grill-interview FR-3917 / FR-3913: a manager bot relays the human's
+/// verbatim answer; it can never accept recommendations, wrap up or confirm.
+fn interview_answer_relay_tool(backend: &dyn McpBackend, args: &Value) -> Result<Value, String> {
+    use crate::graph::interview::{
+        InterviewStore, relayed_answer_note, valid_interview_id, valid_source_ref,
+    };
+    for forbidden in ["accept_recommended", "wrap_up", "confirm"] {
+        if args
+            .get(forbidden)
+            .is_some_and(|v| v != &Value::Bool(false) && !v.is_null())
+        {
+            return Err(format!(
+                "forbidden: a relay cannot use {forbidden}; that is human-only (TTY or dashboard)"
+            ));
+        }
+    }
+    let in_run =
+        std::env::var(crate::term::policy::RUN_ID_ENV).is_ok_and(|id| !id.trim().is_empty());
+    if in_run {
+        return Err("forbidden: an agent run cannot answer the interview".to_owned());
+    }
+    let id = str_arg(args, "interview_id").ok_or("interview_id is required")?;
+    if !valid_interview_id(id) {
+        return Err("interview_id must be 16 lowercase hex characters or a UUID".to_owned());
+    }
+    let text = str_arg(args, "text")
+        .filter(|t| !t.trim().is_empty())
+        .ok_or("text is required: the human's verbatim answer")?;
+    let source_ref = str_arg(args, "source_ref")
+        .filter(|r| valid_source_ref(r))
+        .ok_or("source_ref is required: a reference to the human's message")?;
+    let round = match args.get("round") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_u64()
+                .filter(|n| (1..=u64::from(u32::MAX)).contains(n))
+                .ok_or("round must be a positive integer")? as u32,
+        ),
+    };
+    let store = InterviewStore::open_default()
+        .map_err(|error| format!("the interview store is unavailable: {error}"))?;
+    let record = store
+        .update(id, |record| {
+            record.record_relayed_answers(text, MCP_RELAY_BOT, source_ref, round)
+        })
+        .map_err(|error| match error.kind() {
+            std::io::ErrorKind::NotFound => format!("interview '{id}' not found"),
+            std::io::ErrorKind::InvalidInput => format!("conflict: {error}"),
+            _ => format!("could not update interview '{id}': {error}"),
+        })?;
+    if let (Some(item_id), Some(note)) = (
+        record.board_item_id.as_deref(),
+        relayed_answer_note(&record),
+    ) && let Ok(base) = crate::state_path::state_base()
+        && let Ok(board) = crate::board::BoardStore::open(base.join("board"))
+    {
+        let _ = board.post_interview_note(item_id, &note);
+    }
+    let continued = backend.interview_continue(id)?;
+    Ok(json!({
+        "relayed": record.public_json(store.path(id).ok().as_deref()),
+        "continued": continued,
+    }))
 }
 
 fn response(id: &Value, result: Value) -> Value {
@@ -581,6 +670,7 @@ fn call_tool(backend: &dyn McpBackend, name: &str, args: &Value) -> Result<Value
         name if name.starts_with("board_") => backend.board_tool(name, args),
         "runs_list" | "runs_show" => backend.runs_tool(name, args),
         "interview_show" => interview_show_tool(args),
+        "interview_answer_relay" => interview_answer_relay_tool(backend, args),
         other => Err(format!("unknown tool: {other}")),
     }
 }
@@ -671,6 +761,7 @@ pub fn handle_line(backend: &dyn McpBackend, line: &str) -> Option<String> {
                 "runs_list",
                 "runs_show",
                 "interview_show",
+                "interview_answer_relay",
             ];
             if !known.contains(&name) {
                 return Some(

@@ -40,6 +40,12 @@ pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(500);
 /// Test-only override of the wait poll interval in milliseconds.
 pub const POLL_MS_ENV: &str = "DMUXAI_INTERVIEW_POLL_MS";
 const ANSWER_MAX_BYTES: usize = 8 * 1024;
+/// `by` prefix of an answer a manager bot relayed from a human (FR-3917).
+pub const RELAY_PREFIX: &str = "relay:";
+const SOURCE_REF_MAX_CHARS: usize = 200;
+/// Questions carried on board events and items (FR-3917): masked, bounded.
+const EVENT_QUESTIONS_MAX: usize = 20;
+const EVENT_QUESTION_FIELD_MAX_CHARS: usize = 300;
 const AGENT_TEXT_MAX_CHARS: usize = 16 * 1024;
 const QUESTION_FIELD_MAX_CHARS: usize = 4 * 1024;
 const SLUG_MAX_LEN: usize = 48;
@@ -64,6 +70,64 @@ pub fn valid_interview_id(id: &str) -> bool {
             _ => b.is_ascii_hexdigit(),
         });
     hex16 || uuid
+}
+
+/// A relayed answer's reference to the human message (FR-3917): non-empty,
+/// bounded, no control characters.
+pub fn valid_source_ref(source_ref: &str) -> bool {
+    let trimmed = source_ref.trim();
+    !trimmed.is_empty()
+        && trimmed.chars().count() <= SOURCE_REF_MAX_CHARS
+        && !trimmed.chars().any(char::is_control)
+}
+
+/// The board thread note of the latest relayed answer (FR-3917), or `None`
+/// when the latest answer was not relayed.
+pub fn relayed_answer_note(record: &InterviewRecord) -> Option<String> {
+    let round = record
+        .rounds
+        .iter()
+        .rev()
+        .find(|r| r.answered_ms.is_some())?;
+    let by = round
+        .answered_by
+        .as_deref()
+        .filter(|by| by.starts_with(RELAY_PREFIX))?;
+    let source = round.source_ref.as_deref().unwrap_or("-");
+    let text = round.raw_answer.as_deref().unwrap_or_default();
+    Some(clip(
+        &mask_sensitive_tokens(&format!(
+            "Relayed answer for round {} ({by}, source {source}): {text}",
+            round.round
+        )),
+        EVENT_QUESTION_FIELD_MAX_CHARS * 4,
+    ))
+}
+
+/// The round's questions for board events, items and notifications
+/// (FR-3917): at most 20, each field masked and clipped.
+pub fn bounded_questions(questions: &serde_json::Value) -> Vec<serde_json::Value> {
+    let field = |q: &serde_json::Value, key: &str| {
+        q.get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(|text| clip(&mask_sensitive_tokens(text), EVENT_QUESTION_FIELD_MAX_CHARS))
+    };
+    questions
+        .as_array()
+        .map(|list| {
+            list.iter()
+                .take(EVENT_QUESTIONS_MAX)
+                .map(|q| {
+                    serde_json::json!({
+                        "n": q.get("n").and_then(serde_json::Value::as_u64),
+                        "title": field(q, "title"),
+                        "body": field(q, "body"),
+                        "recommended": field(q, "recommended"),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 pub fn new_interview_id() -> String {
@@ -143,6 +207,9 @@ pub struct InterviewRound {
     pub answered_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answered_by: Option<String>,
+    /// FR-3917: the human message a relayed answer came from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_ref: Option<String>,
 }
 
 /// Docs written after confirmation (FR-3905): workspace-relative paths and
@@ -353,6 +420,7 @@ impl InterviewRecord {
                 asked_ms: now_ms(),
                 answered_ms: None,
                 answered_by: None,
+                source_ref: None,
             });
             self.confirmation_due = false;
         } else {
@@ -365,12 +433,13 @@ impl InterviewRecord {
                     asked_ms: now_ms(),
                     answered_ms: Some(now_ms()),
                     answered_by: None,
+                    source_ref: None,
                 });
             }
             self.confirmation_due = true;
             let summary = strip_markers(reply);
-            self.summary = (!summary.trim().is_empty())
-                .then(|| clip(summary.trim(), AGENT_TEXT_MAX_CHARS));
+            self.summary =
+                (!summary.trim().is_empty()).then(|| clip(summary.trim(), AGENT_TEXT_MAX_CHARS));
             if let Some(slug) = parse_slug(reply) {
                 self.proposed_slug = Some(slug);
             }
@@ -430,10 +499,41 @@ impl InterviewRecord {
         Ok(())
     }
 
+    /// Records the human's verbatim answer relayed by a manager bot (FR-3917):
+    /// stored with `by: "relay:<bot>"` and the human message reference. A
+    /// `round` other than the waiting one is a stale relay.
+    pub fn record_relayed_answers(
+        &mut self,
+        text: &str,
+        bot: &str,
+        source_ref: &str,
+        round: Option<u32>,
+    ) -> Result<(), String> {
+        if !valid_source_ref(source_ref) {
+            return Err("a relayed answer needs a source reference".to_owned());
+        }
+        if let Some(round) = round
+            && (round != self.round || self.next_step() != NextStep::AwaitAnswers)
+        {
+            return Err(format!(
+                "round {round} is not waiting for answers (current round {})",
+                self.round
+            ));
+        }
+        self.record_answers(text, &format!("{RELAY_PREFIX}{bot}"))?;
+        if let Some(current) = self.current_round_mut() {
+            current.source_ref = Some(source_ref.trim().to_owned());
+        }
+        Ok(())
+    }
+
     /// Moves to the next round after the answers are in; returns the round
     /// number the next turn asks.
     pub fn begin_next_turn(&mut self) -> u32 {
-        if self.current_round().is_some_and(|r| r.answered_ms.is_some()) {
+        if self
+            .current_round()
+            .is_some_and(|r| r.answered_ms.is_some())
+        {
             self.round = (self.round + 1).min(self.max_rounds);
             if self.rounds.last().is_some_and(|r| r.round == self.round) {
                 // The cap round was already asked: the next turn summarizes.
@@ -501,9 +601,7 @@ impl InterviewRecord {
             }
             NextStep::TurnRunning => "an interview turn is still running".to_owned(),
             NextStep::Cancelled => "the interview was cancelled".to_owned(),
-            NextStep::WriteDocs | NextStep::Done => {
-                "the interview is already confirmed".to_owned()
-            }
+            NextStep::WriteDocs | NextStep::Done => "the interview is already confirmed".to_owned(),
             NextStep::NextRound => {
                 "this round is already answered; continue the interview".to_owned()
             }
@@ -727,7 +825,10 @@ pub fn parse_frontier(reply: &str) -> Vec<InterviewQuestion> {
             questions.push(InterviewQuestion {
                 n,
                 title: clip(&title, QUESTION_FIELD_MAX_CHARS),
-                body: clip(body.replace(UNGRILLABLE_MARKER, "").trim(), QUESTION_FIELD_MAX_CHARS),
+                body: clip(
+                    body.replace(UNGRILLABLE_MARKER, "").trim(),
+                    QUESTION_FIELD_MAX_CHARS,
+                ),
                 recommended: None,
                 ungrillable,
             });
@@ -742,7 +843,10 @@ pub fn parse_frontier(reply: &str) -> Vec<InterviewQuestion> {
             in_recommendation = false;
             continue;
         }
-        if let Some(rest) = trimmed.strip_prefix("➡️").or_else(|| trimmed.strip_prefix("➡")) {
+        if let Some(rest) = trimmed
+            .strip_prefix("➡️")
+            .or_else(|| trimmed.strip_prefix("➡"))
+        {
             let rest = rest.trim_start_matches('\u{fe0f}').trim();
             current.recommended = Some(clip(rest, QUESTION_FIELD_MAX_CHARS));
             in_recommendation = true;
@@ -769,8 +873,26 @@ fn classify_answer(text: &str) -> AnswerKind {
     let lower = text.trim().to_lowercase();
     let lower = lower.trim_matches(|c: char| c.is_ascii_punctuation() || c.is_whitespace());
     const YES: &[&str] = &[
-        "yes", "y", "yeah", "yep", "ok", "okay", "sure", "agree", "accept", "accepted", "네", "예",
-        "응", "좋아", "좋아요", "동의", "동의합니다", "네 좋아요", "그래", "맞아요",
+        "yes",
+        "y",
+        "yeah",
+        "yep",
+        "ok",
+        "okay",
+        "sure",
+        "agree",
+        "accept",
+        "accepted",
+        "네",
+        "예",
+        "응",
+        "좋아",
+        "좋아요",
+        "동의",
+        "동의합니다",
+        "네 좋아요",
+        "그래",
+        "맞아요",
     ];
     const DONT_KNOW: &[&str] = &[
         "i don't know",
@@ -833,7 +955,11 @@ pub fn parse_answers(text: &str, questions: &[InterviewQuestion]) -> Vec<Intervi
                 });
             }
         } else {
-            let question = if questions.len() == 1 { questions[0].n } else { 0 };
+            let question = if questions.len() == 1 {
+                questions[0].n
+            } else {
+                0
+            };
             answers.push(InterviewAnswer {
                 question,
                 kind,
@@ -1060,7 +1186,15 @@ pub fn build_doc_write_prompt(
     out.push_str("Task:\n");
     push_block(&mut out, nonce, &record.prompt);
     out.push_str("Confirmed decisions:\n");
-    push_block(&mut out, nonce, if decisions.is_empty() { "(none)" } else { &decisions });
+    push_block(
+        &mut out,
+        nonce,
+        if decisions.is_empty() {
+            "(none)"
+        } else {
+            &decisions
+        },
+    );
     if !summary.trim().is_empty() {
         out.push_str("Interview summary:\n");
         push_block(&mut out, nonce, &summary);
@@ -1096,7 +1230,9 @@ pub fn verify_written_docs(
         let outside: Vec<String> = super::spec_first::changed_paths_since(Some(before), &after)
             .into_iter()
             .filter(|path| {
-                !under_dir(path, spec_dir) && !under_dir(path, PLANS_DIR) && !under_dir(path, TASKS_DIR)
+                !under_dir(path, spec_dir)
+                    && !under_dir(path, PLANS_DIR)
+                    && !under_dir(path, TASKS_DIR)
             })
             .collect();
         if !outside.is_empty() {
@@ -1234,10 +1370,14 @@ impl InterviewStore {
         let mut out: Vec<InterviewRecord> = entries
             .flatten()
             .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("json"))
-            .filter_map(|e| serde_json::from_slice::<InterviewRecord>(&fs::read(e.path()).ok()?).ok())
-            .filter(|r| r.workspace == key && !matches!(r.next_step(), NextStep::Done | NextStep::Cancelled))
+            .filter_map(|e| {
+                serde_json::from_slice::<InterviewRecord>(&fs::read(e.path()).ok()?).ok()
+            })
+            .filter(|r| {
+                r.workspace == key && !matches!(r.next_step(), NextStep::Done | NextStep::Cancelled)
+            })
             .collect();
-        out.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms));
+        out.sort_by_key(|r| std::cmp::Reverse(r.updated_ms));
         out
     }
 }
@@ -1284,7 +1424,12 @@ impl InterviewPoll {
     }
 
     /// The changed record when one is due, else `None`.
-    pub fn poll(&mut self, store: &InterviewStore, id: &str, now: Instant) -> Option<InterviewRecord> {
+    pub fn poll(
+        &mut self,
+        store: &InterviewStore,
+        id: &str,
+        now: Instant,
+    ) -> Option<InterviewRecord> {
         if now < self.next {
             return None;
         }
@@ -1362,14 +1507,16 @@ mod tests {
         })
         .unwrap();
         assert!(one.contains("one question at a time"));
-        assert!(build_grill_prompt(&GrillPrompt {
-            skill_text: "S",
-            extra_prefix: "",
-            record: &record(dir.path(), "x DATA-n1>>>> y"),
-            one_at_a_time: false,
-            nonce: "n1",
-        })
-        .is_err());
+        assert!(
+            build_grill_prompt(&GrillPrompt {
+                skill_text: "S",
+                extra_prefix: "",
+                record: &record(dir.path(), "x DATA-n1>>>> y"),
+                one_at_a_time: false,
+                nonce: "n1",
+            })
+            .is_err()
+        );
 
         let questions = parse_frontier(sample_reply());
         assert_eq!(questions.len(), 3);
@@ -1443,7 +1590,9 @@ mod tests {
             assert_eq!(mode, 0o600);
         }
         let updated = store
-            .update(&rec.interview_id, |r| r.record_answers("1 yes, 2 keep 90 days", "cli"))
+            .update(&rec.interview_id, |r| {
+                r.record_answers("1 yes, 2 keep 90 days", "cli")
+            })
             .unwrap();
         assert_eq!(updated.rounds[0].answers.len(), 2);
 
@@ -1496,9 +1645,22 @@ mod tests {
         git(ws, &["add", "."]);
         git(
             ws,
-            &["-c", "user.email=t@e", "-c", "user.name=t", "commit", "-q", "-m", "i"],
+            &[
+                "-c",
+                "user.email=t@e",
+                "-c",
+                "user.name=t",
+                "commit",
+                "-q",
+                "-m",
+                "i",
+            ],
         );
-        let slug = unique_slug(ws, "docs/specs", &slugify("결제 내역 history 화면", "abcdef1234"));
+        let slug = unique_slug(
+            ws,
+            "docs/specs",
+            &slugify("결제 내역 history 화면", "abcdef1234"),
+        );
         assert_eq!(slug, "history");
         let before = doc_snapshot(ws);
         assert!(before.is_some());
@@ -1510,14 +1672,21 @@ mod tests {
             "# SPEC: 결제 내역\n\nStatus: draft\n\n## 4. 요구사항\n| FR-1 |\n",
         )
         .unwrap();
-        fs::write(ws.join("docs/plans/PLAN-history.md"), "# PLAN: 결제 내역\nFR-1\n").unwrap();
+        fs::write(
+            ws.join("docs/plans/PLAN-history.md"),
+            "# PLAN: 결제 내역\nFR-1\n",
+        )
+        .unwrap();
         let missing_tasks = verify_written_docs(ws, before.as_ref(), "docs/specs", &slug, 2);
         assert!(missing_tasks.unwrap_err().contains("TASKS-history.md"));
         fs::write(ws.join("docs/tasks/TASKS-history.md"), "- [ ] T1 FR-1\n").unwrap();
         let docs = verify_written_docs(ws, before.as_ref(), "docs/specs", &slug, 2).unwrap();
         assert_eq!(docs.spec_path, "docs/specs/SPEC-history.md");
         assert_eq!(docs.plan_path, "docs/plans/PLAN-history.md");
-        assert_eq!(docs.tasks_path.as_deref(), Some("docs/tasks/TASKS-history.md"));
+        assert_eq!(
+            docs.tasks_path.as_deref(),
+            Some("docs/tasks/TASKS-history.md")
+        );
         assert_eq!(docs.spec_hash.len(), 16);
         assert_eq!(
             docs.spec_hash,

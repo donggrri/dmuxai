@@ -22,7 +22,8 @@ pub use plan::{
 pub use rules::{BoardRules, RulesStore, compile_rules_from_set_text, default_rules};
 pub use store::{
     AddItemRequest, BoardStore, DecideRequest, EventDetail, InterviewEvent, ListFilter,
-    PendingItem, PendingList, SayRequest, UpdateItemRequest, WaitEvent, WaitEventAny, WaitFilter, WaitFor, WaitOutcome,
+    PendingItem, PendingList, SayRequest, UpdateItemRequest, WaitEvent, WaitEventAny, WaitFilter,
+    WaitFor, WaitOutcome,
 };
 
 /// Who is invoking a board write (FR-3108 owner identity).
@@ -289,6 +290,9 @@ pub enum SessionStatus {
     Failed,
     Cancelled,
     AwaitingApproval,
+    /// SPEC-grill-interview FR-3912: the planning child stopped at the grill
+    /// interview (exit 8).
+    AwaitingInterview,
 }
 
 /// Where a board run or ask did its work (SPEC-board-work-session FR-3820).
@@ -358,6 +362,9 @@ pub struct Planning {
     /// FR-3906: SPEC/PLAN/TASKS paths and hashes written after confirmation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interview_docs: Option<crate::graph::interview::InterviewDocs>,
+    /// FR-3917: the waiting round's questions and recommended answers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub interview_questions: Vec<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -866,6 +873,7 @@ mod tests {
                 interview_id: None,
                 interview_round: None,
                 interview_docs: None,
+                interview_questions: Vec::new(),
             }),
             created_ms: 0,
             updated_ms: 0,

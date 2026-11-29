@@ -819,12 +819,14 @@ fn spec_review_record_json(
 pub const INTERVIEW_USAGE: &str = "\
 Usage: dmuxai interview show <id> [--json]
        dmuxai interview answer <id> (--text <answers> | --text - | --accept-recommended) [--json]
+       dmuxai interview answer <id> --relayed --source-ref <ref> (--text <answers> | --text -) [--round N] [--json]
        dmuxai interview confirm <id> [--wrap-up] [--json]
        dmuxai interview continue <id> [--json]
 
 Read and answer the grill interview that runs before planning (exit 8 of
 `dmuxai run --graph`). Answering and confirming need an interactive terminal
-(or the dashboard); an agent run cannot answer.
+(or the dashboard); an agent run cannot answer. A manager bot may relay a
+human's verbatim answer with --relayed --source-ref; confirming stays human-only.
 
 Subcommands:
   show <id>                The round's questions, recommended answers and hint
@@ -837,6 +839,10 @@ Options:
   --text TEXT              Answers by number: \"1 yes, 2 the second option, 3 no, because ...\"
                            (\"-\" reads them from the terminal)
   --accept-recommended     Accept every recommended answer of the round
+  --relayed                answer: the text is a human's answer relayed by a manager bot
+                           (stored as by \"relay:coordinator\"; the next round runs right after)
+  --source-ref REF         answer --relayed: reference to the human's message (required)
+  --round N                answer --relayed: refuse (exit 4) unless round N is waiting
   --wrap-up                confirm: end the interview early with the answers so far
   --json                   Print machine-readable JSON on stdout
   -h, --help               Print help information
@@ -864,6 +870,21 @@ pub const INTERVIEW_ANSWER_FLAGS: &[FlagSpec] = &[
         takes_value: false,
         hidden: false,
     },
+    FlagSpec {
+        names: &["--relayed"],
+        takes_value: false,
+        hidden: false,
+    },
+    FlagSpec {
+        names: &["--source-ref"],
+        takes_value: true,
+        hidden: false,
+    },
+    FlagSpec {
+        names: &["--round"],
+        takes_value: true,
+        hidden: false,
+    },
 ];
 
 pub const INTERVIEW_CONFIRM_FLAGS: &[FlagSpec] = &[
@@ -874,6 +895,11 @@ pub const INTERVIEW_CONFIRM_FLAGS: &[FlagSpec] = &[
     },
     FlagSpec {
         names: &["--wrap-up"],
+        takes_value: false,
+        hidden: false,
+    },
+    FlagSpec {
+        names: &["--relayed"],
         takes_value: false,
         hidden: false,
     },
@@ -890,17 +916,28 @@ pub enum InterviewCommand {
         id: String,
         text: Option<String>,
         accept_recommended: bool,
+        /// FR-3917: a manager bot relays a human's answer.
+        relay: Option<InterviewRelay>,
         json: bool,
     },
     Confirm {
         id: String,
         wrap_up: bool,
+        /// FR-3917: a relay asking to confirm, which is refused.
+        relayed: bool,
         json: bool,
     },
     Continue {
         id: String,
         json: bool,
     },
+}
+
+/// `interview answer --relayed` (SPEC-grill-interview FR-3917).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InterviewRelay {
+    pub source_ref: String,
+    pub round: Option<u32>,
 }
 
 impl InterviewCommand {
@@ -952,7 +989,31 @@ fn parse_interview(rest: &[String]) -> Result<InterviewCommand, String> {
             let parsed = parse_flags(args, INTERVIEW_ANSWER_FLAGS, true)?;
             let text = parsed.flags.get("--text").cloned().flatten();
             let accept_recommended = parsed.flags.contains_key("--accept-recommended");
-            if text.is_some() == accept_recommended {
+            let source_ref = parsed.flags.get("--source-ref").cloned().flatten();
+            let round = parsed.flags.get("--round").cloned().flatten();
+            let relay = if parsed.flags.contains_key("--relayed") {
+                let Some(source_ref) =
+                    source_ref.filter(|r| dmuxai::graph::interview::valid_source_ref(r))
+                else {
+                    return Err("a relayed answer needs --source-ref <ref>".to_owned());
+                };
+                let round = round
+                    .map(|r| match r.parse::<u32>() {
+                        Ok(n) if n > 0 => Ok(n),
+                        _ => Err(format!("invalid --round '{r}'")),
+                    })
+                    .transpose()?;
+                if text.is_none() && !accept_recommended {
+                    return Err("a relayed answer needs --text <answers> or --text -".to_owned());
+                }
+                Some(InterviewRelay { source_ref, round })
+            } else if source_ref.is_some() || round.is_some() {
+                return Err("--source-ref and --round need --relayed".to_owned());
+            } else {
+                None
+            };
+            // A relayed --accept-recommended is refused as forbidden (exit 5).
+            if relay.is_none() && text.is_some() == accept_recommended {
                 return Err(
                     "interview answer needs exactly one of --text or --accept-recommended"
                         .to_owned(),
@@ -965,6 +1026,7 @@ fn parse_interview(rest: &[String]) -> Result<InterviewCommand, String> {
                 id: single_id(&parsed, "answer")?,
                 text,
                 accept_recommended,
+                relay,
                 json: parsed.flags.contains_key("--json"),
             })
         }
@@ -973,6 +1035,7 @@ fn parse_interview(rest: &[String]) -> Result<InterviewCommand, String> {
             Ok(InterviewCommand::Confirm {
                 id: single_id(&parsed, "confirm")?,
                 wrap_up: parsed.flags.contains_key("--wrap-up"),
+                relayed: parsed.flags.contains_key("--relayed"),
                 json: parsed.flags.contains_key("--json"),
             })
         }
@@ -996,6 +1059,34 @@ fn interview_human_actor() -> Result<(), ApiError> {
         })
 }
 
+/// The bot name of answers relayed through the CLI (`by: "relay:coordinator"`).
+const INTERVIEW_RELAY_BOT: &str = "coordinator";
+
+/// FR-3917: a manager bot may relay a human's answer without a terminal, but
+/// an agent run (`DMUXAI_RUN_ID` set) cannot answer at all.
+fn interview_relay_actor() -> Result<(), ApiError> {
+    let in_run =
+        std::env::var(dmuxai::term::policy::RUN_ID_ENV).is_ok_and(|id| !id.trim().is_empty());
+    if in_run {
+        return Err(ApiError::new(
+            exit::FORBIDDEN,
+            "an agent run cannot answer the interview, relayed or not".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// FR-3917: the relayed answer shows on the board item's thread.
+fn note_relayed_answer_on_board(record: &dmuxai::graph::interview::InterviewRecord) {
+    if let (Some(item_id), Some(note)) = (
+        record.board_item_id.as_deref(),
+        dmuxai::graph::interview::relayed_answer_note(record),
+    ) && let Ok(store) = agent_api::open_board_store()
+    {
+        let _ = store.post_interview_note(item_id, &note);
+    }
+}
+
 fn interview_store_error(id: &str, error: io::Error) -> ApiError {
     match error.kind() {
         io::ErrorKind::NotFound => {
@@ -1009,7 +1100,11 @@ fn interview_store_error(id: &str, error: io::Error) -> ApiError {
     }
 }
 
-fn print_interview(record: &dmuxai::graph::interview::InterviewRecord, path: Option<&Path>, json: bool) {
+fn print_interview(
+    record: &dmuxai::graph::interview::InterviewRecord,
+    path: Option<&Path>,
+    json: bool,
+) {
     if json {
         print_json(&record.public_json(path));
         return;
@@ -1056,11 +1151,31 @@ fn execute_interview_offline(command: &InterviewCommand) -> Option<i32> {
             json_out,
         ));
     }
-    if matches!(
-        command,
-        InterviewCommand::Answer { .. } | InterviewCommand::Confirm { .. }
-    ) && let Err(error) = interview_human_actor()
-    {
+    let relay_error = match command {
+        InterviewCommand::Confirm { relayed: true, .. } => {
+            Some("confirming the interview is human-only; a relay cannot confirm or wrap up")
+        }
+        InterviewCommand::Answer {
+            relay: Some(_),
+            accept_recommended: true,
+            ..
+        } => Some("a relay passes the human's own words; it cannot accept recommendations"),
+        _ => None,
+    };
+    if let Some(message) = relay_error {
+        return Some(fail(
+            ApiError::new(exit::FORBIDDEN, message.to_owned()),
+            json_out,
+        ));
+    }
+    let actor = match command {
+        InterviewCommand::Answer { relay: Some(_), .. } => interview_relay_actor(),
+        InterviewCommand::Answer { .. } | InterviewCommand::Confirm { .. } => {
+            interview_human_actor()
+        }
+        _ => Ok(()),
+    };
+    if let Err(error) = actor {
         return Some(fail(error, json_out));
     }
     let store = match InterviewStore::open_default() {
@@ -1076,6 +1191,38 @@ fn execute_interview_offline(command: &InterviewCommand) -> Option<i32> {
             }
             Err(error) => fail(interview_store_error(&id, error), *json),
         }),
+        InterviewCommand::Answer {
+            text,
+            relay: Some(relay),
+            json,
+            ..
+        } => {
+            let text = match read_prompt(text.as_deref().unwrap_or_default()) {
+                Ok(text) if !text.trim().is_empty() => text,
+                Ok(_) => {
+                    return Some(fail(
+                        ApiError::new(exit::USAGE, "the relayed answer is empty".to_owned()),
+                        *json,
+                    ));
+                }
+                Err(error) => return Some(fail(error, *json)),
+            };
+            let result = store.update(&id, |record| {
+                record.record_relayed_answers(
+                    &text,
+                    INTERVIEW_RELAY_BOT,
+                    &relay.source_ref,
+                    relay.round,
+                )
+            });
+            match result {
+                Ok(record) => {
+                    note_relayed_answer_on_board(&record);
+                    None
+                }
+                Err(error) => Some(fail(interview_store_error(&id, error), *json)),
+            }
+        }
         InterviewCommand::Answer {
             text,
             accept_recommended,
@@ -1164,6 +1311,7 @@ fn interview_continue_on_board(
         dmuxai::board::runner::intake_continue(&store, item_id, &record.prompt, &state_root)
             .map_err(ApiError::from)
     });
+    dmuxai::board::notify::wait_for_pending(std::time::Duration::from_secs(10));
     let item = match result {
         Ok(item) => item,
         Err(error) => return fail(error, json_out),
@@ -2152,7 +2300,9 @@ fn parse_run_options_with_flags(
             return Err("--interview requires --graph".to_owned());
         }
         if options.no_grill || options.approve_plan_id.is_some() {
-            return Err("--interview cannot be used with --no-grill or --approve-plan-id".to_owned());
+            return Err(
+                "--interview cannot be used with --no-grill or --approve-plan-id".to_owned(),
+            );
         }
     }
     if options.write && options.agents.is_none() {
@@ -6146,6 +6296,19 @@ fn runs_show_output(
             .unwrap_or_default();
         let hint = detail["interview"]["hint"].as_str().unwrap_or_default();
         out.push_str(&format!("Interview: {id}{round} · {hint}\n"));
+        let docs = &detail["interview"]["docs"];
+        for (label, path, hash) in [
+            ("SPEC", "spec_path", "spec_hash"),
+            ("PLAN", "plan_path", "plan_hash"),
+            ("TASKS", "tasks_path", "tasks_hash"),
+        ] {
+            if let (Some(path), Some(hash)) = (docs[path].as_str(), docs[hash].as_str()) {
+                out.push_str(&format!(
+                    "{:<11}{path} (sha256 {hash})\n",
+                    format!("{label}:")
+                ));
+            }
+        }
     }
     if let Some(lines) = detail["progress"].as_array().filter(|l| !l.is_empty()) {
         out.push_str("Progress:\n");
@@ -6324,6 +6487,12 @@ fn outcome_json(outcome: &HeadlessOutcome, first_seq: u64, last_seq: u64) -> Val
     // SPEC-board-ask-resume FR-3830: only for `run --conversation`.
     if let Some(resume) = &outcome.resume {
         value["resume"] = json!(resume);
+    }
+    // SPEC-grill-interview FR-3911: the grill interview of this run.
+    if let Some(interview) = &outcome.interview
+        && let (Some(target), Value::Object(fields)) = (value.as_object_mut(), json!(interview))
+    {
+        target.extend(fields);
     }
     value
 }
@@ -6938,14 +7107,16 @@ async fn run_headless(
         if let Some(plan_hash) = &outcome.plan_hash {
             manifest.end_summary = Some(json!({ "plan_hash": plan_hash }));
         }
-        if outcome.exit_code == exit::INTERVIEW_REQUIRED
-            && let Some(interview) = &outcome.interview
-        {
-            manifest.end_summary = Some(json!({
-                "interview_id": interview.interview_id,
-                "round": interview.round,
-                "hint": dmuxai::run_journal::mask_sensitive_tokens(&interview.hint),
-            }));
+        if let Some(interview) = outcome.interview.as_ref().filter(|interview| {
+            outcome.exit_code == exit::INTERVIEW_REQUIRED || interview.interview_docs.is_some()
+        }) {
+            manifest.end_summary = Some(dmuxai::runs_view::interview_end_summary(
+                outcome.plan_hash.as_deref(),
+                &interview.interview_id,
+                interview.round,
+                &interview.hint,
+                interview.interview_docs.as_ref(),
+            ));
         }
         if let Err(err) = store.save_relaxed(&manifest) {
             eprintln!("warning: run journal unavailable: {err}");
@@ -7107,6 +7278,15 @@ impl McpBackend for CliMcpBackend {
 
     fn run(&self, args: RunArgs) -> Result<Value, String> {
         self.run_child(mcp_run_argv(&args))
+    }
+
+    fn interview_continue(&self, interview_id: &str) -> Result<Value, String> {
+        self.run_child(vec![
+            "interview".to_owned(),
+            "continue".to_owned(),
+            interview_id.to_owned(),
+            "--json".to_owned(),
+        ])
     }
 
     fn status(&self) -> Result<Value, String> {
@@ -10186,5 +10366,359 @@ mod tests {
         assert_eq!(unknown.code, exit::NOT_FOUND);
         let invalid = runs_show_output(&store, None, "../x", 50, true).unwrap_err();
         assert_eq!(invalid.code, exit::USAGE);
+    }
+
+    /// Saves an interview waiting for round 1 answers under `state`.
+    fn waiting_interview(state: &Path, workspace: &Path, id: &str) {
+        use dmuxai::graph::interview::{InterviewRecord, InterviewStore};
+        unsafe { std::env::set_var("DMUXAI_STATE_DIR", state) };
+        let mut record = InterviewRecord::new(
+            id.to_owned(),
+            "run-39xx".to_owned(),
+            "conv-39xx".to_owned(),
+            None,
+            workspace,
+            "add a CSV export",
+            "codex",
+            5,
+        );
+        record.apply_turn_reply(
+            "❓ **Q1** - **Format**: Use CSV?\n\n➡️ Yes, CSV\n\n---\n❓ **Q2** - **Scope**: Admin only?\n\n➡️ Yes\n\n---\n",
+        );
+        InterviewStore::open_default()
+            .unwrap()
+            .save(&record)
+            .unwrap();
+    }
+
+    fn interview_rounds(id: &str) -> Value {
+        let record = dmuxai::graph::interview::InterviewStore::open_default()
+            .unwrap()
+            .load(id)
+            .unwrap();
+        serde_json::to_value(&record.rounds).unwrap()
+    }
+
+    // TC-3915 / FR-3913: answers, wrap-ups and confirmations are human-only.
+    // CLI: a run-originated caller (DMUXAI_RUN_ID, even on a TTY) and a
+    // non-TTY caller are refused with exit 5, and a relay can never accept
+    // recommendations or confirm. MCP: only `interview_show` and the relay
+    // tool exist; confirm/answer tools are unknown and the relay refuses
+    // accept/confirm and run-originated callers. HTTP: a POST without the
+    // FR-3138 human headers, or on view-only `serve`, is 403. Nothing is stored.
+    #[test]
+    fn tc_3915_interview_human_only() {
+        use std::io::IsTerminal;
+        use tower::ServiceExt;
+        let _guard = dmuxai::state_path::test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let id = "0123456789abcdef";
+        waiting_interview(&state, &ws, id);
+        let before = interview_rounds(id);
+        let answer = |accept: bool| InterviewCommand::Answer {
+            id: id.to_owned(),
+            text: (!accept).then(|| "1 yes, 2 yes".to_owned()),
+            accept_recommended: accept,
+            relay: None,
+            json: true,
+        };
+        let confirm = |wrap_up: bool, relayed: bool| InterviewCommand::Confirm {
+            id: id.to_owned(),
+            wrap_up,
+            relayed,
+            json: true,
+        };
+        let relay = |accept: bool| InterviewCommand::Answer {
+            id: id.to_owned(),
+            text: (!accept).then(|| "1 yes".to_owned()),
+            accept_recommended: accept,
+            relay: Some(InterviewRelay {
+                source_ref: "slack:C1/p1".to_owned(),
+                round: None,
+            }),
+            json: true,
+        };
+
+        // A run-originated caller: refused whatever the terminal.
+        unsafe { std::env::set_var(dmuxai::term::policy::RUN_ID_ENV, "e3ccb33e4637454a") };
+        for command in [
+            answer(false),
+            answer(true),
+            confirm(false, false),
+            confirm(true, false),
+            relay(false),
+        ] {
+            assert_eq!(
+                execute_interview_offline(&command),
+                Some(exit::FORBIDDEN),
+                "{command:?}"
+            );
+        }
+        unsafe { std::env::remove_var(dmuxai::term::policy::RUN_ID_ENV) };
+        // A relay can never accept recommendations or confirm.
+        for command in [relay(true), confirm(false, true), confirm(true, true)] {
+            assert_eq!(
+                execute_interview_offline(&command),
+                Some(exit::FORBIDDEN),
+                "{command:?}"
+            );
+        }
+        // Without a terminal (pipes), the owner path is refused too.
+        if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+            for command in [answer(false), answer(true), confirm(false, false)] {
+                assert_eq!(
+                    execute_interview_offline(&command),
+                    Some(exit::FORBIDDEN),
+                    "{command:?}"
+                );
+            }
+        }
+        assert_eq!(interview_rounds(id), before, "the CLI stored nothing");
+
+        // MCP: no confirm/answer tool; the relay refuses accept and runs.
+        let backend = CliMcpBackend {
+            workspace_root: ws.clone(),
+        };
+        let call = |name: &str, arguments: Value| -> Value {
+            let line = json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": name, "arguments": arguments },
+            })
+            .to_string();
+            serde_json::from_str(&dmuxai::mcp_server::handle_line(&backend, &line).unwrap())
+                .unwrap()
+        };
+        let list: Value = serde_json::from_str(
+            &dmuxai::mcp_server::handle_line(
+                &backend,
+                r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let interview_tools: Vec<&str> = list["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .filter(|name| name.starts_with("interview_"))
+            .collect();
+        assert_eq!(
+            interview_tools,
+            ["interview_show", "interview_answer_relay"]
+        );
+        for name in ["interview_answer", "interview_confirm", "interview_accept"] {
+            let refused = call(name, json!({ "interview_id": id, "text": "1 yes" }));
+            assert_eq!(refused["error"]["code"], -32602, "{name}: {refused}");
+        }
+        for arguments in [
+            json!({ "interview_id": id, "text": "1 yes", "source_ref": "s:1", "accept_recommended": true }),
+            json!({ "interview_id": id, "text": "1 yes", "source_ref": "s:1", "confirm": true }),
+            json!({ "interview_id": id, "text": "1 yes", "source_ref": "s:1", "wrap_up": true }),
+        ] {
+            let refused = call("interview_answer_relay", arguments.clone());
+            assert_eq!(refused["result"]["isError"], true, "{arguments}: {refused}");
+            assert!(refused.to_string().contains("forbidden"), "{refused}");
+        }
+        unsafe { std::env::set_var(dmuxai::term::policy::RUN_ID_ENV, "e3ccb33e4637454a") };
+        let in_run = call(
+            "interview_answer_relay",
+            json!({ "interview_id": id, "text": "1 yes", "source_ref": "s:1" }),
+        );
+        unsafe { std::env::remove_var(dmuxai::term::policy::RUN_ID_ENV) };
+        assert_eq!(in_run["result"]["isError"], true, "{in_run}");
+        assert_eq!(interview_rounds(id), before, "MCP stored nothing");
+
+        // HTTP: header-less POSTs and view-only serve are 403.
+        let token = "interview-token-3915";
+        let router = |attached: bool| {
+            dmuxai::web::build_router_with(
+                dmuxai::web::DashboardHub::new(
+                    dmuxai::web::SnapshotSource::Tui,
+                    ws.to_string_lossy().into_owned(),
+                ),
+                token.to_owned(),
+                Some(vec!["localhost:7420".to_owned()]),
+                dmuxai::web::DashboardServices {
+                    web_attached: attached,
+                    ..Default::default()
+                },
+            )
+        };
+        let request = |action: &str, human: bool| {
+            let mut builder = axum::http::Request::builder()
+                .method("POST")
+                .uri(format!("/api/interviews/{id}/{action}"))
+                .header("Host", "localhost:7420")
+                .header("Origin", "http://localhost:7420")
+                .header("Authorization", format!("Bearer {token}"))
+                .header("Content-Type", "application/json");
+            if human {
+                builder = builder
+                    .header("Sec-Fetch-Site", "same-origin")
+                    .header("Sec-Fetch-Mode", "cors")
+                    .header("X-Dmuxai-Human", "1");
+            }
+            builder
+                .body(axum::body::Body::from(r#"{"text":"1 yes, 2 yes"}"#))
+                .unwrap()
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            for (attached, action, human) in [
+                (true, "answer", false),
+                (true, "confirm", false),
+                (false, "answer", true),
+                (false, "confirm", true),
+            ] {
+                let status = router(attached)
+                    .oneshot(request(action, human))
+                    .await
+                    .unwrap()
+                    .status();
+                assert_eq!(
+                    status,
+                    axum::http::StatusCode::FORBIDDEN,
+                    "attached={attached} {action} human={human}"
+                );
+            }
+        });
+        assert_eq!(interview_rounds(id), before, "HTTP stored nothing");
+        unsafe { std::env::remove_var("DMUXAI_STATE_DIR") };
+    }
+
+    // TC-3917 / INT-3900: `runs show` of an exit-8 run prints the interview
+    // id, round and CLI hint (JSON `interview`), and the SPEC/PLAN links once
+    // the interview wrote them; `board wait --any` wakes on
+    // `interview_requested` with the interview id, round, hint and questions.
+    #[test]
+    fn tc_3917_runs_show_interview() {
+        let _guard = dmuxai::state_path::test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let runs = dir.path().join("runs");
+        let interview = "00000000000039aa";
+        let hint = format!("dmuxai interview answer {interview} --text '1 yes'");
+        write_run_manifest(
+            &runs,
+            "00000000000039a1",
+            "awaiting_interview",
+            100,
+            json!({
+                "dmuxai_exit_code": 8,
+                "end_summary": dmuxai::runs_view::interview_end_summary(None, interview, 2, &hint, None),
+            }),
+        );
+        let docs = dmuxai::graph::interview::InterviewDocs {
+            slug: "demo".to_owned(),
+            spec_path: "docs/specs/SPEC-demo.md".to_owned(),
+            spec_hash: "1111111111111111".to_owned(),
+            plan_path: "docs/plans/PLAN-demo.md".to_owned(),
+            plan_hash: "2222222222222222".to_owned(),
+            tasks_path: None,
+            tasks_hash: None,
+            written_ms: 1,
+        };
+        write_run_manifest(
+            &runs,
+            "00000000000039a2",
+            "awaiting_approval",
+            200,
+            json!({
+                "end_summary": dmuxai::runs_view::interview_end_summary(
+                    Some("0123456789abcdef"), interview, 3, "confirmed", Some(&docs)),
+            }),
+        );
+        let store = dmuxai::run_journal::JournalStore::new(runs);
+
+        let out = runs_show_output(&store, Some(dir.path()), "00000000000039a1", 10, true).unwrap();
+        let detail: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(detail["interview"]["interview_id"], interview, "{detail}");
+        assert_eq!(detail["interview"]["round"], 2);
+        assert_eq!(detail["interview"]["hint"], hint.as_str());
+        let text =
+            runs_show_output(&store, Some(dir.path()), "00000000000039a1", 10, false).unwrap();
+        assert!(
+            text.contains(&format!("Interview: {interview} round 2 · {hint}")),
+            "{text}"
+        );
+        let text =
+            runs_show_output(&store, Some(dir.path()), "00000000000039a2", 10, false).unwrap();
+        assert!(
+            text.contains("SPEC:      docs/specs/SPEC-demo.md (sha256 1111111111111111)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("PLAN:      docs/plans/PLAN-demo.md (sha256 2222222222222222)"),
+            "{text}"
+        );
+
+        // `board wait --any` sees interview_requested.
+        let state = dir.path().join("state");
+        let board = dmuxai::board::BoardStore::open(state.join("board")).unwrap();
+        let item = board
+            .add(dmuxai::board::AddItemRequest {
+                title: "Grilled".to_owned(),
+                summary: String::new(),
+                kind: dmuxai::board::Kind::Feature,
+                grade: None,
+                lane: None,
+                source_bot: None,
+                source_channel: None,
+                source_ref: None,
+                workspace: Some(dir.path().to_path_buf()),
+                recommendation: None,
+                options: vec![],
+                plan_hash: None,
+                key: None,
+                by: "bot:test".to_owned(),
+                state_root: state.clone(),
+            })
+            .unwrap();
+        let since = board.list_events(0).unwrap().last().map_or(0, |e| e.seq);
+        let questions = dmuxai::graph::interview::bounded_questions(&json!([
+            { "n": 1, "title": "Format", "body": "Use CSV?", "recommended": "Yes, CSV" }
+        ]));
+        board
+            .record_interview_event(
+                Some(&item.id),
+                None,
+                &dmuxai::board::InterviewEvent {
+                    confirmed: false,
+                    interview_id: interview,
+                    round: Some(2),
+                    hint: Some(&hint),
+                    docs: None,
+                    questions: &questions,
+                    planning_started_ms: None,
+                },
+            )
+            .unwrap();
+        let (event, woke) = board
+            .wait_any(
+                since,
+                dmuxai::board::WaitFilter {
+                    since_version: 0,
+                    timeout_secs: 1,
+                    wait_for: dmuxai::board::WaitFor::Any,
+                    waiter: "bot:test".to_owned(),
+                },
+            )
+            .unwrap()
+            .expect("woken by interview_requested");
+        assert_eq!(woke.id, item.id);
+        let event = serde_json::to_value(&event).unwrap();
+        assert_eq!(event["kind"], "interview_requested", "{event}");
+        assert_eq!(event["interview_id"], interview, "{event}");
+        assert_eq!(event["round"], 2, "{event}");
+        assert_eq!(event["hint"], hint.as_str(), "{event}");
+        assert_eq!(event["questions"][0]["recommended"], "Yes, CSV", "{event}");
     }
 }

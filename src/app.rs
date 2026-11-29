@@ -14624,10 +14624,9 @@ impl App {
         }
         // SPEC-grill-interview FR-3908: implement only against the approved SPEC.
         if matches!(assignment.role, NodeRole::Implement | NodeRole::Draft)
-            && let Some(Err(message)) = self
-                .graph_session
-                .as_ref()
-                .map(|session| check_interview_spec_binding(&session.run().plan, &self.workspace_root))
+            && let Some(Err(message)) = self.graph_session.as_ref().map(|session| {
+                check_interview_spec_binding(&session.run().plan, &self.workspace_root)
+            })
         {
             return self.hold_for_spec_rereview(&assignment.node_id, message);
         }
@@ -15613,22 +15612,13 @@ impl App {
             model: model.clone(),
             elapsed_ms,
         };
-        let mut run = self.build_graph_run(
-            plan,
-            GraphRunPhase::Interviewing,
-            triage,
-            None,
-            judge_calls,
-        );
+        let mut run =
+            self.build_graph_run(plan, GraphRunPhase::Interviewing, triage, None, judge_calls);
         if let Err(error) = save_run(&self.workspace_root, &run) {
             self.push_system(format!("Could not save the interview run: {error}"));
         }
         self.remember_judge_reason_triage(run.triage.as_ref());
-        self.emit_headless_meta(
-            Some(run_id.to_owned()),
-            Some(runner.clone()),
-            Some(model),
-        );
+        self.emit_headless_meta(Some(run_id.to_owned()), Some(runner.clone()), Some(model));
         self.todos.commit_pending_graph(run_id, &mut run);
         self.last_graph_run = Some(run);
         let interview_id = record.interview_id.clone();
@@ -15752,7 +15742,19 @@ impl App {
             .rounds
             .iter()
             .rev()
-            .find_map(|r| r.raw_answer.clone())
+            .find_map(|r| {
+                let raw = r.raw_answer.clone()?;
+                // FR-3917: a relayed answer is labelled with its relay and source.
+                Some(match r.answered_by.as_deref() {
+                    Some(by) if by.starts_with(dmuxai::graph::interview::RELAY_PREFIX) => {
+                        format!(
+                            "[relayed by {by}, source {}] {raw}",
+                            r.source_ref.as_deref().unwrap_or("-")
+                        )
+                    }
+                    _ => raw,
+                })
+            })
             .unwrap_or_else(|| grill.record.prompt.clone());
         let Ok(text) = text else {
             self.grill_fail("the task or an answer contains reserved prompt markers");
@@ -15854,7 +15856,9 @@ impl App {
                 record.round_text()
             ),
             NextStep::NextRound => {
-                format!("Grill interview {id}: this round is answered; /interview continue asks the next one.")
+                format!(
+                    "Grill interview {id}: this round is answered; /interview continue asks the next one."
+                )
             }
             NextStep::WriteDocs => format!(
                 "Grill interview {id} is confirmed{}; /interview confirm retries the doc write.",
@@ -15864,7 +15868,10 @@ impl App {
                     .map(|e| format!(" (last error: {e})"))
                     .unwrap_or_default()
             ),
-            NextStep::TurnRunning => format!("Grill interview {id}: the agent is asking round {}.", record.round),
+            NextStep::TurnRunning => format!(
+                "Grill interview {id}: the agent is asking round {}.",
+                record.round
+            ),
             NextStep::Done => format!("Grill interview {id} is done."),
             NextStep::Cancelled => format!("Grill interview {id} was cancelled."),
         };
@@ -16207,13 +16214,21 @@ impl App {
         }
         self.emit_spec_review_progress(
             "interview",
-            &format!("{kind} {} round {}: {hint}", record.interview_id, record.round),
+            &format!(
+                "{kind} {} round {}: {hint}",
+                record.interview_id, record.round
+            ),
         );
         // The board intake records exit 8 itself (FR-3912); its child does not.
-        let intake_child = std::env::var(dmuxai::board::BOARD_ITEM_ID_ENV)
-            .is_ok_and(|id| !id.trim().is_empty());
+        let intake_child =
+            std::env::var(dmuxai::board::BOARD_ITEM_ID_ENV).is_ok_and(|id| !id.trim().is_empty());
         if !intake_child {
             let run_id = std::env::var(dmuxai::term::policy::RUN_ID_ENV).ok();
+            let questions = if confirmed {
+                Vec::new()
+            } else {
+                dmuxai::graph::interview::bounded_questions(&record.questions_json())
+            };
             dmuxai::board::notify_interview_event(
                 record.board_item_id.as_deref(),
                 run_id.as_deref(),
@@ -16223,6 +16238,7 @@ impl App {
                     round: Some(record.round),
                     hint: (!confirmed).then_some(hint.as_str()),
                     docs: record.docs.as_ref(),
+                    questions: &questions,
                     planning_started_ms: None,
                 },
             );
@@ -16335,7 +16351,11 @@ impl App {
 
     /// FR-3904: an interrupted interview of this conversation resumes.
     fn resume_grill_from_run(&mut self, run: &GraphRun, allow_done: bool) -> bool {
-        let Some(link) = run.interview.as_ref().filter(|l| !l.interview_id.is_empty()) else {
+        let Some(link) = run
+            .interview
+            .as_ref()
+            .filter(|l| !l.interview_id.is_empty())
+        else {
             return false;
         };
         let Ok(store) = InterviewStore::open_default() else {
@@ -16367,9 +16387,7 @@ impl App {
             reason: triage
                 .as_ref()
                 .map_or_else(|| "plan".to_owned(), |t| t.reason.clone()),
-            source: triage
-                .as_ref()
-                .map_or(TriageSource::Override, |t| t.source),
+            source: triage.as_ref().map_or(TriageSource::Override, |t| t.source),
             cause: triage.as_ref().and_then(|t| t.cause),
             judge_calls: run.planner_calls.judge,
             elapsed_ms: triage.as_ref().map_or(0, |t| t.elapsed_ms),
@@ -17160,8 +17178,8 @@ impl App {
         let run = match dmuxai::graph::load_run(&self.workspace_root, &record.run_id) {
             Ok(run) => run,
             Err(_) => {
-                let agent = runner_from_str(&record.runner)
-                    .unwrap_or(self.adapters[self.selected].agent());
+                let agent =
+                    runner_from_str(&record.runner).unwrap_or(self.adapters[self.selected].agent());
                 let model = self
                     .selected_run_model_label(agent)
                     .unwrap_or_else(|_| dmuxai::model_policy::PROVIDER_DEFAULT.to_owned());
@@ -17177,7 +17195,8 @@ impl App {
                     dynamic_cap: None,
                     workflow: None,
                 };
-                self.grill_links.insert(record.run_id.clone(), record.link());
+                self.grill_links
+                    .insert(record.run_id.clone(), record.link());
                 self.build_graph_run(
                     plan,
                     GraphRunPhase::AwaitingInterview,
@@ -45433,8 +45452,7 @@ out3
     // ---- SPEC-grill-interview app tests ----
 
     const GRILL_ROUND: &str = "❓ **Q1** - **Auth provider**: Use GitHub OAuth?\n\n➡️ Yes, GitHub OAuth\n\n---\n❓ **Q2** - **Sessions**: Keep sessions in SQLite?\n\n➡️ Yes, SQLite\n\n---\n";
-    const GRILL_DONE: &str =
-        "Decisions:\n- GitHub OAuth\n- SQLite sessions\nDMUXAI_SLUG: login-page\nDMUXAI_INTERVIEW_DONE";
+    const GRILL_DONE: &str = "Decisions:\n- GitHub OAuth\n- SQLite sessions\nDMUXAI_SLUG: login-page\nDMUXAI_INTERVIEW_DONE";
 
     fn grill_harness() -> PlanGateHarness {
         pin_test_state_dir();
@@ -45471,7 +45489,10 @@ out3
         h.app.input = "1 yes, 2 no, use Postgres".to_owned();
         h.app.submit_prompt();
         let second = last_grill_request(h);
-        assert!(second.prompt.contains("use Postgres"), "answers reach round 2");
+        assert!(
+            second.prompt.contains("use Postgres"),
+            "answers reach round 2"
+        );
         finish_plain(h, &second, GRILL_DONE);
         assert_eq!(grill_record(h).next_step(), NextStep::AwaitConfirmation);
     }
@@ -45482,7 +45503,11 @@ out3
         let plan_req = requests_with_prefix(&h.sent, "plan-")
             .pop()
             .expect("the doc-write plan turn");
-        assert_eq!(plan_req.policy, TurnPolicy::Agent, "the doc write may write");
+        assert_eq!(
+            plan_req.policy,
+            TurnPolicy::Agent,
+            "the doc write may write"
+        );
         assert!(plan_req.prompt.contains(&format!("SPEC-{slug}.md")));
         let ws = h.app.workspace_root.clone();
         for (dir, name) in [
@@ -45536,7 +45561,9 @@ out3
         h.app.apply_agent_output(triage_output(
             Agent::Codex,
             &judge,
-            AgentEvent::TextDelta("{\"route\":\"complex\",\"reason\":\"several steps\"}".to_owned()),
+            AgentEvent::TextDelta(
+                "{\"route\":\"complex\",\"reason\":\"several steps\"}".to_owned(),
+            ),
         ));
         h.app
             .apply_agent_output(triage_output(Agent::Codex, &judge, AgentEvent::Completed));
@@ -45562,14 +45589,14 @@ out3
         h.app.settings.workflow.spec_first = SpecFirstMode::Full;
         h.app.input = "rename the helper in src/lib.rs".to_owned();
         h.app.submit_prompt();
-        if let Some(judge) = h
+        let judge = h
             .sent
             .lock()
             .unwrap()
             .iter()
             .find(|(_, r)| r.turn_id.as_str().starts_with("judge-"))
-            .map(|(_, r)| r.clone())
-        {
+            .map(|(_, r)| r.clone());
+        if let Some(judge) = judge {
             h.app.apply_agent_output(triage_output(
                 Agent::Codex,
                 &judge,
@@ -45590,7 +45617,7 @@ out3
 
         // `/direct` runs directly.
         let mut h = grill_harness();
-        h.app.input = "/direct add a login page".to_owned();
+        h.app.input = "/direct fix the typo in README".to_owned();
         h.app.submit_prompt();
         assert!(grill_requests(&h.sent).is_empty());
         assert!(h.app.grill.is_none());
@@ -45606,21 +45633,31 @@ out3
         grill_to_confirmation(&mut h, "build a login page");
         assert!(requests_with_prefix(&h.sent, "plan-").is_empty());
         assert_eq!(run_phase(&h), GraphRunPhase::AwaitingInterview);
-        assert!(last_system(&h.app).contains("SPEC-login-page.md"), "card lists the slugs");
+        assert!(
+            last_system(&h.app).contains("SPEC-login-page.md"),
+            "card lists the slugs"
+        );
         h.app.input = "y".to_owned();
         h.app.submit_prompt();
         finish_doc_write(&mut h, "login-page");
         assert!(h.app.grill.is_none(), "the interview is done");
         let run = h.app.last_graph_run.as_ref().unwrap();
         assert_eq!(run.phase, GraphRunPhase::AwaitingApproval);
-        let docs = run.interview.as_ref().and_then(|l| l.docs.clone()).expect("docs on the run");
+        let docs = run
+            .interview
+            .as_ref()
+            .and_then(|l| l.docs.clone())
+            .expect("docs on the run");
         assert_eq!(docs.spec_path, "docs/specs/SPEC-login-page.md");
         assert_eq!(docs.plan_path, "docs/plans/PLAN-login-page.md");
         assert_eq!(docs.spec_hash.len(), 16);
         let id = run.interview.as_ref().unwrap().interview_id.clone();
         let stored = InterviewStore::open_default().unwrap().load(&id).unwrap();
         assert_eq!(stored.status, InterviewStatus::Confirmed);
-        assert_eq!(stored.docs.as_ref().map(|d| d.plan_hash.clone()), Some(docs.plan_hash));
+        assert_eq!(
+            stored.docs.as_ref().map(|d| d.plan_hash.clone()),
+            Some(docs.plan_hash)
+        );
 
         // A failed (empty) write never reaches plan approval and can be retried.
         let mut h = grill_harness();
@@ -45633,11 +45670,20 @@ out3
             &plan_req,
             AgentEvent::TextDelta(valid_codex_plan_json().to_owned()),
         ));
-        h.app
-            .apply_agent_output(triage_output(Agent::Codex, &plan_req, AgentEvent::Completed));
+        h.app.apply_agent_output(triage_output(
+            Agent::Codex,
+            &plan_req,
+            AgentEvent::Completed,
+        ));
         assert_eq!(run_phase(&h), GraphRunPhase::AwaitingInterview);
         assert_eq!(grill_record(&h).next_step(), NextStep::WriteDocs);
-        assert!(grill_record(&h).error.as_deref().unwrap_or_default().contains("doc write failed"));
+        assert!(
+            grill_record(&h)
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("doc write failed")
+        );
 
         // Cancel mid-interview: nothing written, the prompt comes back.
         let mut h = grill_harness();
@@ -45675,11 +45721,11 @@ out3
         grill_to_confirmation(&mut h, "build a login page with gates");
         h.app.input = "y".to_owned();
         h.app.submit_prompt();
-        finish_doc_write(&mut h, "login-page-with-gates");
+        finish_doc_write(&mut h, "login-page");
         let run = h.app.last_graph_run.clone().unwrap();
         assert_eq!(run.phase, GraphRunPhase::AwaitingApproval);
         let binding = interview_spec_binding(&run.plan).expect("spec bound to the plan");
-        assert_eq!(binding.0, "docs/specs/SPEC-login-page-with-gates.md");
+        assert_eq!(binding.1, "docs/specs/SPEC-login-page.md");
         let before = h.sent.lock().unwrap().len();
 
         // Plan approval alone does not start implement: spec review holds it.
@@ -45700,7 +45746,7 @@ out3
         let reviews = SpecReviewStore::open_default().unwrap();
         let review = reviews.load(&run.plan.id).expect("spec review opened");
         assert_eq!(review.status, ReviewStatus::Pending);
-        assert_eq!(review.spec_paths, vec![binding.0.clone()]);
+        assert_eq!(review.spec_paths, vec![binding.1.clone()]);
 
         // Approving the spec releases implement.
         reviews
@@ -45716,6 +45762,10 @@ out3
             .unwrap();
         std::thread::sleep(Duration::from_millis(600));
         h.app.poll_spec_review();
+        // "login" makes the implement step sensitive (FR-944): its own gate.
+        assert!(last_system(&h.app).contains("confirm sensitive step step-1"));
+        h.app.input = "/graph continue".to_owned();
+        h.app.submit_prompt();
         let after: Vec<AgentRequest> = h.sent.lock().unwrap()[before..]
             .iter()
             .map(|(_, r)| r.clone())
@@ -45735,7 +45785,10 @@ out3
         h.app.submit_prompt();
         let first = last_grill_request(&h);
         finish_plain(&mut h, &first, GRILL_ROUND);
-        assert!(last_system(&h.app).contains("Auth provider"), "the round is shown");
+        assert!(
+            last_system(&h.app).contains("Auth provider"),
+            "the round is shown"
+        );
 
         // Unrelated prompt: refused, input restored, nothing sent.
         let sent = h.sent.lock().unwrap().len();
@@ -45755,7 +45808,11 @@ out3
         let record = grill_record(&h);
         let answers = &record.rounds[0].answers;
         assert_eq!(answers.len(), 2);
-        assert!(answers.iter().all(|a| a.kind == dmuxai::graph::interview::AnswerKind::AcceptRecommended));
+        assert!(
+            answers
+                .iter()
+                .all(|a| a.kind == dmuxai::graph::interview::AnswerKind::AcceptRecommended)
+        );
         let second = last_grill_request(&h);
         finish_plain(&mut h, &second, GRILL_ROUND);
 
@@ -45799,7 +45856,10 @@ out3
         let grill = grill_requests(&h.sent);
         assert_eq!(grill.len(), 1, "the built-in grill still runs");
         assert!(grill[0].prompt.contains("<skill name=\"grilling\""));
-        assert!(!grill[0].prompt.contains("GRILL-BODY"), "the workspace grill-me was removed");
+        assert!(
+            !grill[0].prompt.contains("GRILL-BODY"),
+            "the workspace grill-me was removed"
+        );
 
         // `--no-grill` skips and is recorded.
         let mut h = stage_skill_harness("[stages.planner]\nskills = []\n");
@@ -45811,7 +45871,11 @@ out3
         assert_eq!(requests_with_prefix(&h.sent, "plan-").len(), 1);
         let run_id = h.app.last_graph_run.as_ref().unwrap().plan.id.clone();
         assert_eq!(
-            h.app.grill_links.get(&run_id).and_then(|l| l.opt_out.clone()).as_deref(),
+            h.app
+                .grill_links
+                .get(&run_id)
+                .and_then(|l| l.opt_out.clone())
+                .as_deref(),
             Some("--no-grill")
         );
 
@@ -45823,7 +45887,11 @@ out3
         assert!(grill_requests(&h.sent).is_empty());
         let run_id = h.app.last_graph_run.as_ref().unwrap().plan.id.clone();
         assert_eq!(
-            h.app.grill_links.get(&run_id).and_then(|l| l.opt_out.clone()).as_deref(),
+            h.app
+                .grill_links
+                .get(&run_id)
+                .and_then(|l| l.opt_out.clone())
+                .as_deref(),
             Some("config")
         );
     }

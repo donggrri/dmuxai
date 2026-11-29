@@ -1546,7 +1546,11 @@ mod tests {
         }
         assert!(skill.license.contains("MIT License"));
         assert!(skill.license.contains(BUILTIN_GRILLING_COPYRIGHT));
-        assert!(skill.license.contains("The above copyright notice and this permission notice"));
+        assert!(
+            skill
+                .license
+                .contains("The above copyright notice and this permission notice")
+        );
         let source = include_str!("../skills/builtin/grilling/SOURCE.md");
         assert!(source.contains("https://github.com/mattpocock/skills"));
         assert!(source.contains("skills/productivity/grilling/SKILL.md"));

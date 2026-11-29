@@ -102,6 +102,9 @@ pub struct BoardNotifyEvent {
     pub round: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hint: Option<String>,
+    /// FR-3917: the round's questions with recommended answers.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub questions: Vec<serde_json::Value>,
     pub at_ms: u64,
 }
 
@@ -140,6 +143,7 @@ impl BoardNotifyEvent {
             interview_id: None,
             round: None,
             hint: None,
+            questions: Vec::new(),
             at_ms,
         }
     }
@@ -161,6 +165,7 @@ impl BoardNotifyEvent {
         payload.interview_id = detail.interview_id.clone();
         payload.round = detail.round;
         payload.hint = detail.hint.as_deref().map(mask_sensitive_tokens);
+        payload.questions = detail.questions.clone();
         if !detail.spec_paths.is_empty() {
             payload.spec_paths = Some(
                 detail

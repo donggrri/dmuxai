@@ -431,7 +431,11 @@ pub fn interview_spec_binding(plan: &GraphPlan) -> Option<(String, String, Strin
 /// a completed step with an `unchanged` spec gate that every write step
 /// depends on, so no second "write the spec" step runs. Idempotent; returns
 /// the id when a step was inserted.
-pub fn apply_interview_spec(plan: &mut GraphPlan, spec_path: &str, spec_hash: &str) -> Option<String> {
+pub fn apply_interview_spec(
+    plan: &mut GraphPlan,
+    spec_path: &str,
+    spec_hash: &str,
+) -> Option<String> {
     let job = interview_spec_job(spec_path, spec_hash);
     let existing = interview_spec_binding(plan)
         .map(|(id, _, _)| id)
@@ -1183,8 +1187,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ws = dir.path();
         std::fs::create_dir_all(ws.join("docs/specs")).unwrap();
-        std::fs::write(ws.join("docs/specs/SPEC-audit.md"), "# SPEC: audit
-").unwrap();
+        std::fs::write(
+            ws.join("docs/specs/SPEC-audit.md"),
+            "# SPEC: audit
+",
+        )
+        .unwrap();
         let hash = super::super::interview::doc_hash(b"# SPEC: audit\n");
         let mut plan = sample_write_plan();
         let inserted = apply_interview_spec(&mut plan, "docs/specs/SPEC-audit.md", &hash);
@@ -1196,7 +1204,11 @@ mod tests {
         };
         let added = apply_spec_first(&mut plan, &wf);
         assert_eq!(added, ["test-1"], "no second spec step");
-        let specs: Vec<&GraphNode> = plan.nodes.iter().filter(|n| n.role == NodeRole::Spec).collect();
+        let specs: Vec<&GraphNode> = plan
+            .nodes
+            .iter()
+            .filter(|n| n.role == NodeRole::Spec)
+            .collect();
         assert_eq!(specs.len(), 1);
         assert_eq!(specs[0].status, GraphNodeStatus::Completed);
         assert_eq!(specs[0].spec_gate.as_ref().unwrap().outcome, "unchanged");
@@ -1206,7 +1218,11 @@ mod tests {
         assert_eq!(bound, hash);
         assert!(check_interview_spec_binding(&plan, ws).is_ok());
 
-        std::fs::write(ws.join("docs/specs/SPEC-audit.md"), "# SPEC: audit (edited)\n").unwrap();
+        std::fs::write(
+            ws.join("docs/specs/SPEC-audit.md"),
+            "# SPEC: audit (edited)\n",
+        )
+        .unwrap();
         let error = check_interview_spec_binding(&plan, ws).unwrap_err();
         assert!(error.contains("new spec review"), "{error}");
         let current = interview_spec_current_hash(&plan, ws).unwrap();

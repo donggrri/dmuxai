@@ -1054,6 +1054,7 @@
     li.setAttribute('data-aux-key', 'interview:' + graph.id);
     li.setAttribute('role', 'group');
     li.setAttribute('aria-label', 'Grill interview');
+    li.setAttribute('data-parity', 'interview');
     var head = el('div', 'chat-aux-head');
     var waiting = record && (record.next === 'await_answers' || record.next === 'await_confirmation');
     head.appendChild(waiting ? el('span', 'chat-aux-icon chat-aux-warn', '?') : el('span', 'spinner'));

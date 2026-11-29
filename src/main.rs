@@ -107,7 +107,7 @@ Usage:
   dmuxai serve [--port N] [--bind ADDR] [--allow-remote]
   dmuxai --web [--port N] [--bind ADDR] [--allow-remote] [--new]
   dmuxai mcp-memory [--workspace DIR] [--vault PATH] [--dir DIR] [--project NAME]
-  dmuxai run <prompt|-> [--agent ID] [--conversation ID] [--agents RUNNERS] [--write] [--keep-worktrees] [--min-ok N] [--judge AGENT[:MODEL]] [--model M] [--approve-plan] [--no-spec-first] [--no-spec-review] [--approve-plan-id HASH] [--allow-sensitive] [--graph] [--plan-only] [--progress] [--json] [--trust-workspace-config]
+  dmuxai run <prompt|-> [--agent ID] [--conversation ID] [--agents RUNNERS] [--write] [--keep-worktrees] [--min-ok N] [--judge AGENT[:MODEL]] [--model M] [--approve-plan] [--no-spec-first] [--no-spec-review] [--approve-plan-id HASH] [--allow-sensitive] [--graph] [--plan-only] [--no-grill] [--interview ID] [--progress] [--json] [--trust-workspace-config]
   dmuxai todo run <id> [--agent ID | --graph] [--model M] [--approve-plan] [--no-spec-first] [--no-spec-review] [--progress] [--json] [--trust-workspace-config]
   dmuxai trust [--status] [--json] [--revoke] [--yes]
   dmuxai todo add <title> [--body TEXT] [--json]
@@ -125,6 +125,7 @@ Usage:
   dmuxai term approve <id> [--json] | term list|show|resize|close|reopen ...
   dmuxai board add|list|show|…   Coordinator decision board (user-level)
   dmuxai spec-review list|show|approve|request-changes|reject   Human spec review (needs a terminal)
+  dmuxai interview show|answer|confirm|continue <id>   Grill interview before planning (exit 8)
   dmuxai skills [list|sync|approve <source>]
   dmuxai mcp
   dmuxai init [--workspace] [--force]
