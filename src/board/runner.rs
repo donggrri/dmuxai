@@ -13,7 +13,8 @@ use serde_json::Value;
 
 use super::resume::{ResumeMode, ResumeReport, default_ask_agent};
 use super::{
-    AddItemRequest, BoardError, BoardItem, BoardStore, FALLBACK_PLAN_WARNING, Lane, ListFilter,
+    AddItemRequest, BoardError, BoardItem, BoardStore, FALLBACK_PLAN_WARNING, InterviewEvent, Lane,
+    ListFilter,
     Planning, PlanningState, SayRequest, SessionKind, TEXT_MAX, Verdict,
     ensure_pending_plan_from_copy, normalize_plan_prompt, prune_old_plan_copies, session,
     validate_item_id_early, validate_message,
@@ -283,6 +284,36 @@ pub struct ChildOutcome {
     pub planner_error: Option<String>,
     /// `resume.mode` of a `run --conversation` child (FR-3833).
     pub resume_mode: Option<String>,
+    /// SPEC-grill-interview FR-3911/FR-3912: interview fields of an exit-8
+    /// (or post-interview exit-7) outcome.
+    pub interview: Option<ChildInterview>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChildInterview {
+    pub interview_id: String,
+    pub round: Option<u32>,
+    pub hint: Option<String>,
+    pub docs: Option<crate::graph::interview::InterviewDocs>,
+}
+
+fn parse_child_interview(value: Option<&Value>) -> Option<ChildInterview> {
+    let value = value?;
+    let interview_id = value.get("interview_id")?.as_str()?.trim().to_owned();
+    if !crate::graph::interview::valid_interview_id(&interview_id) {
+        return None;
+    }
+    Some(ChildInterview {
+        interview_id,
+        round: value
+            .get("interview_round")
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok()),
+        hint: child_str_field(Some(value), "hint"),
+        docs: value
+            .get("interview_docs")
+            .and_then(|docs| serde_json::from_value(docs.clone()).ok()),
+    })
 }
 
 fn resolve_child_bin() -> Result<PathBuf, BoardError> {
@@ -588,6 +619,7 @@ pub fn spawn_child_dmuxai_for_item(
         plan_source: child_str_field(value.as_ref(), "plan_source"),
         planner_error: child_str_field(value.as_ref(), "planner_error"),
         resume_mode: parse_child_resume_mode(&stdout),
+        interview: parse_child_interview(value.as_ref()),
     })
 }
 
@@ -2108,6 +2140,9 @@ fn record_intake_failure(
             plan_source: None,
             error: Some(masked_clip(error, PLANNING_ERROR_MAX)),
             warning: None,
+            interview_id: None,
+            interview_round: None,
+            interview_docs: None,
         },
         Some(&format!("Planning failed: {detail}")),
     )
@@ -2155,6 +2190,9 @@ pub fn intake_add(
             plan_source: None,
             error: None,
             warning: None,
+            interview_id: None,
+            interview_round: None,
+            interview_docs: None,
         },
         None,
     )?;
@@ -2226,9 +2264,21 @@ pub fn intake_execute(
         }
     };
     let session_started_ms = session::now_ms();
+    // SPEC-grill-interview FR-3912: a continued intake resumes its interview.
+    let mut args = intake_run_args(&workspace);
+    if let Some(interview_id) = item
+        .planning
+        .as_ref()
+        .and_then(|p| p.interview_id.as_deref())
+        .filter(|id| crate::graph::interview::valid_interview_id(id))
+    {
+        let at = args.len() - 1;
+        args.insert(at, "--interview".to_owned());
+        args.insert(at + 1, interview_id.to_owned());
+    }
     let outcome = match spawn_child_dmuxai_for_item(
         &workspace,
-        &intake_run_args(&workspace),
+        &args,
         prompt,
         child_timeout(),
         state_root,
@@ -2249,6 +2299,22 @@ pub fn intake_execute(
         None,
         None,
     );
+    if outcome.exit_code == crate::agent_api::exit::INTERVIEW_REQUIRED
+        && let Some(interview) = outcome.interview.as_ref()
+    {
+        return store.record_interview_event(
+            Some(&id),
+            None,
+            &InterviewEvent {
+                confirmed: false,
+                interview_id: &interview.interview_id,
+                round: interview.round,
+                hint: interview.hint.as_deref(),
+                docs: None,
+                planning_started_ms: Some(started_ms),
+            },
+        );
+    }
     let hash = match outcome.plan_hash.as_deref() {
         Some(hash) if outcome.exit_code == 7 => hash.to_owned(),
         _ => {
@@ -2310,9 +2376,61 @@ pub fn intake_execute(
             plan_source: Some(if fallback { "fallback" } else { "planner" }.to_owned()),
             error: None,
             warning: fallback.then(|| FALLBACK_PLAN_WARNING.to_owned()),
+            interview_id: outcome.interview.as_ref().map(|i| i.interview_id.clone()),
+            interview_round: outcome.interview.as_ref().and_then(|i| i.round),
+            interview_docs: outcome.interview.as_ref().and_then(|i| i.docs.clone()),
         },
         Some(&message),
-    )
+    )?;
+    if let Some(interview) = outcome.interview.as_ref().filter(|i| i.docs.is_some()) {
+        return store.record_interview_event(
+            Some(&id),
+            None,
+            &InterviewEvent {
+                confirmed: true,
+                interview_id: &interview.interview_id,
+                round: interview.round,
+                hint: None,
+                docs: interview.docs.as_ref(),
+                planning_started_ms: None,
+            },
+        );
+    }
+    store.get(&id)
+}
+
+/// SPEC-grill-interview FR-3912: after the owner answered or confirmed, run
+/// the intake planner again on the item's interview; it stops at the next
+/// round (`interviewing`) or attaches the plan on exit 7 (`planned`).
+pub fn intake_continue(
+    store: &BoardStore,
+    id: &str,
+    prompt: &str,
+    state_root: &Path,
+) -> Result<BoardItem, BoardError> {
+    validate_item_id_early(id)?;
+    let item = store.get(id)?;
+    let Some(planning) = item
+        .planning
+        .clone()
+        .filter(|p| p.state == PlanningState::Interviewing && p.interview_id.is_some())
+    else {
+        return Err(BoardError::Conflict(
+            "item is not waiting on a grill interview".to_owned(),
+        ));
+    };
+    let prepared = intake_prepare(store, id)?;
+    store.set_planning(
+        id,
+        Planning {
+            state: PlanningState::Planning,
+            ended_ms: None,
+            error: None,
+            ..planning
+        },
+        None,
+    )?;
+    intake_execute(store, prepared, prompt, state_root)
 }
 
 /// Spawn the detached hidden `board intake <id>` (setsid, prompt on stdin,

@@ -355,6 +355,7 @@ pub fn error_kind_for_exit(code: i32) -> Option<&'static str> {
         exit::FORBIDDEN => Some("forbidden"),
         exit::INTERNAL => Some("internal"),
         exit::APPROVAL_REQUIRED => Some("approval_required"),
+        exit::INTERVIEW_REQUIRED => Some("interview_required"),
         _ => None,
     }
 }

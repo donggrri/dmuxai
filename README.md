@@ -4,6 +4,8 @@ One terminal. Multiple AI coding agents.
 
 Licensed under the [MIT License](LICENSE).
 
+Third-party: the built-in planning interview skill [`skills/builtin/grilling`](skills/builtin/grilling/SKILL.md) is Matt Pocock's `grilling` skill from [mattpocock/skills](https://github.com/mattpocock/skills), MIT License, Copyright (c) 2026 Matt Pocock ([license](skills/builtin/grilling/LICENSE), [source](skills/builtin/grilling/SOURCE.md)).
+
 Product direction and model policy: see [MISSION.md](MISSION.md) (primary CLIs: **cursor-agent** then **agy**; graph workflows use **composer-2.5** only).
 
 DmuxAI is a Ratatui client for three real, structured, headless coding-agent

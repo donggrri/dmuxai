@@ -622,6 +622,7 @@ mod tests {
             dynamic_added: None,
             spec_review: None,
             plan_hash: None,
+            interview: None,
         }
     }
 

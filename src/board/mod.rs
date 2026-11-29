@@ -10,7 +10,9 @@ pub mod session;
 mod store;
 
 pub use mcp::invoke as mcp_invoke;
-pub use notify::{notify_spec_review_requested, notify_spec_review_requested_in};
+pub use notify::{
+    notify_interview_event, notify_spec_review_requested, notify_spec_review_requested_in,
+};
 
 pub use plan::{
     PendingPlanFile, board_plan_copy_path, edit_plan_from_json, edit_plan_from_json_keep_cap,
@@ -19,8 +21,8 @@ pub use plan::{
 };
 pub use rules::{BoardRules, RulesStore, compile_rules_from_set_text, default_rules};
 pub use store::{
-    AddItemRequest, BoardStore, DecideRequest, EventDetail, ListFilter, PendingItem, PendingList,
-    SayRequest, UpdateItemRequest, WaitEvent, WaitEventAny, WaitFilter, WaitFor, WaitOutcome,
+    AddItemRequest, BoardStore, DecideRequest, EventDetail, InterviewEvent, ListFilter,
+    PendingItem, PendingList, SayRequest, UpdateItemRequest, WaitEvent, WaitEventAny, WaitFilter, WaitFor, WaitOutcome,
 };
 
 /// Who is invoking a board write (FR-3108 owner identity).
@@ -326,6 +328,9 @@ pub const FALLBACK_PLAN_WARNING: &str = "planner unavailable — fallback plan";
 #[serde(rename_all = "snake_case")]
 pub enum PlanningState {
     Planning,
+    /// SPEC-grill-interview FR-3912: the intake planner waits for the grill
+    /// interview (exit 8); not a failure.
+    Interviewing,
     Planned,
     Failed,
 }
@@ -345,6 +350,14 @@ pub struct Planning {
     /// [`FALLBACK_PLAN_WARNING`] when the attached plan is a fallback plan (FR-3862).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
+    /// SPEC-grill-interview FR-3912: the open (or confirmed) grill interview.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interview_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interview_round: Option<u32>,
+    /// FR-3906: SPEC/PLAN/TASKS paths and hashes written after confirmation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interview_docs: Option<crate::graph::interview::InterviewDocs>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -850,6 +863,9 @@ mod tests {
                 plan_source: None,
                 error: Some(format!("error {secret}")),
                 warning: None,
+                interview_id: None,
+                interview_round: None,
+                interview_docs: None,
             }),
             created_ms: 0,
             updated_ms: 0,
@@ -887,6 +903,7 @@ mod tests {
             tasks: vec![],
             steps: vec![],
             dynamic_cap: None,
+            interview: None,
         };
         let hash = write_pending_plan(&state, &pending).unwrap();
         let created = store

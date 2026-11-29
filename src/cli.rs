@@ -25,6 +25,7 @@ use crate::app::{App, HeadlessContinuation, HeadlessOutcome, HeadlessRequest};
 pub enum AgentCommand {
     Run(RunOptions),
     SpecReview(SpecReviewCommand),
+    Interview(InterviewCommand),
     TodoAdd {
         title: String,
         body: String,
@@ -338,6 +339,10 @@ pub struct RunOptions {
     /// FR-3701: skip the human spec review for this run only.
     pub no_spec_review: bool,
     pub plan_only: bool,
+    /// SPEC-grill-interview FR-3915: turn the grill interview off for this run.
+    pub no_grill: bool,
+    /// FR-3911: continue the stored grill interview with this id.
+    pub interview_id: Option<String>,
     /// SPEC-board-ask-resume FR-3830: continue this stored conversation.
     pub conversation: Option<String>,
     /// Hidden (board ask): board item whose thread and Markdown links feed the
@@ -351,7 +356,7 @@ pub struct RunOptions {
 }
 
 /// First arguments that select an agent-facing subcommand.
-pub const SUBCOMMANDS: [&str; 14] = [
+pub const SUBCOMMANDS: [&str; 15] = [
     "run",
     "todo",
     "status",
@@ -366,6 +371,7 @@ pub const SUBCOMMANDS: [&str; 14] = [
     "board",
     "fanout",
     "spec-review",
+    "interview",
 ];
 
 pub const BOARD_USAGE: &str = "\
@@ -500,6 +506,8 @@ Options:
   --allow-sensitive        Confirm every sensitive gate
   --graph                  Use the graph planner
   --plan-only              Always plan and stop at the approval gate (exit 7; requires --graph)
+  --no-grill               Skip the grill interview for this run only (recorded on the run)
+  --interview ID           Continue grill interview ID (exit 8 while it waits; requires --graph)
   --progress               Stream one JSON line per agent activity to stderr
   --json                   Print machine-readable JSON on stdout
   --trust-workspace-config Trust workspace configuration without prompting
@@ -808,6 +816,378 @@ fn spec_review_record_json(
     value
 }
 
+pub const INTERVIEW_USAGE: &str = "\
+Usage: dmuxai interview show <id> [--json]
+       dmuxai interview answer <id> (--text <answers> | --text - | --accept-recommended) [--json]
+       dmuxai interview confirm <id> [--wrap-up] [--json]
+       dmuxai interview continue <id> [--json]
+
+Read and answer the grill interview that runs before planning (exit 8 of
+`dmuxai run --graph`). Answering and confirming need an interactive terminal
+(or the dashboard); an agent run cannot answer.
+
+Subcommands:
+  show <id>                The round's questions, recommended answers and hint
+  answer <id>              Record the answers of the current round
+  confirm <id>             Confirm shared understanding; writes the SPEC and PLAN
+  continue <id>            Ask the next round (or write the docs) and stop at
+                           the next human step (exit 8) or plan review (exit 7)
+
+Options:
+  --text TEXT              Answers by number: \"1 yes, 2 the second option, 3 no, because ...\"
+                           (\"-\" reads them from the terminal)
+  --accept-recommended     Accept every recommended answer of the round
+  --wrap-up                confirm: end the interview early with the answers so far
+  --json                   Print machine-readable JSON on stdout
+  -h, --help               Print help information
+";
+
+pub const INTERVIEW_SHOW_FLAGS: &[FlagSpec] = &[FlagSpec {
+    names: &["--json"],
+    takes_value: false,
+    hidden: false,
+}];
+
+pub const INTERVIEW_ANSWER_FLAGS: &[FlagSpec] = &[
+    FlagSpec {
+        names: &["--json"],
+        takes_value: false,
+        hidden: false,
+    },
+    FlagSpec {
+        names: &["--text"],
+        takes_value: true,
+        hidden: false,
+    },
+    FlagSpec {
+        names: &["--accept-recommended"],
+        takes_value: false,
+        hidden: false,
+    },
+];
+
+pub const INTERVIEW_CONFIRM_FLAGS: &[FlagSpec] = &[
+    FlagSpec {
+        names: &["--json"],
+        takes_value: false,
+        hidden: false,
+    },
+    FlagSpec {
+        names: &["--wrap-up"],
+        takes_value: false,
+        hidden: false,
+    },
+];
+
+/// `dmuxai interview ...` (SPEC-grill-interview FR-3911, FR-3913).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InterviewCommand {
+    Show {
+        id: String,
+        json: bool,
+    },
+    Answer {
+        id: String,
+        text: Option<String>,
+        accept_recommended: bool,
+        json: bool,
+    },
+    Confirm {
+        id: String,
+        wrap_up: bool,
+        json: bool,
+    },
+    Continue {
+        id: String,
+        json: bool,
+    },
+}
+
+impl InterviewCommand {
+    fn id(&self) -> &str {
+        match self {
+            Self::Show { id, .. }
+            | Self::Answer { id, .. }
+            | Self::Confirm { id, .. }
+            | Self::Continue { id, .. } => id,
+        }
+    }
+
+    fn json(&self) -> bool {
+        match self {
+            Self::Show { json, .. }
+            | Self::Answer { json, .. }
+            | Self::Confirm { json, .. }
+            | Self::Continue { json, .. } => *json,
+        }
+    }
+}
+
+fn parse_interview(rest: &[String]) -> Result<InterviewCommand, String> {
+    let Some(sub) = rest.first() else {
+        return Err("interview needs show, answer, confirm or continue".to_owned());
+    };
+    let args = &rest[1..];
+    let single_id = |parsed: &ParsedFlags, name: &str| -> Result<String, String> {
+        let Some(id) = parsed.positionals.first().cloned() else {
+            return Err(format!("interview {name} needs an interview id"));
+        };
+        if let Some(extra) = parsed.positionals.get(1) {
+            return Err(format!("unexpected argument '{extra}'"));
+        }
+        Ok(id)
+    };
+    match sub.as_str() {
+        name @ ("show" | "continue") => {
+            let parsed = parse_flags(args, INTERVIEW_SHOW_FLAGS, true)?;
+            let id = single_id(&parsed, name)?;
+            let json = parsed.flags.contains_key("--json");
+            Ok(if name == "show" {
+                InterviewCommand::Show { id, json }
+            } else {
+                InterviewCommand::Continue { id, json }
+            })
+        }
+        "answer" => {
+            let parsed = parse_flags(args, INTERVIEW_ANSWER_FLAGS, true)?;
+            let text = parsed.flags.get("--text").cloned().flatten();
+            let accept_recommended = parsed.flags.contains_key("--accept-recommended");
+            if text.is_some() == accept_recommended {
+                return Err(
+                    "interview answer needs exactly one of --text or --accept-recommended"
+                        .to_owned(),
+                );
+            }
+            if text.as_deref().is_some_and(|t| t.trim().is_empty()) {
+                return Err("--text is empty".to_owned());
+            }
+            Ok(InterviewCommand::Answer {
+                id: single_id(&parsed, "answer")?,
+                text,
+                accept_recommended,
+                json: parsed.flags.contains_key("--json"),
+            })
+        }
+        "confirm" => {
+            let parsed = parse_flags(args, INTERVIEW_CONFIRM_FLAGS, true)?;
+            Ok(InterviewCommand::Confirm {
+                id: single_id(&parsed, "confirm")?,
+                wrap_up: parsed.flags.contains_key("--wrap-up"),
+                json: parsed.flags.contains_key("--json"),
+            })
+        }
+        other => Err(format!("unknown interview subcommand '{other}'")),
+    }
+}
+
+/// Human-only rule of FR-3913: the board's owner check (stdin and stdout on a
+/// TTY, `DMUXAI_RUN_ID` unset).
+fn interview_human_actor() -> Result<(), ApiError> {
+    dmuxai::board::resolve_actor(Some("owner"), dmuxai::board::BoardCaller::CliTty)
+        .map(|_| ())
+        .map_err(|error| {
+            ApiError::new(
+                exit::FORBIDDEN,
+                format!(
+                    "interview answers and confirmations need an interactive terminal or the dashboard ({})",
+                    error
+                ),
+            )
+        })
+}
+
+fn interview_store_error(id: &str, error: io::Error) -> ApiError {
+    match error.kind() {
+        io::ErrorKind::NotFound => {
+            ApiError::new(exit::NOT_FOUND, format!("interview '{id}' not found"))
+        }
+        io::ErrorKind::InvalidInput => ApiError::new(exit::CONFLICT, error.to_string()),
+        _ => ApiError::new(
+            exit::INTERNAL,
+            format!("the interview store is unavailable: {error}"),
+        ),
+    }
+}
+
+fn print_interview(record: &dmuxai::graph::interview::InterviewRecord, path: Option<&Path>, json: bool) {
+    if json {
+        print_json(&record.public_json(path));
+        return;
+    }
+    println!("interview: {}", record.interview_id);
+    println!("status: {}", record.status.as_str());
+    println!("round: {} of {}", record.round, record.max_rounds);
+    println!(
+        "prompt: {}",
+        dmuxai::run_journal::mask_sensitive_tokens(&record.prompt)
+    );
+    let body = match record.next_step() {
+        dmuxai::graph::interview::NextStep::AwaitConfirmation => {
+            let mut text = String::from("Decisions:\n");
+            for line in record.decision_lines() {
+                text.push_str(&format!("  - {line}\n"));
+            }
+            text
+        }
+        _ => record.round_text(),
+    };
+    if !body.trim().is_empty() {
+        println!(
+            "\n{}",
+            dmuxai::run_journal::mask_sensitive_tokens(body.trim_end())
+        );
+    }
+    if let Some(error) = &record.error {
+        println!("error: {error}");
+    }
+    println!("next: {}", record.hint());
+}
+
+/// `interview show` and `interview answer` work on the record store alone;
+/// `confirm` and `continue` go on as a headless run (`None` here).
+fn execute_interview_offline(command: &InterviewCommand) -> Option<i32> {
+    use dmuxai::graph::interview::{InterviewStore, valid_interview_id};
+    let json_out = command.json();
+    let id = command.id().to_owned();
+    // The id is validated before any filesystem access (FR-3911).
+    if !valid_interview_id(&id) {
+        return Some(fail(
+            ApiError::new(exit::USAGE, format!("invalid interview id '{id}'")),
+            json_out,
+        ));
+    }
+    if matches!(
+        command,
+        InterviewCommand::Answer { .. } | InterviewCommand::Confirm { .. }
+    ) && let Err(error) = interview_human_actor()
+    {
+        return Some(fail(error, json_out));
+    }
+    let store = match InterviewStore::open_default() {
+        Ok(store) => store,
+        Err(error) => return Some(fail(interview_store_error(&id, error), json_out)),
+    };
+    let path = store.path(&id).ok();
+    match command {
+        InterviewCommand::Show { json, .. } => Some(match store.load(&id) {
+            Ok(record) => {
+                print_interview(&record, path.as_deref(), *json);
+                exit::OK
+            }
+            Err(error) => fail(interview_store_error(&id, error), *json),
+        }),
+        InterviewCommand::Answer {
+            text,
+            accept_recommended,
+            json,
+            ..
+        } => {
+            let text = match text.as_deref() {
+                Some(raw) => match read_prompt(raw) {
+                    Ok(text) => Some(text),
+                    Err(error) => return Some(fail(error, *json)),
+                },
+                None => None,
+            };
+            let result = store.update(&id, |record| {
+                if *accept_recommended {
+                    record.accept_all("cli")
+                } else {
+                    record.record_answers(text.as_deref().unwrap_or_default(), "cli")
+                }
+            });
+            Some(match result {
+                Ok(record) => {
+                    print_interview(&record, path.as_deref(), *json);
+                    exit::OK
+                }
+                Err(error) => fail(interview_store_error(&id, error), *json),
+            })
+        }
+        InterviewCommand::Confirm { wrap_up, json, .. } => {
+            let confirm = |record: &mut dmuxai::graph::interview::InterviewRecord| {
+                use dmuxai::graph::interview::NextStep;
+                match record.next_step() {
+                    // Already confirmed: retry the doc write (FR-3906).
+                    NextStep::WriteDocs | NextStep::Done => Ok(()),
+                    _ => record.confirm("cli", *wrap_up),
+                }
+            };
+            match store.update(&id, confirm) {
+                Ok(_) => None,
+                Err(error) => Some(fail(interview_store_error(&id, error), *json)),
+            }
+        }
+        InterviewCommand::Continue { json, .. } => match store.load(&id) {
+            Ok(_) => None,
+            Err(error) => Some(fail(interview_store_error(&id, error), *json)),
+        },
+    }
+}
+
+/// `interview confirm` / `continue`: a headless plan-only run continuing the
+/// stored interview; it ends at the next human step (8) or plan review (7).
+async fn execute_interview_continue(workspace_root: &Path, command: InterviewCommand) -> i32 {
+    let json_out = command.json();
+    let id = command.id().to_owned();
+    let record = match dmuxai::graph::interview::InterviewStore::open_default()
+        .and_then(|store| store.load(&id))
+    {
+        Ok(record) => record,
+        Err(error) => return fail(interview_store_error(&id, error), json_out),
+    };
+    if let Some(item_id) = record.board_item_id.as_deref() {
+        return interview_continue_on_board(item_id, &record, json_out);
+    }
+    let options = RunOptions {
+        prompt: record.prompt.clone(),
+        graph: true,
+        plan_only: true,
+        interview_id: Some(id),
+        json: json_out,
+        ..RunOptions::default()
+    };
+    let prompt = options.prompt.clone();
+    run_and_report(workspace_root, options, Some(prompt), None).await
+}
+
+/// FR-3912: an interview of a board intake continues as that intake, so the
+/// item moves to the next round or attaches the plan (exit 8 / exit 7).
+fn interview_continue_on_board(
+    item_id: &str,
+    record: &dmuxai::graph::interview::InterviewRecord,
+    json_out: bool,
+) -> i32 {
+    let result = agent_api::open_board_store().and_then(|store| {
+        let state_root = dmuxai::state_path::state_base()
+            .map_err(|e| ApiError::new(exit::INTERNAL, e.to_string()))?;
+        dmuxai::board::runner::intake_continue(&store, item_id, &record.prompt, &state_root)
+            .map_err(ApiError::from)
+    });
+    let item = match result {
+        Ok(item) => item,
+        Err(error) => return fail(error, json_out),
+    };
+    let planning = item.planning.as_ref();
+    let code = match planning.map(|p| p.state) {
+        Some(dmuxai::board::PlanningState::Interviewing) => exit::INTERVIEW_REQUIRED,
+        Some(dmuxai::board::PlanningState::Planned) => exit::APPROVAL_REQUIRED,
+        _ => exit::FAILED,
+    };
+    if json_out {
+        print_json(&serde_json::to_value(&item).unwrap_or(Value::Null));
+    } else {
+        let state = planning
+            .map(|p| format!("{:?}", p.state).to_lowercase())
+            .unwrap_or_default();
+        println!("{}\t{state}", item.id);
+        if let Some(error) = planning.and_then(|p| p.error.as_deref()) {
+            eprintln!("error: {error}");
+        }
+    }
+    code
+}
+
 /// Runs `dmuxai spec-review ...` against the record store; it needs no workspace.
 fn execute_spec_review(command: SpecReviewCommand) -> i32 {
     use dmuxai::graph::spec_review::{
@@ -962,6 +1342,7 @@ pub fn subcommand_usage(name: &str) -> Option<&'static str> {
         "models" => Some(MODELS_USAGE),
         "fanout" => Some(FANOUT_USAGE),
         "spec-review" => Some(SPEC_REVIEW_USAGE),
+        "interview" => Some(INTERVIEW_USAGE),
         _ => None,
     }
 }
@@ -1394,6 +1775,16 @@ pub const RUN_FLAGS: &[FlagSpec] = &[
         hidden: false,
     },
     FlagSpec {
+        names: &["--no-grill"],
+        takes_value: false,
+        hidden: false,
+    },
+    FlagSpec {
+        names: &["--interview"],
+        takes_value: true,
+        hidden: false,
+    },
+    FlagSpec {
         names: &["--allow-sensitive"],
         takes_value: false,
         hidden: false,
@@ -1726,6 +2117,8 @@ fn parse_run_options_with_flags(
         no_spec_first: parsed.flags.contains_key("--no-spec-first"),
         no_spec_review: parsed.flags.contains_key("--no-spec-review"),
         plan_only: parsed.flags.contains_key("--plan-only"),
+        no_grill: parsed.flags.contains_key("--no-grill"),
+        interview_id: parsed.flags.get("--interview").cloned().flatten(),
         conversation: parsed.flags.get("--conversation").cloned().flatten(),
         board_item: parsed.flags.get("--board-item").cloned().flatten(),
         fresh_session: parsed.flags.contains_key("--fresh-session"),
@@ -1745,6 +2138,21 @@ fn parse_run_options_with_flags(
         }
         if !options.graph {
             return Err("--plan-only requires --graph".to_owned());
+        }
+    }
+    // SPEC-grill-interview FR-3911, FR-3913: approval never skips the interview.
+    if options.no_grill && options.approve_plan && options.approve_plan_id.is_none() {
+        return Err("--no-grill cannot be used with --approve-plan".to_owned());
+    }
+    if let Some(id) = options.interview_id.as_deref() {
+        if !dmuxai::graph::interview::valid_interview_id(id) {
+            return Err("--interview must be a 16-hex or UUID interview id".to_owned());
+        }
+        if !options.graph {
+            return Err("--interview requires --graph".to_owned());
+        }
+        if options.no_grill || options.approve_plan_id.is_some() {
+            return Err("--interview cannot be used with --no-grill or --approve-plan-id".to_owned());
         }
     }
     if options.write && options.agents.is_none() {
@@ -2064,6 +2472,7 @@ pub fn parse(args: &[String]) -> Result<AgentCommand, String> {
         }
         "term" => parse_term(rest).map(AgentCommand::Term),
         "spec-review" => parse_spec_review(rest).map(AgentCommand::SpecReview),
+        "interview" => parse_interview(rest).map(AgentCommand::Interview),
         "board" => parse_board(rest).map(AgentCommand::Board),
         "fanout" => {
             let Some(sub) = rest.first() else {
@@ -4802,6 +5211,10 @@ pub async fn execute(command: AgentCommand) -> i32 {
     // FR-3709: spec reviews live in the state directory; no workspace needed.
     let command = match command {
         AgentCommand::SpecReview(command) => return execute_spec_review(command),
+        AgentCommand::Interview(command) => match execute_interview_offline(&command) {
+            Some(code) => return code,
+            None => AgentCommand::Interview(command),
+        },
         other => other,
     };
     let workspace_root = match dmuxai::workspace::resolve_workspace_root() {
@@ -5073,6 +5486,9 @@ pub async fn execute(command: AgentCommand) -> i32 {
         AgentCommand::Term(command) => execute_term(&workspace_root, command),
         AgentCommand::Board(command) => execute_board(&workspace_root, command),
         AgentCommand::SpecReview(command) => execute_spec_review(command),
+        AgentCommand::Interview(command) => {
+            execute_interview_continue(&workspace_root, command).await
+        }
         AgentCommand::FanoutClean { run_id, all } => {
             match dmuxai::fanout_worktree::fanout_clean(&workspace_root, run_id.as_deref(), all) {
                 Ok(()) => exit::OK,
@@ -5722,6 +6138,14 @@ fn runs_show_output(
     }
     if let Some(hint) = detail["approval"]["hint"].as_str() {
         out.push_str(&format!("Approve:   {hint}\n"));
+    }
+    if let Some(id) = detail["interview"]["interview_id"].as_str() {
+        let round = detail["interview"]["round"]
+            .as_u64()
+            .map(|r| format!(" round {r}"))
+            .unwrap_or_default();
+        let hint = detail["interview"]["hint"].as_str().unwrap_or_default();
+        out.push_str(&format!("Interview: {id}{round} · {hint}\n"));
     }
     if let Some(lines) = detail["progress"].as_array().filter(|l| !l.is_empty()) {
         out.push_str("Progress:\n");
@@ -6473,6 +6897,8 @@ async fn run_headless(
         no_spec_first: options.no_spec_first,
         no_spec_review: options.no_spec_review,
         plan_only: options.plan_only,
+        no_grill: options.no_grill,
+        interview_id: options.interview_id.clone(),
     };
     let mut outcome = app.run_headless(request, cancel).await;
     app.shutdown().await;
@@ -6493,6 +6919,7 @@ async fn run_headless(
         manifest.status = match outcome.exit_code {
             0 => "completed".to_string(),
             7 => "awaiting_approval".to_string(),
+            exit::INTERVIEW_REQUIRED => "awaiting_interview".to_string(),
             130 => "cancelled".to_string(),
             _ => "failed".to_string(),
         };
@@ -6510,6 +6937,15 @@ async fn run_headless(
         manifest.links.conversation_id = Some(outcome.conversation_id.clone());
         if let Some(plan_hash) = &outcome.plan_hash {
             manifest.end_summary = Some(json!({ "plan_hash": plan_hash }));
+        }
+        if outcome.exit_code == exit::INTERVIEW_REQUIRED
+            && let Some(interview) = &outcome.interview
+        {
+            manifest.end_summary = Some(json!({
+                "interview_id": interview.interview_id,
+                "round": interview.round,
+                "hint": dmuxai::run_journal::mask_sensitive_tokens(&interview.hint),
+            }));
         }
         if let Err(err) = store.save_relaxed(&manifest) {
             eprintln!("warning: run journal unavailable: {err}");
@@ -7209,6 +7645,7 @@ mod tests {
                 ],
             }),
             resume: None,
+            interview: None,
         };
         let json = outcome_json(&outcome, 0, 0);
         assert_eq!(json["error_kind"], "policy");
@@ -7308,6 +7745,7 @@ mod tests {
                 ],
             }),
             resume: None,
+            interview: None,
         };
         let json = outcome_json(&outcome, 0, 0);
         assert_eq!(json["aggregate"]["recommendation"], "go");
@@ -7428,6 +7866,7 @@ mod tests {
             fanout_judge: None,
             spec_review: None,
             resume: None,
+            interview: None,
         };
         let json = outcome_json(&outcome, 1, 2);
         assert_eq!(json["error"], "boom");
@@ -7460,6 +7899,7 @@ mod tests {
             fanout_judge: None,
             spec_review: None,
             resume: None,
+            interview: None,
         };
         let json = outcome_json(&outcome, 0, 0);
         assert!(json["error"].is_null());
@@ -8572,6 +9012,8 @@ mod tests {
                     no_spec_first: false,
                     no_spec_review: false,
                     plan_only: false,
+                    no_grill: false,
+                    interview_id: None,
                 },
                 Arc::new(AtomicBool::new(false)),
             )

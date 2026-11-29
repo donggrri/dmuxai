@@ -374,7 +374,7 @@ pub(crate) fn tool_definitions() -> Value {
                 "properties": {
                     "status": {
                         "type": "array",
-                        "items": { "type": "string", "enum": ["active", "running", "completed", "failed", "cancelled", "awaiting_approval", "approved"] },
+                        "items": { "type": "string", "enum": ["active", "running", "completed", "failed", "cancelled", "awaiting_approval", "awaiting_interview", "approved"] },
                         "description": "Only runs with one of these statuses (a single string is also accepted)"
                     },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 200, "description": "Default 50" }
@@ -392,8 +392,38 @@ pub(crate) fn tool_definitions() -> Value {
                 },
                 "required": ["run_id"]
             }
+        },
+        {
+            "name": "interview_show",
+            "description": "Show a grill interview that a run --graph stopped on (exit 8): status, round, questions with recommended answers, decisions, written docs and the CLI hint. Read-only: answering and confirming are human-only (TTY or dashboard).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "interview_id": { "type": "string", "description": "16 lowercase hex characters" }
+                },
+                "required": ["interview_id"]
+            }
         }
     ])
+}
+
+/// SPEC-grill-interview FR-3911 / FR-3913: the only interview tool; there is
+/// no MCP answer or confirm.
+fn interview_show_tool(args: &Value) -> Result<Value, String> {
+    use crate::graph::interview::{InterviewStore, valid_interview_id};
+    let id = str_arg(args, "interview_id").ok_or("interview_id is required")?;
+    if !valid_interview_id(id) {
+        return Err("interview_id must be 16 lowercase hex characters or a UUID".to_owned());
+    }
+    let store = InterviewStore::open_default()
+        .map_err(|error| format!("the interview store is unavailable: {error}"))?;
+    match store.load(id) {
+        Ok(record) => Ok(record.public_json(store.path(id).ok().as_deref())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Err(format!("interview '{id}' not found"))
+        }
+        Err(error) => Err(format!("could not read interview '{id}': {error}")),
+    }
 }
 
 fn response(id: &Value, result: Value) -> Value {
@@ -550,6 +580,7 @@ fn call_tool(backend: &dyn McpBackend, name: &str, args: &Value) -> Result<Value
         "runners_status" => backend.runners_status(str_arg(args, "agent")),
         name if name.starts_with("board_") => backend.board_tool(name, args),
         "runs_list" | "runs_show" => backend.runs_tool(name, args),
+        "interview_show" => interview_show_tool(args),
         other => Err(format!("unknown tool: {other}")),
     }
 }
@@ -639,6 +670,7 @@ pub fn handle_line(backend: &dyn McpBackend, line: &str) -> Option<String> {
                 "board_link",
                 "runs_list",
                 "runs_show",
+                "interview_show",
             ];
             if !known.contains(&name) {
                 return Some(

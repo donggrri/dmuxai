@@ -248,6 +248,10 @@ pub struct GraphRun {
     /// `--approve-plan-id` (FR-3715).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan_hash: Option<String>,
+    /// Grill interview id, written docs and hashes, or the recorded opt-out
+    /// (SPEC-grill-interview FR-3905, FR-3915).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interview: Option<super::interview::RunInterviewLink>,
 }
 
 /// FR-943: at most five plan revisions per run.
@@ -303,6 +307,10 @@ pub enum GraphRunPhase {
     /// Spec step(s) done; a human reviews the spec before dependent steps start
     /// (SPEC-spec-review-gate FR-3702).
     AwaitingSpecReview,
+    /// A grill interview turn is running (SPEC-grill-interview FR-3900).
+    Interviewing,
+    /// A grill round waits for human answers or confirmation (FR-3903).
+    AwaitingInterview,
 }
 
 /// Who made a plan decision (FR-946).

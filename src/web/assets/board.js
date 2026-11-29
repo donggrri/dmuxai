@@ -201,6 +201,95 @@ function boardRenderSpecReview(drawer, item, draft) {
   drawer.appendChild(section);
 }
 
+/* SPEC-grill-interview FR-3910 / FR-3912: the intake's grill round in the
+   modal. Answers are owner clicks (human headers); the planner continues with
+   `dmuxai interview continue <id>`. */
+function boardRenderInterview(drawer, item) {
+  var planning = item && item.planning;
+  if (!planning || planning.state !== 'interviewing' || !planning.interview_id) { return; }
+  var id = String(planning.interview_id);
+  var section = boardEl('section', 'board-interview');
+  section.id = 'board-interview';
+  section.appendChild(boardEl('h4', 'board-review-title',
+    'Grill interview' + (planning.interview_round ? ' (round ' + planning.interview_round + ')' : '')));
+  var body = boardEl('div', 'board-interview-body', 'Loading the questions\u2026');
+  section.appendChild(body);
+  var notice = boardEl('p', 'board-plan-notice board-interview-notice');
+  notice.id = 'board-interview-notice';
+  notice.setAttribute('aria-live', 'polite');
+  notice.hidden = true;
+  section.appendChild(notice);
+  drawer.appendChild(section);
+  function say(text) { notice.textContent = text; notice.hidden = false; }
+  function render(record) {
+    body.textContent = '';
+    if (record.next === 'await_answers') {
+      var list = boardEl('ol', 'board-interview-questions');
+      (record.questions || []).forEach(function (q) {
+        var li = boardEl('li', null);
+        li.appendChild(boardEl('strong', null, q.title || ''));
+        if (q.body) { li.appendChild(boardEl('div', null, q.body)); }
+        if (q.recommended) { li.appendChild(boardEl('div', 'board-interview-rec', '\u27a1\ufe0f ' + q.recommended)); }
+        list.appendChild(li);
+      });
+      body.appendChild(list);
+    } else if (record.next === 'await_confirmation') {
+      var ul = boardEl('ul', 'board-interview-decisions');
+      (record.decisions || []).forEach(function (d) { ul.appendChild(boardEl('li', null, d)); });
+      body.appendChild(ul);
+    }
+    var ta = null;
+    if (record.next === 'await_answers') {
+      ta = document.createElement('textarea');
+      ta.id = 'board-interview-answer';
+      ta.rows = 2;
+      ta.placeholder = '1 yes, 2 the second option, 3 no, because \u2026';
+      ta.setAttribute('aria-label', 'Interview answers');
+      body.appendChild(ta);
+    }
+    var actions = boardEl('div', 'board-spec-review-actions');
+    var specs = record.next === 'await_answers'
+      ? [['Send answers', 'answer', 'btn btn-small btn-primary'], ['Accept all recommended', 'accept', 'btn btn-small'],
+        ['Wrap up', 'wrap', 'btn btn-small']]
+      : record.next === 'await_confirmation' ? [['Confirm decisions', 'confirm', 'btn btn-small btn-primary']] : [];
+    specs.forEach(function (spec) {
+      var btn = boardEl('button', spec[2], spec[0]);
+      btn.type = 'button';
+      btn.addEventListener('click', function () {
+        var action = 'answer';
+        var payload = {};
+        if (spec[1] === 'answer') {
+          var text = ta ? ta.value.trim() : '';
+          if (!text) { say('Type the answers first (or accept all recommended).'); return; }
+          payload.text = text;
+        } else if (spec[1] === 'accept') {
+          payload.accept_recommended = true;
+        } else {
+          action = 'confirm';
+          payload.wrap_up = spec[1] === 'wrap';
+        }
+        boardFetchJson('POST', '/api/interviews/' + encodeURIComponent(id) + '/' + action, payload, true)
+          .then(function (updated) {
+            if (updated) { render(updated); }
+            say('Saved. Continue planning with: dmuxai interview continue ' + id);
+          })
+          .catch(function (err) {
+            say(err && err.status === 403 ? 'Refused (403): answer with a click in the dashboard.'
+              : (err && err.message) || 'Interview answer failed');
+          });
+      });
+      actions.appendChild(btn);
+    });
+    if (specs.length) { body.appendChild(actions); }
+    if (record.hint) { body.appendChild(boardEl('p', 'board-interview-hint', 'Next: ' + record.hint)); }
+  }
+  boardFetchJson('GET', '/api/interviews/' + encodeURIComponent(id))
+    .then(function (record) { if (record) { render(record); } })
+    .catch(function () {
+      body.textContent = 'Open the interview with: dmuxai interview show ' + id;
+    });
+}
+
 function boardShowSpecNotice(id, text) {
   boardSpecNotice = { id: id, text: text };
   var notice = document.getElementById('board-spec-notice');
@@ -407,6 +496,13 @@ function boardPlanningLabel(item) {
   if (!planning) { return null; }
   if (planning.state === 'planning') {
     return { cls: 'board-planning', text: 'Planning\u2026' };
+  }
+  if (planning.state === 'interviewing') {
+    return {
+      cls: 'board-planning-interviewing',
+      text: 'Interviewing' + (planning.interview_round ? ' \u00b7 round ' + planning.interview_round : '')
+        + ' \u2014 answer the grill questions before planning'
+    };
   }
   if (planning.state === 'failed') {
     return { cls: 'board-planning-failed', text: 'Planning failed' + (planning.error ? ': ' + planning.error : '') };
@@ -1011,6 +1107,7 @@ function boardRenderDrawer(item) {
     window.dmuxaiLinkifyMdPaths(summaryEl);
   }
   boardRenderSpecReview(drawer, item, specDraft);
+  boardRenderInterview(drawer, item);
   var planReview = boardPlanReviewPending(item);
   if (item.plan) {
     if (planReview) {

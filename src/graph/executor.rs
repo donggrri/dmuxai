@@ -33,6 +33,13 @@ fn node_prompt(
     spec_feedback: Option<&str>,
 ) -> String {
     let mut prompt = node_send_prompt(job, plan);
+    if matches!(role, NodeRole::Implement | NodeRole::Draft)
+        && let Some((_, path, hash)) = super::spec_first::interview_spec_binding(plan)
+    {
+        prompt.push_str(&format!(
+            "\n\nFollow the approved SPEC {path} (sha256 {hash}) and the approved plan; do not change the SPEC."
+        ));
+    }
     if let Some(snap) = plan.workflow.as_ref() {
         match role {
             NodeRole::Spec => {
@@ -214,6 +221,14 @@ impl GraphRunSession {
         self.spec_review.wait_hint = None;
         if self.run.phase == GraphRunPhase::AwaitingSpecReview {
             self.run.phase = GraphRunPhase::Active;
+        }
+    }
+
+    /// SPEC-grill-interview FR-3908: the approved interview SPEC changed before
+    /// implementation, so dependent steps wait for a new review round.
+    pub fn hold_spec_review(&mut self) {
+        if self.spec_review.enabled {
+            self.spec_review.released = false;
         }
     }
 

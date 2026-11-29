@@ -866,6 +866,22 @@ impl SpecReviewGate {
         let _ = save_run(&self.workspace, session.run());
     }
 
+    /// SPEC-grill-interview FR-3908: the approved SPEC changed before an
+    /// implement step started. Holds dependent steps again and opens a new
+    /// review round; returns the waiting hint.
+    pub fn rereview_after_spec_change(
+        &mut self,
+        session: &mut GraphRunSession,
+        now: Instant,
+    ) -> Result<Option<String>, ReviewError> {
+        if matches!(self.phase, GatePhase::Pending { .. }) {
+            return Ok(None);
+        }
+        session.hold_spec_review();
+        self.phase = GatePhase::Rerunning;
+        self.after_node_finished(session, now)
+    }
+
     /// Call after a step finished: when every spec step under review has
     /// succeeded and passed the spec gate, creates (or renews) the review
     /// record and holds dependent steps (FR-3702, FR-3703). Returns the waiting

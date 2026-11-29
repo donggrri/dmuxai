@@ -393,6 +393,117 @@ async fn post_skills_approve(
     }
 }
 
+/// SPEC-grill-interview FR-3910: the workspace's grill interview record, or
+/// a 404 when the id is unknown or belongs to another workspace.
+fn interview_for_workspace(
+    workspace: &std::path::Path,
+    id: &str,
+) -> Result<
+    (
+        crate::graph::interview::InterviewStore,
+        crate::graph::interview::InterviewRecord,
+    ),
+    Response,
+> {
+    use crate::graph::interview::{InterviewStore, valid_interview_id};
+    if !valid_interview_id(id) {
+        return Err(error_json(StatusCode::BAD_REQUEST, "invalid interview id"));
+    }
+    let store = InterviewStore::open_default()
+        .map_err(|e| error_json(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
+    let key = crate::workspace::normalize_workspace_path(workspace)
+        .unwrap_or_else(|_| workspace.display().to_string());
+    match store.load(id) {
+        Ok(record) if record.workspace == key => Ok((store, record)),
+        Ok(_) => Err(error_json(StatusCode::NOT_FOUND, "interview not found")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Err(error_json(StatusCode::NOT_FOUND, "interview not found"))
+        }
+        Err(e) => Err(error_json(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string())),
+    }
+}
+
+fn interview_json(
+    store: &crate::graph::interview::InterviewStore,
+    record: &crate::graph::interview::InterviewRecord,
+) -> serde_json::Value {
+    record.public_json(store.path(&record.interview_id).ok().as_deref())
+}
+
+/// FR-3910: open grill interviews of this workspace (view-only serve reads too).
+async fn get_interviews(Ws(ws): Ws) -> Response {
+    let workspace = std::path::PathBuf::from(ws.hub.snapshot().workspace);
+    let store = match crate::graph::interview::InterviewStore::open_default() {
+        Ok(store) => store,
+        Err(e) => return error_json(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    };
+    let items: Vec<serde_json::Value> = store
+        .list_open(&workspace)
+        .iter()
+        .map(|record| interview_json(&store, record))
+        .collect();
+    json_ok(StatusCode::OK, &serde_json::json!({ "interviews": items }))
+}
+
+async fn get_interview(Ws(ws): Ws, Path(id): Path<String>) -> Response {
+    let workspace = std::path::PathBuf::from(ws.hub.snapshot().workspace);
+    match interview_for_workspace(&workspace, &id) {
+        Ok((store, record)) => json_ok(StatusCode::OK, &interview_json(&store, &record)),
+        Err(resp) => resp,
+    }
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+struct InterviewActionBody {
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    accept_recommended: bool,
+    #[serde(default)]
+    wrap_up: bool,
+}
+
+/// FR-3910 / FR-3913: answer, confirm or cancel an interview. Owner-only
+/// (FR-3138 browser headers); view-only `serve` cannot act. The live App picks
+/// the stored change up on its next poll.
+async fn post_interview_action(
+    State(state): State<AppState>,
+    peer: crate::web::board_api::PeerInfo,
+    Ws(ws): Ws,
+    headers: HeaderMap,
+    Path((id, action)): Path<(String, String)>,
+    ApiJson(body): ApiJson<InterviewActionBody>,
+) -> Response {
+    if !ws.services.web_attached {
+        return error_json(StatusCode::FORBIDDEN, "view-only: start dmuxai --web");
+    }
+    if let Some(resp) = human_approval_rejection(&state, &headers, &peer) {
+        return resp;
+    }
+    let workspace = std::path::PathBuf::from(ws.hub.snapshot().workspace);
+    let (store, _) = match interview_for_workspace(&workspace, &id) {
+        Ok(found) => found,
+        Err(resp) => return resp,
+    };
+    let result = store.update(&id, |record| match action.as_str() {
+        "answer" if body.accept_recommended => record.accept_all("dashboard"),
+        "answer" => record.record_answers(body.text.as_deref().unwrap_or_default(), "dashboard"),
+        "confirm" => record.confirm("dashboard", body.wrap_up),
+        "cancel" => {
+            record.cancel();
+            Ok(())
+        }
+        other => Err(format!("unknown interview action '{other}'")),
+    });
+    match result {
+        Ok(record) => json_ok(StatusCode::OK, &interview_json(&store, &record)),
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
+            error_json(StatusCode::CONFLICT, &e.to_string())
+        }
+        Err(e) => error_json(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
+}
+
 /// PR-2.5 part 4: per-agent system prompts dashboard API.
 async fn get_agent_prompts(Ws(ws): Ws) -> Response {
     let workspace = std::path::PathBuf::from(ws.hub.snapshot().workspace);
@@ -2639,6 +2750,12 @@ pub fn build_router_with_directory_access(
         .route("/api/workspace/open", post(post_workspace_open))
         .route("/api/skills", get(get_skills).post(post_skills))
         .route("/api/skills/approve", post(post_skills_approve))
+        .route("/api/interviews", get(get_interviews))
+        .route("/api/interviews/{id}", get(get_interview))
+        .route(
+            "/api/interviews/{id}/{action}",
+            post(post_interview_action),
+        )
         .route(
             "/api/agent-prompts",
             get(get_agent_prompts).post(post_agent_prompts),

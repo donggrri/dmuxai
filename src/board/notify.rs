@@ -95,6 +95,13 @@ pub struct BoardNotifyEvent {
     pub review_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub spec_paths: Option<Vec<String>>,
+    /// SPEC-grill-interview INT-3900.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interview_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub round: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
     pub at_ms: u64,
 }
 
@@ -130,6 +137,9 @@ impl BoardNotifyEvent {
             plan_revision: None,
             review_id: None,
             spec_paths: None,
+            interview_id: None,
+            round: None,
+            hint: None,
             at_ms,
         }
     }
@@ -148,6 +158,9 @@ impl BoardNotifyEvent {
         }
         payload.plan_revision = detail.plan_revision;
         payload.review_id = detail.review_id.as_deref().map(mask_sensitive_tokens);
+        payload.interview_id = detail.interview_id.clone();
+        payload.round = detail.round;
+        payload.hint = detail.hint.as_deref().map(mask_sensitive_tokens);
         if !detail.spec_paths.is_empty() {
             payload.spec_paths = Some(
                 detail
@@ -287,6 +300,34 @@ pub fn notify_spec_review_requested_in(
             &board_base.join("notify.log"),
             &format!("{} spec_review_requested {error}", format_ts(now_ms())),
         );
+    }
+}
+
+/// Hook for the grill interview (SPEC-grill-interview INT-3900): records
+/// `interview_requested` / `interview_confirmed` on `item_id` (the record's
+/// board item), else on the item whose `run_ids` holds `run_id`. Never fails
+/// the caller: a missing board or item leaves the board untouched and errors
+/// go to `<state base>/board/notify.log`.
+pub fn notify_interview_event(
+    item_id: Option<&str>,
+    run_id: Option<&str>,
+    event: &super::InterviewEvent<'_>,
+) {
+    let Ok(state) = crate::state_path::state_base() else {
+        return;
+    };
+    let board_base = state.join("board");
+    if !board_base.join("items").is_dir() {
+        return;
+    }
+    let result = super::BoardStore::open(board_base.clone())
+        .and_then(|store| store.record_interview_event(item_id, run_id, event));
+    match result {
+        Ok(_) | Err(super::BoardError::NotFound(_)) => {}
+        Err(error) => append_log(
+            &board_base.join("notify.log"),
+            &format!("{} interview_event {error}", format_ts(now_ms())),
+        ),
     }
 }
 

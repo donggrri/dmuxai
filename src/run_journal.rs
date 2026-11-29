@@ -61,6 +61,8 @@ pub enum RunStatus {
     Failed,
     Cancelled,
     AwaitingApproval,
+    /// SPEC-grill-interview FR-3911: exit 8, the grill interview waits.
+    AwaitingInterview,
     Approved,
 }
 
@@ -82,6 +84,7 @@ impl RunStatus {
             RunStatus::Failed => "failed",
             RunStatus::Cancelled => "cancelled",
             RunStatus::AwaitingApproval => "awaiting_approval",
+            RunStatus::AwaitingInterview => "awaiting_interview",
             RunStatus::Approved => "approved",
         }
     }
@@ -98,6 +101,7 @@ impl std::str::FromStr for RunStatus {
             "failed" => Ok(RunStatus::Failed),
             "cancelled" => Ok(RunStatus::Cancelled),
             "awaiting_approval" => Ok(RunStatus::AwaitingApproval),
+            "awaiting_interview" => Ok(RunStatus::AwaitingInterview),
             "approved" => Ok(RunStatus::Approved),
             _ => Err("unknown run status"),
         }

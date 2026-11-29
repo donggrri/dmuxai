@@ -1002,6 +1002,141 @@
     return auxRow('agent:' + agent.id, 'chat-aux-run chat-aux-live', parts, null);
   }
 
+  // SPEC-grill-interview FR-3910: the grill round (or confirmation card) of a
+  // run that waits before planning. Answers are owner-only POSTs with the
+  // FR-3138 human headers; view-only serve shows the questions only.
+  var interviewCache = { runId: null, record: null, fetchedMs: 0, inFlight: false, drafts: {}, focused: false };
+  function refreshInterview(graph) {
+    var now = Date.now();
+    if (interviewCache.inFlight) { return; }
+    if (interviewCache.runId === graph.id && now - interviewCache.fetchedMs < 1500) { return; }
+    interviewCache.inFlight = true;
+    fetch(apiUrl('/api/interviews'), { headers: authHeaders(), cache: 'no-store' })
+      .then(function (res) { return res.ok ? res.json() : null; })
+      .then(function (body) {
+        var list = (body && Array.isArray(body.interviews)) ? body.interviews : [];
+        var found = null;
+        list.forEach(function (r) { if (!found && r && r.run_id === graph.id) { found = r; } });
+        var changed = JSON.stringify(found) !== JSON.stringify(interviewCache.record);
+        interviewCache.runId = graph.id;
+        interviewCache.record = found;
+        interviewCache.fetchedMs = Date.now();
+        if (changed) { renderChatAux(); }
+      })
+      .catch(function () { /* the next snapshot retries */ })
+      .then(function () { interviewCache.inFlight = false; });
+  }
+
+  function interviewAction(record, action, body) {
+    var headers = authHeaders({ 'Content-Type': 'application/json', 'X-Dmuxai-Human': '1' });
+    return fetch(apiUrl('/api/interviews/' + encodeURIComponent(record.interview_id) + '/' + action), {
+      method: 'POST', headers: headers, body: JSON.stringify(body || {}), cache: 'no-store'
+    }).then(function (res) {
+      return res.json().catch(function () { return {}; }).then(function (payload) {
+        if (!res.ok) {
+          var msg = (payload && payload.error) || ('HTTP ' + res.status);
+          if (res.status === 403) { msg = 'Refused (403): answer with a click in the dashboard.'; }
+          notify(msg, true);
+          return;
+        }
+        interviewCache.record = payload;
+        interviewCache.fetchedMs = Date.now();
+        renderChatAux();
+      });
+    }).catch(function (err) { notify(String(err && err.message || err), true); });
+  }
+
+  function interviewRow(graph) {
+    if (!graph || (graph.phase !== 'interviewing' && graph.phase !== 'awaiting_interview')) { return null; }
+    refreshInterview(graph);
+    var record = interviewCache.runId === graph.id ? interviewCache.record : null;
+    var li = el('li', 'chat-aux chat-aux-interview');
+    li.setAttribute('data-aux-key', 'interview:' + graph.id);
+    li.setAttribute('role', 'group');
+    li.setAttribute('aria-label', 'Grill interview');
+    var head = el('div', 'chat-aux-head');
+    var waiting = record && (record.next === 'await_answers' || record.next === 'await_confirmation');
+    head.appendChild(waiting ? el('span', 'chat-aux-icon chat-aux-warn', '?') : el('span', 'spinner'));
+    var title = !record ? 'Interviewing\u2026'
+      : record.next === 'await_confirmation' ? 'Confirm the interview decisions'
+      : record.next === 'await_answers' ? 'Grill interview \u00b7 round ' + record.round + ' of ' + record.max_rounds
+      : record.next === 'write_docs' ? 'Writing the SPEC and PLAN\u2026' : 'Interviewing\u2026';
+    head.appendChild(el('span', 'chat-aux-text', title));
+    li.appendChild(head);
+    if (!record) { return li; }
+    if (record.next === 'await_answers') {
+      var list = el('ol', 'chat-aux-interview-questions');
+      (record.questions || []).forEach(function (q) {
+        var item = el('li', 'chat-aux-interview-q');
+        item.appendChild(el('strong', null, q.title || ''));
+        if (q.body) { item.appendChild(el('div', 'chat-aux-interview-body', q.body)); }
+        if (q.recommended) { item.appendChild(el('div', 'chat-aux-interview-rec', '\u27a1\ufe0f ' + q.recommended)); }
+        list.appendChild(item);
+      });
+      li.appendChild(list);
+    } else if (record.next === 'await_confirmation') {
+      var decisions = el('ul', 'chat-aux-interview-decisions');
+      (record.decisions || []).forEach(function (d) { decisions.appendChild(el('li', null, d)); });
+      li.appendChild(decisions);
+    }
+    if (record.error) { li.appendChild(el('div', 'chat-aux-note', record.error)); }
+    if (!waiting) { return li; }
+    var ta = null;
+    if (record.next === 'await_answers') {
+      ta = document.createElement('textarea');
+      ta.className = 'chat-aux-interview-answer';
+      ta.rows = 2;
+      ta.placeholder = '1 yes, 2 the second option, 3 no, because \u2026';
+      ta.setAttribute('aria-label', 'Interview answers');
+      ta.disabled = viewOnly;
+      // Snapshots re-render the row; keep the draft and the focus.
+      var draftKey = record.interview_id + ':' + record.round;
+      ta.value = interviewCache.drafts[draftKey] || '';
+      ta.addEventListener('input', function () { interviewCache.drafts[draftKey] = ta.value; });
+      if (interviewCache.focused) {
+        setTimeout(function () {
+          if (document.body.contains(ta)) {
+            ta.focus();
+            ta.selectionStart = ta.selectionEnd = ta.value.length;
+          }
+        }, 0);
+      }
+      li.appendChild(ta);
+    }
+    var actions = el('div', 'chat-aux-actions');
+    var specs = record.next === 'await_answers'
+      ? [['Send answers', 'answer', 'btn-primary'], ['Accept all recommended', 'accept', ''],
+        ['Wrap up', 'wrap', ''], ['Cancel', 'cancel', 'btn-danger']]
+      : [['Confirm and write SPEC + PLAN', 'confirm', 'btn-primary'], ['Cancel', 'cancel', 'btn-danger']];
+    specs.forEach(function (spec) {
+      var b = el('button', 'btn btn-small chat-aux-interview-' + spec[1] + (spec[2] ? ' ' + spec[2] : ''), spec[0]);
+      b.type = 'button';
+      b.disabled = viewOnly;
+      b.addEventListener('click', function () {
+        if (spec[1] === 'answer') {
+          var text = ta ? ta.value.trim() : '';
+          if (!text) { notify('Type the answers first (or accept all recommended).', true); return; }
+          interviewAction(record, 'answer', { text: text });
+        } else if (spec[1] === 'accept') {
+          interviewAction(record, 'answer', { accept_recommended: true });
+        } else if (spec[1] === 'wrap') {
+          if (!window.confirm('Write the SPEC and PLAN from the answers so far?')) { return; }
+          interviewAction(record, 'confirm', { wrap_up: true });
+        } else if (spec[1] === 'confirm') {
+          interviewAction(record, 'confirm', {});
+        } else if (window.confirm('Cancel the interview? Nothing is planned.')) {
+          interviewAction(record, 'cancel', {});
+        }
+      });
+      actions.appendChild(b);
+    });
+    li.appendChild(actions);
+    if (viewOnly) {
+      li.appendChild(el('div', 'chat-aux-note', 'View-only: start dmuxai --web to answer from the browser.'));
+    }
+    return li;
+  }
+
   // FR-1221: a pending plan is an inline card with Approve / Edit / Reject.
   function approvalRow(graph) {
     if (!graph || graph.phase !== 'awaiting_approval' || !graph.approval) { return null; }
@@ -1152,6 +1287,7 @@
     var t = ui.transcript;
     var active = document.activeElement;
     var focusKey = active && active.closest && t.contains(active) && active.getAttribute('data-aux-key');
+    interviewCache.focused = !!(active && active.classList && active.classList.contains('chat-aux-interview-answer'));
     Array.prototype.slice.call(t.querySelectorAll(':scope > li.chat-aux')).forEach(function (n) { t.removeChild(n); });
     Array.prototype.slice.call(t.querySelectorAll(':scope > li.msg-activity-grouped')).forEach(function (n) {
       n.hidden = false;
@@ -1173,7 +1309,7 @@
         var end = exchangeEnd(user);
         if (band.run_id === graph.id) {
           placed = true;
-          var apprHere = approvalRow(graph);
+          var apprHere = approvalRow(graph) || interviewRow(graph);
           if (apprHere) { insertAfter(apprHere, end); }
           var cur = graphRunRow(graph);
           if (cur) { cur.setAttribute('data-run-id', String(graph.id)); insertAfter(cur, end); }
@@ -1185,7 +1321,7 @@
       if (!placed) {
         var anchor = graphAnchor(graph);
         var runRow = graphRunRow(graph);
-        var appr = approvalRow(graph);
+        var appr = approvalRow(graph) || interviewRow(graph);
         if (appr) { insertAfter(appr, anchor); }
         if (runRow) { runRow.setAttribute('data-run-id', String(graph.id)); insertAfter(runRow, anchor); }
       }

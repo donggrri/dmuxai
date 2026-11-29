@@ -364,6 +364,28 @@ fn approval_for(manifest: &RunManifest) -> Option<ApprovalPayload> {
     Some(ApprovalPayload { plan_hash, hint })
 }
 
+/// SPEC-grill-interview INT-3900: the waiting interview of an exit-8 run.
+fn interview_for(manifest: &RunManifest) -> Option<Value> {
+    if manifest.status != "awaiting_interview" {
+        return None;
+    }
+    let summary = manifest.end_summary.as_ref()?;
+    let id = summary.get("interview_id")?.as_str()?;
+    if !crate::graph::interview::valid_interview_id(id) {
+        return None;
+    }
+    let hint = summary
+        .get("hint")
+        .and_then(Value::as_str)
+        .map(mask_sensitive_tokens)
+        .unwrap_or_else(|| format!("dmuxai interview show {id}"));
+    Some(json!({
+        "interview_id": id,
+        "round": summary.get("round").and_then(Value::as_u64),
+        "hint": hint,
+    }))
+}
+
 fn manifest_to_json(manifest: &RunManifest) -> Value {
     let mut value = serde_json::to_value(manifest).unwrap_or(json!({}));
     mask_json_value(&mut value);
@@ -445,6 +467,7 @@ pub fn run_detail(
         "manifest": manifest_to_json(&manifest),
         "graph": graph,
         "approval": approval_for(&manifest),
+        "interview": interview_for(&manifest),
         "progress": progress_as_json_values(store, id, progress_lines),
     }))
 }
