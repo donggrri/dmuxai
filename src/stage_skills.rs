@@ -386,8 +386,93 @@ const WORKSPACE_DIRS: [&str; 4] = [
 ];
 const HOME_DIRS: [&str; 2] = [".agents/skills", ".claude/skills"];
 
+/// The built-in `grilling` skill (SPEC-grill-interview FR-3901): Matt Pocock's
+/// SKILL.md and its MIT license, embedded at build time, never fetched.
+pub const BUILTIN_GRILLING_SKILL: &str = include_str!("../skills/builtin/grilling/SKILL.md");
+pub const BUILTIN_GRILLING_LICENSE: &str = include_str!("../skills/builtin/grilling/LICENSE");
+pub const BUILTIN_GRILLING_COPYRIGHT: &str = "Copyright (c) 2026 Matt Pocock";
+/// `grill-me` is the user-invoked alias that loads the same primitive.
+pub const BUILTIN_GRILLING_ALIASES: [&str; 2] = ["grilling", "grill-me"];
+pub const BUILTIN_ORIGIN: &str = "built-in (mattpocock/skills, MIT)";
+
+/// The checked built-in skill text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuiltinSkill {
+    pub name: String,
+    pub description: String,
+    pub body: String,
+    pub license: String,
+    pub hash: String,
+}
+
+/// The embedded `grilling` skill; preflight fails with this error when the
+/// bundled text or its license is missing (FR-3901).
+pub fn builtin_grilling() -> Result<BuiltinSkill, String> {
+    builtin_grilling_from(BUILTIN_GRILLING_SKILL, BUILTIN_GRILLING_LICENSE)
+}
+
+pub fn builtin_grilling_from(skill: &str, license: &str) -> Result<BuiltinSkill, String> {
+    let (name, description, body, _) = split_frontmatter(skill, "grilling");
+    if name != "grilling" || body.trim().is_empty() {
+        return Err(
+            "the built-in grilling skill is missing or unreadable; the grill interview cannot start"
+                .to_owned(),
+        );
+    }
+    if !license.contains("MIT License") || !license.contains(BUILTIN_GRILLING_COPYRIGHT) {
+        return Err(
+            "the built-in grilling skill has no MIT license with its copyright line; the grill interview cannot start"
+                .to_owned(),
+        );
+    }
+    Ok(BuiltinSkill {
+        name,
+        description,
+        body,
+        license: license.to_owned(),
+        hash: hex(&Sha256::digest(skill.as_bytes())),
+    })
+}
+
+/// A planner reference to the built-in skill or its alias.
+pub fn is_builtin_grilling(reference: &str) -> bool {
+    BUILTIN_GRILLING_ALIASES.contains(&reference)
+}
+
+fn builtin_resolved(reference: &str) -> Result<ResolvedSkill, (IssueKind, String)> {
+    let skill = builtin_grilling().map_err(|error| (IssueKind::Unreadable, error))?;
+    Ok(ResolvedSkill {
+        id: reference.to_owned(),
+        name: skill.name,
+        description: skill.description,
+        dir: PathBuf::from("<built-in>/grilling"),
+        origin: BUILTIN_ORIGIN.to_owned(),
+        hash: skill.hash,
+        git_rev: None,
+        bytes: BUILTIN_GRILLING_SKILL.len(),
+        interactive: true,
+        body: skill.body,
+        files: Vec::new(),
+    })
+}
+
 /// Resolves one reference (FR-1501). `approvals` is consulted for git sources.
+/// `grilling` / `grill-me` fall back to the built-in copy (FR-3901).
 pub fn resolve(
+    reference: &str,
+    settings: &StageSkillSettings,
+    ctx: &SkillContext,
+    approvals: &Approvals,
+) -> Result<ResolvedSkill, (IssueKind, String)> {
+    match resolve_on_disk(reference, settings, ctx, approvals) {
+        Err((IssueKind::Missing, _)) if is_builtin_grilling(reference) => {
+            builtin_resolved(reference)
+        }
+        other => other,
+    }
+}
+
+fn resolve_on_disk(
     reference: &str,
     settings: &StageSkillSettings,
     ctx: &SkillContext,
@@ -1439,6 +1524,58 @@ pub fn run_cli(args: &[String], workspace: &Path, settings: &StageSkillSettings)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // TC-3902 / FR-3901: the packaged grilling SKILL.md is the upstream
+    // primitive with its MIT license and copyright line; `grill-me` loads the
+    // same text without a git pin or approval; preflight fails clearly when
+    // the bundled text or license is missing.
+    #[test]
+    fn tc_3902_builtin_grilling_attributed() {
+        let skill = builtin_grilling().unwrap();
+        assert_eq!(skill.name, "grilling");
+        for needle in [
+            "**design tree**",
+            "**frontier**",
+            "❓ **Q1** - **<question title>**",
+            "➡️ <your recommended answer>",
+            "Word each question so \"yes\" accepts your recommended answer.",
+            "Finding _facts_ is your job, never the user's.",
+            "Do not act on it until the user confirms you have reached a shared understanding.",
+        ] {
+            assert!(skill.body.contains(needle), "missing {needle}");
+        }
+        assert!(skill.license.contains("MIT License"));
+        assert!(skill.license.contains(BUILTIN_GRILLING_COPYRIGHT));
+        assert!(
+            skill
+                .license
+                .contains("The above copyright notice and this permission notice")
+        );
+        let source = include_str!("../skills/builtin/grilling/SOURCE.md");
+        assert!(source.contains("https://github.com/mattpocock/skills"));
+        assert!(source.contains("skills/productivity/grilling/SKILL.md"));
+        assert!(source.contains("bbadaa631c37af594e5a05c9cefacd9956136b18"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = SkillContext {
+            workspace: dir.path().to_path_buf(),
+            home: None,
+        };
+        let settings = StageSkillSettings::default();
+        let approvals = Approvals::default();
+        for alias in BUILTIN_GRILLING_ALIASES {
+            let resolved = resolve(alias, &settings, &ctx, &approvals).unwrap();
+            assert_eq!(resolved.body, skill.body, "{alias}");
+            assert_eq!(resolved.origin, BUILTIN_ORIGIN);
+            assert!(resolved.interactive);
+        }
+        assert!(resolve("not-a-skill", &settings, &ctx, &approvals).is_err());
+
+        let missing = builtin_grilling_from("", BUILTIN_GRILLING_LICENSE).unwrap_err();
+        assert!(missing.contains("missing or unreadable"), "{missing}");
+        let unlicensed = builtin_grilling_from(BUILTIN_GRILLING_SKILL, "no license").unwrap_err();
+        assert!(unlicensed.contains("MIT license"), "{unlicensed}");
+    }
 
     fn write_skill(dir: &Path, name: &str, body: &str) {
         fs::create_dir_all(dir).unwrap();

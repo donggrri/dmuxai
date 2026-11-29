@@ -403,6 +403,128 @@ pub fn spec_node_directive(spec_dir: &str) -> String {
     )
 }
 
+/// Job prefix of the spec step that stands for the approved interview SPEC
+/// (SPEC-grill-interview FR-3905, FR-3908).
+pub const INTERVIEW_SPEC_JOB_PREFIX: &str = "Approved interview SPEC: ";
+
+pub fn interview_spec_job(spec_path: &str, spec_hash: &str) -> String {
+    format!(
+        "{INTERVIEW_SPEC_JOB_PREFIX}{spec_path} (sha256 {spec_hash}). Keep it as the spec of this run: if reviewer feedback is attached, revise that file to address it; otherwise do not rewrite it."
+    )
+}
+
+/// `(node id, spec path, bound hash)` of a plan's interview spec step.
+pub fn interview_spec_binding(plan: &GraphPlan) -> Option<(String, String, String)> {
+    plan.nodes.iter().find_map(|node| {
+        if node.role != NodeRole::Spec {
+            return None;
+        }
+        let rest = node.job.strip_prefix(INTERVIEW_SPEC_JOB_PREFIX)?;
+        let (path, tail) = rest.split_once(" (sha256 ")?;
+        let (hash, _) = tail.split_once(')')?;
+        Some((node.id.clone(), path.to_owned(), hash.to_owned()))
+    })
+}
+
+/// Makes the already written and approved-to-be interview SPEC the plan's
+/// spec step (FR-3905, FR-3515): a planner `spec` step (or a new one) becomes
+/// a completed step with an `unchanged` spec gate that every write step
+/// depends on, so no second "write the spec" step runs. Idempotent; returns
+/// the id when a step was inserted.
+pub fn apply_interview_spec(
+    plan: &mut GraphPlan,
+    spec_path: &str,
+    spec_hash: &str,
+) -> Option<String> {
+    let job = interview_spec_job(spec_path, spec_hash);
+    let existing = interview_spec_binding(plan)
+        .map(|(id, _, _)| id)
+        .or_else(|| {
+            plan.nodes
+                .iter()
+                .find(|node| node.role == NodeRole::Spec)
+                .map(|node| node.id.clone())
+        });
+    let mut inserted = None;
+    let spec_id = match existing {
+        Some(id) => id,
+        None => {
+            let template = first_write_step(plan).or(plan.nodes.first())?.clone();
+            let id = next_free_id(plan, "spec");
+            let uncovered: Vec<String> = write_step_ids(plan)
+                .into_iter()
+                .filter(|wid| !node_has_spec_ancestor(plan, wid))
+                .collect();
+            let roots: Vec<String> = uncovered
+                .iter()
+                .filter(|wid| {
+                    !uncovered
+                        .iter()
+                        .any(|other| other != *wid && is_ancestor(plan, other, wid))
+                })
+                .cloned()
+                .collect();
+            for to in roots {
+                plan.edges.push(GraphEdge {
+                    from: id.clone(),
+                    to,
+                });
+            }
+            plan.nodes
+                .insert(0, make_spec_node(&id, &template, &plan.user_prompt, ""));
+            inserted = Some(id.clone());
+            id
+        }
+    };
+    if let Some(node) = plan.nodes.iter_mut().find(|node| node.id == spec_id) {
+        node.job = job;
+        node.status = GraphNodeStatus::Completed;
+        node.spec_gate = Some(SpecGate {
+            outcome: "unchanged".to_owned(),
+            paths: vec![spec_path.to_owned()],
+        });
+    }
+    inserted
+}
+
+/// Binds the interview spec step to `spec_hash` (after a spec review
+/// approved that content, FR-3908).
+pub fn rebind_interview_spec(plan: &mut GraphPlan, spec_hash: &str) -> bool {
+    let Some((id, path, old)) = interview_spec_binding(plan) else {
+        return false;
+    };
+    if old == spec_hash {
+        return false;
+    }
+    if let Some(node) = plan.nodes.iter_mut().find(|node| node.id == id) {
+        node.job = interview_spec_job(&path, spec_hash);
+    }
+    true
+}
+
+/// Current 16-hex hash of the interview SPEC of `plan`, when it has one.
+pub fn interview_spec_current_hash(plan: &GraphPlan, workspace: &Path) -> Option<String> {
+    let (_, path, _) = interview_spec_binding(plan)?;
+    let bytes = std::fs::read(workspace.join(&path)).unwrap_or_default();
+    Some(super::interview::doc_hash(&bytes))
+}
+
+/// FR-3908: an implement or draft step may start only while the SPEC on disk
+/// still has the approved hash; otherwise it fails closed.
+pub fn check_interview_spec_binding(plan: &GraphPlan, workspace: &Path) -> Result<(), String> {
+    let Some((_, path, bound)) = interview_spec_binding(plan) else {
+        return Ok(());
+    };
+    let current = interview_spec_current_hash(plan, workspace).unwrap_or_default();
+    if current == bound {
+        Ok(())
+    } else {
+        Err(format!(
+            "the approved SPEC {path} changed outside the review (sha256 {bound} -> {current}); a new spec review is required before implementation"
+        ))
+    }
+}
+
 pub fn implement_after_spec_directive() -> String {
     "Follow the spec written by the earlier spec step.".to_owned()
 }
@@ -519,6 +641,34 @@ fn snapshot_impl(workspace: &Path, spec_dir: Option<&str>) -> Option<BTreeMap<St
         }
     }
     Some(map)
+}
+
+/// Like [`spec_snapshot`], with a size and mtime fingerprint on every listed
+/// path, so a rewrite of an already changed file still counts (the grill
+/// doc-write confinement, SPEC-grill-interview FR-3905).
+pub(crate) fn fingerprint_snapshot(workspace: &Path) -> Option<BTreeMap<String, String>> {
+    let mut map = snapshot_impl(workspace, None)?;
+    for (path, status) in map.iter_mut() {
+        status.push_str(&file_fingerprint(workspace, path));
+    }
+    Some(map)
+}
+
+/// Paths (outside `.dmuxai/`) whose entry differs between two snapshots,
+/// including paths that went back to clean.
+pub(crate) fn changed_paths_since(
+    before: Option<&BTreeMap<String, String>>,
+    after: &BTreeMap<String, String>,
+) -> Vec<String> {
+    let mut changed = changed_since(before, after);
+    if let Some(before) = before {
+        for path in before.keys() {
+            if !after.contains_key(path) && !ignore_dmuxai_path(path) && !changed.contains(path) {
+                changed.push(path.clone());
+            }
+        }
+    }
+    changed
 }
 
 pub fn ensure_spec_dir(workspace: &Path, spec_dir: &str) -> io::Result<()> {
@@ -1026,6 +1176,66 @@ mod tests {
             dynamic_cap: None,
             workflow: None,
         }
+    }
+
+    // TC-3909 / FR-3908, FR-3515: an approved interview SPEC becomes the
+    // completed spec step, so spec-first adds no second spec step; implement
+    // may start only while the SPEC keeps the approved hash, and an
+    // out-of-band edit fails closed until a review rebinds the new content.
+    #[test]
+    fn tc_3909_execution_bound_to_hashes() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path();
+        std::fs::create_dir_all(ws.join("docs/specs")).unwrap();
+        std::fs::write(
+            ws.join("docs/specs/SPEC-audit.md"),
+            "# SPEC: audit
+",
+        )
+        .unwrap();
+        let hash = super::super::interview::doc_hash(b"# SPEC: audit\n");
+        let mut plan = sample_write_plan();
+        let inserted = apply_interview_spec(&mut plan, "docs/specs/SPEC-audit.md", &hash);
+        assert_eq!(inserted.as_deref(), Some("spec-1"));
+        assert!(apply_interview_spec(&mut plan, "docs/specs/SPEC-audit.md", &hash).is_none());
+        let wf = WorkflowSettings {
+            require_tests: true,
+            ..WorkflowSettings::default()
+        };
+        let added = apply_spec_first(&mut plan, &wf);
+        assert_eq!(added, ["test-1"], "no second spec step");
+        let specs: Vec<&GraphNode> = plan
+            .nodes
+            .iter()
+            .filter(|n| n.role == NodeRole::Spec)
+            .collect();
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0].status, GraphNodeStatus::Completed);
+        assert_eq!(specs[0].spec_gate.as_ref().unwrap().outcome, "unchanged");
+        assert!(node_has_spec_ancestor(&plan, "step-1"));
+        let (_, path, bound) = interview_spec_binding(&plan).unwrap();
+        assert_eq!(path, "docs/specs/SPEC-audit.md");
+        assert_eq!(bound, hash);
+        assert!(check_interview_spec_binding(&plan, ws).is_ok());
+
+        std::fs::write(
+            ws.join("docs/specs/SPEC-audit.md"),
+            "# SPEC: audit (edited)\n",
+        )
+        .unwrap();
+        let error = check_interview_spec_binding(&plan, ws).unwrap_err();
+        assert!(error.contains("new spec review"), "{error}");
+        let current = interview_spec_current_hash(&plan, ws).unwrap();
+        assert!(rebind_interview_spec(&mut plan, &current));
+        assert!(check_interview_spec_binding(&plan, ws).is_ok());
+
+        // A rebuilt plan (approval replays the revision steps) is re-marked.
+        let mut rebuilt = plan.clone();
+        for node in &mut rebuilt.nodes {
+            node.status = GraphNodeStatus::Pending;
+        }
+        assert!(apply_interview_spec(&mut rebuilt, "docs/specs/SPEC-audit.md", &current).is_none());
+        assert_eq!(rebuilt.nodes[0].status, GraphNodeStatus::Completed);
     }
 
     #[test]

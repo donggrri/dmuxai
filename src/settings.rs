@@ -133,6 +133,8 @@ pub const VALID_BOARD_NOTIFY_EVENTS: &[&str] = &[
     "awaiting_approval",
     "spec_review_requested",
     SPEC_REVIEW_NOTIFY_ALIAS,
+    "interview_requested",
+    "interview_confirmed",
 ];
 
 /// Former name of the pending spec review notification (SPEC-spec-review-gate
@@ -225,6 +227,9 @@ pub struct WorkflowSettings {
     pub spec_review: Option<bool>,
     pub spec_review_timeout_secs: u64,
     pub spec_review_max_rounds: u32,
+    /// `grill_interview` (SPEC-grill-interview FR-3915): the mandatory planning
+    /// interview; `"off"` restores the pre-interview planning path.
+    pub grill_interview: bool,
 }
 
 /// Default and minimum `spec_review_timeout_secs` (FR-3700).
@@ -253,6 +258,7 @@ impl Default for WorkflowSettings {
             spec_review: None,
             spec_review_timeout_secs: SPEC_REVIEW_TIMEOUT_DEFAULT_SECS,
             spec_review_max_rounds: SPEC_REVIEW_MAX_ROUNDS_DEFAULT,
+            grill_interview: true,
         }
     }
 }
@@ -551,6 +557,7 @@ struct WorkflowToml {
     spec_review: Option<toml::Value>,
     spec_review_timeout_secs: Option<toml::Value>,
     spec_review_max_rounds: Option<toml::Value>,
+    grill_interview: Option<toml::Value>,
 }
 
 /// `spec_review = "off"` removes a human gate, so a workspace may set it only
@@ -1683,6 +1690,20 @@ impl DmuxSettings {
     /// trusted (the restricted-key strip removes it otherwise); a user-config
     /// `[terminal]` is always applied.
     fn merge_workflow(&mut self, workflow: WorkflowToml) {
+        if let Some(value) = workflow.grill_interview {
+            match &value {
+                toml::Value::String(raw) if raw.trim().eq_ignore_ascii_case("on") => {
+                    self.workflow.grill_interview = true;
+                }
+                toml::Value::String(raw) if raw.trim().eq_ignore_ascii_case("off") => {
+                    self.workflow.grill_interview = false;
+                }
+                toml::Value::Boolean(flag) => self.workflow.grill_interview = *flag,
+                _ => self.config_warnings.push(
+                    "[workflow] grill_interview ignored: expected \"on\" or \"off\"".to_owned(),
+                ),
+            }
+        }
         if let Some(value) = workflow.spec_first {
             match value {
                 toml::Value::String(raw) => match SpecFirstMode::parse_config(&raw) {
@@ -2551,7 +2572,9 @@ pub fn inspect_workspace_trust_full(
 }
 
 /// Append to a workspace or user test `dmuxai.toml` so headless runs keep the legacy single-step path.
-pub const WORKFLOW_SPEC_FIRST_OFF_TOML: &str = "[workflow]\nspec_first = \"off\"\n";
+/// It also turns the grill interview off (SPEC-grill-interview FR-3915); interview tests opt in.
+pub const WORKFLOW_SPEC_FIRST_OFF_TOML: &str =
+    "[workflow]\nspec_first = \"off\"\ngrill_interview = \"off\"\n";
 
 impl DmuxSettings {
     /// Test harness defaults (not for production): [`Default`] with `spec_first` off.
@@ -2560,6 +2583,7 @@ impl DmuxSettings {
     pub fn for_unit_tests() -> Self {
         let mut settings = Self::default();
         settings.workflow.spec_first = SpecFirstMode::Off;
+        settings.workflow.grill_interview = false;
         settings
     }
 }

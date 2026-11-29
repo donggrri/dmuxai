@@ -22,6 +22,10 @@ pub struct PendingPlanFile {
     pub steps: Vec<PlanStep>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dynamic_cap: Option<usize>,
+    /// SPEC-grill-interview FR-3906: the confirmed interview and the SPEC/PLAN
+    /// hashes this plan executes against (part of the plan hash).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interview: Option<crate::graph::interview::RunInterviewLink>,
 }
 
 impl PendingPlanFile {
@@ -415,6 +419,7 @@ pub fn expand_pending_plan(
         tasks: expanded.tasks,
         steps: expanded.steps,
         dynamic_cap: pending.dynamic_cap,
+        interview: pending.interview.clone(),
     };
     let hash = write_pending_plan(state_root, &plan)?;
     Ok(Some((plan, hash)))
@@ -426,6 +431,7 @@ pub fn pending_from_doc(prompt: &str, doc: &PlanDoc) -> PendingPlanFile {
         tasks: doc.tasks.clone(),
         steps: doc.steps.clone(),
         dynamic_cap: None,
+        interview: None,
     }
 }
 
@@ -666,6 +672,7 @@ mod tests {
             tasks: raw_doc.tasks,
             steps: raw_doc.steps,
             dynamic_cap: None,
+            interview: None,
         };
         let raw_hash = write_pending_plan(&state, &raw).unwrap();
         let store = BoardStore::open(state.join("board")).unwrap();

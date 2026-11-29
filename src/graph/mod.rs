@@ -1,5 +1,6 @@
 mod dynamic;
 mod executor;
+pub mod interview;
 mod judge;
 mod plan_doc;
 mod planner;
@@ -40,11 +41,13 @@ pub use replan::{
     revision_needs_approval, strip_replan_marker,
 };
 pub use spec_first::{
-    SpecGate, SpecGateResult, TEST_GATE_HEARTBEAT_INTERVAL, TestGate, apply_spec_first,
-    changed_spec_paths, check_marker_gate, check_spec_gate, check_spec_gate_with_refs,
-    ensure_spec_dir, expand_plan_steps, implement_after_spec_directive, is_spec_first_step,
-    lite_directive, node_has_spec_ancestor, parse_tests_marker, plan_prompt_for,
-    plan_spec_references, referenced_existing_specs, replan_prompt_for, run_test_command,
+    INTERVIEW_SPEC_JOB_PREFIX, SpecGate, SpecGateResult, TEST_GATE_HEARTBEAT_INTERVAL, TestGate,
+    apply_interview_spec, apply_spec_first, changed_spec_paths, check_interview_spec_binding,
+    check_marker_gate, check_spec_gate, check_spec_gate_with_refs, ensure_spec_dir,
+    expand_plan_steps, implement_after_spec_directive, interview_spec_binding,
+    interview_spec_current_hash, interview_spec_job, is_spec_first_step, lite_directive,
+    node_has_spec_ancestor, parse_tests_marker, plan_prompt_for, plan_spec_references,
+    rebind_interview_spec, referenced_existing_specs, replan_prompt_for, run_test_command,
     run_test_command_with_heartbeat, spec_node_directive, spec_snapshot, spec_snapshot_in,
     test_node_directive, three_step_plan,
 };

@@ -13,8 +13,8 @@ use serde_json::Value;
 
 use super::resume::{ResumeMode, ResumeReport, default_ask_agent};
 use super::{
-    AddItemRequest, BoardError, BoardItem, BoardStore, FALLBACK_PLAN_WARNING, Lane, ListFilter,
-    Planning, PlanningState, SayRequest, SessionKind, TEXT_MAX, Verdict,
+    AddItemRequest, BoardError, BoardItem, BoardStore, FALLBACK_PLAN_WARNING, InterviewEvent, Lane,
+    ListFilter, Planning, PlanningState, SayRequest, SessionKind, TEXT_MAX, Verdict,
     ensure_pending_plan_from_copy, normalize_plan_prompt, prune_old_plan_copies, session,
     validate_item_id_early, validate_message,
 };
@@ -283,6 +283,42 @@ pub struct ChildOutcome {
     pub planner_error: Option<String>,
     /// `resume.mode` of a `run --conversation` child (FR-3833).
     pub resume_mode: Option<String>,
+    /// SPEC-grill-interview FR-3911/FR-3912: interview fields of an exit-8
+    /// (or post-interview exit-7) outcome.
+    pub interview: Option<ChildInterview>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChildInterview {
+    pub interview_id: String,
+    pub round: Option<u32>,
+    pub hint: Option<String>,
+    pub docs: Option<crate::graph::interview::InterviewDocs>,
+    pub questions: Vec<Value>,
+}
+
+fn parse_child_interview(value: Option<&Value>) -> Option<ChildInterview> {
+    let value = value?;
+    let interview_id = value.get("interview_id")?.as_str()?.trim().to_owned();
+    if !crate::graph::interview::valid_interview_id(&interview_id) {
+        return None;
+    }
+    Some(ChildInterview {
+        interview_id,
+        round: value
+            .get("interview_round")
+            .or_else(|| value.get("round"))
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok()),
+        hint: child_str_field(Some(value), "hint"),
+        docs: value
+            .get("interview_docs")
+            .and_then(|docs| serde_json::from_value(docs.clone()).ok()),
+        questions: value
+            .get("questions")
+            .map(crate::graph::interview::bounded_questions)
+            .unwrap_or_default(),
+    })
 }
 
 fn resolve_child_bin() -> Result<PathBuf, BoardError> {
@@ -588,6 +624,7 @@ pub fn spawn_child_dmuxai_for_item(
         plan_source: child_str_field(value.as_ref(), "plan_source"),
         planner_error: child_str_field(value.as_ref(), "planner_error"),
         resume_mode: parse_child_resume_mode(&stdout),
+        interview: parse_child_interview(value.as_ref()),
     })
 }
 
@@ -1531,6 +1568,29 @@ fn append_ask_link(
     agent: Option<&str>,
     model: Option<&str>,
 ) {
+    append_ask_link_with_md(
+        store,
+        id,
+        workspace,
+        started_ms,
+        outcome,
+        agent,
+        model,
+        Vec::new(),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_ask_link_with_md(
+    store: &BoardStore,
+    id: &str,
+    workspace: &Path,
+    started_ms: u64,
+    outcome: &ChildOutcome,
+    agent: Option<&str>,
+    model: Option<&str>,
+    md_paths: Vec<String>,
+) {
     let mut link = session::running_link(SessionKind::Ask, workspace, started_ms);
     link.agent = agent.map(str::to_owned);
     link.model = model.map(str::to_owned);
@@ -1539,7 +1599,7 @@ fn append_ask_link(
         outcome.run_id.as_deref(),
         outcome.exit_code,
         &outcome.links,
-        Vec::new(),
+        md_paths,
     );
     let _ = store.append_session(id, link, "planner");
 }
@@ -2108,6 +2168,10 @@ fn record_intake_failure(
             plan_source: None,
             error: Some(masked_clip(error, PLANNING_ERROR_MAX)),
             warning: None,
+            interview_id: None,
+            interview_round: None,
+            interview_docs: None,
+            interview_questions: Vec::new(),
         },
         Some(&format!("Planning failed: {detail}")),
     )
@@ -2155,6 +2219,10 @@ pub fn intake_add(
             plan_source: None,
             error: None,
             warning: None,
+            interview_id: None,
+            interview_round: None,
+            interview_docs: None,
+            interview_questions: Vec::new(),
         },
         None,
     )?;
@@ -2226,9 +2294,21 @@ pub fn intake_execute(
         }
     };
     let session_started_ms = session::now_ms();
+    // SPEC-grill-interview FR-3912: a continued intake resumes its interview.
+    let mut args = intake_run_args(&workspace);
+    let continued = item.planning.clone().filter(|p| {
+        p.interview_id
+            .as_deref()
+            .is_some_and(crate::graph::interview::valid_interview_id)
+    });
+    if let Some(interview_id) = continued.as_ref().and_then(|p| p.interview_id.as_deref()) {
+        let at = args.len() - 1;
+        args.insert(at, "--interview".to_owned());
+        args.insert(at + 1, interview_id.to_owned());
+    }
     let outcome = match spawn_child_dmuxai_for_item(
         &workspace,
-        &intake_run_args(&workspace),
+        &args,
         prompt,
         child_timeout(),
         state_root,
@@ -2240,7 +2320,24 @@ pub fn intake_execute(
             return Err(err);
         }
     };
-    append_ask_link(
+    // FR-3906: the planning session links the SPEC/PLAN/TASKS it wrote.
+    let doc_paths = outcome
+        .interview
+        .as_ref()
+        .and_then(|interview| interview.docs.as_ref())
+        .map(|docs| {
+            [
+                Some(&docs.spec_path),
+                Some(&docs.plan_path),
+                docs.tasks_path.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            .cloned()
+            .collect()
+        })
+        .unwrap_or_default();
+    append_ask_link_with_md(
         store,
         &id,
         &workspace,
@@ -2248,7 +2345,42 @@ pub fn intake_execute(
         &outcome,
         None,
         None,
+        doc_paths,
     );
+    if outcome.exit_code == crate::agent_api::exit::INTERVIEW_REQUIRED
+        && let Some(interview) = outcome.interview.as_ref()
+    {
+        return store.record_interview_event(
+            Some(&id),
+            None,
+            &InterviewEvent {
+                confirmed: false,
+                interview_id: &interview.interview_id,
+                round: interview.round,
+                hint: interview.hint.as_deref(),
+                docs: None,
+                questions: &interview.questions,
+                planning_started_ms: Some(started_ms),
+            },
+        );
+    }
+    // FR-3912: a timed-out continuation keeps the persisted interview open;
+    // the owner continues it from the board.
+    if outcome.exit_code == 124
+        && let Some(planning) = continued
+    {
+        let error = "planner timed out (exit 124) while continuing the grill interview";
+        return store.set_planning(
+            &id,
+            Planning {
+                state: PlanningState::Interviewing,
+                ended_ms: Some(session::now_ms()),
+                error: Some(error.to_owned()),
+                ..planning
+            },
+            Some(&format!("{error}; continue the interview to retry.")),
+        );
+    }
     let hash = match outcome.plan_hash.as_deref() {
         Some(hash) if outcome.exit_code == 7 => hash.to_owned(),
         _ => {
@@ -2310,9 +2442,63 @@ pub fn intake_execute(
             plan_source: Some(if fallback { "fallback" } else { "planner" }.to_owned()),
             error: None,
             warning: fallback.then(|| FALLBACK_PLAN_WARNING.to_owned()),
+            interview_id: outcome.interview.as_ref().map(|i| i.interview_id.clone()),
+            interview_round: outcome.interview.as_ref().and_then(|i| i.round),
+            interview_docs: outcome.interview.as_ref().and_then(|i| i.docs.clone()),
+            interview_questions: Vec::new(),
         },
         Some(&message),
-    )
+    )?;
+    if let Some(interview) = outcome.interview.as_ref().filter(|i| i.docs.is_some()) {
+        return store.record_interview_event(
+            Some(&id),
+            None,
+            &InterviewEvent {
+                confirmed: true,
+                interview_id: &interview.interview_id,
+                round: interview.round,
+                hint: None,
+                docs: interview.docs.as_ref(),
+                questions: &[],
+                planning_started_ms: None,
+            },
+        );
+    }
+    store.get(&id)
+}
+
+/// SPEC-grill-interview FR-3912: after the owner answered or confirmed, run
+/// the intake planner again on the item's interview; it stops at the next
+/// round (`interviewing`) or attaches the plan on exit 7 (`planned`).
+pub fn intake_continue(
+    store: &BoardStore,
+    id: &str,
+    prompt: &str,
+    state_root: &Path,
+) -> Result<BoardItem, BoardError> {
+    validate_item_id_early(id)?;
+    let item = store.get(id)?;
+    let Some(planning) = item
+        .planning
+        .clone()
+        .filter(|p| p.state == PlanningState::Interviewing && p.interview_id.is_some())
+    else {
+        return Err(BoardError::Conflict(
+            "item is not waiting on a grill interview".to_owned(),
+        ));
+    };
+    let prepared = intake_prepare(store, id)?;
+    store.set_planning(
+        id,
+        Planning {
+            state: PlanningState::Planning,
+            ended_ms: None,
+            error: None,
+            ..planning
+        },
+        None,
+    )?;
+    intake_execute(store, prepared, prompt, state_root)
 }
 
 /// Spawn the detached hidden `board intake <id>` (setsid, prompt on stdin,
@@ -5377,5 +5563,271 @@ exit 0
         .expect("edit during a run must be refused");
         assert_eq!(err.exit_code(), crate::agent_api::exit::CONFLICT);
         drop(running);
+    }
+
+    const GRILL_ID: &str = "0123456789abcdef";
+    const GRILL_DOCS_JSON: &str = r#"{"slug":"export","spec_path":"docs/specs/SPEC-export.md","spec_hash":"0123456789abcdef","plan_path":"docs/plans/PLAN-export.md","plan_hash":"fedcba9876543210","written_ms":1}"#;
+
+    /// Fake planner child stopping at the grill interview (exit 8); saves its
+    /// argv as `argv-<name>.txt`.
+    fn fake_grill_child(dir: &Path, name: &str) -> PathBuf {
+        write_fake_runner(
+            dir,
+            &format!("fake-grill-{name}.sh"),
+            &format!(
+                "#!/bin/sh\ncat > /dev/null\nprintf '%s\\n' \"$@\" > \"{d}/argv-{name}.txt\"\nprintf '{{\"ok\":false,\"exit_code\":8,\"error_kind\":\"interview_required\",\"interview_id\":\"{GRILL_ID}\",\"interview_round\":1,\"round\":1,\"hint\":\"dmuxai interview answer {GRILL_ID} --text 1 yes\",\"run_id\":\"3333333333333333\",\"conversation_id\":\"conv-grill\"}}\\n'\nexit 8\n",
+                d = dir.display(),
+            ),
+        )
+    }
+
+    /// Fake planner child continuing a confirmed interview: docs written, plan
+    /// parked (exit 7).
+    fn fake_grill_done_child(dir: &Path, name: &str, hash: &str) -> PathBuf {
+        write_fake_runner(
+            dir,
+            &format!("fake-grill-done-{name}.sh"),
+            &format!(
+                "#!/bin/sh\ncat > /dev/null\nprintf '%s\\n' \"$@\" > \"{d}/argv-{name}.txt\"\nprintf '{{\"ok\":false,\"exit_code\":7,\"plan_hash\":\"{hash}\",\"plan_source\":\"planner\",\"interview_id\":\"{GRILL_ID}\",\"interview_round\":2,\"interview_docs\":{GRILL_DOCS_JSON},\"run_id\":\"4444444444444444\",\"conversation_id\":\"conv-grill\"}}\\n'\nexit 7\n",
+                d = dir.display(),
+            ),
+        )
+    }
+
+    // TC-3914 / FR-3912, INT-3900: an intake child that stops at the grill
+    // interview (exit 8) leaves the item in `planning.state = interviewing`
+    // (not failed) with the interview id and round, posts the hint, logs an
+    // `interview_requested` event and records an `awaiting_interview` ask
+    // link. Continuing after the owner's answers passes `--interview <id>`
+    // (never --approve-plan) and attaches the plan on exit 7 (`planned`,
+    // `interview_confirmed`). A timed-out continuation stays `interviewing`;
+    // a true planner crash stays `failed`.
+    #[test]
+    fn tc_3914_intake_exit_8_is_interviewing() {
+        use crate::board::{SessionKind, SessionStatus};
+        let _env = crate::state_path::test_env_lock();
+        let h = hardening();
+        let prompt = "add a CSV export to the admin report";
+        let grill = fake_grill_child(h.dir.path(), "first");
+        unsafe { std::env::set_var("DMUXAI_BOARD_CHILD_BIN", &grill) };
+        let item = intake_add(
+            &h.store,
+            intake_request(&h, "grill intake", None),
+            prompt,
+            IntakeMode::Blocking,
+        );
+        unsafe { std::env::remove_var("DMUXAI_BOARD_CHILD_BIN") };
+        let item = item.unwrap();
+        let planning = item.planning.as_ref().expect("planning");
+        assert_eq!(planning.state, PlanningState::Interviewing);
+        assert_eq!(planning.interview_id.as_deref(), Some(GRILL_ID));
+        assert_eq!(planning.interview_round, Some(1));
+        assert!(planning.error.is_none());
+        assert!(item.plan.is_none());
+        let last = item.thread.last().unwrap();
+        assert_eq!(last.from, crate::board::store::INTERVIEW_ACTOR);
+        assert!(
+            last.text.contains("dmuxai interview answer"),
+            "{}",
+            last.text
+        );
+        let link = item.sessions.last().expect("ask link");
+        assert_eq!(link.kind, SessionKind::Ask);
+        assert_eq!(link.status, SessionStatus::AwaitingInterview);
+        assert_eq!(link.exit_code, Some(8));
+        assert_eq!(link.conversation_id.as_deref(), Some("conv-grill"));
+        let events = h.store.list_events(0).unwrap();
+        let requested = events
+            .iter()
+            .find(|e| e.item_id == item.id && e.kind == "interview_requested")
+            .expect("interview_requested event");
+        assert_eq!(requested.detail.interview_id.as_deref(), Some(GRILL_ID));
+        assert_eq!(requested.detail.round, Some(1));
+        assert!(
+            requested
+                .detail
+                .hint
+                .as_deref()
+                .is_some_and(|hint| hint.contains(GRILL_ID))
+        );
+
+        // A timed-out continuation keeps the interview open.
+        let slow = write_fake_runner(
+            h.dir.path(),
+            "fake-grill-slow.sh",
+            "#!/bin/sh\ncat > /dev/null\nsleep 5\n",
+        );
+        unsafe {
+            std::env::set_var("DMUXAI_BOARD_CHILD_BIN", &slow);
+            std::env::set_var("DMUXAI_BOARD_CHILD_TIMEOUT_SECS", "1");
+        }
+        let timed_out = intake_continue(&h.store, &item.id, prompt, &h.state);
+        unsafe { std::env::remove_var("DMUXAI_BOARD_CHILD_TIMEOUT_SECS") };
+        let timed_out = timed_out.unwrap();
+        let planning = timed_out.planning.as_ref().unwrap();
+        assert_eq!(planning.state, PlanningState::Interviewing);
+        assert_eq!(planning.interview_id.as_deref(), Some(GRILL_ID));
+        assert!(
+            planning
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("timed out")
+        );
+
+        // The owner answered and confirmed: the continuation attaches the plan.
+        let done = fake_grill_done_child(h.dir.path(), "second", &h.hash);
+        unsafe { std::env::set_var("DMUXAI_BOARD_CHILD_BIN", &done) };
+        let planned = intake_continue(&h.store, &item.id, prompt, &h.state);
+        unsafe { std::env::remove_var("DMUXAI_BOARD_CHILD_BIN") };
+        let planned = planned.unwrap();
+        let planning = planned.planning.as_ref().unwrap();
+        assert_eq!(planning.state, PlanningState::Planned);
+        assert_eq!(planned.plan.as_ref().unwrap().hash, h.hash);
+        assert_eq!(planned.lane, Lane::NeedsDecision);
+        let argv = fs::read_to_string(h.dir.path().join("argv-second.txt")).unwrap();
+        let argv: Vec<&str> = argv.lines().collect();
+        let at = argv
+            .iter()
+            .position(|a| *a == "--interview")
+            .expect("--interview");
+        assert_eq!(argv[at + 1], GRILL_ID);
+        for forbidden in [
+            "--approve-plan",
+            "--approve-plan-id",
+            "--allow-sensitive",
+            "--trust-workspace-config",
+        ] {
+            assert!(!argv.contains(&forbidden), "{forbidden}");
+        }
+        assert!(
+            h.store
+                .list_events(0)
+                .unwrap()
+                .iter()
+                .any(|e| e.item_id == item.id && e.kind == "interview_confirmed")
+        );
+        // Continuing an item that is not interviewing is a conflict.
+        let again = intake_continue(&h.store, &item.id, prompt, &h.state).unwrap_err();
+        assert_eq!(again.exit_code(), crate::agent_api::exit::CONFLICT);
+
+        // A true planner crash stays `failed`.
+        let crash = write_fake_runner(
+            h.dir.path(),
+            "fake-grill-crash.sh",
+            "#!/bin/sh\ncat > /dev/null\nexit 3\n",
+        );
+        unsafe { std::env::set_var("DMUXAI_BOARD_CHILD_BIN", &crash) };
+        let crashed = intake_add(
+            &h.store,
+            intake_request(&h, "crashing intake", None),
+            prompt,
+            IntakeMode::Blocking,
+        );
+        unsafe { std::env::remove_var("DMUXAI_BOARD_CHILD_BIN") };
+        assert_eq!(
+            crashed.unwrap().planning.unwrap().state,
+            PlanningState::Failed
+        );
+    }
+
+    // TC-3907 / FR-3906: after the interview wrote its SPEC and PLAN, the
+    // board item (planning + the intake ask link in the same conversation)
+    // and `runs show` of the planning run point at the same paths and hashes.
+    #[test]
+    fn tc_3907_docs_linked_to_session() {
+        let _env = crate::state_path::test_env_lock();
+        let h = hardening();
+        let data = h.dir.path().join("data");
+        let prompt = "add a CSV export to the admin report";
+        let ws = crate::workspace::normalize_workspace_path(&h.ws).unwrap();
+        let docs: crate::graph::interview::InterviewDocs =
+            serde_json::from_str(GRILL_DOCS_JSON).unwrap();
+        // The planning run's journal, as `run --graph --plan-only` writes it.
+        crate::board::session::test_support::write_manifest(
+            &data,
+            &ws,
+            "4444444444444444",
+            "awaiting_approval",
+            Some("conv-grill"),
+            Some("graph-grill"),
+        );
+        let runs_dir = data
+            .join("repos")
+            .join(crate::state_path::repo_key_for_canonical(&ws))
+            .join("runs");
+        let journal = crate::run_journal::JournalStore::new(runs_dir);
+        let mut manifest = journal.load("4444444444444444").unwrap();
+        manifest.end_summary = Some(crate::runs_view::interview_end_summary(
+            Some(&h.hash),
+            GRILL_ID,
+            2,
+            "dmuxai run --graph --approve-plan-id x -",
+            Some(&docs),
+        ));
+        journal.save(&manifest).unwrap();
+
+        let grill = fake_grill_child(h.dir.path(), "first");
+        let item = with_board_env(&grill, &data, || {
+            intake_add(
+                &h.store,
+                intake_request(&h, "linked intake", None),
+                prompt,
+                IntakeMode::Blocking,
+            )
+        })
+        .unwrap();
+        let done = fake_grill_done_child(h.dir.path(), "second", &h.hash);
+        let planned = with_board_env(&done, &data, || {
+            intake_continue(&h.store, &item.id, prompt, &h.state)
+        })
+        .unwrap();
+
+        let planning = planned.planning.as_ref().unwrap();
+        assert_eq!(planning.interview_docs.as_ref(), Some(&docs));
+        let link = planned.sessions.last().unwrap();
+        assert_eq!(link.run_id.as_deref(), Some("4444444444444444"));
+        assert_eq!(link.conversation_id.as_deref(), Some("conv-grill"));
+        assert_eq!(
+            link.md_paths,
+            vec![docs.spec_path.clone(), docs.plan_path.clone()]
+        );
+        let first = &planned.sessions[planned.sessions.len() - 2];
+        assert_eq!(
+            first.conversation_id, link.conversation_id,
+            "interview and doc write share the intake conversation"
+        );
+        let confirmed = h
+            .store
+            .list_events(0)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.item_id == item.id && e.kind == "interview_confirmed")
+            .expect("interview_confirmed");
+        assert_eq!(
+            confirmed.detail.spec_paths,
+            vec![docs.spec_path.clone(), docs.plan_path.clone()]
+        );
+
+        let detail =
+            crate::runs_view::run_detail(&journal, Some(&h.ws), "4444444444444444", 0).unwrap();
+        let shown = &detail["interview"];
+        assert_eq!(shown["interview_id"], GRILL_ID);
+        assert_eq!(shown["docs"]["spec_path"], docs.spec_path.as_str());
+        assert_eq!(shown["docs"]["spec_hash"], docs.spec_hash.as_str());
+        assert_eq!(shown["docs"]["plan_path"], docs.plan_path.as_str());
+        assert_eq!(shown["docs"]["plan_hash"], docs.plan_hash.as_str());
+        // A run without an interview shows none.
+        crate::board::session::test_support::write_manifest(
+            &data,
+            &ws,
+            "5555555555555555",
+            "completed",
+            None,
+            None,
+        );
+        let plain =
+            crate::runs_view::run_detail(&journal, Some(&h.ws), "5555555555555555", 0).unwrap();
+        assert!(plain["interview"].is_null());
     }
 }

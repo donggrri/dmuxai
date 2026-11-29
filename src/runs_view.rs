@@ -364,6 +364,60 @@ fn approval_for(manifest: &RunManifest) -> Option<ApprovalPayload> {
     Some(ApprovalPayload { plan_hash, hint })
 }
 
+/// SPEC-grill-interview INT-3900, FR-3906: the run manifest `end_summary` of
+/// a run that stopped at the interview (exit 8) or reached plan review with
+/// the interview's SPEC/PLAN (exit 7). `plan_hash` is kept for exit 7.
+pub fn interview_end_summary(
+    plan_hash: Option<&str>,
+    interview_id: &str,
+    round: u32,
+    hint: &str,
+    docs: Option<&crate::graph::interview::InterviewDocs>,
+) -> Value {
+    let mut summary = json!({
+        "interview_id": interview_id,
+        "round": round,
+        "hint": mask_sensitive_tokens(hint),
+    });
+    if let Some(plan_hash) = plan_hash {
+        summary["plan_hash"] = json!(plan_hash);
+    }
+    if let Some(docs) = docs {
+        summary["interview_docs"] = json!(docs);
+    }
+    summary
+}
+
+/// SPEC-grill-interview INT-3900: the waiting interview of an exit-8 run, or
+/// the SPEC/PLAN links of a run whose interview wrote them (FR-3906).
+fn interview_for(manifest: &RunManifest) -> Option<Value> {
+    let summary = manifest.end_summary.as_ref()?;
+    let docs = summary.get("interview_docs").and_then(|docs| {
+        serde_json::from_value::<crate::graph::interview::InterviewDocs>(docs.clone()).ok()
+    });
+    if manifest.status != "awaiting_interview" && docs.is_none() {
+        return None;
+    }
+    let id = summary.get("interview_id")?.as_str()?;
+    if !crate::graph::interview::valid_interview_id(id) {
+        return None;
+    }
+    let hint = summary
+        .get("hint")
+        .and_then(Value::as_str)
+        .map(mask_sensitive_tokens)
+        .unwrap_or_else(|| format!("dmuxai interview show {id}"));
+    let mut value = json!({
+        "interview_id": id,
+        "round": summary.get("round").and_then(Value::as_u64),
+        "hint": hint,
+    });
+    if let Some(docs) = docs {
+        value["docs"] = json!(docs);
+    }
+    Some(value)
+}
+
 fn manifest_to_json(manifest: &RunManifest) -> Value {
     let mut value = serde_json::to_value(manifest).unwrap_or(json!({}));
     mask_json_value(&mut value);
@@ -445,6 +499,7 @@ pub fn run_detail(
         "manifest": manifest_to_json(&manifest),
         "graph": graph,
         "approval": approval_for(&manifest),
+        "interview": interview_for(&manifest),
         "progress": progress_as_json_values(store, id, progress_lines),
     }))
 }

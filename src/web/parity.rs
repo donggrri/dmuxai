@@ -154,6 +154,11 @@ pub const PARITY: &[ParityEntry] = &[
         action: "prompt",
     },
     ParityEntry {
+        tui: "/interview",
+        control: "interview",
+        action: "client",
+    },
+    ParityEntry {
         tui: "Ctrl+C",
         control: "cancel",
         action: "cancel",

@@ -393,6 +393,121 @@ async fn post_skills_approve(
     }
 }
 
+/// SPEC-grill-interview FR-3910: the workspace's grill interview record, or
+/// a 404 when the id is unknown or belongs to another workspace.
+#[allow(clippy::result_large_err)]
+fn interview_for_workspace(
+    workspace: &std::path::Path,
+    id: &str,
+) -> Result<
+    (
+        crate::graph::interview::InterviewStore,
+        crate::graph::interview::InterviewRecord,
+    ),
+    Response,
+> {
+    use crate::graph::interview::{InterviewStore, valid_interview_id};
+    if !valid_interview_id(id) {
+        return Err(error_json(StatusCode::BAD_REQUEST, "invalid interview id"));
+    }
+    let store = InterviewStore::open_default()
+        .map_err(|e| error_json(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
+    let key = crate::workspace::normalize_workspace_path(workspace)
+        .unwrap_or_else(|_| workspace.display().to_string());
+    match store.load(id) {
+        Ok(record) if record.workspace == key => Ok((store, record)),
+        Ok(_) => Err(error_json(StatusCode::NOT_FOUND, "interview not found")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Err(error_json(StatusCode::NOT_FOUND, "interview not found"))
+        }
+        Err(e) => Err(error_json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &e.to_string(),
+        )),
+    }
+}
+
+fn interview_json(
+    store: &crate::graph::interview::InterviewStore,
+    record: &crate::graph::interview::InterviewRecord,
+) -> serde_json::Value {
+    record.public_json(store.path(&record.interview_id).ok().as_deref())
+}
+
+/// FR-3910: open grill interviews of this workspace (view-only serve reads too).
+async fn get_interviews(Ws(ws): Ws) -> Response {
+    let workspace = std::path::PathBuf::from(ws.hub.snapshot().workspace);
+    let store = match crate::graph::interview::InterviewStore::open_default() {
+        Ok(store) => store,
+        Err(e) => return error_json(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    };
+    let items: Vec<serde_json::Value> = store
+        .list_open(&workspace)
+        .iter()
+        .map(|record| interview_json(&store, record))
+        .collect();
+    json_ok(StatusCode::OK, &serde_json::json!({ "interviews": items }))
+}
+
+async fn get_interview(Ws(ws): Ws, Path(id): Path<String>) -> Response {
+    let workspace = std::path::PathBuf::from(ws.hub.snapshot().workspace);
+    match interview_for_workspace(&workspace, &id) {
+        Ok((store, record)) => json_ok(StatusCode::OK, &interview_json(&store, &record)),
+        Err(resp) => resp,
+    }
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+struct InterviewActionBody {
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    accept_recommended: bool,
+    #[serde(default)]
+    wrap_up: bool,
+}
+
+/// FR-3910 / FR-3913: answer, confirm or cancel an interview. Owner-only
+/// (FR-3138 browser headers); view-only `serve` cannot act. The live App picks
+/// the stored change up on its next poll.
+async fn post_interview_action(
+    State(state): State<AppState>,
+    peer: crate::web::board_api::PeerInfo,
+    Ws(ws): Ws,
+    headers: HeaderMap,
+    Path((id, action)): Path<(String, String)>,
+    ApiJson(body): ApiJson<InterviewActionBody>,
+) -> Response {
+    if !ws.services.web_attached {
+        return error_json(StatusCode::FORBIDDEN, "view-only: start dmuxai --web");
+    }
+    if let Some(resp) = human_approval_rejection(&state, &headers, &peer) {
+        return resp;
+    }
+    let workspace = std::path::PathBuf::from(ws.hub.snapshot().workspace);
+    let (store, _) = match interview_for_workspace(&workspace, &id) {
+        Ok(found) => found,
+        Err(resp) => return resp,
+    };
+    let result = store.update(&id, |record| match action.as_str() {
+        "answer" if body.accept_recommended => record.accept_all("dashboard"),
+        "answer" => record.record_answers(body.text.as_deref().unwrap_or_default(), "dashboard"),
+        "confirm" => record.confirm("dashboard", body.wrap_up),
+        "cancel" => {
+            record.cancel();
+            Ok(())
+        }
+        other => Err(format!("unknown interview action '{other}'")),
+    });
+    match result {
+        Ok(record) => json_ok(StatusCode::OK, &interview_json(&store, &record)),
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
+            error_json(StatusCode::CONFLICT, &e.to_string())
+        }
+        Err(e) => error_json(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
+}
+
 /// PR-2.5 part 4: per-agent system prompts dashboard API.
 async fn get_agent_prompts(Ws(ws): Ws) -> Response {
     let workspace = std::path::PathBuf::from(ws.hub.snapshot().workspace);
@@ -2639,6 +2754,9 @@ pub fn build_router_with_directory_access(
         .route("/api/workspace/open", post(post_workspace_open))
         .route("/api/skills", get(get_skills).post(post_skills))
         .route("/api/skills/approve", post(post_skills_approve))
+        .route("/api/interviews", get(get_interviews))
+        .route("/api/interviews/{id}", get(get_interview))
+        .route("/api/interviews/{id}/{action}", post(post_interview_action))
         .route(
             "/api/agent-prompts",
             get(get_agent_prompts).post(post_agent_prompts),
@@ -10109,5 +10227,127 @@ esac
             .unwrap();
         assert_eq!(resp.status(), StatusCode::NO_CONTENT);
         assert!(!saved.path.exists());
+    }
+
+    // TC-3911 / FR-3910, FR-3913: dashboard interview answers and confirmations
+    // need the FR-3138 human headers (403 otherwise, nothing stored); a
+    // view-only `serve` reads the questions but cannot answer. The session and
+    // board assets send the human marker.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // env lock must serialize the whole test
+    async fn tc_3911_dashboard_human_only_answers() {
+        use crate::graph::interview::{InterviewRecord, InterviewStore, NextStep};
+
+        let _env_guard = crate::state_path::test_env_lock();
+        let _restore = TestEnvRestore::capture(&["XDG_STATE_HOME", "DMUXAI_STATE_DIR"]);
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let workspace = root.join("ws");
+        let state = root.join("state");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        // SAFETY: serialized by test_env_lock().
+        unsafe {
+            std::env::set_var("XDG_STATE_HOME", &state);
+            std::env::set_var("DMUXAI_STATE_DIR", &state);
+        }
+        let store = InterviewStore::open_default().unwrap();
+        let id = "0123456789abcdef";
+        let mut record = InterviewRecord::new(
+            id.to_owned(),
+            "run-3911".to_owned(),
+            "conv-3911".to_owned(),
+            None,
+            &workspace,
+            "add a CSV export",
+            "codex",
+            5,
+        );
+        record.apply_turn_reply(
+            "❓ **Q1** - **Format**: Use CSV?\n\n➡️ Yes, CSV\n\n---\n❓ **Q2** - **Scope**: Admin only?\n\n➡️ Yes\n\n---\n",
+        );
+        store.save(&record).unwrap();
+        let ws = workspace.to_string_lossy().to_string();
+        let token = "interview-token-3911";
+        let router = |attached: bool| {
+            build_router_with(
+                DashboardHub::new(SnapshotSource::Tui, ws.clone()),
+                token.to_owned(),
+                allowed_localhost(),
+                DashboardServices {
+                    web_attached: attached,
+                    ..Default::default()
+                },
+            )
+        };
+        let web = router(true);
+        let serve = router(false);
+        let answer_uri = format!("/api/interviews/{id}/answer");
+        let answer = r#"{"text":"1 yes, 2 no, every page"}"#;
+
+        // Both surfaces read the round.
+        for app in [&web, &serve] {
+            let resp = app
+                .clone()
+                .oneshot(json_request("GET", "/api/interviews", token, ""))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body: serde_json::Value = serde_json::from_str(&read_body(resp).await).unwrap();
+            assert_eq!(body["interviews"][0]["interview_id"], id);
+            assert_eq!(
+                body["interviews"][0]["questions"][0]["recommended"],
+                "Yes, CSV"
+            );
+        }
+
+        // Header-less or forged requests are refused and store nothing.
+        for action in ["answer", "confirm"] {
+            for headers in tc_3762_refused_header_sets() {
+                let req = with_headers(
+                    json_request(
+                        "POST",
+                        &format!("/api/interviews/{id}/{action}"),
+                        token,
+                        answer,
+                    ),
+                    &headers,
+                );
+                let resp = web.clone().oneshot(req).await.unwrap();
+                assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{action} {headers:?}");
+            }
+        }
+        assert_eq!(store.load(id).unwrap().next_step(), NextStep::AwaitAnswers);
+
+        // View-only serve cannot answer, even with the human headers.
+        let resp = serve
+            .clone()
+            .oneshot(human_json_request("POST", &answer_uri, token, answer))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert_eq!(store.load(id).unwrap().next_step(), NextStep::AwaitAnswers);
+
+        // The owner in the browser answers: 200 and the answer is stored.
+        let resp = web
+            .clone()
+            .oneshot(human_json_request("POST", &answer_uri, token, answer))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let stored = store.load(id).unwrap();
+        assert_eq!(stored.next_step(), NextStep::NextRound);
+        assert_eq!(stored.rounds[0].answered_by.as_deref(), Some("dashboard"));
+        // A second answer to the same round is a conflict, not a silent overwrite.
+        let resp = web
+            .clone()
+            .oneshot(human_json_request("POST", &answer_uri, token, answer))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+
+        assert!(crate::web::assets::SESSION_JS.contains("'X-Dmuxai-Human': '1'"));
+        assert!(crate::web::assets::SESSION_JS.contains("/api/interviews/"));
+        assert!(crate::web::assets::BOARD_JS.contains("/api/interviews/"));
     }
 }

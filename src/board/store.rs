@@ -47,6 +47,24 @@ fn load_attached_plan(
 
 /// Thread `from` and event `by` of spec review requests (FR-3852).
 pub const SPEC_REVIEW_ACTOR: &str = "spec_review";
+/// Actor of grill interview events (SPEC-grill-interview INT-3900).
+pub const INTERVIEW_ACTOR: &str = "grill_interview";
+
+/// One grill interview event for a board item (SPEC-grill-interview INT-3900).
+#[derive(Debug, Clone, Copy)]
+pub struct InterviewEvent<'a> {
+    /// `interview_confirmed` (docs written) instead of `interview_requested`.
+    pub confirmed: bool,
+    pub interview_id: &'a str,
+    pub round: Option<u32>,
+    pub hint: Option<&'a str>,
+    pub docs: Option<&'a crate::graph::interview::InterviewDocs>,
+    /// The round's questions for a request, already bounded (FR-3917).
+    pub questions: &'a [serde_json::Value],
+    /// Intake start time: a request marks `planning.state = interviewing`
+    /// (FR-3912) even on an item without planning yet.
+    pub planning_started_ms: Option<u64>,
+}
 const SPEC_REVIEW_ID_MAX: usize = 128;
 
 #[derive(Debug, Clone)]
@@ -152,13 +170,23 @@ pub struct EventDetail {
     pub review_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub spec_paths: Vec<String>,
+    /// SPEC-grill-interview INT-3900: `interview_requested` / `interview_confirmed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interview_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub round: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+    /// FR-3917: the round's questions with recommended answers (masked, bounded).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub questions: Vec<serde_json::Value>,
 }
 
 #[derive(Debug, Clone)]
 pub enum WaitOutcome {
     Ready {
         item: Box<BoardItem>,
-        event: WaitEvent,
+        event: Box<WaitEvent>,
     },
     TimedOut {
         version: u32,
@@ -182,6 +210,9 @@ pub struct PendingItem {
     /// SPEC-board-intake FR-3862: fallback-plan warning.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
+    /// SPEC-grill-interview FR-3917: the grill interview waiting for answers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interview: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -204,6 +235,8 @@ enum EventKind {
     AwaitingApproval,
     SpecReviewRequested,
     Session,
+    InterviewRequested,
+    InterviewConfirmed,
 }
 
 impl EventKind {
@@ -212,7 +245,11 @@ impl EventKind {
     fn is_observability(&self) -> bool {
         matches!(
             self,
-            EventKind::RunStarted | EventKind::AwaitingApproval | EventKind::SpecReviewRequested
+            EventKind::RunStarted
+                | EventKind::AwaitingApproval
+                | EventKind::SpecReviewRequested
+                | EventKind::InterviewRequested
+                | EventKind::InterviewConfirmed
         )
     }
 
@@ -745,7 +782,19 @@ impl BoardStore {
                 .spec_review
                 .as_ref()
                 .is_some_and(|review| review.status == ReviewStatus::Pending);
+            let interviewing = item
+                .planning
+                .as_ref()
+                .filter(|p| p.state == super::PlanningState::Interviewing);
+            let interview = interviewing.map(|p| {
+                serde_json::json!({
+                    "interview_id": p.interview_id,
+                    "round": p.interview_round,
+                    "questions": p.interview_questions,
+                })
+            });
             let reason = match item.lane {
+                _ if interviewing.is_some() => "interview",
                 _ if spec_review_pending => "spec_review",
                 Lane::NeedsDecision => "decide",
                 Lane::Unknown if item.checked.is_none() && item.updated_ms >= cutoff => "failed",
@@ -766,6 +815,7 @@ impl BoardStore {
                 age_ms: now.saturating_sub(item.updated_ms),
                 updated_ms: item.updated_ms,
                 spec_review: item.spec_review,
+                interview,
             });
         }
         entries.sort_by(|a, b| {
@@ -1634,6 +1684,182 @@ impl BoardStore {
         Ok(Some(item))
     }
 
+    /// Post a thread message and log `interview_requested` or
+    /// `interview_confirmed` on `item_id`, else on the item whose `run_ids`
+    /// holds `run_id` (SPEC-grill-interview INT-3900). A request marks a
+    /// planning item `interviewing` (FR-3912); a confirmation stores the doc
+    /// paths and hashes (FR-3906). No matching item: `NotFound`, the board is
+    /// unchanged.
+    pub fn record_interview_event(
+        &self,
+        item_id: Option<&str>,
+        run_id: Option<&str>,
+        event: &InterviewEvent<'_>,
+    ) -> Result<BoardItem, BoardError> {
+        if !crate::graph::interview::valid_interview_id(event.interview_id) {
+            return Err(BoardError::Usage("invalid interview id".to_owned()));
+        }
+        let hint = event
+            .hint
+            .map(|h| crate::run_journal::mask_sensitive_tokens(h.trim()))
+            .map(|h| h.chars().take(super::TEXT_MAX / 2).collect::<String>())
+            .filter(|h| !h.is_empty());
+        let (kind, name) = if event.confirmed {
+            (EventKind::InterviewConfirmed, "interview_confirmed")
+        } else {
+            (EventKind::InterviewRequested, "interview_requested")
+        };
+        let found = self.with_lock(|store| {
+            let target = match item_id
+                .filter(|id| valid_item_id(id))
+                .and_then(|id| store.load_item_inner(id).ok())
+            {
+                Some(item) => Some(item),
+                None => match run_id.filter(|id| crate::run_journal::valid_run_id(id)) {
+                    Some(run_id) => store.find_item_by_run_id(run_id)?,
+                    None => None,
+                },
+            };
+            let Some(mut item) = target else {
+                return Ok(None);
+            };
+            let id = event.interview_id;
+            let mut spec_paths = Vec::new();
+            let text = if let Some(docs) = event.docs {
+                spec_paths.push(docs.spec_path.clone());
+                spec_paths.push(docs.plan_path.clone());
+                if let Some(tasks) = &docs.tasks_path {
+                    spec_paths.push(tasks.clone());
+                }
+                format!(
+                    "Grill interview {id} confirmed: SPEC {} (sha256 {}), PLAN {} (sha256 {}).",
+                    docs.spec_path, docs.spec_hash, docs.plan_path, docs.plan_hash
+                )
+            } else {
+                let round = event
+                    .round
+                    .map(|r| format!(" round {r}"))
+                    .unwrap_or_default();
+                match &hint {
+                    Some(hint) => {
+                        format!("Grill interview {id}{round} waits for the owner: {hint}")
+                    }
+                    None => format!("Grill interview {id}{round} waits for the owner."),
+                }
+            };
+            let text: String = crate::run_journal::mask_sensitive_tokens(&text)
+                .chars()
+                .take(super::TEXT_MAX)
+                .collect();
+            if item.thread.len() >= THREAD_MAX {
+                item.thread.remove(0);
+            }
+            item.thread.push(ThreadMessage {
+                from: INTERVIEW_ACTOR.to_owned(),
+                text,
+                at_ms: now_ms(),
+            });
+            match item.planning.as_mut() {
+                Some(planning) => {
+                    if !event.confirmed && planning.state == super::PlanningState::Planning {
+                        planning.state = super::PlanningState::Interviewing;
+                    }
+                    planning.interview_id = Some(id.to_owned());
+                    if event.round.is_some() {
+                        planning.interview_round = event.round;
+                    }
+                    planning.interview_questions = if event.confirmed {
+                        Vec::new()
+                    } else {
+                        event.questions.to_vec()
+                    };
+                    if let Some(docs) = event.docs {
+                        planning.interview_docs = Some(docs.clone());
+                    }
+                }
+                None => {
+                    if let Some(started_ms) = event.planning_started_ms {
+                        item.planning = Some(super::Planning {
+                            state: super::PlanningState::Interviewing,
+                            started_ms,
+                            ended_ms: None,
+                            plan_source: None,
+                            error: None,
+                            warning: None,
+                            interview_id: Some(id.to_owned()),
+                            interview_round: event.round,
+                            interview_docs: event.docs.cloned(),
+                            interview_questions: event.questions.to_vec(),
+                        });
+                    }
+                }
+            }
+            item.version += 1;
+            item.updated_ms = now_ms();
+            store.save_item_inner(&item)?;
+            let detail = EventDetail {
+                spec_paths,
+                interview_id: Some(id.to_owned()),
+                round: event.round,
+                hint: hint.clone(),
+                questions: if event.confirmed {
+                    Vec::new()
+                } else {
+                    event.questions.to_vec()
+                },
+                ..EventDetail::default()
+            };
+            store.append_event_detail(
+                &item.id,
+                kind,
+                item.version,
+                INTERVIEW_ACTOR,
+                detail.clone(),
+            )?;
+            Ok(Some((item, detail)))
+        })?;
+        let Some((item, detail)) = found else {
+            return Err(BoardError::NotFound(
+                "no board item for this interview".to_owned(),
+            ));
+        };
+        super::notify::dispatch_board_event_detail(
+            &self.base,
+            &item,
+            name,
+            INTERVIEW_ACTOR,
+            &detail,
+        );
+        Ok(item)
+    }
+
+    /// Posts a grill interview note (a relayed answer, FR-3917) on the item's
+    /// thread as [`INTERVIEW_ACTOR`]; masked and bounded.
+    pub fn post_interview_note(&self, item_id: &str, text: &str) -> Result<BoardItem, BoardError> {
+        if !valid_item_id(item_id) {
+            return Err(BoardError::Usage("invalid item id".to_owned()));
+        }
+        let text: String = crate::run_journal::mask_sensitive_tokens(text.trim())
+            .chars()
+            .take(super::TEXT_MAX)
+            .collect();
+        self.with_lock(|store| {
+            let mut item = store.load_item_inner(item_id)?;
+            if item.thread.len() >= THREAD_MAX {
+                item.thread.remove(0);
+            }
+            item.thread.push(ThreadMessage {
+                from: INTERVIEW_ACTOR.to_owned(),
+                text,
+                at_ms: now_ms(),
+            });
+            item.version += 1;
+            item.updated_ms = now_ms();
+            store.save_item_inner(&item)?;
+            Ok(item)
+        })
+    }
+
     fn find_item_by_run_id(&self, run_id: &str) -> Result<Option<BoardItem>, BoardError> {
         for entry in
             fs::read_dir(&self.items_dir).map_err(|e| BoardError::Internal(e.to_string()))?
@@ -1670,7 +1896,7 @@ impl BoardStore {
                 let item = self.get(id)?;
                 return Ok(WaitOutcome::Ready {
                     item: Box::new(item),
-                    event,
+                    event: Box::new(event),
                 });
             }
             history_scanned = true;
@@ -2035,6 +2261,7 @@ mod tests {
                 ..Default::default()
             }],
             dynamic_cap: None,
+            interview: None,
         };
         let hash = write_pending_plan(&state, &plan).unwrap();
         let item = store
@@ -2629,6 +2856,7 @@ mod tests {
                 ..Default::default()
             }],
             dynamic_cap: None,
+            interview: None,
         }
     }
 

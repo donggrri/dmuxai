@@ -23,6 +23,9 @@ pub mod exit {
     pub const INTERNAL: i32 = 6;
     /// Plan approval or sensitive gate required in headless mode (FR-947, FR-944).
     pub const APPROVAL_REQUIRED: i32 = 7;
+    /// A grill interview round or confirmation waits for a human
+    /// (SPEC-grill-interview FR-3911).
+    pub const INTERVIEW_REQUIRED: i32 = 8;
     pub const CANCELLED: i32 = 130;
 }
 
@@ -35,6 +38,7 @@ pub fn error_kind_for_exit(code: i32) -> Option<&'static str> {
     match code {
         exit::CONFLICT => Some("conflict"),
         exit::INTERNAL => Some("internal"),
+        exit::INTERVIEW_REQUIRED => Some("interview_required"),
         _ => None,
     }
 }

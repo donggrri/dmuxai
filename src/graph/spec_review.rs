@@ -866,6 +866,22 @@ impl SpecReviewGate {
         let _ = save_run(&self.workspace, session.run());
     }
 
+    /// SPEC-grill-interview FR-3908: the approved SPEC changed before an
+    /// implement step started. Holds dependent steps again and opens a new
+    /// review round; returns the waiting hint.
+    pub fn rereview_after_spec_change(
+        &mut self,
+        session: &mut GraphRunSession,
+        now: Instant,
+    ) -> Result<Option<String>, ReviewError> {
+        if matches!(self.phase, GatePhase::Pending { .. }) {
+            return Ok(None);
+        }
+        session.hold_spec_review();
+        self.phase = GatePhase::Rerunning;
+        self.after_node_finished(session, now)
+    }
+
     /// Call after a step finished: when every spec step under review has
     /// succeeded and passed the spec gate, creates (or renews) the review
     /// record and holds dependent steps (FR-3702, FR-3703). Returns the waiting
@@ -1026,6 +1042,7 @@ impl SpecReviewGate {
                 self.emit_decided(&record);
                 self.sync_board(&record);
                 self.phase = GatePhase::Done;
+                self.bind_approved_interview_spec(session, &record);
                 self.set_summary(session, ReviewStatus::Approved);
                 let actions = session.release_spec_review();
                 let _ = save_run(&self.workspace, session.run());
@@ -1079,6 +1096,24 @@ impl SpecReviewGate {
                     "spec review cancelled".to_owned(),
                 )
             }
+        }
+    }
+
+    /// SPEC-grill-interview FR-3908: binds the interview spec step to the SPEC
+    /// content the human approved, before the released steps get their
+    /// prompts. A SPEC that changed after the review was requested stays
+    /// unbound, so the next implement start fails closed and asks again.
+    fn bind_approved_interview_spec(
+        &self,
+        session: &mut GraphRunSession,
+        record: &SpecReviewRecord,
+    ) {
+        if spec_digest(&self.workspace, &record.spec_paths) != record.spec_digest {
+            return;
+        }
+        let plan = &mut session.run_mut().plan;
+        if let Some(hash) = super::spec_first::interview_spec_current_hash(plan, &self.workspace) {
+            super::spec_first::rebind_interview_spec(plan, &hash);
         }
     }
 
@@ -1344,6 +1379,46 @@ mod tests {
         assert!(h.has_started("spec-1"));
         h.finish("spec-1").expect("review requested");
         h
+    }
+
+    // TC-3909 / SPEC-grill-interview FR-3908: an approval binds the
+    // interview SPEC step to the reviewed content before the released
+    // implement step gets its prompt; a SPEC edited after the review was
+    // requested stays unbound, so the implement start fails closed.
+    #[test]
+    fn tc_3909_approval_binds_reviewed_interview_spec() {
+        use crate::graph::spec_first::{
+            apply_interview_spec, check_interview_spec_binding, interview_spec_binding,
+        };
+        const STALE: &str = "0000000000000000";
+        for edited in [false, true] {
+            let mut h = pending_harness();
+            apply_interview_spec(&mut h.session.run_mut().plan, SPEC_PATH, STALE);
+            if edited {
+                fs::write(h.workspace.join(SPEC_PATH), "spec v2").unwrap();
+            }
+            h.decide(Verdict::Approve, None).unwrap();
+            let outcome = h.poll_at(50);
+            let GateOutcome::Approved { actions, .. } = outcome else {
+                panic!("approved: {outcome:?}");
+            };
+            h.absorb(actions);
+            let (_, _, bound) = interview_spec_binding(&h.session.run().plan).unwrap();
+            let binding = check_interview_spec_binding(&h.session.run().plan, &h.workspace);
+            if edited {
+                assert_eq!(bound, STALE, "the unreviewed edit is not bound");
+                assert!(binding.is_err());
+            } else {
+                assert_eq!(bound, crate::graph::interview::doc_hash(b"spec v1"));
+                assert!(binding.is_ok());
+                assert!(
+                    h.last_prompt("step-1")
+                        .contains(&format!("{SPEC_PATH} (sha256 {bound})")),
+                    "{}",
+                    h.last_prompt("step-1")
+                );
+            }
+        }
     }
 
     // TC-3702 / FR-3702: the review pauses dependents; independent steps keep running.

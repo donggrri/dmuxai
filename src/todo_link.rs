@@ -311,6 +311,7 @@ mod tests {
             dynamic_added: None,
             spec_review: None,
             plan_hash: None,
+            interview: None,
         };
         links.commit_pending_graph("plan-1", &mut run);
         assert_eq!(run.todo_id, Some(todo_id.clone()));

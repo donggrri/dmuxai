@@ -5,6 +5,7 @@ Owner: Dongjin
 Created: 2026-11-28
 Baseline: `068b920`
 Related: #375, #374 (out of scope), SPEC-decision-board FR-3105 FR-3106 FR-3132, SPEC-graph-plan-approval-269, SPEC-plan-gate, SPEC-spec-first-workflow FR-3503
+Amended: [SPEC-grill-interview](SPEC-grill-interview.md) FR-3912 — for FR-3861, a planner child exit 8 (grill interview waiting) sets `planning.state = interviewing`, not `failed`.
 
 ## 1. Decision summary
 

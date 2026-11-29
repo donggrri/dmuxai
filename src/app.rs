@@ -31,10 +31,17 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use uuid::Uuid;
 
+use dmuxai::graph::interview::{
+    GrillPrompt, InterviewPoll, InterviewRecord, InterviewStatus, InterviewStore, NextStep,
+    RunInterviewLink, build_doc_write_prompt, build_grill_prompt, doc_snapshot, interview_applies,
+    new_interview_id, one_at_a_time_preference, slugify, unique_slug, verify_written_docs,
+    wait_poll_interval,
+};
 use dmuxai::graph::spec_review::{
     DecideRequest as SpecDecideRequest, GateOutcome, ReviewStatus, SpecReviewConfig,
     SpecReviewGate, SpecReviewStore, SpecReviewSummary, Verdict as SpecVerdict,
 };
+use dmuxai::graph::{apply_interview_spec, check_interview_spec_binding, interview_spec_binding};
 use dmuxai::{
     attachments::{
         ImageAttachmentStore, RunnerKind as AttachmentRunnerKind, image_paths_in_text,
@@ -154,6 +161,7 @@ enum SlashAction {
     Remember,
     Memory,
     Skills,
+    Interview,
     Direct,
     Plan,
 }
@@ -179,7 +187,7 @@ struct SlashCommand {
     action: SlashAction,
 }
 
-const SLASH_COMMANDS: [SlashCommand; 17] = [
+const SLASH_COMMANDS: [SlashCommand; 18] = [
     SlashCommand {
         name: "/agent",
         description: "Switch the active agent",
@@ -265,7 +273,45 @@ const SLASH_COMMANDS: [SlashCommand; 17] = [
         description: "Show stage skills; /skills approve <source>|sync|done",
         action: SlashAction::Skills,
     },
+    SlashCommand {
+        name: "/interview",
+        description: "Grill interview: show|accept|done|confirm|cancel|continue",
+        action: SlashAction::Interview,
+    },
 ];
+
+/// SPEC-grill-interview FR-3909: other prompts wait while an interview is open.
+const GRILL_BUSY_MSG: &str = "A grill interview is open: answer it (\"1 yes, 2 …\"), /interview confirm, /interview done to wrap up, or /interview cancel.";
+
+fn grill_is_yes(text: &str) -> bool {
+    matches!(
+        text.trim()
+            .trim_end_matches(['.', '!'])
+            .to_lowercase()
+            .as_str(),
+        "y" | "yes" | "ok" | "네" | "예" | "응" | "좋아요"
+    )
+}
+
+fn grill_is_accept_all(text: &str) -> bool {
+    matches!(
+        text.trim().to_lowercase().as_str(),
+        "accept all" | "all yes" | "yes to all" | "accept" | "모두 예" | "전부 예" | "모두 수락"
+    )
+}
+
+/// UX-3900: a numbered answer ("1 yes, 2 …"), or any text when the round
+/// asks a single question; anything else is an unrelated prompt.
+fn grill_looks_like_answer(text: &str, open_questions: usize) -> bool {
+    let lower = text.trim().to_lowercase();
+    let numbered = lower
+        .strip_prefix('q')
+        .unwrap_or(&lower)
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_digit());
+    numbered || open_questions == 1
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Role {
@@ -883,6 +929,8 @@ struct PendingPlan {
     override_kind: Option<OverrideKind>,
     /// True once the adapter accepted the plan/repair/edit turn.
     adapter_sent: bool,
+    /// SPEC-grill-interview FR-3905: this turn also writes the SPEC/PLAN docs.
+    doc_write: Option<GrillDocWrite>,
 }
 
 impl InternalTurn for PendingPlan {
@@ -919,6 +967,40 @@ struct SkillInterview {
     max_rounds: u32,
     answers: Vec<(u32, String)>,
     prefix: String,
+}
+
+/// SPEC-grill-interview FR-3900..FR-3904: the live grill interview. The
+/// record on disk is the source of truth; this keeps the planning context
+/// needed to continue once the interview is confirmed.
+struct GrillSession {
+    record: InterviewRecord,
+    agent: Agent,
+    route: Route,
+    reason: String,
+    source: TriageSource,
+    cause: Option<FallbackCause>,
+    judge_calls: u32,
+    elapsed_ms: u64,
+    override_kind: Option<OverrideKind>,
+    /// Interactive planner skills other than the built-in (FR-3902).
+    prefix: String,
+    turn_running: bool,
+    poll: InterviewPoll,
+}
+
+/// FR-3905: the confirmed interview of a doc-write plan turn.
+#[derive(Debug, Clone)]
+struct GrillDocWrite {
+    interview_id: String,
+    slug: String,
+    before: Option<BTreeMap<String, String>>,
+    prefix: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GrillFollowup {
+    NextTurn,
+    WriteDocs,
 }
 
 /// FR-956: internal read-only replan turn (buffer hidden like [`PendingPlan`]).
@@ -1086,6 +1168,26 @@ pub struct HeadlessRequest {
     pub no_spec_review: bool,
     /// SPEC-board-intake FR-3866: always plan, never execute (exit 7).
     pub plan_only: bool,
+    /// SPEC-grill-interview FR-3915: `--no-grill` (recorded on the run).
+    pub no_grill: bool,
+    /// FR-3911: continue the stored grill interview with this id.
+    pub interview_id: Option<String>,
+}
+
+/// SPEC-grill-interview FR-3911: interview fields of the headless JSON (exit 8,
+/// and exit 7 once the interview wrote its documents).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct HeadlessInterview {
+    pub interview_id: String,
+    pub interview_round: u32,
+    pub round: u32,
+    pub interview_status: String,
+    pub confirmation_due: bool,
+    pub questions: serde_json::Value,
+    pub hint: String,
+    pub interview_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interview_docs: Option<dmuxai::graph::interview::InterviewDocs>,
 }
 
 /// TUI state of one pending spec review round (FR-3716).
@@ -1207,6 +1309,8 @@ pub struct HeadlessOutcome {
     pub spec_review: Option<SpecReviewSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume: Option<HeadlessResume>,
+    #[serde(flatten, default, skip_serializing_if = "Option::is_none")]
+    pub interview: Option<HeadlessInterview>,
 }
 
 impl HeadlessOutcome {
@@ -1242,6 +1346,7 @@ impl HeadlessOutcome {
             fanout_judge: None,
             spec_review: None,
             resume: None,
+            interview: None,
         }
     }
 
@@ -1610,6 +1715,18 @@ pub struct App {
     skill_interview_finish: Option<String>,
     /// FR-1512: run id whose planning skips the interview (already done).
     skill_interview_skip: Option<String>,
+    /// SPEC-grill-interview FR-3900: the mandatory grill interview of this session.
+    grill: Option<GrillSession>,
+    /// FR-3906/FR-3915: interview link of each run id (copied onto the GraphRun).
+    grill_links: HashMap<String, RunInterviewLink>,
+    /// FR-3905: the confirmed interview whose doc-write turn starts next.
+    grill_doc_write: Option<GrillDocWrite>,
+    /// FR-3904: work started from tick (next round, doc write).
+    grill_followup: Option<GrillFollowup>,
+    /// FR-3909: `/skills done` asked for confirmation.
+    grill_done_confirm: bool,
+    /// FR-3915: `--no-grill` for this headless run.
+    headless_no_grill: bool,
     pending_replan: Option<PendingReplan>,
     queued_replan: Option<QueuedReplan>,
     /// Step result summaries since the last replan turn (FR-956).
@@ -2052,6 +2169,14 @@ impl App {
         }
     }
 
+    /// FR-3907: interview runs always pass spec review unless it is skipped
+    /// for this run or turned off in config.
+    fn interview_spec_review_wanted(&self) -> bool {
+        !self.headless_no_spec_review
+            && !self.headless_read_only
+            && self.settings.workflow.spec_review != Some(false)
+    }
+
     /// Shows the TUI spec review panel for a newly pending round and drops it
     /// when the gate stops waiting (FR-3716).
     fn sync_spec_review_panel(&mut self) {
@@ -2447,6 +2572,12 @@ impl App {
             skill_interview: None,
             skill_interview_finish: None,
             skill_interview_skip: None,
+            grill: None,
+            grill_links: HashMap::new(),
+            grill_doc_write: None,
+            grill_followup: None,
+            grill_done_confirm: false,
+            headless_no_grill: false,
             pending_replan: None,
             queued_replan: None,
             replan_summaries: Vec::new(),
@@ -2814,6 +2945,8 @@ impl App {
         if let Some(summary) = self.skill_interview_finish.take() {
             self.finish_skill_interview(summary);
         }
+        self.poll_grill();
+        self.run_grill_followup();
         let flushed_internal = self.flush_deferred_internal_turns();
         let flushed = self.flush_deferred_graph_starts() | self.flush_followup_queue();
         let busy = !self.busy_agents.is_empty();
@@ -3083,6 +3216,12 @@ impl App {
         if self.switch_pending.is_some() {
             return Err(RunTodoError::Busy(
                 "workspace switch in progress".to_owned(),
+            ));
+        }
+        // SPEC-grill-interview FR-3910: answers need the human interview card.
+        if self.grill.is_some() {
+            return Err(RunTodoError::Busy(
+                "a grill interview is open; answer it in the interview card or the TUI".to_owned(),
             ));
         }
         let display_text = text.clone();
@@ -5628,6 +5767,7 @@ impl App {
         self.end_run_state(agent, false, false);
         let output_text = self.last_agent_output_text(agent);
         self.note_skill_interview_turn_end(agent, false, Some(&err.to_string()), &output_text);
+        self.note_grill_turn_end(agent, false, Some(&err.to_string()), &output_text);
         if let Some(active) = removed_active.as_ref()
             && active.conversation_id.as_str() != self.conversation_id.as_str()
             && !active.offscreen_activity.is_empty()
@@ -5826,6 +5966,7 @@ impl App {
             ),
             SlashAction::Memory => self.memory_command(""),
             SlashAction::Skills => self.skills_command(""),
+            SlashAction::Interview => self.interview_command(""),
             SlashAction::Direct => self.push_system("Usage: /direct <prompt>"),
             SlashAction::Plan => self.push_system("Usage: /plan <prompt>"),
         }
@@ -6476,6 +6617,15 @@ impl App {
                     self.skills_command(rest);
                     return;
                 }
+                "/interview" => {
+                    self.interview_command(rest);
+                    return;
+                }
+                "/plan" | "/direct" if self.grill.is_some() => {
+                    self.input = prompt;
+                    self.push_system(GRILL_BUSY_MSG);
+                    return;
+                }
                 "/plan" => {
                     let (overrides, plan_rest) = stage_skills::parse_skill_overrides(rest);
                     if !plan_rest.is_empty() && self.skill_preflight_blocks(&overrides) {
@@ -6597,6 +6747,10 @@ impl App {
         }
 
         if !prompt.trim_start().starts_with('/') {
+            if self.grill.is_some() {
+                self.answer_grill(prompt);
+                return;
+            }
             if self.refuse_plan_gate_prompt(prompt.clone()) {
                 return;
             }
@@ -6890,7 +7044,7 @@ impl App {
         // Determine the prompt role for this turn.
         let prompt_role = if self.active_graph_node_for_agent(agent).is_some() || submitting_run {
             dmuxai::agent_prompt::PromptRole::Worker
-        } else if self.skill_interview.is_some() {
+        } else if self.skill_interview.is_some() || self.grill.is_some() {
             dmuxai::agent_prompt::PromptRole::Interview
         } else {
             dmuxai::agent_prompt::PromptRole::Chat
@@ -7182,6 +7336,14 @@ impl App {
         let from_deferred = from_deferred.is_some();
         let selected_has_turn =
             self.busy_agents.contains(&agent) || self.active_turns.contains_key(&agent);
+        // SPEC-grill-interview FR-3909: Esc / Ctrl+C on a waiting interview cancels it.
+        if !selected_has_turn
+            && self.pending_plan.is_none()
+            && self.grill.as_ref().is_some_and(|grill| !grill.turn_running)
+        {
+            self.cancel_grill(GraphRunPhase::Cancelled, "cancelled by user");
+            return;
+        }
         if self.pending_plan.is_none()
             && self.pending_triage.is_none()
             && !selected_has_turn
@@ -7225,6 +7387,11 @@ impl App {
                 self.record_pending_plan_io(&pending, false);
                 self.restore_awaiting_after_edit_failure(&pending, "cancelled by user");
                 self.push_system(format!("{plan_agent} turn cancelled."));
+                return;
+            }
+            if pending.doc_write.is_some() {
+                self.record_pending_plan_io(&pending, false);
+                self.grill_doc_write_failed(&pending.run_id, "cancelled by user");
                 return;
             }
             self.record_pending_plan_io(&pending, false);
@@ -8088,7 +8255,12 @@ impl App {
                 continue;
             }
             match run.phase {
-                GraphRunPhase::Triage | GraphRunPhase::Planning => {
+                GraphRunPhase::Interviewing | GraphRunPhase::AwaitingInterview
+                    if self.grill.is_none() && self.resume_grill_from_run(&run, false) => {}
+                GraphRunPhase::Triage
+                | GraphRunPhase::Planning
+                | GraphRunPhase::Interviewing
+                | GraphRunPhase::AwaitingInterview => {
                     let mut cancelled = run;
                     let run_id = cancelled.plan.id.clone();
                     cancelled.phase = GraphRunPhase::Cancelled;
@@ -9270,10 +9442,25 @@ impl App {
     }
 
     fn apply_spec_first_invariants(&self, plan: &mut GraphPlan) -> Vec<String> {
-        if self.spec_first_mode() == SpecFirstMode::Off {
-            return Vec::new();
+        // SPEC-grill-interview FR-3905: the interview SPEC is the spec step.
+        let mut inserted = Vec::new();
+        if let Some(docs) = self
+            .grill_links
+            .get(&plan.id)
+            .and_then(|link| link.docs.as_ref())
+        {
+            let had_binding = interview_spec_binding(plan).is_some();
+            let added = apply_interview_spec(plan, &docs.spec_path, &docs.spec_hash);
+            if let Some(id) = added {
+                inserted.push(id);
+            } else if !had_binding && let Some((id, _, _)) = interview_spec_binding(plan) {
+                inserted.push(id);
+            }
         }
-        let inserted = apply_spec_first(plan, &self.settings.workflow);
+        if self.spec_first_mode() == SpecFirstMode::Off {
+            return inserted;
+        }
+        inserted.extend(apply_spec_first(plan, &self.settings.workflow));
         let lite = self.spec_first_mode() == SpecFirstMode::Lite;
         self.attach_workflow_snapshot(plan, lite);
         inserted
@@ -9601,7 +9788,23 @@ impl App {
         if !overrides.is_empty() {
             self.skill_overrides.insert(run_id.clone(), overrides);
         }
-        if self.skill_interview_skip.as_deref() != Some(run_id.as_str())
+        if self.maybe_start_grill(
+            &prompt,
+            agent,
+            route,
+            &reason,
+            source,
+            cause,
+            &run_id,
+            judge_calls,
+            elapsed_ms,
+            override_kind,
+        ) {
+            return;
+        }
+        if self.grill_opt_out().is_some()
+            && self.grill_doc_write.is_none()
+            && self.skill_interview_skip.as_deref() != Some(run_id.as_str())
             && self.start_skill_interview(
                 &prompt,
                 agent,
@@ -9729,8 +9932,8 @@ impl App {
         let run_id_for_io = run_id.clone();
         let mut plan = built.plan;
         self.apply_runner_pin_to_plan(&mut plan);
-        let inserted = self.apply_spec_first_invariants(&mut plan);
         plan.id = run_id;
+        let inserted = self.apply_spec_first_invariants(&mut plan);
         plan.orchestrator_model = model.clone();
         plan.limits = self.graph_limits();
         if self.settings.graph_dynamic_nodes && self.settings.graph_dynamic_node_cap > 0 {
@@ -9884,6 +10087,24 @@ impl App {
             return;
         }
         let index = adapter_index(agent);
+        // SPEC-grill-interview FR-3905: the first plan turn after a confirmed
+        // interview also writes the SPEC/PLAN docs; the interview SPEC is the
+        // spec step, so the planner adds none of its own.
+        let doc_write = if attempt == 0 && edit.is_none() {
+            self.grill_doc_write.take()
+        } else {
+            None
+        };
+        let plan_spec_first = if doc_write.is_some()
+            || self
+                .grill_links
+                .get(&run_id)
+                .is_some_and(|link| link.docs.is_some())
+        {
+            SpecFirstMode::Off
+        } else {
+            self.spec_first_mode()
+        };
         let nonce = Uuid::new_v4().simple().to_string();
         let max_steps = self.graph_limits().max_nodes.clamp(1, 8);
         let (runner_names, model_lists) = self.plan_prompt_runners();
@@ -9908,7 +10129,7 @@ impl App {
                 runners: &allowed_refs,
                 max_steps,
                 mode: PlanPromptMode::Repair { errors: &errors },
-                spec_first: self.spec_first_mode(),
+                spec_first: plan_spec_first,
                 spec_dir: self.settings.workflow.spec_dir.as_str(),
             })
         } else if let Some((previous, feedback)) = edit.as_ref() {
@@ -9922,7 +10143,7 @@ impl App {
                     previous_plan: previous,
                     feedback,
                 },
-                spec_first: self.spec_first_mode(),
+                spec_first: plan_spec_first,
                 spec_dir: self.settings.workflow.spec_dir.as_str(),
             })
         } else if attempt == 0 {
@@ -9933,7 +10154,7 @@ impl App {
                 runners: &allowed_refs,
                 max_steps,
                 mode: PlanPromptMode::Initial,
-                spec_first: self.spec_first_mode(),
+                spec_first: plan_spec_first,
                 spec_dir: self.settings.workflow.spec_dir.as_str(),
             })
         } else {
@@ -9945,13 +10166,18 @@ impl App {
                 runners: &allowed_refs,
                 max_steps,
                 mode: PlanPromptMode::Repair { errors: &errors },
-                spec_first: self.spec_first_mode(),
+                spec_first: plan_spec_first,
                 spec_dir: self.settings.workflow.spec_dir.as_str(),
             })
         } {
             Ok(plan_prompt) => {
                 let prefix = self.stage_skill_prefix("planner", &runner, Some(&run_id), None);
-                format!("{prefix}{plan_prompt}")
+                let docs = doc_write.as_ref().map_or("", |dw| dw.prefix.as_str());
+                format!("{prefix}{docs}{plan_prompt}")
+            }
+            Err(_) if doc_write.is_some() => {
+                self.grill_doc_write_failed(&run_id, "the plan prompt was rejected");
+                return;
             }
             Err(_) => {
                 self.park_fallback_plan(
@@ -9982,7 +10208,11 @@ impl App {
             prompt: plan_prompt,
             resume_session: None,
             image_paths: vec![],
-            policy: TurnPolicy::ReadOnly,
+            policy: if doc_write.is_some() {
+                TurnPolicy::Agent
+            } else {
+                TurnPolicy::ReadOnly
+            },
             require_file_edits: false,
             system_prompt: None,
             working_directory: None,
@@ -10132,6 +10362,7 @@ impl App {
                     edit_feedback: edit.as_ref().map(|(_, feedback)| feedback.clone()),
                     override_kind,
                     adapter_sent: true,
+                    doc_write,
                 });
             }
             Err(error) => {
@@ -10164,8 +10395,11 @@ impl App {
                         edit_feedback: edit.as_ref().map(|(_, feedback)| feedback.clone()),
                         override_kind,
                         adapter_sent: false,
+                        doc_write: None,
                     };
                     self.restore_awaiting_after_edit_failure(&pending, "send error");
+                } else if doc_write.is_some() {
+                    self.grill_doc_write_failed(&run_id, &format!("send error: {error}"));
                 } else {
                     self.park_fallback_plan(
                         prompt,
@@ -10251,6 +10485,7 @@ impl App {
         doc: &PlanDoc,
         mut graph_plan: GraphPlan,
     ) {
+        graph_plan.id = pending.run_id.clone();
         let inserted = self.apply_spec_first_invariants(&mut graph_plan);
         let (revision_steps, added) = if inserted.is_empty() {
             (Self::revision_steps_from_doc(doc), Vec::new())
@@ -10258,7 +10493,6 @@ impl App {
             (Self::steps_from_graph_plan(&graph_plan), inserted)
         };
         self.apply_runner_pin_to_plan(&mut graph_plan);
-        graph_plan.id = pending.run_id.clone();
         graph_plan.orchestrator_model = pending.model.clone();
         graph_plan.limits = self.graph_limits();
         if graph_plan.dynamic_cap.is_none()
@@ -10330,9 +10564,9 @@ impl App {
         doc: &PlanDoc,
         mut graph_plan: GraphPlan,
     ) {
+        graph_plan.id = pending.run_id.clone();
         let inserted = self.apply_spec_first_invariants(&mut graph_plan);
         self.apply_runner_pin_to_plan(&mut graph_plan);
-        graph_plan.id = pending.run_id.clone();
         graph_plan.orchestrator_model = pending.model.clone();
         graph_plan.limits = self.graph_limits();
         if let Some(existing_run) = self.last_graph_run.as_ref() {
@@ -10450,7 +10684,9 @@ impl App {
                     self.activities.remove(&pending.agent);
                     self.end_run_state(pending.agent, false, false);
                     self.record_pending_plan_io(&pending, false);
-                    if pending.edit_previous_json.is_some() {
+                    if pending.doc_write.is_some() {
+                        self.grill_doc_write_failed(&pending.run_id, "the reply was too long");
+                    } else if pending.edit_previous_json.is_some() {
                         self.restore_awaiting_after_edit_failure(&pending, "error");
                     } else {
                         self.park_fallback_plan(
@@ -10488,6 +10724,25 @@ impl App {
                 self.busy_agents.remove(&pending.agent);
                 self.activities.remove(&pending.agent);
                 self.end_run_state(pending.agent, true, false);
+                if let Some(doc_write) = pending.doc_write.as_ref() {
+                    let task_count = parse_plan(pending.buffer.as_str())
+                        .map(|doc| doc.tasks.len())
+                        .unwrap_or(0);
+                    match verify_written_docs(
+                        &self.workspace_root,
+                        doc_write.before.as_ref(),
+                        &self.settings.workflow.spec_dir,
+                        &doc_write.slug,
+                        task_count,
+                    ) {
+                        Ok(docs) => self.grill_docs_written(&pending.run_id, doc_write, docs),
+                        Err(error) => {
+                            self.record_pending_plan_io(&pending, false);
+                            self.grill_doc_write_failed(&pending.run_id, &error);
+                            return true;
+                        }
+                    }
+                }
                 match parse_plan(pending.buffer.as_str()) {
                     Ok(doc) => {
                         let cap = self.graph_limits().max_nodes.clamp(1, 8);
@@ -10653,7 +10908,9 @@ impl App {
                     _ => "cancelled".to_owned(),
                 };
                 self.record_pending_plan_io(&pending, false);
-                if pending.edit_previous_json.is_some() {
+                if pending.doc_write.is_some() {
+                    self.grill_doc_write_failed(&pending.run_id, &detail);
+                } else if pending.edit_previous_json.is_some() {
                     self.restore_awaiting_after_edit_failure(&pending, &detail);
                 } else {
                     self.park_fallback_plan(
@@ -10708,7 +10965,9 @@ impl App {
         self.activities.remove(&pending.agent);
         self.end_run_state(pending.agent, false, false);
         self.record_pending_plan_io(&pending, false);
-        if pending.edit_previous_json.is_some() {
+        if pending.doc_write.is_some() {
+            self.grill_doc_write_failed(&pending.run_id, "timeout");
+        } else if pending.edit_previous_json.is_some() {
             self.restore_awaiting_after_edit_failure(&pending, "timeout");
         } else {
             self.park_fallback_plan(
@@ -11392,7 +11651,11 @@ impl App {
             prompt: pending.adapter_prompt.clone(),
             resume_session: None,
             image_paths: vec![],
-            policy: TurnPolicy::ReadOnly,
+            policy: if pending.doc_write.is_some() {
+                TurnPolicy::Agent
+            } else {
+                TurnPolicy::ReadOnly
+            },
             require_file_edits: false,
             system_prompt: None,
             working_directory: None,
@@ -11464,7 +11727,9 @@ impl App {
 
     fn restore_or_fallback_after_plan_error(&mut self, pending: &PendingPlan, detail: &str) {
         self.record_pending_plan_io(pending, false);
-        if pending.edit_previous_json.is_some() {
+        if pending.doc_write.is_some() {
+            self.grill_doc_write_failed(&pending.run_id, detail);
+        } else if pending.edit_previous_json.is_some() {
             self.restore_awaiting_after_edit_failure(pending, detail);
         } else {
             self.park_fallback_plan(
@@ -12675,6 +12940,7 @@ impl App {
         // A to-do link: still pending (judge stage) or already bound to this plan id.
         let todo_id = self.todos.todo_for_new_run(&plan.id);
         let dynamic_cap = plan.dynamic_cap;
+        let interview = self.grill_links.get(&plan.id).cloned();
         GraphRun {
             plan,
             conversation_id: self.conversation_id.as_str().to_owned(),
@@ -12699,6 +12965,7 @@ impl App {
             dynamic_added: None,
             spec_review: None,
             plan_hash: None,
+            interview,
         }
     }
 
@@ -13448,6 +13715,12 @@ impl App {
         self.end_run_state(agent, success, is_cancelled);
         let output_text = self.last_agent_output_text(agent);
         self.note_skill_interview_turn_end(agent, success, error_string.as_deref(), &output_text);
+        let grill_error = if is_cancelled {
+            Some("cancelled")
+        } else {
+            error_string.as_deref()
+        };
+        self.note_grill_turn_end(agent, success, grill_error, &output_text);
         // FR-1209: the chat message that holds this output, so the dashboard
         // links the change record to it instead of rendering the text twice.
         let output_message_id = self
@@ -13813,16 +14086,38 @@ impl App {
         }
         self.spec_review_gate = None;
         let mut gate_error = None;
-        if self.spec_review_wanted() && session.enable_spec_review() {
+        // SPEC-grill-interview FR-3907: the interview SPEC is reviewed after
+        // plan approval and before any implement step.
+        let interview_spec = interview_spec_binding(&session.run().plan).map(|(_, path, _)| path);
+        let wants_review = if interview_spec.is_some() {
+            self.interview_spec_review_wanted()
+        } else {
+            self.spec_review_wanted()
+        };
+        if wants_review && session.enable_spec_review() {
             match self.build_spec_review_gate(session.run()) {
                 Ok(gate) => self.spec_review_gate = Some(gate),
                 Err(message) => gate_error = Some(message),
+            }
+        }
+        let mut review_hint = None;
+        if gate_error.is_none()
+            && let (Some(path), Some(gate)) = (interview_spec, self.spec_review_gate.as_mut())
+        {
+            gate.add_spec_paths([path]);
+            match gate.after_node_finished(&mut session, Instant::now()) {
+                Ok(hint) => review_hint = hint,
+                Err(error) => gate_error = Some(format!("spec review unavailable: {error}")),
             }
         }
         let actions = match &gate_error {
             Some(message) => vec![GraphAction::Failed(message.clone())],
             None => session.schedule(),
         };
+        if let Some(hint) = review_hint {
+            self.push_system(hint.clone());
+            self.emit_spec_review_progress("spec_review", &hint);
+        }
         let _ = save_run(&self.workspace_root, session.run());
         let graph_id = session.run().plan.id.clone();
         let (runner, model) = session
@@ -14267,12 +14562,57 @@ impl App {
         dispatched
     }
 
+    /// FR-3908: the approved SPEC changed: the step waits for a new spec
+    /// review round; without a gate the run fails closed.
+    fn hold_for_spec_rereview(
+        &mut self,
+        node_id: &str,
+        message: String,
+    ) -> Result<GraphNodeDispatch, String> {
+        let outcome = match (self.graph_session.as_mut(), self.spec_review_gate.as_mut()) {
+            (Some(session), Some(gate)) => {
+                session.undo_replan_held_start(node_id);
+                Some(gate.rereview_after_spec_change(session, Instant::now()))
+            }
+            _ => None,
+        };
+        match outcome {
+            Some(Ok(hint)) => {
+                if let Some(session) = self.graph_session.as_ref() {
+                    let _ = save_run(&self.workspace_root, session.run());
+                }
+                let hint = hint.map(|h| format!(" {h}")).unwrap_or_default();
+                self.push_system(format!("{message}.{hint}"));
+                Ok(GraphNodeDispatch::Deferred)
+            }
+            Some(Err(error)) => {
+                let message = format!("{message}: spec review unavailable: {error}");
+                self.push_system(message.clone());
+                self.dispatch_graph_actions(vec![GraphAction::Failed(message.clone())]);
+                Err(message)
+            }
+            None => {
+                self.push_system(message.clone());
+                self.dispatch_graph_actions(vec![GraphAction::Failed(message.clone())]);
+                Err(message)
+            }
+        }
+    }
+
     fn start_graph_node(
         &mut self,
         assignment: NodeAssignment,
     ) -> Result<GraphNodeDispatch, String> {
         if self.graph_session.is_none() {
             return Err("no active graph session".to_owned());
+        }
+        // SPEC-grill-interview FR-3908: implement only against the approved SPEC.
+        if matches!(assignment.role, NodeRole::Implement | NodeRole::Draft)
+            && let Some(Err(message)) = self.graph_session.as_ref().map(|session| {
+                check_interview_spec_binding(&session.run().plan, &self.workspace_root)
+            })
+        {
+            return self.hold_for_spec_rereview(&assignment.node_id, message);
         }
         self.remove_deferred_assignment_for_node(&assignment.node_id);
         let Some(agent) = self.apply_runner_and_model(&assignment.runner, &assignment.model_id)
@@ -15001,8 +15341,14 @@ impl App {
         self.pending_turn_policy = Some(TurnPolicy::ReadOnly);
         self.pending_display_text = Some(label.clone());
         if self.try_submit_to_agent(agent, text, false, true).is_err() {
-            self.push_system("The planning interview could not start; planning without it.");
-            self.skill_interview_finish = Some(String::new());
+            // SPEC-grill-interview FR-3915: no silent planning without the interview.
+            if let Some(interview) = self.skill_interview.take() {
+                self.input = interview.prompt;
+            }
+            self.clear_pending_turn_policy();
+            self.push_system(
+                "The planning interview could not start; nothing was planned. Send the prompt again to retry.",
+            );
             return;
         }
         // The read-only policy belongs to this interview turn only; later graph
@@ -15094,6 +15440,960 @@ impl App {
         );
     }
 
+    /// SPEC-grill-interview FR-3915: `--no-grill` or `[workflow] grill_interview = "off"`.
+    fn grill_opt_out(&self) -> Option<&'static str> {
+        if self.headless_no_grill {
+            Some("--no-grill")
+        } else if !self.settings.workflow.grill_interview {
+            Some("config")
+        } else {
+            None
+        }
+    }
+
+    fn grill_store() -> Result<InterviewStore, String> {
+        InterviewStore::open_default()
+            .map_err(|error| format!("the interview store is unavailable: {error}"))
+    }
+
+    /// FR-3900: every run that enters planning is interviewed first (unless
+    /// opted out, FR-3915). Returns true when the interview took the run.
+    #[allow(clippy::too_many_arguments)]
+    fn maybe_start_grill(
+        &mut self,
+        prompt: &str,
+        agent: Agent,
+        route: Route,
+        reason: &str,
+        source: TriageSource,
+        cause: Option<FallbackCause>,
+        run_id: &str,
+        judge_calls: u32,
+        elapsed_ms: u64,
+        override_kind: Option<OverrideKind>,
+    ) -> bool {
+        if self.grill_doc_write.is_some()
+            || self.grill_links.contains_key(run_id)
+            || self.pending_turn_policy == Some(TurnPolicy::ReadOnly)
+            || self.headless_read_only
+        {
+            return false;
+        }
+        let opt_out = self.grill_opt_out();
+        if !interview_applies(true, opt_out.is_some(), true) {
+            self.grill_links.insert(
+                run_id.to_owned(),
+                RunInterviewLink {
+                    opt_out: opt_out.map(str::to_owned),
+                    ..RunInterviewLink::default()
+                },
+            );
+            return false;
+        }
+        if self.grill.is_some() {
+            self.input = prompt.to_owned();
+            self.push_system(GRILL_BUSY_MSG);
+            return true;
+        }
+        self.start_grill(
+            prompt,
+            agent,
+            route,
+            reason,
+            source,
+            cause,
+            run_id,
+            judge_calls,
+            elapsed_ms,
+            override_kind,
+        );
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_grill(
+        &mut self,
+        prompt: &str,
+        agent: Agent,
+        route: Route,
+        reason: &str,
+        source: TriageSource,
+        cause: Option<FallbackCause>,
+        run_id: &str,
+        judge_calls: u32,
+        elapsed_ms: u64,
+        override_kind: Option<OverrideKind>,
+    ) {
+        let model = match self.selected_run_model_label(agent) {
+            Ok(model) => model,
+            Err(error) => {
+                self.input = prompt.to_owned();
+                self.push_system(error);
+                return;
+            }
+        };
+        let runner = runner_name(agent).to_owned();
+        let cfg = self.settings.stage_skills.clone();
+        let max_rounds = cfg.max_rounds("planner");
+        let board_item_id = std::env::var(dmuxai::board::BOARD_ITEM_ID_ENV)
+            .ok()
+            .map(|id| id.trim().to_owned())
+            .filter(|id| !id.is_empty());
+        let record = InterviewRecord::new(
+            new_interview_id(),
+            run_id.to_owned(),
+            self.conversation_id.as_str().to_owned(),
+            board_item_id,
+            &self.workspace_root,
+            prompt,
+            &runner,
+            max_rounds,
+        );
+        // FR-3902: other interactive planner skills join the built-in.
+        let overrides = self
+            .skill_overrides
+            .get(run_id)
+            .cloned()
+            .unwrap_or_default();
+        let ctx = self.skill_ctx();
+        let approvals = stage_skills::Approvals::load(&ctx);
+        let extra: Vec<_> = stage_skills::preflight("planner", &cfg, &overrides, &ctx, &approvals)
+            .skills
+            .into_iter()
+            .filter(|skill| skill.interactive && !stage_skills::is_builtin_grilling(&skill.id))
+            .collect();
+        let prefix = if extra.is_empty() {
+            String::new()
+        } else {
+            stage_skills::stage_prompt_prefix(
+                cfg.delivery("planner"),
+                &runner,
+                &extra,
+                &ctx.native_root(run_id),
+            )
+            .0
+        };
+        self.grill_links.insert(run_id.to_owned(), record.link());
+        let plan = GraphPlan {
+            schema: "dmuxai.graph/v1".to_owned(),
+            id: run_id.to_owned(),
+            orchestrator_model: model.clone(),
+            user_prompt: prompt.to_owned(),
+            nodes: Vec::new(),
+            edges: Vec::new(),
+            limits: self.graph_limits(),
+            tasks: Vec::new(),
+            dynamic_cap: None,
+            workflow: None,
+        };
+        let triage = Triage {
+            route,
+            reason: reason.to_owned(),
+            source,
+            cause,
+            override_kind,
+            runner: runner.clone(),
+            model: model.clone(),
+            elapsed_ms,
+        };
+        let mut run =
+            self.build_graph_run(plan, GraphRunPhase::Interviewing, triage, None, judge_calls);
+        if let Err(error) = save_run(&self.workspace_root, &run) {
+            self.push_system(format!("Could not save the interview run: {error}"));
+        }
+        self.remember_judge_reason_triage(run.triage.as_ref());
+        self.emit_headless_meta(Some(run_id.to_owned()), Some(runner.clone()), Some(model));
+        self.todos.commit_pending_graph(run_id, &mut run);
+        self.last_graph_run = Some(run);
+        let interview_id = record.interview_id.clone();
+        self.grill = Some(GrillSession {
+            record,
+            agent,
+            route,
+            reason: reason.to_owned(),
+            source,
+            cause,
+            judge_calls,
+            elapsed_ms,
+            override_kind,
+            prefix,
+            turn_running: false,
+            poll: InterviewPoll::new(wait_poll_interval(), Instant::now()),
+        });
+        self.push_system(format!(
+            "Grill interview {interview_id} via {runner} (built-in grilling skill, MIT, {}): up to {max_rounds} rounds before planning. Answer by number (\"1 yes, 2 …\"); `yes` accepts every recommendation; /interview done wraps up; Ctrl+C cancels.",
+            stage_skills::BUILTIN_GRILLING_COPYRIGHT
+        ));
+        self.send_grill_turn();
+    }
+
+    /// Saves the record and mirrors its link onto the run (FR-3904, FR-3906).
+    fn persist_grill(&mut self) {
+        let Some(grill) = self.grill.as_mut() else {
+            return;
+        };
+        let result = Self::grill_store().and_then(|store| {
+            store
+                .save(&grill.record)
+                .map(|()| store)
+                .map_err(|error| format!("could not save the interview: {error}"))
+        });
+        match result {
+            Ok(store) => grill.poll.note_written(&store, &grill.record.interview_id),
+            Err(error) => {
+                let message = format!("Grill interview: {error}");
+                self.push_system(message);
+            }
+        }
+        let Some(grill) = self.grill.as_ref() else {
+            return;
+        };
+        let run_id = grill.record.run_id.clone();
+        let link = grill.record.link();
+        self.grill_links.insert(run_id.clone(), link.clone());
+        if let Some(run) = self.last_graph_run.as_mut()
+            && run.plan.id == run_id
+        {
+            run.interview = Some(link);
+        }
+    }
+
+    fn set_grill_run_phase(&mut self, phase: GraphRunPhase) {
+        let Some(run_id) = self.grill.as_ref().map(|g| g.record.run_id.clone()) else {
+            return;
+        };
+        let link = self.grill_links.get(&run_id).cloned();
+        if let Some(run) = self.last_graph_run.as_mut()
+            && run.plan.id == run_id
+        {
+            run.phase = phase;
+            if link.is_some() {
+                run.interview = link;
+            }
+            if let Err(error) = save_run(&self.workspace_root, run) {
+                self.push_system(format!("Could not save the interview run: {error}"));
+            }
+        }
+        self.dirty = true;
+    }
+
+    /// FR-3900: a failed start or turn parks the run at `awaiting_interview`
+    /// with a visible error; nothing plans without the interview.
+    fn grill_fail(&mut self, error: &str) {
+        let Some(grill) = self.grill.as_mut() else {
+            return;
+        };
+        grill.turn_running = false;
+        grill.record.fail(error);
+        let id = grill.record.interview_id.clone();
+        self.persist_grill();
+        self.set_grill_run_phase(GraphRunPhase::AwaitingInterview);
+        self.push_system(format!(
+            "Grill interview {id} paused: {error}. `/interview continue` (or `dmuxai interview continue {id}`) retries; `/interview cancel` stops."
+        ));
+        self.emit_grill_event(false);
+    }
+
+    fn send_grill_turn(&mut self) {
+        let skill = match stage_skills::builtin_grilling() {
+            Ok(skill) => skill,
+            Err(error) => {
+                self.grill_fail(&error);
+                return;
+            }
+        };
+        let one_at_a_time = one_at_a_time_preference(&self.workspace_root);
+        let Some(grill) = self.grill.as_mut() else {
+            return;
+        };
+        if grill.turn_running {
+            return;
+        }
+        let agent = grill.agent;
+        grill.record.begin_next_turn();
+        let nonce = Uuid::new_v4().simple().to_string();
+        let text = build_grill_prompt(&GrillPrompt {
+            skill_text: &skill.body,
+            extra_prefix: &grill.prefix,
+            record: &grill.record,
+            one_at_a_time,
+            nonce: &nonce,
+        });
+        let round = grill.record.round;
+        let max_rounds = grill.record.max_rounds;
+        let shown = grill
+            .record
+            .rounds
+            .iter()
+            .rev()
+            .find_map(|r| {
+                let raw = r.raw_answer.clone()?;
+                // FR-3917: a relayed answer is labelled with its relay and source.
+                Some(match r.answered_by.as_deref() {
+                    Some(by) if by.starts_with(dmuxai::graph::interview::RELAY_PREFIX) => {
+                        format!(
+                            "[relayed by {by}, source {}] {raw}",
+                            r.source_ref.as_deref().unwrap_or("-")
+                        )
+                    }
+                    _ => raw,
+                })
+            })
+            .unwrap_or_else(|| grill.record.prompt.clone());
+        let Ok(text) = text else {
+            self.grill_fail("the task or an answer contains reserved prompt markers");
+            return;
+        };
+        if self.busy_agents.contains(&agent) {
+            self.grill_fail(&format!("{agent} is busy"));
+            return;
+        }
+        self.persist_grill();
+        self.set_grill_run_phase(GraphRunPhase::Interviewing);
+        if let Some(grill) = self.grill.as_mut() {
+            grill.turn_running = true;
+        }
+        self.pending_turn_policy = Some(TurnPolicy::ReadOnly);
+        self.pending_display_text = Some(format!(
+            "[grill interview round {round}/{max_rounds}] {shown}"
+        ));
+        let sent = self.try_submit_to_agent(agent, text, false, true);
+        self.clear_pending_turn_policy();
+        if let Err(error) = sent {
+            self.grill_fail(&format!("the interview turn could not start: {error:?}"));
+        }
+    }
+
+    /// Called when any turn ends (FR-3902): stores the reply and waits for
+    /// the human (answers or the confirmation card).
+    fn note_grill_turn_end(
+        &mut self,
+        agent: Agent,
+        success: bool,
+        error: Option<&str>,
+        output: &str,
+    ) {
+        let Some(grill) = self.grill.as_ref() else {
+            return;
+        };
+        if grill.agent != agent
+            || !grill.turn_running
+            || self.pending_plan.is_some()
+            || self.active_graph_node_for_agent(agent).is_some()
+        {
+            return;
+        }
+        if let Some(grill) = self.grill.as_mut() {
+            grill.turn_running = false;
+        }
+        if error == Some("cancelled") {
+            self.cancel_grill(GraphRunPhase::Cancelled, "cancelled by user");
+            return;
+        }
+        if !success {
+            self.grill_fail(&format!(
+                "the interview turn failed: {}",
+                error.unwrap_or("unknown error")
+            ));
+            return;
+        }
+        if let Some(grill) = self.grill.as_mut() {
+            grill.record.apply_turn_reply(output);
+        }
+        self.persist_grill();
+        self.set_grill_run_phase(GraphRunPhase::AwaitingInterview);
+        self.show_grill_state();
+        self.emit_grill_event(false);
+    }
+
+    fn grill_slug_preview(&self, record: &InterviewRecord) -> String {
+        let base = record
+            .proposed_slug
+            .clone()
+            .unwrap_or_else(|| slugify(&record.prompt, &record.interview_id));
+        unique_slug(
+            &self.workspace_root,
+            &self.settings.workflow.spec_dir,
+            &base,
+        )
+    }
+
+    /// UX-3900: what the human does next, in the chat.
+    fn show_grill_state(&mut self) {
+        let Some(record) = self.grill.as_ref().map(|g| g.record.clone()) else {
+            self.push_system("No grill interview is open.");
+            return;
+        };
+        let id = &record.interview_id;
+        let text = match record.next_step() {
+            NextStep::AwaitConfirmation => {
+                let slug = self.grill_slug_preview(&record);
+                format!(
+                    "{}Confirm with `y` (or /interview confirm) to write the SPEC and PLAN; /interview cancel stops. Nothing is written before you confirm.",
+                    record.confirmation_card(&slug, &self.settings.workflow.spec_dir)
+                )
+            }
+            NextStep::AwaitAnswers => format!(
+                "Grill round {}/{} ({id}):\n{}Answer by number (\"1 yes, 2 <answer>\"); `yes` accepts every recommendation; \"I don't know\" leaves one open; /interview done wraps up; Ctrl+C cancels.",
+                record.round,
+                record.max_rounds,
+                record.round_text()
+            ),
+            NextStep::NextRound => {
+                format!(
+                    "Grill interview {id}: this round is answered; /interview continue asks the next one."
+                )
+            }
+            NextStep::WriteDocs => format!(
+                "Grill interview {id} is confirmed{}; /interview confirm retries the doc write.",
+                record
+                    .error
+                    .as_deref()
+                    .map(|e| format!(" (last error: {e})"))
+                    .unwrap_or_default()
+            ),
+            NextStep::TurnRunning => format!(
+                "Grill interview {id}: the agent is asking round {}.",
+                record.round
+            ),
+            NextStep::Done => format!("Grill interview {id} is done."),
+            NextStep::Cancelled => format!("Grill interview {id} was cancelled."),
+        };
+        self.push_system(text);
+    }
+
+    /// FR-3909: plain input while an interview is open answers it.
+    fn answer_grill(&mut self, text: String) {
+        let Some(grill) = self.grill.as_ref() else {
+            return;
+        };
+        if grill.turn_running || self.busy_agents.contains(&grill.agent) {
+            self.input = text;
+            self.push_system("Wait for the interview turn to finish (Ctrl+C cancels).");
+            return;
+        }
+        let trimmed = text.trim().to_owned();
+        if self.grill_done_confirm {
+            self.grill_done_confirm = false;
+            if grill_is_yes(&trimmed) {
+                self.grill_confirm("tui", true);
+            } else {
+                self.push_system("Wrap-up cancelled; the interview continues.");
+            }
+            return;
+        }
+        let step = grill.record.next_step();
+        let open = grill.record.open_questions().len();
+        match step {
+            NextStep::AwaitConfirmation => {
+                if grill_is_yes(&trimmed) || trimmed.eq_ignore_ascii_case("confirm") {
+                    self.grill_confirm("tui", false);
+                } else {
+                    self.input = text;
+                    self.push_system(
+                        "The confirmation is due: answer `y` to write the SPEC and PLAN, or /interview cancel.",
+                    );
+                }
+            }
+            NextStep::AwaitAnswers => {
+                if grill_is_yes(&trimmed) || grill_is_accept_all(&trimmed) {
+                    self.grill_accept_all("tui");
+                } else if grill_looks_like_answer(&trimmed, open) {
+                    let result = self
+                        .grill
+                        .as_mut()
+                        .map(|g| g.record.record_answers(&trimmed, "tui"));
+                    match result {
+                        Some(Ok(())) => {
+                            self.persist_grill();
+                            self.send_grill_turn();
+                        }
+                        Some(Err(error)) => {
+                            self.input = text;
+                            self.push_system(format!("Could not record the answer: {error}"));
+                        }
+                        None => {}
+                    }
+                } else {
+                    self.input = text;
+                    self.push_system(format!(
+                        "That does not look like an answer to this round. {GRILL_BUSY_MSG}"
+                    ));
+                }
+            }
+            NextStep::NextRound => {
+                self.input = text;
+                self.push_system(
+                    "This round is already answered; /interview continue asks the next one.",
+                );
+            }
+            _ => {
+                self.input = text;
+                self.show_grill_state();
+            }
+        }
+    }
+
+    fn grill_accept_all(&mut self, by: &str) {
+        let result = self.grill.as_mut().map(|g| g.record.accept_all(by));
+        match result {
+            Some(Ok(())) => {
+                self.persist_grill();
+                self.send_grill_turn();
+            }
+            Some(Err(error)) => self.push_system(format!("Could not accept the round: {error}")),
+            None => self.push_system("No grill interview is open."),
+        }
+    }
+
+    /// FR-3903: a human confirms; then the one doc-write turn runs (FR-3905).
+    fn grill_confirm(&mut self, by: &str, wrap_up: bool) {
+        let Some(grill) = self.grill.as_mut() else {
+            self.push_system("No grill interview is open.");
+            return;
+        };
+        if grill.turn_running {
+            self.push_system("Wait for the interview turn to finish (Ctrl+C cancels).");
+            return;
+        }
+        if grill.record.next_step() != NextStep::WriteDocs {
+            if let Err(error) = grill.record.confirm(by, wrap_up) {
+                self.push_system(format!("Could not confirm the interview: {error}"));
+                return;
+            }
+            self.persist_grill();
+            self.push_system(format!(
+                "Interview confirmed by {by}; writing the SPEC and PLAN…"
+            ));
+        }
+        self.start_grill_doc_write();
+    }
+
+    /// FR-3905: one confined write turn writes the docs and the plan JSON.
+    fn start_grill_doc_write(&mut self) {
+        let Some(grill) = self.grill.as_ref() else {
+            return;
+        };
+        let record = grill.record.clone();
+        if !matches!(record.next_step(), NextStep::WriteDocs | NextStep::Done) {
+            self.show_grill_state();
+            return;
+        }
+        let agent = grill.agent;
+        if self.busy_agents.contains(&agent) || self.pending_plan.is_some() {
+            self.grill_doc_write_failed(&record.run_id, &format!("{agent} is busy"));
+            return;
+        }
+        let spec_dir = self.settings.workflow.spec_dir.clone();
+        let (slug, prefix) = match record.docs.as_ref() {
+            Some(docs) => (
+                docs.slug.clone(),
+                format!(
+                    "The SPEC {} and PLAN {} of the confirmed grill interview are already written. Do not change any file in this turn; answer with the plan JSON described below, following that PLAN.\n\n",
+                    docs.spec_path, docs.plan_path
+                ),
+            ),
+            None => {
+                let slug = self.grill_slug_preview(&record);
+                let nonce = Uuid::new_v4().simple().to_string();
+                match build_doc_write_prompt(&record, &spec_dir, &slug, &nonce) {
+                    Ok(prefix) => (slug, prefix),
+                    Err(_) => {
+                        self.grill_doc_write_failed(
+                            &record.run_id,
+                            "the interview contains reserved prompt markers",
+                        );
+                        return;
+                    }
+                }
+            }
+        };
+        self.grill_doc_write = Some(GrillDocWrite {
+            interview_id: record.interview_id.clone(),
+            slug,
+            before: doc_snapshot(&self.workspace_root),
+            prefix,
+        });
+        if let Some(grill) = self.grill.as_mut() {
+            grill.turn_running = true;
+        }
+        let Some(grill) = self.grill.as_ref() else {
+            return;
+        };
+        let (route, reason, source, cause, judge_calls, elapsed_ms, override_kind) = (
+            grill.route,
+            grill.reason.clone(),
+            grill.source,
+            grill.cause,
+            grill.judge_calls,
+            grill.elapsed_ms,
+            grill.override_kind,
+        );
+        self.begin_planning(
+            record.prompt.clone(),
+            agent,
+            route,
+            reason,
+            source,
+            cause,
+            record.run_id.clone(),
+            judge_calls,
+            elapsed_ms,
+            override_kind,
+        );
+        if self.grill_doc_write.is_some() {
+            self.grill_doc_write_failed(&record.run_id, "the doc-write turn could not start");
+        }
+    }
+
+    /// FR-3905: a failed or empty doc write never reaches plan approval; the
+    /// run waits at `awaiting_interview` and the confirmation can be retried.
+    fn grill_doc_write_failed(&mut self, run_id: &str, error: &str) {
+        self.grill_doc_write = None;
+        let Some(grill) = self.grill.as_mut() else {
+            return;
+        };
+        if grill.record.run_id != run_id {
+            return;
+        }
+        grill.turn_running = false;
+        grill.record.fail(&format!("doc write failed: {error}"));
+        let id = grill.record.interview_id.clone();
+        self.persist_grill();
+        self.set_grill_run_phase(GraphRunPhase::AwaitingInterview);
+        self.push_system(format!(
+            "Grill interview {id}: the SPEC/PLAN write failed: {error}. Nothing goes to plan review; `/interview confirm` (or `dmuxai interview confirm {id}`) retries."
+        ));
+        self.emit_grill_event(false);
+    }
+
+    /// FR-3905/FR-3906: the docs are written; the plan continues to approval.
+    fn grill_docs_written(
+        &mut self,
+        run_id: &str,
+        doc_write: &GrillDocWrite,
+        docs: dmuxai::graph::interview::InterviewDocs,
+    ) {
+        let record = match self.grill.take() {
+            Some(mut grill) if grill.record.interview_id == doc_write.interview_id => {
+                grill.record.docs = Some(docs.clone());
+                grill.record.error = None;
+                grill.record.status = InterviewStatus::Confirmed;
+                Some(grill.record)
+            }
+            other => {
+                self.grill = other;
+                Self::grill_store()
+                    .ok()
+                    .and_then(|store| store.load(&doc_write.interview_id).ok())
+                    .map(|mut record| {
+                        record.docs = Some(docs.clone());
+                        record.error = None;
+                        record
+                    })
+            }
+        };
+        let Some(mut record) = record else {
+            return;
+        };
+        record.updated_ms = unix_ms_now();
+        if let Err(error) = Self::grill_store().and_then(|store| {
+            store
+                .save(&record)
+                .map_err(|error| format!("could not save the interview: {error}"))
+        }) {
+            self.push_system(format!("Grill interview: {error}"));
+        }
+        let link = record.link();
+        self.grill_links.insert(run_id.to_owned(), link.clone());
+        if let Some(run) = self.last_graph_run.as_mut()
+            && run.plan.id == run_id
+        {
+            run.interview = Some(link);
+            let _ = save_run(&self.workspace_root, run);
+        }
+        let tasks = docs
+            .tasks_path
+            .as_deref()
+            .map(|path| {
+                format!(
+                    ", {path} (sha256 {})",
+                    docs.tasks_hash.as_deref().unwrap_or_default()
+                )
+            })
+            .unwrap_or_default();
+        self.push_system(format!(
+            "Wrote {} (sha256 {}) and {} (sha256 {}){tasks}. Plan review and spec review follow before any implementation.",
+            docs.spec_path, docs.spec_hash, docs.plan_path, docs.plan_hash
+        ));
+        self.emit_interview_event(&record, true);
+    }
+
+    /// FR-3909: cancel or reject; nothing is written and planning never starts.
+    fn cancel_grill(&mut self, phase: GraphRunPhase, reason: &str) {
+        let Some(grill) = self.grill.as_mut() else {
+            return;
+        };
+        grill.record.cancel();
+        let agent = grill.agent;
+        let running = grill.turn_running;
+        let prompt = grill.record.prompt.clone();
+        let id = grill.record.interview_id.clone();
+        let run_id = grill.record.run_id.clone();
+        self.persist_grill();
+        if let Some(run) = self.last_graph_run.as_mut()
+            && run.plan.id == run_id
+            && let Some(triage) = run.triage.as_mut()
+        {
+            triage.reason = reason.to_owned();
+        }
+        self.set_grill_run_phase(phase);
+        self.grill = None;
+        self.grill_done_confirm = false;
+        self.grill_doc_write = None;
+        if running && self.busy_agents.contains(&agent) {
+            let _ = self.adapters[adapter_index(agent)].cancel();
+        }
+        if self.input.is_empty() {
+            self.input = prompt;
+        }
+        self.push_system(format!(
+            "Grill interview {id} {}; no SPEC or PLAN was written.",
+            if phase == GraphRunPhase::Rejected {
+                "rejected"
+            } else {
+                "cancelled"
+            }
+        ));
+    }
+
+    /// INT-3900: run journal, progress line and the board item.
+    fn emit_grill_event(&mut self, confirmed: bool) {
+        let Some(record) = self.grill.as_ref().map(|g| g.record.clone()) else {
+            return;
+        };
+        self.emit_interview_event(&record, confirmed);
+    }
+
+    fn emit_interview_event(&mut self, record: &InterviewRecord, confirmed: bool) {
+        let kind = if confirmed {
+            "interview_confirmed"
+        } else {
+            "interview_requested"
+        };
+        let hint = record.hint();
+        if let Some(journal) = self.spec_review_journal.clone() {
+            let line = serde_json::json!({
+                "type": kind,
+                "ts_ms": unix_ms_now(),
+                "interview_id": record.interview_id,
+                "round": record.round,
+                "status": record.status.as_str(),
+                "hint": hint,
+                "docs": record.docs,
+            });
+            let masked = dmuxai::run_journal::mask_sensitive_tokens(&line.to_string());
+            let mut guard = journal.lock().unwrap_or_else(|e| e.into_inner());
+            (*guard)(&masked);
+        }
+        self.emit_spec_review_progress(
+            "interview",
+            &format!(
+                "{kind} {} round {}: {hint}",
+                record.interview_id, record.round
+            ),
+        );
+        // The board intake records exit 8 itself (FR-3912); its child does not.
+        let intake_child =
+            std::env::var(dmuxai::board::BOARD_ITEM_ID_ENV).is_ok_and(|id| !id.trim().is_empty());
+        if !intake_child {
+            let run_id = std::env::var(dmuxai::term::policy::RUN_ID_ENV).ok();
+            let questions = if confirmed {
+                Vec::new()
+            } else {
+                dmuxai::graph::interview::bounded_questions(&record.questions_json())
+            };
+            dmuxai::board::notify_interview_event(
+                record.board_item_id.as_deref(),
+                run_id.as_deref(),
+                &dmuxai::board::InterviewEvent {
+                    confirmed,
+                    interview_id: &record.interview_id,
+                    round: Some(record.round),
+                    hint: (!confirmed).then_some(hint.as_str()),
+                    docs: record.docs.as_ref(),
+                    questions: &questions,
+                    planning_started_ms: None,
+                },
+            );
+        }
+    }
+
+    fn grill_record_plan_hash(&mut self, interview_id: &str, hash: &str) {
+        let hash = hash.to_owned();
+        if let Err(error) = Self::grill_store().and_then(|store| {
+            store
+                .update(interview_id, |record| {
+                    record.plan_hash = Some(hash);
+                    Ok(())
+                })
+                .map_err(|error| format!("could not save the interview: {error}"))
+        }) {
+            self.push_system(format!("Grill interview: {error}"));
+        }
+    }
+
+    /// NFR-3900: picks up answers, confirmations and cancels written by the
+    /// CLI or the dashboard (a stat per interval; a read only on change).
+    fn poll_grill(&mut self) {
+        let Some(grill) = self.grill.as_mut() else {
+            return;
+        };
+        if grill.turn_running {
+            return;
+        }
+        let Ok(store) = InterviewStore::open_default() else {
+            return;
+        };
+        let id = grill.record.interview_id.clone();
+        let Some(fresh) = grill.poll.poll(&store, &id, Instant::now()) else {
+            return;
+        };
+        if fresh.updated_ms <= grill.record.updated_ms || fresh == grill.record {
+            return;
+        }
+        grill.record = fresh;
+        let run_id = grill.record.run_id.clone();
+        let link = grill.record.link();
+        let step = grill.record.next_step();
+        self.grill_links.insert(run_id, link);
+        match step {
+            NextStep::NextRound => self.grill_followup = Some(GrillFollowup::NextTurn),
+            NextStep::WriteDocs => self.grill_followup = Some(GrillFollowup::WriteDocs),
+            NextStep::Cancelled => self.cancel_grill(GraphRunPhase::Rejected, "cancelled by owner"),
+            _ => self.show_grill_state(),
+        }
+        self.dirty = true;
+    }
+
+    fn run_grill_followup(&mut self) {
+        match self.grill_followup.take() {
+            Some(GrillFollowup::NextTurn) => {
+                self.push_system("Interview answers received; asking the next round.");
+                self.send_grill_turn();
+            }
+            Some(GrillFollowup::WriteDocs) => {
+                self.push_system("Interview confirmed; writing the SPEC and PLAN…");
+                self.start_grill_doc_write();
+            }
+            None => {}
+        }
+    }
+
+    /// FR-3909: `/interview [show|accept|done|confirm|cancel|continue]`.
+    fn interview_command(&mut self, args: &str) {
+        let Some(grill) = self.grill.as_ref() else {
+            self.push_system("No grill interview is open.");
+            return;
+        };
+        let busy = grill.turn_running;
+        let step = grill.record.next_step();
+        match args.split_whitespace().next() {
+            None | Some("show") => self.show_grill_state(),
+            Some("accept") => self.grill_accept_all("tui"),
+            Some("done") | Some("wrap") | Some("wrap-up") => self.ask_grill_wrap_up(),
+            Some("confirm") => self.grill_confirm("tui", false),
+            Some("cancel") => self.cancel_grill(GraphRunPhase::Rejected, "rejected by user"),
+            Some("continue") if busy => {
+                self.push_system("Wait for the interview turn to finish (Ctrl+C cancels).")
+            }
+            Some("continue") => match step {
+                NextStep::NextRound | NextStep::TurnRunning => self.send_grill_turn(),
+                NextStep::WriteDocs => self.start_grill_doc_write(),
+                _ => self.show_grill_state(),
+            },
+            Some(other) => self.push_system(format!(
+                "Unknown /interview command '{other}'. Use show, accept, done, confirm, cancel or continue."
+            )),
+        }
+    }
+
+    fn ask_grill_wrap_up(&mut self) {
+        let Some(grill) = self.grill.as_ref() else {
+            self.push_system("No grill interview is open.");
+            return;
+        };
+        if grill.turn_running {
+            self.push_system("Wait for the interview turn to finish (Ctrl+C cancels).");
+            return;
+        }
+        self.grill_done_confirm = true;
+        self.push_system(
+            "End the interview now and write the SPEC and PLAN from the answers so far? (y/n)",
+        );
+    }
+
+    /// FR-3904: an interrupted interview of this conversation resumes.
+    fn resume_grill_from_run(&mut self, run: &GraphRun, allow_done: bool) -> bool {
+        let Some(link) = run
+            .interview
+            .as_ref()
+            .filter(|l| !l.interview_id.is_empty())
+        else {
+            return false;
+        };
+        let Ok(store) = InterviewStore::open_default() else {
+            return false;
+        };
+        let Ok(mut record) = store.load(&link.interview_id) else {
+            return false;
+        };
+        match record.next_step() {
+            NextStep::Cancelled => return false,
+            NextStep::Done if !allow_done => return false,
+            _ => {}
+        }
+        if record.status == InterviewStatus::Interviewing {
+            record.fail("interrupted by restart");
+            let _ = store.save(&record);
+        }
+        let triage = run.triage.clone();
+        let agent = triage
+            .as_ref()
+            .and_then(|t| runner_from_str(&t.runner))
+            .unwrap_or(self.adapters[self.selected].agent());
+        let mut poll = InterviewPoll::new(wait_poll_interval(), Instant::now());
+        poll.note_written(&store, &record.interview_id);
+        self.grill_links.insert(run.plan.id.clone(), record.link());
+        self.grill = Some(GrillSession {
+            agent,
+            route: triage.as_ref().map_or(Route::Complex, |t| t.route),
+            reason: triage
+                .as_ref()
+                .map_or_else(|| "plan".to_owned(), |t| t.reason.clone()),
+            source: triage.as_ref().map_or(TriageSource::Override, |t| t.source),
+            cause: triage.as_ref().and_then(|t| t.cause),
+            judge_calls: run.planner_calls.judge,
+            elapsed_ms: triage.as_ref().map_or(0, |t| t.elapsed_ms),
+            override_kind: triage
+                .as_ref()
+                .and_then(|t| t.override_kind)
+                .or(Some(OverrideKind::Plan)),
+            prefix: String::new(),
+            turn_running: false,
+            poll,
+            record,
+        });
+        let mut run = run.clone();
+        run.phase = GraphRunPhase::AwaitingInterview;
+        run.interview = self.grill.as_ref().map(|g| g.record.link());
+        let _ = save_run(&self.workspace_root, &run);
+        self.last_graph_run = Some(run);
+        self.push_system("Resumed the grill interview of this conversation.");
+        self.show_grill_state();
+        true
+    }
+
     /// UX-1500: `/skills [list|approve <source>|sync|done]`.
     fn skills_command(&mut self, args: &str) {
         self.refresh_stage_skills();
@@ -15125,6 +16425,7 @@ impl App {
                     }
                 }
             }
+            Some("done") if self.grill.is_some() => self.ask_grill_wrap_up(),
             Some("done") => {
                 let Some(agent) = self.skill_interview.as_ref().map(|iv| iv.agent) else {
                     self.push_system("No planning interview is running.");
@@ -15713,6 +17014,210 @@ impl App {
         self.finish_linked_graph_todo(false, Some(note.to_owned()));
     }
 
+    /// The interview of the current headless run, for its JSON (FR-3911).
+    fn headless_interview_record(&self) -> Option<InterviewRecord> {
+        if let Some(grill) = self.grill.as_ref() {
+            return Some(grill.record.clone());
+        }
+        let id = self
+            .last_graph_run
+            .as_ref()
+            .and_then(|run| run.interview.as_ref())
+            .map(|link| link.interview_id.clone())
+            .filter(|id| !id.is_empty())?;
+        Self::grill_store().ok()?.load(&id).ok()
+    }
+
+    fn headless_interview_fields(&self) -> Option<HeadlessInterview> {
+        let record = self.headless_interview_record()?;
+        let path = Self::grill_store()
+            .ok()
+            .and_then(|store| store.path(&record.interview_id).ok())
+            .map(|path| path.display().to_string())
+            .unwrap_or_default();
+        Some(HeadlessInterview {
+            interview_id: record.interview_id.clone(),
+            interview_round: record.round,
+            round: record.round,
+            interview_status: record.status.as_str().to_owned(),
+            confirmation_due: record.confirmation_due,
+            questions: record.questions_json(),
+            hint: dmuxai::run_journal::mask_sensitive_tokens(&record.hint()),
+            interview_path: path,
+            interview_docs: record.docs.clone(),
+        })
+    }
+
+    /// FR-3911: exit 8 with the round (or the confirmation card) and the CLI hint.
+    fn headless_outcome_exit_8(
+        &self,
+        conversation_id: &str,
+        agent_label: Option<String>,
+    ) -> HeadlessOutcome {
+        let record = self.headless_interview_record();
+        let text = record
+            .as_ref()
+            .map(|record| match record.next_step() {
+                NextStep::AwaitConfirmation => {
+                    let slug = self.grill_slug_preview(record);
+                    record.confirmation_card(&slug, &self.settings.workflow.spec_dir)
+                }
+                NextStep::AwaitAnswers => record.round_text(),
+                _ => String::new(),
+            })
+            .unwrap_or_default();
+        let error = match record.as_ref().and_then(|r| r.error.clone()) {
+            Some(error) => format!("grill interview paused: {error}"),
+            None => "grill interview required: a human answers or confirms it before planning"
+                .to_owned(),
+        };
+        let mut outcome = HeadlessOutcome::failure(
+            dmuxai::agent_api::exit::INTERVIEW_REQUIRED,
+            conversation_id.to_owned(),
+            agent_label,
+            error,
+        )
+        .with_error_kind("interview_required")
+        .with_graph_id(self.last_graph_run.as_ref().map(|run| run.plan.id.clone()))
+        .with_text(dmuxai::run_journal::mask_sensitive_tokens(&text));
+        outcome.messages = self.mapped_headless_messages(0);
+        outcome.interview = self.headless_interview_fields();
+        outcome
+    }
+
+    /// FR-3911: `run --graph --interview <id>` continues the stored interview:
+    /// the next round, the doc write, or the saved plan (exit 7).
+    fn headless_resume_interview(
+        &mut self,
+        req: &HeadlessRequest,
+        record: InterviewRecord,
+    ) -> Result<(), Box<HeadlessOutcome>> {
+        let conversation_id = self.conversation_id.as_str().to_owned();
+        let fail = |code: i32, message: String| {
+            Box::new(HeadlessOutcome::failure(
+                code,
+                conversation_id.clone(),
+                req.agent.clone(),
+                message,
+            ))
+        };
+        let id = record.interview_id.clone();
+        let workspace = dmuxai::workspace::normalize_workspace_path(&self.workspace_root)
+            .unwrap_or_else(|_| self.workspace_root.display().to_string());
+        if record.workspace != workspace {
+            return Err(fail(
+                dmuxai::agent_api::exit::USAGE,
+                format!("interview '{id}' belongs to another workspace"),
+            ));
+        }
+        if !req.prompt.trim().is_empty() && req.prompt.trim() != record.prompt.trim() {
+            return Err(fail(
+                dmuxai::agent_api::exit::USAGE,
+                format!("interview '{id}' was recorded for a different prompt"),
+            ));
+        }
+        if record.next_step() == NextStep::Cancelled {
+            return Err(fail(
+                dmuxai::agent_api::exit::FAILED,
+                format!("interview '{id}' was cancelled"),
+            ));
+        }
+        if record.next_step() == NextStep::Done
+            && let Some(hash) = record.plan_hash.clone()
+            && dmuxai::state_path::state_base()
+                .is_ok_and(|base| dmuxai::board::pending_plan_path(&base, &hash).is_file())
+        {
+            let mut outcome = self
+                .headless_outcome_exit_7(
+                    &conversation_id,
+                    req.agent.clone(),
+                    HEADLESS_APPROVAL_NOTE,
+                    String::new(),
+                )
+                .with_plan_hash(Some(hash));
+            outcome.graph_id = Some(record.run_id.clone());
+            outcome.plan_source = Some("planner".to_owned());
+            self.grill = None;
+            self.last_graph_run = None;
+            let mut fields = None;
+            if let Ok(store) = Self::grill_store() {
+                fields = Some(HeadlessInterview {
+                    interview_id: id.clone(),
+                    interview_round: record.round,
+                    round: record.round,
+                    interview_status: record.status.as_str().to_owned(),
+                    confirmation_due: false,
+                    questions: serde_json::Value::Array(Vec::new()),
+                    hint: record.hint(),
+                    interview_path: store
+                        .path(&id)
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_default(),
+                    interview_docs: record.docs.clone(),
+                });
+            }
+            outcome.interview = fields;
+            return Err(Box::new(outcome));
+        }
+        let run = match dmuxai::graph::load_run(&self.workspace_root, &record.run_id) {
+            Ok(run) => run,
+            Err(_) => {
+                let agent =
+                    runner_from_str(&record.runner).unwrap_or(self.adapters[self.selected].agent());
+                let model = self
+                    .selected_run_model_label(agent)
+                    .unwrap_or_else(|_| dmuxai::model_policy::PROVIDER_DEFAULT.to_owned());
+                let plan = GraphPlan {
+                    schema: "dmuxai.graph/v1".to_owned(),
+                    id: record.run_id.clone(),
+                    orchestrator_model: model.clone(),
+                    user_prompt: record.prompt.clone(),
+                    nodes: Vec::new(),
+                    edges: Vec::new(),
+                    limits: self.graph_limits(),
+                    tasks: Vec::new(),
+                    dynamic_cap: None,
+                    workflow: None,
+                };
+                self.grill_links
+                    .insert(record.run_id.clone(), record.link());
+                self.build_graph_run(
+                    plan,
+                    GraphRunPhase::AwaitingInterview,
+                    Triage {
+                        route: Route::Complex,
+                        reason: "plan-only".to_owned(),
+                        source: TriageSource::Override,
+                        cause: None,
+                        override_kind: Some(OverrideKind::Plan),
+                        runner: record.runner.clone(),
+                        model,
+                        elapsed_ms: 0,
+                    },
+                    None,
+                    0,
+                )
+            }
+        };
+        let mut run = run;
+        if run.interview.is_none() {
+            run.interview = Some(record.link());
+        }
+        if !self.resume_grill_from_run(&run, true) {
+            return Err(fail(
+                dmuxai::agent_api::exit::FAILED,
+                format!("interview '{id}' cannot be continued"),
+            ));
+        }
+        self.begin_user_prompt_turn();
+        match self.grill.as_ref().map(|grill| grill.record.next_step()) {
+            Some(NextStep::NextRound) => self.send_grill_turn(),
+            Some(NextStep::WriteDocs) | Some(NextStep::Done) => self.start_grill_doc_write(),
+            _ => {}
+        }
+        Ok(())
+    }
+
     fn headless_active_run_phase(&self) -> GraphRunPhase {
         self.graph_session
             .as_ref()
@@ -15816,7 +17321,7 @@ impl App {
     }
 
     fn headless_save_pending_plan(&mut self) -> Option<SavedPendingPlan> {
-        let (prompt, tasks, steps, dynamic_cap, fallback, planner_error) = {
+        let (prompt, tasks, steps, dynamic_cap, fallback, planner_error, interview) = {
             let run = self.last_graph_run.as_ref()?;
             if run.phase != GraphRunPhase::AwaitingApproval {
                 return None;
@@ -15854,13 +17359,25 @@ impl App {
                 run.plan.dynamic_cap,
                 fallback,
                 planner_error,
+                run.interview
+                    .as_ref()
+                    .filter(|link| link.docs.is_some())
+                    .map(|link| RunInterviewLink {
+                        interview_id: link.interview_id.clone(),
+                        round: None,
+                        status: Some(InterviewStatus::Confirmed),
+                        docs: link.docs.clone(),
+                        opt_out: None,
+                    }),
             )
         };
+        let interview_id = interview.as_ref().map(|link| link.interview_id.clone());
         let pending = HeadlessPendingPlan {
             prompt,
             tasks,
             steps,
             dynamic_cap,
+            interview,
         };
         let (json, hash) = match pending.json_and_hash() {
             Ok(pair) => pair,
@@ -15885,6 +17402,9 @@ impl App {
         if let Err(error) = std::fs::write(dir.join(format!("{hash}.json")), json) {
             self.push_system(format!("Could not save the pending plan: {error}"));
             return None;
+        }
+        if let Some(id) = interview_id {
+            self.grill_record_plan_hash(&id, &hash);
         }
         Some(SavedPendingPlan {
             hash,
@@ -16012,6 +17532,9 @@ impl App {
             }
         };
         graph_plan.dynamic_cap = pending.dynamic_cap;
+        if let Some(link) = pending.interview.clone() {
+            self.grill_links.insert(run_id.clone(), link);
+        }
         let inserted = self.apply_spec_first_invariants(&mut graph_plan);
         let doc = PlanDoc {
             steps: pending.steps.clone(),
@@ -16047,6 +17570,7 @@ impl App {
             edit_feedback: None,
             override_kind: Some(OverrideKind::Plan),
             adapter_sent: false,
+            doc_write: None,
         };
         self.begin_user_prompt_turn();
         // FR-3715: the hash of the steps that run; it equals the approved id
@@ -16060,6 +17584,7 @@ impl App {
                 Self::steps_from_graph_plan(&graph_plan)
             },
             dynamic_cap: pending.dynamic_cap,
+            interview: pending.interview.clone(),
         };
         let executed_hash: Option<String> = serde_json::to_string(&executed).ok().map(|json| {
             dmuxai::docs::sha256_hex(json.as_bytes())
@@ -16185,6 +17710,12 @@ impl App {
         approved_plan: bool,
     ) -> HeadlessIdleAction {
         let phase = self.headless_active_run_phase();
+        // SPEC-grill-interview FR-3911: a waiting interview is exit 8, never 7.
+        if phase == GraphRunPhase::AwaitingInterview {
+            return HeadlessIdleAction::Exit(Box::new(
+                self.headless_outcome_exit_8(conversation_id, agent_label),
+            ));
+        }
         if phase == GraphRunPhase::WaitingGate {
             if self.headless_read_only
                 || req.allow_sensitive
@@ -16238,6 +17769,7 @@ impl App {
                     .unwrap_or_default();
                 // FR-2545: save the exact plan before the awaiting run is cancelled.
                 let saved = self.headless_save_pending_plan();
+                let interview = self.headless_interview_fields();
                 self.headless_cancel_awaiting_plan(HEADLESS_APPROVAL_NOTE);
                 let mut outcome = self.headless_outcome_exit_7(
                     conversation_id,
@@ -16250,6 +17782,7 @@ impl App {
                     outcome.planner_error = saved.planner_error;
                     outcome = outcome.with_plan_hash(Some(saved.hash));
                 }
+                outcome.interview = interview;
                 return HeadlessIdleAction::Exit(Box::new(outcome));
             }
         }
@@ -16964,6 +18497,7 @@ impl App {
             fanout_judge,
             spec_review: None,
             resume: None,
+            interview: None,
         }
     }
 
@@ -17125,6 +18659,42 @@ impl App {
             format!("headless: {suffix}")
         };
         let continuation = self.headless_continuation.clone();
+        // SPEC-grill-interview FR-3911: `--interview <id>` continues in the
+        // interview's own conversation.
+        let interview_record = match req.interview_id.as_deref() {
+            Some(id) => match Self::grill_store().and_then(|store| {
+                store.load(id).map_err(|error| {
+                    if error.kind() == io::ErrorKind::NotFound {
+                        format!("interview '{id}' not found")
+                    } else {
+                        format!("could not read interview '{id}': {error}")
+                    }
+                })
+            }) {
+                Ok(record) => Some(record),
+                Err(message) => {
+                    let code = if message.contains("not found") {
+                        dmuxai::agent_api::exit::NOT_FOUND
+                    } else {
+                        dmuxai::agent_api::exit::INTERNAL
+                    };
+                    return HeadlessOutcome::failure(
+                        code,
+                        self.conversation_id.as_str().to_owned(),
+                        req.agent.clone(),
+                        message,
+                    );
+                }
+            },
+            None => None,
+        };
+        let interview_conversation = interview_record.as_ref().and_then(|record| {
+            self.engine
+                .select(ConversationSelection::Existing(StoredConversationId::new(
+                    record.conversation_id.clone(),
+                )))
+                .ok()
+        });
         match continuation.as_ref().filter(|c| !c.fork) {
             Some(cont) => {
                 let id = StoredConversationId::new(cont.conversation_id.clone());
@@ -17147,7 +18717,10 @@ impl App {
                     }
                 }
             }
-            None => self.create_conversation(Some(headless_title)),
+            None => match interview_conversation {
+                Some(snapshot) => self.restore_snapshot(snapshot),
+                None => self.create_conversation(Some(headless_title)),
+            },
         }
         if continuation.is_some() {
             // FR-3830: one agent turn; no judge, planner or spec-first graph.
@@ -17161,6 +18734,7 @@ impl App {
         self.headless_read_only = read_only_run;
         self.headless_no_spec_first = req.no_spec_first || continuation.is_some();
         self.headless_no_spec_review = req.no_spec_review;
+        self.headless_no_grill = req.no_grill;
         self.headless_run = true;
         self.headless_approved = req.approve_plan;
         self.headless_spec_review = None;
@@ -17282,6 +18856,14 @@ impl App {
             }
             prompt_submitted = true;
             approved_plan = true;
+        }
+
+        if let Some(record) = interview_record {
+            if let Err(outcome) = self.headless_resume_interview(&req, record) {
+                self.clear_headless_edit_policy();
+                return *outcome;
+            }
+            prompt_submitted = true;
         }
 
         loop {
@@ -17450,7 +19032,9 @@ impl App {
                     .is_some_and(|phase| {
                         matches!(
                             phase,
-                            GraphRunPhase::WaitingGate | GraphRunPhase::AwaitingApproval
+                            GraphRunPhase::WaitingGate
+                                | GraphRunPhase::AwaitingApproval
+                                | GraphRunPhase::AwaitingInterview
                         )
                     });
 
@@ -17628,6 +19212,7 @@ impl App {
                 mode: mode.to_owned(),
                 agent: runner_name(self.adapters[self.selected].agent()).to_owned(),
             }),
+            interview: None,
         }
     }
 
@@ -28621,6 +30206,8 @@ out3
             no_spec_first: false,
             no_spec_review: false,
             plan_only: false,
+            no_grill: false,
+            interview_id: None,
         };
         let outcome = app.run_headless(req, cancel).await;
         assert!(outcome.ok);
@@ -28797,6 +30384,8 @@ out3
             no_spec_first: false,
             no_spec_review: false,
             plan_only: false,
+            no_grill: false,
+            interview_id: None,
         };
         let outcome = app.run_headless(req, cancel).await;
         releaser.join().unwrap();
@@ -28877,6 +30466,8 @@ out3
             no_spec_first: false,
             no_spec_review: false,
             plan_only: false,
+            no_grill: false,
+            interview_id: None,
         };
         let outcome = app.run_headless(req, cancel).await;
 
@@ -28923,6 +30514,8 @@ out3
             no_spec_first: false,
             no_spec_review: false,
             plan_only: false,
+            no_grill: false,
+            interview_id: None,
         };
         let outcome = app.run_headless(req, cancel).await;
         lock.release();
@@ -28969,6 +30562,8 @@ out3
             no_spec_first: false,
             no_spec_review: false,
             plan_only: false,
+            no_grill: false,
+            interview_id: None,
         };
         let outcome = app.run_headless(req, cancel).await;
         assert!(!outcome.ok);
@@ -29013,6 +30608,8 @@ out3
             no_spec_first: false,
             no_spec_review: false,
             plan_only: false,
+            no_grill: false,
+            interview_id: None,
         };
         let outcome = app.run_headless(req, cancel).await;
         lock.release();
@@ -29093,6 +30690,8 @@ out3
             no_spec_first: false,
             no_spec_review: false,
             plan_only: false,
+            no_grill: false,
+            interview_id: None,
         };
         let outcome = app.run_headless(req, cancel).await;
 
@@ -29151,6 +30750,8 @@ out3
             no_spec_first: false,
             no_spec_review: false,
             plan_only: false,
+            no_grill: false,
+            interview_id: None,
         };
         let outcome = app.run_headless(req, Arc::clone(&cancel)).await;
         assert!(!outcome.ok);
@@ -29172,6 +30773,8 @@ out3
             no_spec_first: false,
             no_spec_review: false,
             plan_only: false,
+            no_grill: false,
+            interview_id: None,
         };
         let outcome = app.run_headless(req, cancel).await;
         assert!(!outcome.ok);
@@ -29244,6 +30847,8 @@ out3
                 no_spec_first: false,
                 no_spec_review: false,
                 plan_only: false,
+                no_grill: false,
+                interview_id: None,
             };
             let outcome = app.run_headless(req, cancel).await;
             assert!(!outcome.ok);
@@ -29269,6 +30874,8 @@ out3
                 no_spec_first: false,
                 no_spec_review: false,
                 plan_only: false,
+                no_grill: false,
+                interview_id: None,
             };
             let outcome = app.run_headless(req, cancel).await;
             assert!(!outcome.ok);
@@ -29330,6 +30937,8 @@ out3
             no_spec_first: false,
             no_spec_review: false,
             plan_only: false,
+            no_grill: false,
+            interview_id: None,
         };
         let outcome = app.run_headless(req, cancel).await;
         assert!(outcome.ok);
@@ -29401,6 +31010,8 @@ out3
             no_spec_first: false,
             no_spec_review: false,
             plan_only: false,
+            no_grill: false,
+            interview_id: None,
         };
         let outcome = app
             .run_headless(req, Arc::new(AtomicBool::new(false)))
@@ -29874,6 +31485,8 @@ out3
             no_spec_first: false,
             no_spec_review: false,
             plan_only: false,
+            no_grill: false,
+            interview_id: None,
         };
         let outcome = app
             .run_headless(req, Arc::new(AtomicBool::new(false)))
@@ -30623,6 +32236,8 @@ out3
             no_spec_first: false,
             no_spec_review: false,
             plan_only: false,
+            no_grill: false,
+            interview_id: None,
         };
         let outcome = app
             .run_headless(req, Arc::new(AtomicBool::new(false)))
@@ -30704,6 +32319,8 @@ out3
             no_spec_first: false,
             no_spec_review: false,
             plan_only: false,
+            no_grill: false,
+            interview_id: None,
         };
         let outcome = app.run_headless(req, cancel).await;
         assert!(!outcome.ok);
@@ -30747,6 +32364,8 @@ out3
             no_spec_first: false,
             no_spec_review: false,
             plan_only: false,
+            no_grill: false,
+            interview_id: None,
         };
         let outcome = tokio::time::timeout(Duration::from_secs(20), app.run_headless(req, cancel))
             .await
@@ -30940,6 +32559,8 @@ out3
             no_spec_first: false,
             no_spec_review: false,
             plan_only: false,
+            no_grill: false,
+            interview_id: None,
         };
         let outcome = app.run_headless(req, cancel).await;
         assert!(outcome.ok);
@@ -31062,6 +32683,8 @@ out3
                 no_spec_first: true,
                 no_spec_review: false,
                 plan_only: false,
+                no_grill: false,
+                interview_id: None,
             };
             let outcome = app.run_headless(req, cancel).await;
             assert!(outcome.ok, "chat_enabled={chat_enabled}");
@@ -31207,6 +32830,8 @@ out3
             no_spec_first: false,
             no_spec_review: false,
             plan_only: false,
+            no_grill: false,
+            interview_id: None,
         };
         let outcome = app.run_headless(req, cancel).await;
         assert_eq!(outcome.exit_code, 0);
@@ -31279,6 +32904,8 @@ out3
             no_spec_first: false,
             no_spec_review: false,
             plan_only: false,
+            no_grill: false,
+            interview_id: None,
         };
         let outcome2 = app_no_sink.run_headless(req2, cancel2).await;
         assert_eq!(outcome2.exit_code, 0);
@@ -31454,6 +33081,8 @@ out3
             no_spec_first: false,
             no_spec_review: false,
             plan_only: false,
+            no_grill: false,
+            interview_id: None,
         };
         let outcome = app.run_headless(req, cancel).await;
         assert!(!outcome.ok);
@@ -31535,6 +33164,8 @@ out3
             no_spec_first: false,
             no_spec_review: false,
             plan_only: false,
+            no_grill: false,
+            interview_id: None,
         };
         let outcome = app.run_headless(req, cancel).await;
         assert!(outcome.ok);
@@ -31567,6 +33198,8 @@ out3
             no_spec_first: false,
             no_spec_review: false,
             plan_only: false,
+            no_grill: false,
+            interview_id: None,
         };
         let outcome = app.run_headless(req_gated, Arc::clone(&cancel)).await;
         assert_eq!(outcome.exit_code, 7);
@@ -31620,6 +33253,8 @@ out3
             no_spec_first: false,
             no_spec_review: false,
             plan_only: false,
+            no_grill: false,
+            interview_id: None,
         };
         let outcome2 = app.run_headless(req_approved, cancel).await;
         assert_eq!(outcome2.exit_code, 0);
@@ -31648,6 +33283,8 @@ out3
             no_spec_first: false,
             no_spec_review: false,
             plan_only: false,
+            no_grill: false,
+            interview_id: None,
         };
         let outcome = app.run_headless(req, cancel).await;
         assert_eq!(outcome.exit_code, 7);
@@ -31713,6 +33350,8 @@ out3
             no_spec_first: false,
             no_spec_review: false,
             plan_only: false,
+            no_grill: false,
+            interview_id: None,
         };
         let outcome = app.run_headless(req, cancel).await;
         assert!(outcome.ok, "read-only turn must not be gated: {outcome:?}");
@@ -31775,6 +33414,8 @@ out3
                 no_spec_first: false,
                 no_spec_review: false,
                 plan_only: false,
+                no_grill: false,
+                interview_id: None,
             };
             let outcome = app.run_headless(req, cancel).await;
             assert!(
@@ -31906,6 +33547,8 @@ out3
             no_spec_first: false,
             no_spec_review: false,
             plan_only: false,
+            no_grill: false,
+            interview_id: None,
         };
         let outcome = app.run_headless(req, cancel).await;
         assert!(outcome.ok, "board ask must not exit 7: {outcome:?}");
@@ -31961,6 +33604,8 @@ out3
             no_spec_first: false,
             no_spec_review: false,
             plan_only: false,
+            no_grill: false,
+            interview_id: None,
         };
         let outcome = app.run_headless(req, cancel).await;
         assert!(outcome.ok);
@@ -32042,6 +33687,8 @@ out3
             no_spec_first: false,
             no_spec_review: false,
             plan_only: false,
+            no_grill: false,
+            interview_id: None,
         };
         let outcome = app.run_headless(req, cancel).await;
         assert!(!outcome.ok);
@@ -33733,6 +35380,8 @@ out3
             no_spec_first: false,
             no_spec_review: false,
             plan_only: false,
+            no_grill: false,
+            interview_id: None,
         };
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let outcome = app.run_headless(req, cancel).await;
@@ -35423,6 +37072,8 @@ out3
             no_spec_first: false,
             no_spec_review: false,
             plan_only: false,
+            no_grill: false,
+            interview_id: None,
         };
 
         let result = app.headless_submit_prompt(&req);
@@ -36983,6 +38634,8 @@ out3
         h.app.settings = DmuxSettings::load_with_user_config(&workspace, None);
         // Harness defaults off; tc_35xx and stage-skill tests opt in to Full.
         h.app.settings.workflow.spec_first = SpecFirstMode::Off;
+        // The legacy planner-skill interview; grill tests (tc_39xx) opt in.
+        h.app.settings.workflow.grill_interview = false;
         h
     }
 
@@ -38092,6 +39745,8 @@ out3
             no_spec_first: false,
             no_spec_review: false,
             plan_only: false,
+            no_grill: false,
+            interview_id: None,
         }
     }
 
@@ -38279,6 +39934,7 @@ out3
                 tasks: Vec::new(),
                 steps,
                 dynamic_cap: None,
+                interview: None,
             })
             .unwrap();
             let hash: String = dmuxai::docs::sha256_hex(json.as_bytes())
@@ -41594,6 +43250,8 @@ out3
             no_spec_first: false,
             no_spec_review: false,
             plan_only: false,
+            no_grill: false,
+            interview_id: None,
         };
         let outcome = app.run_headless(req, cancel).await;
         let sp = outcome
@@ -41709,6 +43367,8 @@ out3
             no_spec_first: true,
             no_spec_review: false,
             plan_only: false,
+            no_grill: false,
+            interview_id: None,
         };
         let outcome = app.run_headless(req, cancel).await;
         let sent_prompt = sent
@@ -42636,18 +44296,21 @@ out3
             tasks: Vec::new(),
             steps: Vec::new(),
             dynamic_cap: None,
+            interview: None,
         };
         let plan_cap1 = HeadlessPendingPlan {
             prompt: "task prompt".to_owned(),
             tasks: Vec::new(),
             steps: Vec::new(),
             dynamic_cap: Some(1),
+            interview: None,
         };
         let plan_cap3 = HeadlessPendingPlan {
             prompt: "task prompt".to_owned(),
             tasks: Vec::new(),
             steps: Vec::new(),
             dynamic_cap: Some(3),
+            interview: None,
         };
         let json_none = serde_json::to_string(&plan_none).unwrap();
         let json_cap1 = serde_json::to_string(&plan_cap1).unwrap();
@@ -43298,6 +44961,8 @@ out3
                     no_spec_first: false,
                     no_spec_review: false,
                     plan_only: false,
+                    no_grill: false,
+                    interview_id: None,
                 },
                 Arc::new(AtomicBool::new(false)),
             )
@@ -43329,6 +44994,8 @@ out3
                     no_spec_first: false,
                     no_spec_review: false,
                     plan_only: false,
+                    no_grill: false,
+                    interview_id: None,
                 },
                 Arc::new(AtomicBool::new(false)),
             )
@@ -43763,6 +45430,528 @@ out3
                     .is_some_and(|s| s.contains("test gate: running") && s.contains("s)"))
             }),
             "expected elapsed-seconds heartbeat in gate lines: {gate_lines:?}"
+        );
+    }
+
+    // ---- SPEC-grill-interview app tests ----
+
+    const GRILL_ROUND: &str = "❓ **Q1** - **Auth provider**: Use GitHub OAuth?\n\n➡️ Yes, GitHub OAuth\n\n---\n❓ **Q2** - **Sessions**: Keep sessions in SQLite?\n\n➡️ Yes, SQLite\n\n---\n";
+    const GRILL_DONE: &str = "Decisions:\n- GitHub OAuth\n- SQLite sessions\nDMUXAI_SLUG: login-page\nDMUXAI_INTERVIEW_DONE";
+
+    fn grill_harness() -> PlanGateHarness {
+        pin_test_state_dir();
+        let mut h = plan_gate_test_app();
+        h.app.settings.workflow.grill_interview = true;
+        h
+    }
+
+    fn grill_requests(sent: &SentRequests) -> Vec<AgentRequest> {
+        plain_requests(sent)
+            .into_iter()
+            .filter(|request| request.prompt.contains("dmuxai grill interview"))
+            .collect()
+    }
+
+    fn last_grill_request(h: &PlanGateHarness) -> AgentRequest {
+        grill_requests(&h.sent).pop().expect("a grill turn")
+    }
+
+    fn grill_record(h: &PlanGateHarness) -> InterviewRecord {
+        h.app.grill.as_ref().expect("an open grill").record.clone()
+    }
+
+    fn run_phase(h: &PlanGateHarness) -> GraphRunPhase {
+        h.app.last_graph_run.as_ref().expect("a run").phase
+    }
+
+    /// `/plan <prompt>` through two rounds to the confirmation card.
+    fn grill_to_confirmation(h: &mut PlanGateHarness, prompt: &str) {
+        h.app.input = format!("/plan {prompt}");
+        h.app.submit_prompt();
+        let first = last_grill_request(h);
+        finish_plain(h, &first, GRILL_ROUND);
+        h.app.input = "1 yes, 2 no, use Postgres".to_owned();
+        h.app.submit_prompt();
+        let second = last_grill_request(h);
+        assert!(
+            second.prompt.contains("use Postgres"),
+            "answers reach round 2"
+        );
+        finish_plain(h, &second, GRILL_DONE);
+        assert_eq!(grill_record(h).next_step(), NextStep::AwaitConfirmation);
+    }
+
+    /// The confined write turn: the fake agent writes the docs, then answers
+    /// with the plan JSON.
+    fn finish_doc_write(h: &mut PlanGateHarness, slug: &str) {
+        let plan_req = requests_with_prefix(&h.sent, "plan-")
+            .pop()
+            .expect("the doc-write plan turn");
+        assert_eq!(
+            plan_req.policy,
+            TurnPolicy::Agent,
+            "the doc write may write"
+        );
+        assert!(plan_req.prompt.contains(&format!("SPEC-{slug}.md")));
+        let ws = h.app.workspace_root.clone();
+        for (dir, name) in [
+            ("docs/specs", format!("SPEC-{slug}.md")),
+            ("docs/plans", format!("PLAN-{slug}.md")),
+        ] {
+            std::fs::create_dir_all(ws.join(dir)).unwrap();
+            std::fs::write(ws.join(dir).join(name), format!("# {slug}\n\nFR-1 login\n")).unwrap();
+        }
+        assert!(h.app.apply_agent_output(triage_output(
+            Agent::Codex,
+            &plan_req,
+            AgentEvent::TextDelta(valid_codex_plan_json().to_owned())
+        )));
+        assert!(h.app.apply_agent_output(triage_output(
+            Agent::Codex,
+            &plan_req,
+            AgentEvent::Completed
+        )));
+    }
+
+    // TC-3900 / FR-3900, FR-3914: `/plan` (even of `hi`) and a complex verdict
+    // start the grill interview; no plan turn and no implement step yet.
+    #[test]
+    fn tc_3900_plan_and_complex_start_interview() {
+        let mut h = grill_harness();
+        h.app.input = "/plan hi".to_owned();
+        h.app.submit_prompt();
+        let grill = grill_requests(&h.sent);
+        assert_eq!(grill.len(), 1, "`/plan hi` interviews too");
+        assert_eq!(grill[0].policy, TurnPolicy::ReadOnly);
+        assert!(grill[0].prompt.contains("<skill name=\"grilling\""));
+        assert!(requests_with_prefix(&h.sent, "plan-").is_empty());
+        assert_eq!(run_phase(&h), GraphRunPhase::Interviewing);
+        finish_plain(&mut h, &grill[0], GRILL_ROUND);
+        assert_eq!(run_phase(&h), GraphRunPhase::AwaitingInterview);
+        assert!(requests_with_prefix(&h.sent, "plan-").is_empty());
+        let record = grill_record(&h);
+        assert_eq!(record.open_questions().len(), 2);
+        let stored = InterviewStore::open_default()
+            .unwrap()
+            .load(&record.interview_id)
+            .expect("record persisted before waiting");
+        assert_eq!(stored.next_step(), NextStep::AwaitAnswers);
+
+        // A complex verdict also interviews instead of planning.
+        let mut h = grill_harness();
+        h.app.input = "build a multi-step feature".to_owned();
+        h.app.submit_prompt();
+        let judge = h.sent.lock().unwrap()[0].1.clone();
+        h.app.apply_agent_output(triage_output(
+            Agent::Codex,
+            &judge,
+            AgentEvent::TextDelta(
+                "{\"route\":\"complex\",\"reason\":\"several steps\"}".to_owned(),
+            ),
+        ));
+        h.app
+            .apply_agent_output(triage_output(Agent::Codex, &judge, AgentEvent::Completed));
+        assert_eq!(grill_requests(&h.sent).len(), 1);
+        assert!(requests_with_prefix(&h.sent, "plan-").is_empty());
+        assert!(h.app.grill.is_some());
+    }
+
+    // TC-3901 / FR-3900, OQ-3900, OQ-3901: trivial, question, simple and
+    // `/direct` prompts never interview.
+    #[test]
+    fn tc_3901_exemptions_and_direct() {
+        for prompt in ["안녕", "what does src/main.rs do?"] {
+            let mut h = grill_harness();
+            h.app.input = prompt.to_owned();
+            h.app.submit_prompt();
+            assert!(grill_requests(&h.sent).is_empty(), "{prompt}");
+            assert!(h.app.grill.is_none(), "{prompt}");
+        }
+
+        // A simple verdict keeps today's path (spec-first stays on its own rules).
+        let mut h = grill_harness();
+        h.app.settings.workflow.spec_first = SpecFirstMode::Full;
+        h.app.input = "rename the helper in src/lib.rs".to_owned();
+        h.app.submit_prompt();
+        let judge = h
+            .sent
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(_, r)| r.turn_id.as_str().starts_with("judge-"))
+            .map(|(_, r)| r.clone());
+        if let Some(judge) = judge {
+            h.app.apply_agent_output(triage_output(
+                Agent::Codex,
+                &judge,
+                AgentEvent::TextDelta("{\"route\":\"simple\",\"reason\":\"one edit\"}".to_owned()),
+            ));
+            h.app
+                .apply_agent_output(triage_output(Agent::Codex, &judge, AgentEvent::Completed));
+        }
+        assert!(grill_requests(&h.sent).is_empty());
+        assert!(h.app.grill.is_none());
+        assert!(
+            h.app
+                .last_graph_run
+                .as_ref()
+                .is_none_or(|run| run.interview.is_none()),
+            "a simple run carries no interview"
+        );
+
+        // `/direct` runs directly.
+        let mut h = grill_harness();
+        h.app.input = "/direct fix the typo in README".to_owned();
+        h.app.submit_prompt();
+        assert!(grill_requests(&h.sent).is_empty());
+        assert!(h.app.grill.is_none());
+        assert!(!plain_requests(&h.sent).is_empty(), "the direct turn ran");
+    }
+
+    // TC-3918 / NFR-3900: exempt paths (trivial, question, simple verdict,
+    // `/direct`) pay only the cheap check: with the grill on they send the
+    // same agent turns as with it off and persist no interview record.
+    #[test]
+    fn tc_3918_exempt_paths_add_no_interview_work() {
+        fn turns(grill: bool, prompt: &str, simple_verdict: bool) -> Vec<String> {
+            let mut h = grill_harness();
+            h.app.settings.workflow.grill_interview = grill;
+            h.app.settings.workflow.spec_first = SpecFirstMode::Full;
+            h.app.input = prompt.to_owned();
+            h.app.submit_prompt();
+            if simple_verdict {
+                let judge = h
+                    .sent
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|(_, r)| r.turn_id.as_str().starts_with("judge-"))
+                    .map(|(_, r)| r.clone())
+                    .expect("a judge turn");
+                h.app.apply_agent_output(triage_output(
+                    Agent::Codex,
+                    &judge,
+                    AgentEvent::TextDelta(
+                        "{\"route\":\"simple\",\"reason\":\"one edit\"}".to_owned(),
+                    ),
+                ));
+                h.app.apply_agent_output(triage_output(
+                    Agent::Codex,
+                    &judge,
+                    AgentEvent::Completed,
+                ));
+            }
+            assert!(h.app.grill.is_none(), "{prompt}");
+            let workspace = dmuxai::workspace::normalize_workspace_path(&h.app.workspace_root)
+                .unwrap_or_else(|_| h.app.workspace_root.display().to_string());
+            let store = InterviewStore::open_default().unwrap();
+            let records = std::fs::read_dir(store.dir())
+                .map(|entries| {
+                    entries
+                        .flatten()
+                        .filter_map(|e| std::fs::read(e.path()).ok())
+                        .filter_map(|bytes| serde_json::from_slice::<InterviewRecord>(&bytes).ok())
+                        .filter(|record| record.workspace == workspace)
+                        .count()
+                })
+                .unwrap_or(0);
+            assert_eq!(records, 0, "no interview record for {prompt}");
+            h.sent
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(agent, request)| {
+                    let prefix = request.turn_id.as_str().split('-').next().unwrap_or("");
+                    let kind = if prefix.chars().all(|c| c.is_ascii_hexdigit()) {
+                        "turn"
+                    } else {
+                        prefix
+                    };
+                    format!("{agent:?} {kind} {:?}", request.policy)
+                })
+                .collect()
+        }
+        for (prompt, simple_verdict) in [
+            ("안녕", false),
+            ("what does src/main.rs do?", false),
+            ("rename the helper in src/lib.rs", true),
+            ("/direct fix the typo in README", false),
+        ] {
+            let on = turns(true, prompt, simple_verdict);
+            assert!(!on.is_empty(), "{prompt}");
+            assert_eq!(on, turns(false, prompt, simple_verdict), "{prompt}");
+        }
+    }
+
+    // TC-3904 / FR-3903: confirm writes the docs; cancel writes none and
+    // restores the prompt; the agent stopping without a confirm never plans.
+    #[test]
+    fn tc_3904_confirm_and_cancel() {
+        // The agent reports the frontier empty: no plan turn until a human confirms.
+        let mut h = grill_harness();
+        grill_to_confirmation(&mut h, "build a login page");
+        assert!(requests_with_prefix(&h.sent, "plan-").is_empty());
+        assert_eq!(run_phase(&h), GraphRunPhase::AwaitingInterview);
+        assert!(
+            last_system(&h.app).contains("SPEC-login-page.md"),
+            "card lists the slugs"
+        );
+        h.app.input = "y".to_owned();
+        h.app.submit_prompt();
+        finish_doc_write(&mut h, "login-page");
+        assert!(h.app.grill.is_none(), "the interview is done");
+        let run = h.app.last_graph_run.as_ref().unwrap();
+        assert_eq!(run.phase, GraphRunPhase::AwaitingApproval);
+        let docs = run
+            .interview
+            .as_ref()
+            .and_then(|l| l.docs.clone())
+            .expect("docs on the run");
+        assert_eq!(docs.spec_path, "docs/specs/SPEC-login-page.md");
+        assert_eq!(docs.plan_path, "docs/plans/PLAN-login-page.md");
+        assert_eq!(docs.spec_hash.len(), 16);
+        let id = run.interview.as_ref().unwrap().interview_id.clone();
+        let stored = InterviewStore::open_default().unwrap().load(&id).unwrap();
+        assert_eq!(stored.status, InterviewStatus::Confirmed);
+        assert_eq!(
+            stored.docs.as_ref().map(|d| d.plan_hash.clone()),
+            Some(docs.plan_hash)
+        );
+
+        // A failed (empty) write never reaches plan approval and can be retried.
+        let mut h = grill_harness();
+        grill_to_confirmation(&mut h, "build a signup page");
+        h.app.input = "/interview confirm".to_owned();
+        h.app.submit_prompt();
+        let plan_req = requests_with_prefix(&h.sent, "plan-").pop().unwrap();
+        h.app.apply_agent_output(triage_output(
+            Agent::Codex,
+            &plan_req,
+            AgentEvent::TextDelta(valid_codex_plan_json().to_owned()),
+        ));
+        h.app.apply_agent_output(triage_output(
+            Agent::Codex,
+            &plan_req,
+            AgentEvent::Completed,
+        ));
+        assert_eq!(run_phase(&h), GraphRunPhase::AwaitingInterview);
+        assert_eq!(grill_record(&h).next_step(), NextStep::WriteDocs);
+        assert!(
+            grill_record(&h)
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("doc write failed")
+        );
+
+        // Cancel mid-interview: nothing written, the prompt comes back.
+        let mut h = grill_harness();
+        h.app.input = "/plan build a profile page".to_owned();
+        h.app.submit_prompt();
+        let first = last_grill_request(&h);
+        finish_plain(&mut h, &first, GRILL_ROUND);
+        let id = grill_record(&h).interview_id;
+        h.app.input = "/interview cancel".to_owned();
+        h.app.submit_prompt();
+        assert!(h.app.grill.is_none());
+        assert_eq!(h.app.input, "build a profile page");
+        assert_eq!(run_phase(&h), GraphRunPhase::Rejected);
+        assert!(requests_with_prefix(&h.sent, "plan-").is_empty());
+        let stored = InterviewStore::open_default().unwrap().load(&id).unwrap();
+        assert_eq!(stored.status, InterviewStatus::Cancelled);
+        assert!(!h.app.workspace_root.join("docs/plans").exists());
+
+        // Ctrl+C on a waiting round cancels the same way.
+        let mut h = grill_harness();
+        h.app.input = "/plan build a feed".to_owned();
+        h.app.submit_prompt();
+        let first = last_grill_request(&h);
+        finish_plain(&mut h, &first, GRILL_ROUND);
+        h.app.cancel_selected();
+        assert!(h.app.grill.is_none());
+        assert_eq!(run_phase(&h), GraphRunPhase::Cancelled);
+    }
+
+    // TC-3908 / FR-3907, FR-3913: after the docs, plan review and spec review
+    // both pass before any implement step starts.
+    #[test]
+    fn tc_3908_both_gates_before_execute() {
+        let mut h = grill_harness();
+        grill_to_confirmation(&mut h, "build a login page with gates");
+        h.app.input = "y".to_owned();
+        h.app.submit_prompt();
+        finish_doc_write(&mut h, "login-page");
+        let run = h.app.last_graph_run.clone().unwrap();
+        assert_eq!(run.phase, GraphRunPhase::AwaitingApproval);
+        let binding = interview_spec_binding(&run.plan).expect("spec bound to the plan");
+        assert_eq!(binding.1, "docs/specs/SPEC-login-page.md");
+        let before = h.sent.lock().unwrap().len();
+
+        // Plan approval alone does not start implement: spec review holds it.
+        let revision = App::current_plan_revision_n(&run).unwrap();
+        h.app
+            .decide_plan(
+                PlanDecisionKind::Approve,
+                run.plan.id.clone(),
+                revision,
+                DecisionBy::Tui,
+            )
+            .expect("plan approved");
+        assert_eq!(
+            h.sent.lock().unwrap().len(),
+            before,
+            "no implement step while the spec review is pending"
+        );
+        let reviews = SpecReviewStore::open_default().unwrap();
+        let review = reviews.load(&run.plan.id).expect("spec review opened");
+        assert_eq!(review.status, ReviewStatus::Pending);
+        assert_eq!(review.spec_paths, vec![binding.1.clone()]);
+
+        // Approving the spec releases implement.
+        reviews
+            .decide(
+                &run.plan.id,
+                &dmuxai::graph::spec_review::DecideRequest {
+                    verdict: dmuxai::graph::spec_review::Verdict::Approve,
+                    text: None,
+                    spec_digest: None,
+                    by: "owner",
+                },
+            )
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(600));
+        h.app.poll_spec_review();
+        // "login" makes the implement step sensitive (FR-944): its own gate.
+        assert!(last_system(&h.app).contains("confirm sensitive step step-1"));
+        h.app.input = "/graph continue".to_owned();
+        h.app.submit_prompt();
+        let after: Vec<AgentRequest> = h.sent.lock().unwrap()[before..]
+            .iter()
+            .map(|(_, r)| r.clone())
+            .collect();
+        assert!(
+            after.iter().any(|r| r.prompt.contains("ship")),
+            "implement starts after both gates: {after:?}"
+        );
+    }
+
+    // TC-3910 / FR-3909, UX-3900: numbered answers, `yes` accepts all,
+    // `/skills done` asks first, an unrelated prompt is refused.
+    #[test]
+    fn tc_3910_tui_interview_panel() {
+        let mut h = grill_harness();
+        h.app.input = "/plan build a login page".to_owned();
+        h.app.submit_prompt();
+        let first = last_grill_request(&h);
+        finish_plain(&mut h, &first, GRILL_ROUND);
+        assert!(
+            last_system(&h.app).contains("Auth provider"),
+            "the round is shown"
+        );
+
+        // Unrelated prompt: refused, input restored, nothing sent.
+        let sent = h.sent.lock().unwrap().len();
+        h.app.input = "also fix the footer".to_owned();
+        h.app.submit_prompt();
+        assert_eq!(h.app.input, "also fix the footer");
+        assert_eq!(h.sent.lock().unwrap().len(), sent);
+        h.app.input = "/direct fix the footer".to_owned();
+        h.app.submit_prompt();
+        assert_eq!(h.app.input, "/direct fix the footer");
+        assert_eq!(h.sent.lock().unwrap().len(), sent);
+        h.app.input.clear();
+
+        // `yes` accepts every recommendation.
+        h.app.input = "yes".to_owned();
+        h.app.submit_prompt();
+        let record = grill_record(&h);
+        let answers = &record.rounds[0].answers;
+        assert_eq!(answers.len(), 2);
+        assert!(
+            answers
+                .iter()
+                .all(|a| a.kind == dmuxai::graph::interview::AnswerKind::AcceptRecommended)
+        );
+        let second = last_grill_request(&h);
+        finish_plain(&mut h, &second, GRILL_ROUND);
+
+        // Numbered answers with push-back and "I don't know".
+        h.app.input = "1 no, because we use SSO, 2 I don't know".to_owned();
+        h.app.submit_prompt();
+        let record = grill_record(&h);
+        let raw = record.rounds[1].raw_answer.clone().unwrap();
+        assert!(raw.contains("SSO"));
+        let third = last_grill_request(&h);
+        finish_plain(&mut h, &third, GRILL_ROUND);
+
+        // `/skills done` asks for confirmation before writing anything.
+        h.app.input = "/skills done".to_owned();
+        h.app.submit_prompt();
+        assert!(last_system(&h.app).contains("(y/n)"));
+        assert!(requests_with_prefix(&h.sent, "plan-").is_empty());
+        h.app.input = "n".to_owned();
+        h.app.submit_prompt();
+        assert!(requests_with_prefix(&h.sent, "plan-").is_empty());
+        h.app.input = "/skills done".to_owned();
+        h.app.submit_prompt();
+        h.app.input = "y".to_owned();
+        h.app.submit_prompt();
+        assert_eq!(
+            requests_with_prefix(&h.sent, "plan-").len(),
+            1,
+            "the wrap-up writes the docs from the answers so far"
+        );
+    }
+
+    // TC-3916 / FR-3915: removing grill-me does not remove the built-in;
+    // only the opt-out skips it, and the opt-out is recorded on the run.
+    #[test]
+    fn tc_3916_builtin_cannot_be_removed_except_opt_out() {
+        let mut h = stage_skill_harness("[stages.planner]\nskills = []\n");
+        h.app.settings.workflow.grill_interview = true;
+        pin_test_state_dir();
+        h.app.input = "/plan --skills=-grill-me build a login page".to_owned();
+        h.app.submit_prompt();
+        let grill = grill_requests(&h.sent);
+        assert_eq!(grill.len(), 1, "the built-in grill still runs");
+        assert!(grill[0].prompt.contains("<skill name=\"grilling\""));
+        assert!(
+            !grill[0].prompt.contains("GRILL-BODY"),
+            "the workspace grill-me was removed"
+        );
+
+        // `--no-grill` skips and is recorded.
+        let mut h = stage_skill_harness("[stages.planner]\nskills = []\n");
+        h.app.settings.workflow.grill_interview = true;
+        h.app.headless_no_grill = true;
+        h.app.input = "/plan build a login page".to_owned();
+        h.app.submit_prompt();
+        assert!(grill_requests(&h.sent).is_empty());
+        assert_eq!(requests_with_prefix(&h.sent, "plan-").len(), 1);
+        let run_id = h.app.last_graph_run.as_ref().unwrap().plan.id.clone();
+        assert_eq!(
+            h.app
+                .grill_links
+                .get(&run_id)
+                .and_then(|l| l.opt_out.clone())
+                .as_deref(),
+            Some("--no-grill")
+        );
+
+        // `grill_interview = "off"` skips too.
+        let mut h = stage_skill_harness("[workflow]\ngrill_interview = \"off\"\n");
+        assert!(!h.app.settings.workflow.grill_interview);
+        h.app.input = "/plan build a login page".to_owned();
+        h.app.submit_prompt();
+        assert!(grill_requests(&h.sent).is_empty());
+        let run_id = h.app.last_graph_run.as_ref().unwrap().plan.id.clone();
+        assert_eq!(
+            h.app
+                .grill_links
+                .get(&run_id)
+                .and_then(|l| l.opt_out.clone())
+                .as_deref(),
+            Some("config")
         );
     }
 }
