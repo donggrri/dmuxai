@@ -513,11 +513,23 @@ body.board-modal-open {
 }
 
 .board-rules-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
   border: 1px solid var(--line);
   border-radius: 6px;
   padding: 0.5rem;
   font-size: 0.8rem;
   background: var(--bg-panel);
+  max-height: 50vh;
+  overflow-y: auto;
+}
+
+.board-rules-actions {
+  position: sticky;
+  bottom: 0;
+  background: var(--bg-panel);
+  padding-top: 0.35rem;
 }
 
 .board-rules-panel[hidden] {

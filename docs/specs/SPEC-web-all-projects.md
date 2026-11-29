@@ -32,6 +32,7 @@ Out of scope: editing another repo's conversation without opening it, other OS u
 | FR-2984 | Must | The dashboard has an "All projects" entry showing projects with counts and an active-run marker; selecting a project shows its conversations and runs; selecting one shows a read-only transcript or run detail (live for active runs) with a "read-only" badge. |
 | FR-2985 | Must | In a `--web` host, "Open project" opens that `canonical_path` in-process (the SPEC-web-default-mode attach/switch path) and then loads the selected conversation (`load_conversation` command for the new `ws`). In view-only `serve` and for missing folders the button is disabled with a hint. |
 | FR-2986 | Must | Files are located only from the validated repo key under this user's state and data bases; no request path or query value is joined to a filesystem path. |
+| FR-4105 | Must | In the All projects detail, the `Conversations` and `Runs` headings each render directly above their own list (`#all-projects-conversations`, `#all-projects-runs`) in the same column, so a heading is never detached from or shown over the other list. This holds when switching projects and when either list is empty (the list shows an empty-state line under its heading) (#408.1). |
 | NFR-2980 | Must | Listing uses bounded queries (counts and latest rows, no full transcript scan) and is cached for 5 s; other requests have no added cost; benchmark within 10% (#301), numbers in the PR. |
 
 ## 5. Acceptance scenarios and test design
@@ -41,7 +42,7 @@ Out of scope: editing another repo's conversation without opening it, other OS u
 | TC-2981 | FR-2981 | `tc_2981_global_projects_lists_repos_from_state_and_data_bases` |
 | TC-2982 | FR-2982 | `tc_2982_global_conversation_run_detail_and_stream_read_only_bad_keys_404` |
 | TC-2983 | FR-2983 | `tc_2983_global_responses_mask_secrets` |
-| TC-2984 | FR-2984 | `tc_2984_all_projects_view_renders_projects_conversations_runs` |
+| TC-2984 | FR-2984, FR-4105 | `tc_2984_all_projects_view_renders_projects_conversations_runs` (also asserts each heading sits directly above its own list) |
 | TC-2985 | FR-2985 | `tc_2985_open_project_attaches_and_loads_conversation_disabled_in_serve` |
 | TC-2986 | FR-2986 | `tc_2986_valid_repo_key_blocks_traversal` |
 | TC-2987 | NFR-2980 | `tc_2987_global_listing_is_cached_and_bounded` |

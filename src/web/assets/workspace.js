@@ -358,10 +358,24 @@
         setReason('', '');
         updateSwitchButton();
       }
-      var startDir = isWithinBrowseRoots(state.current)
-        ? state.current
-        : (state.browseRoots[0] || state.current || '');
-      loadDirs(startDir);
+      if (isWithinBrowseRoots(state.current)) {
+        loadDirs(state.current);
+      } else {
+        var list = $('workspace-dirs');
+        var browsePathEl = $('workspace-browse-path');
+        var upBtn = $('workspace-up');
+        if (browsePathEl) { browsePathEl.textContent = abbreviateHome(state.current || ''); }
+        if (upBtn) { upBtn.disabled = true; }
+        if (list) {
+          list.replaceChildren();
+          var rootsText = state.browseRoots.length > 0 ? state.browseRoots.join(', ') : '(none)';
+          list.appendChild(el(
+            'div',
+            'ws-dir-empty',
+            'Current workspace is outside the browse roots (' + rootsText + '; configure [workspace] browse_roots).'
+          ));
+        }
+      }
     });
   }
 

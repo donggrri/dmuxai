@@ -561,6 +561,12 @@ with sync_playwright() as p:
             timeout=10000)
         out['locked'] = state(page)
 
+    # FR-4102: the browser starts at the current workspace (<tmp>/ws), so go Up
+    # to <tmp> and enter home/ before picking plain/.
+    page.wait_for_function("() => !document.getElementById('workspace-up').disabled", timeout=10000)
+    page.click('#workspace-up')
+    page.locator('#workspace-browser .workspace-dir-btn[data-path$="/home"]').click()
+
     # A DIRECTORIES pick fills the path, then Up fills the parent path.
     page.locator('#workspace-browser .workspace-dir-btn[data-path$="/plain"]').click()
     page.wait_for_function(

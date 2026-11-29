@@ -117,8 +117,11 @@ def open_more(pg):
 def set_left_dock(pg, enabled):
     is_open = pg.eval_on_selector("#sessions-sidebar", "e => e.classList.contains('open')")
     if is_open != enabled:
-        open_more(pg)
-        pg.eval_on_selector("#sessions-toggle", "e => e.click()")
+        if enabled:
+            open_more(pg)
+            pg.eval_on_selector("#sessions-toggle", "e => e.click()")
+        else:
+            pg.eval_on_selector("#sessions-close", "e => e.click()")
 
 def close_right_sidebar(pg, width):
     is_open = pg.eval_on_selector("#sidebar", "e => e.classList.contains('open')")

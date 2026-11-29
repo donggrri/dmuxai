@@ -752,6 +752,25 @@ mod tests {
             assert!(contrast(var_value(&vars, "btn-text"), btn_bg) >= 3.0);
             assert!(contrast(var_value(&vars, "btn-primary-text"), btn_bg) >= 3.0);
 
+            // NFR-600 / FR-4107: accent text, danger/error text, and failed
+            // badges meet WCAG AA 4.5:1 against their surfaces in both themes.
+            for surface in ["bg", "bg-panel", "bg-chip"] {
+                let surface_bg = var_value(&vars, surface);
+                for fg in ["accent", "err", "error-text", "danger-text"] {
+                    assert!(
+                        contrast(var_value(&vars, fg), surface_bg) >= 4.5,
+                        "{theme}: --{fg}/--{surface} below 4.5"
+                    );
+                }
+            }
+            assert!(
+                contrast(
+                    var_value(&vars, "badge-failed-text"),
+                    var_value(&vars, "badge-failed-bg")
+                ) >= 4.5,
+                "{theme}: --badge-failed-text/--badge-failed-bg below 4.5"
+            );
+
             // NFR-600: text on the accent is black or white, whichever gives
             // the higher WCAG contrast.
             let accent = var_value(&vars, "accent");
@@ -3152,5 +3171,56 @@ mod tests {
                 "{name} must react to snapshot view-only transitions"
             );
         }
+    }
+
+    // TC-833 / FR-4100 (#403): clearing #docs-filter captures and restores
+    // pre-filter expansion state and resets tree._lastSig so the full tree renders.
+    #[test]
+    fn tc_833_docs_filter_clear_restores_tree() {
+        assert!(DOCS_JS.contains("preFilterExpanded"));
+        assert!(DOCS_JS.contains("tree._lastSig = null;"));
+        assert!(DOCS_JS.contains("loadSidebarState().expanded"));
+    }
+
+    // TC-1511 / UX-4100 (#405): built-in skill rows render read-only with source
+    // `builtin`, and an explanatory empty state appears when no [stages] skills
+    // are configured (but not when the fetch failed).
+    #[test]
+    fn tc_1511_builtin_skill_rows_and_empty_state() {
+        assert!(SKILLS_JS.contains("skills-row-builtin"));
+        assert!(SKILLS_JS.contains("skills-source-badge"));
+        assert!(SKILLS_JS.contains("skills-empty"));
+        assert!(SKILLS_JS.contains("if (!error && !hasConfigured)"));
+        assert!(SKILLS_JS.contains("grilling"));
+    }
+
+    // TC-862 / FR-4103 / UX-4103 (#407) + FR-4104 (#402) + FR-4105/FR-4106 (#408).
+    #[test]
+    fn tc_862_session_sidebar_and_layout_fixes_assets() {
+        // #407: explicit chevron toggle button with aria-expanded; sessions-toggle
+        // opens without closing an already-open sidebar; optimistic header update.
+        assert!(SESSION_JS.contains("sessions-group-toggle"));
+        assert!(SESSION_JS.contains("sessions-group-chevron"));
+        assert!(SESSION_JS.contains("if (!sessionsOpen)"));
+        assert!(SESSION_JS.contains("session.conversation_id = c.id;"));
+
+        // #402: board-rules-panel sits before board-kanban and has sticky actions.
+        let rules_pos = INDEX_HTML
+            .find("id=\"board-rules-panel\"")
+            .expect("board-rules-panel in index.html");
+        let kanban_pos = INDEX_HTML
+            .find("id=\"board-kanban\"")
+            .expect("board-kanban in index.html");
+        assert!(
+            rules_pos < kanban_pos,
+            "FR-4104: #board-rules-panel must appear before #board-kanban"
+        );
+        assert!(BOARD_CSS.contains(".board-rules-actions"));
+        assert!(BOARD_JS.contains("scrollIntoView"));
+
+        // #408: All projects sub-col flex column + agent-prompt-preview pre-wrap.
+        assert!(APP_CSS.contains(".all-projects-sub-col"));
+        assert!(APP_CSS.contains(".agent-prompt-preview"));
+        assert!(APP_CSS.contains("white-space: pre-wrap;"));
     }
 }

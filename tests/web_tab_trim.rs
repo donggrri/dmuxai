@@ -497,7 +497,7 @@ fn tc_2825_reset_layout() {
     );
     click_until_truthy(
         &mut session,
-        "(() => { if (document.body.classList.contains('left-sidebar-open')) document.getElementById('sessions-toggle').click(); })()",
+        "(() => { if (document.body.classList.contains('left-sidebar-open')) document.getElementById('sessions-close').click(); })()",
         "!document.body.classList.contains('left-sidebar-open')",
         "sessions sidebar closed",
         20,

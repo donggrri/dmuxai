@@ -79,10 +79,33 @@
     if (error) { root.appendChild(el('p', 'memory-error', error)); }
     var rows = (data && data.rows) || [];
     var stages = (data && data.stages) || [];
+    var hasConfigured = stages.some(function (entry) {
+      return Array.isArray(entry.skills) && entry.skills.length > 0;
+    });
+    if (!error && !hasConfigured) {
+      root.appendChild(el(
+        'p',
+        'hint skills-empty',
+        'No [stages] skills are configured in dmuxai.toml. Built-in skills such as grilling are always active.'
+      ));
+    }
     var table = el('table', 'skills-table');
     var head = el('tr');
     ['Stage', 'Skills (comma separated)', 'Status', ''].forEach(function (t) { head.appendChild(el('th', '', t)); });
     table.appendChild(head);
+    rows.filter(function (r) { return r.readonly || r.source === 'builtin'; }).forEach(function (r) {
+      var tr = el('tr', 'skills-row-builtin');
+      tr.dataset.source = r.source || 'builtin';
+      tr.appendChild(el('td', 'skills-stage', r.stage));
+      var tdSkill = el('td', 'skills-builtin-name');
+      tdSkill.appendChild(document.createTextNode(r.skill + ' '));
+      tdSkill.appendChild(el('span', 'skills-source-badge', r.source || 'builtin'));
+      tr.appendChild(tdSkill);
+      var st = r.status + (r.origin ? ' (' + r.origin + ')' : '');
+      tr.appendChild(el('td', 'skills-status', st));
+      tr.appendChild(el('td', 'skills-actions', ''));
+      table.appendChild(tr);
+    });
     stages.forEach(function (entry) {
       var tr = el('tr');
       tr.appendChild(el('td', 'skills-stage', entry.stage));
