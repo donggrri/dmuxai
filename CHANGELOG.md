@@ -17,6 +17,7 @@ All notable changes to dmuxai are listed here. Versions follow
 
 ### Changed
 
+- Dashboard: a **Settings** button opens a Settings view with tabs (General: theme, accent, reset layout; Agent picks; Runners; Memory; Skills; System prompts), and the left sidebar becomes navigation (Chat, Board, Graph, Runs, Diff, All projects above the session list, open by default on wide screens); the top bar is now sidebar toggle, Workspace, Settings and the More menu is gone (SPEC-dashboard-settings-sidebar FR-4320..FR-4327, #433).
 - Dashboard: the board card dialog now uses most of the screen (`min(1600px, 90vw)` x `90vh`) and its work-session log and chat scroll inside it (SPEC-dashboard-agent-pick FR-4316, #431).
 - MISSION model policy: Cursor may run any non-fast model the user picks (Sonnet, Opus, Gemini Neon, flash models, etc.); `composer-2.5` stays the default for graph nodes, subagents, routing and repo graph files, and `*-fast` stays blocked. Docs only; the runtime policy already allowed this (SPEC-model-policy FR-310, FR-2180).
 

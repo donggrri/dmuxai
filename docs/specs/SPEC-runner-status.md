@@ -19,7 +19,7 @@ Users cannot see whether the agent CLIs DmuxAI drives (cursor-agent, agy) are in
 - `dmuxai runners status [--json] [--agent ID]`, `dmuxai runners enable|disable <id>`.
 - User-config key `[runners.<id>] enabled` (default true) that removes a runner from headless run admission and graph routing.
 - `GET /api/runners/status`, `POST /api/runners/enabled`, MCP tool `runners_status`.
-- Dashboard Runners panel (More menu): status badge, Refresh, enable switch.
+- Dashboard Runners panel (Settings → Runners, SPEC-dashboard-settings-sidebar FR-4325): status badge, Refresh, enable switch.
 
 ### Out of scope / non-goals
 
@@ -63,7 +63,7 @@ Status row fields: `id`, `label`, `probe` (bool, false when no probe exists), `e
 | FR-3308 | Must | Given `dmuxai runners enable|disable <id>` | Writes `[runners.<id>] enabled = false` (disable) or removes the key (enable) in the user config with a comment-preserving edit and an atomic write that keeps the file mode; prints the new state (`--json`: `{ "ok": true, "runner": id, "enabled": bool }`). Idempotent. | Unknown runner id exits 3; an unparseable user config or a non-table `runners` value exits 1 with the file untouched. | TC-3307, TC-3305 |
 | FR-3309 | Must | Given the dashboard HTTP API | `GET /api/runners/status[?agent=ID][&refresh=1]` returns the FR-3306 JSON and is read-only. `POST /api/runners/enabled` with `{ "runner": ID, "enabled": bool }` performs the FR-3308 write and returns the updated row. Both sit behind the same auth and host middleware as other `/api/*` routes. | Unknown runner gives 400; no body field can reach a path or command. | TC-3308 |
 | FR-3310 | Must | Given an MCP client | Tool `runners_status` (optional `agent`) returns the FR-3306 JSON using the cache; it has no write counterpart. | Unknown agent returns exit code 3 mapped like `models`. | TC-3309 |
-| FR-3311 | Must | Given the dashboard More menu | A Runners entry opens a panel listing every runner with a status badge (Ready, Not logged in, Not installed, Unknown, Error, Disabled), version, masked account, hint, a Refresh button and an enable switch that calls FR-3309. The panel loads status only when opened or refreshed. | While loading the badge shows Checking; a failed request shows an error line and keeps the previous rows. Text is inserted with `textContent` only. | TC-3310 |
+| FR-3311 | Must | Given the dashboard Settings view (was the More menu; SPEC-dashboard-settings-sidebar FR-4325) | A Runners entry opens a panel listing every runner with a status badge (Ready, Not logged in, Not installed, Unknown, Error, Disabled), version, masked account, hint, a Refresh button and an enable switch that calls FR-3309. The panel loads status only when opened or refreshed. | While loading the badge shows Checking; a failed request shows an error line and keeps the previous rows. Text is inserted with `textContent` only. | TC-3310 |
 | NFR-3310 | Must | Given dashboard startup, a run, a graph node or plain `dmuxai runners` | No runner status probe process is spawned. Probes happen only for the commands and endpoints above. | None. | TC-3311 |
 | NFR-3311 | Must | Given any probe | argv is limited to the sets in FR-3300..FR-3302, stdin is null, a 10 s timeout kills the child, and no credential, token or config file of a CLI is opened by DmuxAI. | None. | TC-3303 |
 
