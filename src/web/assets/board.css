@@ -216,10 +216,11 @@ body.board-modal-open {
 .board-drawer {
   position: relative;
   z-index: 1;
-  width: min(960px, 92vw);
+  width: min(1600px, 90vw);
   max-width: 100%;
+  height: 90vh;
   max-height: 90vh;
-  overflow: auto;
+  overflow: hidden;
   overflow-x: hidden;
   box-sizing: border-box;
   background: var(--bg-panel);
@@ -231,6 +232,16 @@ body.board-modal-open {
   gap: 0.75rem;
   color: var(--text);
   box-shadow: 0 12px 36px rgba(0, 0, 0, 0.45);
+}
+
+.board-drawer-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  overflow-x: hidden;
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
 }
 
 .board-modal-header {
@@ -717,7 +728,9 @@ body.board-modal-open {
   cursor: pointer;
 }
 
-.board-chat-resume {
+.board-chat-resume,
+.board-chat-agent,
+.board-chat-model {
   font-size: 0.8rem;
   max-width: 12rem;
 }
@@ -752,7 +765,22 @@ body.board-modal-open {
 
   .board-drawer {
     width: 96vw;
+    height: 94vh;
     max-height: 94vh;
+  }
+}
+
+@media (max-width: 640px) {
+  .board-drawer-wrap {
+    padding: 8px;
+  }
+
+  .board-drawer {
+    width: 100%;
+    max-width: 100%;
+    height: 94vh;
+    max-height: 94vh;
+    overflow-x: hidden;
   }
 }
 /* SPEC-md-viewer-chat FR-3840: chat docked beside the Markdown viewer for a
@@ -850,17 +878,22 @@ body.board-modal-open {
 
 .md-viewer-chat-actions {
   display: flex;
+  flex-wrap: wrap;
   gap: 0.5rem;
   align-items: center;
   justify-content: end;
 }
 
-.md-viewer-chat-resume {
+.md-viewer-chat-resume,
+.md-viewer-chat-agent,
+.md-viewer-chat-model {
   font-size: 0.8rem;
-  max-width: 12rem;
+  max-width: 10rem;
 }
 
 .md-viewer-chat-resume[hidden],
+.md-viewer-chat-agent[hidden],
+.md-viewer-chat-model[hidden],
 .md-viewer-chat-status[hidden] {
   display: none;
 }

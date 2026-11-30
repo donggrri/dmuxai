@@ -39,6 +39,12 @@ var boardLastFocus = null;
 var boardLastFocusItemId = null;
 var boardNeedsFocus = false;
 var boardSpecNotice = null;
+var BOARD_ASK_AGENT_PREFIX = 'dmuxai.askAgent.';
+var BOARD_ASK_QUOTA_RE = /quota|rate\s*limit|\b429\b|\b401\b|\b403\b|unauthorized|not logged in|sign in|login|auth/i;
+var BOARD_ASK_FAILED_RE = /ask failed|error:/i;
+var BOARD_ASK_QUOTA_HINT = 'Agent unavailable (quota or login). Pick another agent and send again.';
+var boardAskRunners = null;
+var boardAskRunnersFetched = false;
 var BOARD_SPEC_VERDICT_LABELS = {
   approved: 'Spec approved',
   changes_requested: 'Changes requested',
@@ -56,6 +62,83 @@ function boardApiUrl(path) {
     return window.dmuxaiApiUrl(path);
   }
   return path;
+}
+
+function boardAskAgentKey(item) {
+  var ws = item && item.workspace && item.workspace.path ? String(item.workspace.path) : '';
+  var name = ws ? boardBasename(ws) : '';
+  return BOARD_ASK_AGENT_PREFIX + (name || 'default');
+}
+
+function boardLoadAskAgent(item) {
+  try {
+    var raw = window.localStorage.getItem(boardAskAgentKey(item));
+    if (raw) {
+      var parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object') {
+        return {
+          agent: typeof parsed.agent === 'string' ? parsed.agent : '',
+          model: typeof parsed.model === 'string' ? parsed.model : ''
+        };
+      }
+    }
+  } catch (err) { /* ignore */ }
+  return { agent: '', model: '' };
+}
+
+function boardSaveAskAgent(item, agent, model) {
+  try {
+    window.localStorage.setItem(
+      boardAskAgentKey(item),
+      JSON.stringify({ agent: agent || '', model: model || '' })
+    );
+  } catch (err) { /* ignore */ }
+}
+
+function boardFormatAskError(msg) {
+  var text = msg ? String(msg) : 'Ask failed';
+  if (BOARD_ASK_QUOTA_RE.test(text) && text.indexOf(BOARD_ASK_QUOTA_HINT) === -1) {
+    return text + ' \u2014 ' + BOARD_ASK_QUOTA_HINT;
+  }
+  return text;
+}
+
+function boardPopulateAskAgentSelect(sel, runners, preferred) {
+  if (!sel) { return; }
+  sel.textContent = '';
+  var defOpt = document.createElement('option');
+  defOpt.value = '';
+  defOpt.textContent = 'Planner (default)';
+  sel.appendChild(defOpt);
+  var found = false;
+  if (Array.isArray(runners)) {
+    for (var i = 0; i < runners.length; i++) {
+      var r = runners[i];
+      if (!r || !r.id || r.enabled === false) { continue; }
+      var opt = document.createElement('option');
+      opt.value = r.id;
+      opt.textContent = r.label || r.id;
+      sel.appendChild(opt);
+      if (preferred && r.id === preferred) { found = true; }
+    }
+  }
+  sel.value = found ? preferred : '';
+}
+
+function boardFetchAskRunnersOnce() {
+  if (!boardLaunchAllowed || boardAskRunnersFetched) { return; }
+  boardAskRunnersFetched = true;
+  boardFetchJson('GET', '/api/runners/status').then(function (data) {
+    var list = data && Array.isArray(data.runners) ? data.runners : (Array.isArray(data) ? data : []);
+    boardAskRunners = list;
+    var sel = document.getElementById('board-chat-agent');
+    if (sel && boardSelectedItem) {
+      var saved = boardLoadAskAgent(boardSelectedItem);
+      boardPopulateAskAgentSelect(sel, boardAskRunners, saved.agent);
+    }
+  }).catch(function () {
+    boardAskRunners = [];
+  });
 }
 
 function boardEl(tag, className, text) {
@@ -828,6 +911,8 @@ function boardCloseDrawer() {
   boardSelectedId = null;
   boardSelectedItem = null;
   boardPlanConflictId = null;
+  boardAskRunnersFetched = false;
+  boardAskRunners = null;
   if (focusTarget && focusTarget.isConnected && typeof focusTarget.focus === 'function') {
     try { focusTarget.focus(); } catch (err) { /* ignore */ }
   } else if (fallbackId) {
@@ -1100,7 +1185,25 @@ function boardRenderDrawer(item) {
     if (boardCountPlannerMessages(item) > pendingAsk.baselineCount) {
       delete boardAskPending[item.id];
       boardStopAskPoll(item.id);
-      pendingAsk = null;
+      var lastPlanner = null;
+      if (Array.isArray(item.thread)) {
+        for (var pi = item.thread.length - 1; pi >= 0; pi--) {
+          if (item.thread[pi] && item.thread[pi].from === 'planner') {
+            lastPlanner = item.thread[pi].text || '';
+            break;
+          }
+        }
+      }
+      if (lastPlanner && BOARD_ASK_FAILED_RE.test(lastPlanner) && BOARD_ASK_QUOTA_RE.test(lastPlanner)) {
+        pendingAsk = {
+          baselineCount: pendingAsk.baselineCount,
+          error: boardFormatAskError(lastPlanner),
+          startedAtMs: pendingAsk.startedAtMs
+        };
+        boardAskPending[item.id] = pendingAsk;
+      } else {
+        pendingAsk = null;
+      }
     } else if (Date.now() - pendingAsk.startedAtMs >= BOARD_ASK_TIMEOUT_MS) {
       boardStopAskPoll(item.id);
       pendingAsk.error = 'No answer yet \u2014 check the thread later';
@@ -1415,6 +1518,32 @@ function boardRenderDrawer(item) {
   send.id = 'board-chat-send';
   chatActions.appendChild(send);
 
+  var savedAskAgent = boardLoadAskAgent(item);
+  var agentSel = document.createElement('select');
+  agentSel.id = 'board-chat-agent';
+  agentSel.className = 'board-chat-agent';
+  agentSel.setAttribute('aria-label', 'Agent');
+  boardPopulateAskAgentSelect(agentSel, boardAskRunners, savedAskAgent.agent);
+  agentSel.hidden = !boardLaunchAllowed;
+  chatActions.appendChild(agentSel);
+
+  var modelInput = document.createElement('input');
+  modelInput.type = 'text';
+  modelInput.id = 'board-chat-model';
+  modelInput.className = 'board-chat-model';
+  modelInput.placeholder = 'model (default)';
+  modelInput.setAttribute('aria-label', 'Model');
+  modelInput.value = savedAskAgent.model || '';
+  modelInput.hidden = !boardLaunchAllowed;
+  chatActions.appendChild(modelInput);
+
+  agentSel.addEventListener('change', function () {
+    boardSaveAskAgent(item, agentSel.value, modelInput.value.trim());
+  });
+  modelInput.addEventListener('change', function () {
+    boardSaveAskAgent(item, agentSel.value, modelInput.value.trim());
+  });
+
   var resumeSel = document.createElement('select');
   resumeSel.id = 'board-chat-resume';
   resumeSel.className = 'board-chat-resume';
@@ -1473,6 +1602,12 @@ function boardRenderDrawer(item) {
   chat.appendChild(askBusy);
   drawer.appendChild(chat);
 
+  var drawerBody = boardEl('div', 'board-drawer-body');
+  while (drawer.children.length > 1) {
+    drawerBody.appendChild(drawer.children[1]);
+  }
+  drawer.appendChild(drawerBody);
+
   send.addEventListener('click', function () { boardSendChat(item.id); });
   reviseBtn.addEventListener('click', function () { boardAskPlanner(item.id, true); });
   ta.addEventListener('keydown', function (e) {
@@ -1517,6 +1652,15 @@ function boardAskPlanner(id, revise) {
   }
   boardStartAskPoll(id);
   var askBody = { text: text, revise: !!revise };
+  var agentSel = document.getElementById('board-chat-agent');
+  var modelInput = document.getElementById('board-chat-model');
+  var chosenAgent = agentSel && !agentSel.hidden ? agentSel.value : '';
+  var chosenModel = modelInput && !modelInput.hidden ? modelInput.value.trim() : '';
+  if (chosenAgent) {
+    askBody.agent = chosenAgent;
+    if (chosenModel) { askBody.model = chosenModel; }
+  }
+  if (item) { boardSaveAskAgent(item, chosenAgent, chosenModel); }
   var resumeSel = document.getElementById('board-chat-resume');
   if (!revise && resumeSel && !resumeSel.hidden) { askBody.resume = resumeSel.value; }
   boardFetchJson('POST', '/api/board/' + encodeURIComponent(id) + '/ask', askBody).then(function () {
@@ -1527,7 +1671,7 @@ function boardAskPlanner(id, revise) {
     }
   }).catch(function (err) {
     boardStopAskPoll(id);
-    var msg = (err && err.message) ? err.message : 'Ask failed';
+    var msg = boardFormatAskError((err && err.message) ? err.message : 'Ask failed');
     boardAskPending[id] = {
       baselineCount: baselineCount,
       error: msg,
@@ -1674,6 +1818,9 @@ function boardOpenDrawer(id, skipPush) {
     boardLastFocus = document.activeElement;
     boardLastFocusItemId = id;
     boardNeedsFocus = true;
+    boardAskRunnersFetched = false;
+    boardAskRunners = null;
+    boardFetchAskRunnersOnce();
   }
   if (boardPlanConflictId !== id) {
     boardPlanConflictId = null;
