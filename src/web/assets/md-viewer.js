@@ -4,6 +4,10 @@
    with a chat docked beside it for board item files (SPEC-md-viewer-chat). */
 (function () {
   var TOKEN_KEY = 'dmuxai.token';
+  var ASK_AGENT_STORAGE_PREFIX = 'dmuxai.askAgent.';
+  var ASK_QUOTA_AUTH_RE = /quota|rate\s*limit|\b429\b|\b401\b|\b403\b|unauthorized|not logged in|sign in|login|auth/i;
+  var ASK_FAILED_RE = /ask failed|error:/i;
+  var ASK_QUOTA_AUTH_HINT = 'Agent unavailable (quota or login). Pick another agent and send again.';
   var SKIP_TAGS = { A: true, SCRIPT: true, STYLE: true, TEXTAREA: true, INPUT: true };
   var CHAT_POLL_MS = 3000;
   var CHAT_TIMEOUT_MS = 15 * 60 * 1000;
@@ -34,6 +38,70 @@
       return window.dmuxaiApiUrl(path);
     }
     return path;
+  }
+
+  function askAgentStorageKey(wsPath) {
+    var name = '';
+    if (wsPath) {
+      var parts = String(wsPath).replace(/[\\/]+$/, '').split(/[\\/]/);
+      name = parts[parts.length - 1] || '';
+    }
+    return ASK_AGENT_STORAGE_PREFIX + (name || 'default');
+  }
+
+  function loadSavedAskAgent(wsPath) {
+    try {
+      var raw = window.localStorage.getItem(askAgentStorageKey(wsPath));
+      if (raw) {
+        var parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object') {
+          return {
+            agent: typeof parsed.agent === 'string' ? parsed.agent : '',
+            model: typeof parsed.model === 'string' ? parsed.model : ''
+          };
+        }
+      }
+    } catch (err) { /* ignore */ }
+    return { agent: '', model: '' };
+  }
+
+  function saveAskAgent(wsPath, agent, model) {
+    try {
+      window.localStorage.setItem(
+        askAgentStorageKey(wsPath),
+        JSON.stringify({ agent: agent || '', model: model || '' })
+      );
+    } catch (err) { /* ignore */ }
+  }
+
+  function formatAskError(msg) {
+    var text = msg ? String(msg) : 'Ask failed';
+    if (ASK_QUOTA_AUTH_RE.test(text) && text.indexOf(ASK_QUOTA_AUTH_HINT) === -1) {
+      return text + ' \u2014 ' + ASK_QUOTA_AUTH_HINT;
+    }
+    return text;
+  }
+
+  function populateAskAgentSelect(sel, runners, preferred) {
+    if (!sel) { return; }
+    sel.textContent = '';
+    var defOpt = document.createElement('option');
+    defOpt.value = '';
+    defOpt.textContent = 'Planner (default)';
+    sel.appendChild(defOpt);
+    var found = false;
+    if (Array.isArray(runners)) {
+      for (var i = 0; i < runners.length; i++) {
+        var r = runners[i];
+        if (!r || !r.id || r.enabled === false) { continue; }
+        var opt = document.createElement('option');
+        opt.value = r.id;
+        opt.textContent = r.label || r.id;
+        sel.appendChild(opt);
+        if (preferred && r.id === preferred) { found = true; }
+      }
+    }
+    sel.value = found ? preferred : '';
   }
 
   function hasSkippedAncestor(node, rootEl) {
@@ -304,12 +372,25 @@
     state.sendBtn.disabled = false;
     if (chat !== state) { return; }
     if (error) {
-      setChatStatus(error, true);
+      setChatStatus(formatAskError(error), true);
       return;
     }
     state.thread = item.thread;
     renderChatThread();
-    setChatStatus('', false);
+    var lastPlanner = null;
+    if (Array.isArray(item.thread)) {
+      for (var i = item.thread.length - 1; i >= 0; i--) {
+        if (item.thread[i] && item.thread[i].from === 'planner') {
+          lastPlanner = item.thread[i].text || '';
+          break;
+        }
+      }
+    }
+    if (lastPlanner && ASK_FAILED_RE.test(lastPlanner) && ASK_QUOTA_AUTH_RE.test(lastPlanner)) {
+      setChatStatus(formatAskError(lastPlanner), true);
+    } else {
+      setChatStatus('', false);
+    }
     if (typeof state.ctx.onItem === 'function') { state.ctx.onItem(item); }
     // FR-3844: show the edited file.
     if (wasEdit && currentPath) { loadFile(currentPath); }
@@ -348,6 +429,13 @@
     if (!text) { return; }
     var edit = state.mode === 'edit';
     var body = { text: text, file: currentPath };
+    var chosenAgent = state.agentSel ? state.agentSel.value : '';
+    var chosenModel = state.modelInput ? state.modelInput.value.trim() : '';
+    if (chosenAgent) {
+      body.agent = chosenAgent;
+      if (chosenModel) { body.model = chosenModel; }
+    }
+    saveAskAgent(state.ctx.workspace, chosenAgent, chosenModel);
     if (!state.resumeSel.hidden) { body.resume = state.resumeSel.value; }
     if (edit) { body.mode = 'edit'; }
     state.pending = { edit: edit, baseline: plannerCount(state.thread), startedAtMs: Date.now() };
@@ -367,7 +455,7 @@
         state.pending = null;
         state.sendBtn.disabled = false;
         if (chat !== state) { return; }
-        setChatStatus((err && err.message) ? err.message : 'Ask failed', true);
+        setChatStatus(formatAskError((err && err.message) ? err.message : 'Ask failed'), true);
       });
   }
 
@@ -403,6 +491,30 @@
     panel.appendChild(input);
 
     var actions = chatEl('div', 'md-viewer-chat-actions');
+    var savedAskAgent = loadSavedAskAgent(ctx.workspace);
+    var agentSel = document.createElement('select');
+    agentSel.id = 'md-viewer-chat-agent';
+    agentSel.className = 'md-viewer-chat-agent';
+    agentSel.setAttribute('aria-label', 'Agent');
+    populateAskAgentSelect(agentSel, null, savedAskAgent.agent);
+    actions.appendChild(agentSel);
+
+    var modelInput = document.createElement('input');
+    modelInput.type = 'text';
+    modelInput.id = 'md-viewer-chat-model';
+    modelInput.className = 'md-viewer-chat-model';
+    modelInput.placeholder = 'model (default)';
+    modelInput.setAttribute('aria-label', 'Model');
+    modelInput.value = savedAskAgent.model || '';
+    actions.appendChild(modelInput);
+
+    agentSel.addEventListener('change', function () {
+      saveAskAgent(ctx.workspace, agentSel.value, modelInput.value.trim());
+    });
+    modelInput.addEventListener('change', function () {
+      saveAskAgent(ctx.workspace, agentSel.value, modelInput.value.trim());
+    });
+
     var resumeSel = document.createElement('select');
     resumeSel.id = 'md-viewer-chat-resume';
     resumeSel.className = 'md-viewer-chat-resume';
@@ -438,6 +550,8 @@
       input: input,
       askBtn: askBtn,
       editBtn: editBtn,
+      agentSel: agentSel,
+      modelInput: modelInput,
       resumeSel: resumeSel,
       sendBtn: sendBtn,
       statusEl: statusEl,
@@ -446,6 +560,15 @@
       pollTimer: null
     };
     setChatMode('ask');
+    if (typeof ctx.fetchJson === 'function') {
+      var chatRef = chat;
+      ctx.fetchJson('GET', '/api/runners/status').then(function (data) {
+        if (chat !== chatRef) { return; }
+        var list = data && Array.isArray(data.runners) ? data.runners : (Array.isArray(data) ? data : []);
+        var saved = loadSavedAskAgent(ctx.workspace);
+        populateAskAgentSelect(agentSel, list, saved.agent);
+      }).catch(function () { /* keep default option */ });
+    }
     askBtn.addEventListener('click', function () { setChatMode('ask'); });
     editBtn.addEventListener('click', function () { setChatMode('edit'); });
     sendBtn.addEventListener('click', function (e) {

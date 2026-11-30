@@ -489,7 +489,49 @@ pub fn spawn_child_dmuxai(
     timeout: Duration,
     state_root: &Path,
 ) -> Result<ChildOutcome, BoardError> {
-    spawn_child_dmuxai_for_item(workspace, args, stdin_prompt, timeout, state_root, None)
+    spawn_child_dmuxai_for_item_with_env(
+        workspace,
+        args,
+        stdin_prompt,
+        timeout,
+        state_root,
+        None,
+        &[],
+    )
+}
+
+fn spawn_child_dmuxai_with_env(
+    workspace: &Path,
+    args: &[String],
+    stdin_prompt: &str,
+    timeout: Duration,
+    state_root: &Path,
+    extra_env: &[(&str, String)],
+) -> Result<ChildOutcome, BoardError> {
+    spawn_child_dmuxai_for_item_with_env(
+        workspace,
+        args,
+        stdin_prompt,
+        timeout,
+        state_root,
+        None,
+        extra_env,
+    )
+}
+
+/// Extra env vars for a `--revise` child run (SPEC-dashboard-agent-pick FR-4313).
+pub(crate) fn revise_child_env(agent: Option<&str>) -> Vec<(&'static str, String)> {
+    match agent.map(str::trim).filter(|a| !a.is_empty()) {
+        Some(raw) => {
+            let canon = crate::runner_id::canonical_runner_id(raw);
+            if canon.is_empty() {
+                Vec::new()
+            } else {
+                vec![(crate::settings::ROUTING_DEFAULT_AGENT_ENV, canon)]
+            }
+        }
+        None => Vec::new(),
+    }
 }
 
 /// How often a running board child's item is checked for a pending spec review.
@@ -516,12 +558,35 @@ pub fn spawn_child_dmuxai_for_item(
     state_root: &Path,
     board_item: Option<(&Path, &str)>,
 ) -> Result<ChildOutcome, BoardError> {
+    spawn_child_dmuxai_for_item_with_env(
+        workspace,
+        args,
+        stdin_prompt,
+        timeout,
+        state_root,
+        board_item,
+        &[],
+    )
+}
+
+fn spawn_child_dmuxai_for_item_with_env(
+    workspace: &Path,
+    args: &[String],
+    stdin_prompt: &str,
+    timeout: Duration,
+    state_root: &Path,
+    board_item: Option<(&Path, &str)>,
+    extra_env: &[(&str, String)],
+) -> Result<ChildOutcome, BoardError> {
     let bin = resolve_child_bin()?;
     let mut cmd = Command::new(&bin);
     cmd.args(args);
     apply_child_cwd(&mut cmd, workspace);
     apply_child_env_policy(&mut cmd);
     apply_state_dir_env(&mut cmd, state_root);
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
     let run_id = std::env::var(crate::term::policy::RUN_ID_ENV)
         .ok()
         .filter(|v| !v.trim().is_empty())
@@ -952,11 +1017,24 @@ fn plan_ask_resume(
             ))),
         };
     };
-    let agent = params
+    let explicit_agent = params
         .agent
-        .clone()
-        .filter(|a| !a.trim().is_empty())
-        .or_else(|| default_ask_agent(link))
+        .as_deref()
+        .map(str::trim)
+        .filter(|a| !a.is_empty());
+    let session_agent = default_ask_agent(link);
+    // SPEC-dashboard-agent-pick FR-4313: an explicit agent differing from the
+    // work-session agent skips auto-resume and runs a normal ask on the chosen agent.
+    if params.resume == ResumeMode::Auto
+        && let (Some(explicit), Some(sess)) = (explicit_agent, session_agent.as_deref())
+        && crate::runner_id::canonical_runner_id(explicit)
+            != crate::runner_id::canonical_runner_id(sess)
+    {
+        return Ok(None);
+    }
+    let agent = explicit_agent
+        .map(str::to_owned)
+        .or(session_agent)
         .ok_or_else(|| {
             BoardError::Usage("cannot tell which agent did the work; pass --agent".to_owned())
         })?;
@@ -1345,7 +1423,15 @@ pub fn ask_item_execute_report(
         "--json".to_owned(),
         "-".to_owned(),
     ];
-    let outcome = spawn_child_dmuxai(&workspace, &args, &prompt, timeout, &params.state_root)?;
+    let extra_env = revise_child_env(params.agent.as_deref());
+    let outcome = spawn_child_dmuxai_with_env(
+        &workspace,
+        &args,
+        &prompt,
+        timeout,
+        &params.state_root,
+        &extra_env,
+    )?;
     append_ask_link(
         store,
         &params.id,
@@ -5829,5 +5915,102 @@ exit 0
         let plain =
             crate::runs_view::run_detail(&journal, Some(&h.ws), "5555555555555555", 0).unwrap();
         assert!(plain["interview"].is_null());
+    }
+
+    // TC-4313 (SPEC-dashboard-agent-pick FR-4313)
+    #[test]
+    fn tc_4313_explicit_agent_overrides_resume_and_revise_routing() {
+        let dir = tempdir().unwrap();
+        let store = BoardStore::open(dir.path().join("board")).unwrap();
+        let ws = dir.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let mut item = store
+            .add(crate::board::AddItemRequest {
+                title: "Agent override".to_owned(),
+                kind: crate::board::Kind::Feature,
+                summary: "Test FR-4313".to_owned(),
+                grade: None,
+                lane: None,
+                source_bot: None,
+                source_channel: None,
+                source_ref: None,
+                workspace: Some(ws.clone()),
+                recommendation: None,
+                options: Vec::new(),
+                plan_hash: None,
+                key: None,
+                by: "owner".to_owned(),
+                state_root: dir.path().to_path_buf(),
+            })
+            .unwrap();
+        item.sessions.push(crate::board::SessionLink {
+            kind: crate::board::SessionKind::Run,
+            started_ms: 1,
+            ended_ms: Some(2),
+            workspace_path: ws.to_string_lossy().into_owned(),
+            conversation_id: Some("conv-1".to_owned()),
+            run_id: None,
+            graph_id: None,
+            agent: Some("cursor".to_owned()),
+            model: None,
+            mode: None,
+            status: crate::board::SessionStatus::Completed,
+            exit_code: Some(0),
+            md_paths: Vec::new(),
+        });
+
+        // Differing explicit agent skips resume.
+        let diff_params = AskParams {
+            id: item.id.clone(),
+            text: "hi".to_owned(),
+            revise: false,
+            agent: Some("codex".to_owned()),
+            model: None,
+            by: "owner".to_owned(),
+            state_root: dir.path().to_path_buf(),
+            resume: crate::board::resume::ResumeMode::Auto,
+        };
+        assert!(
+            plan_ask_resume(&store, &item, &diff_params)
+                .unwrap()
+                .is_none(),
+            "differing explicit agent must skip resume"
+        );
+
+        // Same agent (via alias) keeps resume.
+        let same_params = AskParams {
+            agent: Some("cursor-agent".to_owned()),
+            ..diff_params
+        };
+        assert!(
+            plan_ask_resume(&store, &item, &same_params)
+                .unwrap()
+                .is_some(),
+            "matching explicit agent should still resume"
+        );
+
+        // Revise child gets DMUXAI_ROUTING_DEFAULT_AGENT when agent is set, empty when omitted.
+        assert_eq!(
+            revise_child_env(Some("cursor")),
+            vec![(
+                crate::settings::ROUTING_DEFAULT_AGENT_ENV,
+                crate::runner_id::CURSOR_RUNNER_ID.to_owned()
+            )]
+        );
+        assert!(revise_child_env(None).is_empty());
+        assert!(revise_child_env(Some("  ")).is_empty());
+
+        // Settings honour DMUXAI_ROUTING_DEFAULT_AGENT (non-empty only, canonicalized).
+        let mut settings = crate::settings::DmuxSettings::default();
+        settings.apply_routing_default_agent_env(Some("cursor"));
+        assert_eq!(
+            settings.routing_default_agent.as_deref(),
+            Some(crate::runner_id::CURSOR_RUNNER_ID)
+        );
+        settings.apply_routing_default_agent_env(Some("  "));
+        assert_eq!(
+            settings.routing_default_agent.as_deref(),
+            Some(crate::runner_id::CURSOR_RUNNER_ID)
+        );
     }
 }

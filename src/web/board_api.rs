@@ -738,6 +738,59 @@ async fn board_lane(
     }
 }
 
+/// Validate `agent` and `model` for `POST /api/board/{id}/ask` (SPEC-dashboard-agent-pick FR-4312).
+fn validate_board_ask_agent_and_model(
+    store: &BoardStore,
+    id: &str,
+    agent: Option<&str>,
+    model: Option<&str>,
+) -> Result<(), BoardError> {
+    let raw_agent = agent.map(str::trim).filter(|s| !s.is_empty());
+    let raw_model = model.map(str::trim).filter(|s| !s.is_empty());
+    if raw_agent.is_none() && raw_model.is_none() {
+        return Ok(());
+    }
+    let workspace = store
+        .get(id)
+        .ok()
+        .and_then(|item| item.workspace.path)
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let settings = crate::settings::DmuxSettings::load(&workspace);
+    let _ = crate::custom_agent::install_registry(settings.custom_agents.clone());
+
+    let resolved_agent = if let Some(target) = raw_agent {
+        let target_canon = crate::runner_id::canonical_runner_id(target);
+        let known = crate::agent_api::runner_ids(&settings)
+            .iter()
+            .any(|(rid, _)| crate::runner_id::canonical_runner_id(rid) == target_canon);
+        if !known {
+            return Err(BoardError::Usage(format!("unknown runner: {target}")));
+        }
+        Some(target_canon)
+    } else {
+        settings
+            .board
+            .planner_agent_and_model()
+            .0
+            .map(|a| crate::runner_id::canonical_runner_id(&a))
+            .filter(|a| !a.is_empty())
+    };
+
+    if let Some(m) = raw_model {
+        if let Some(runner) = resolved_agent.as_deref() {
+            crate::model_policy::validate_model_for_runner(runner, m).map_err(BoardError::Usage)?;
+        } else if m.to_ascii_lowercase().ends_with("-fast") {
+            return Err(BoardError::Usage(format!(
+                "fast models are blocked by policy: {m}"
+            )));
+        }
+    }
+
+    Ok(())
+}
+
 #[derive(Deserialize)]
 struct AskBody {
     text: String,
@@ -813,6 +866,12 @@ async fn board_ask(
     };
     let extra = crate::board::runner::AskExtra::new(body.file, edit);
     match with_store(board_base.clone(), move |store| {
+        validate_board_ask_agent_and_model(
+            store,
+            &params.id,
+            params.agent.as_deref(),
+            params.model.as_deref(),
+        )?;
         crate::board::runner::ask_item_prepare_with(store, params, extra)
     })
     .await
@@ -3605,5 +3664,76 @@ mod tests {
         assert!(js.contains("board-drawer-open-chat"));
         assert!(js.contains("boardIsVerdictOption"));
         assert!(js.contains("Approved / Rejected (use Approve or Reject)"));
+    }
+
+    // TC-4312 (SPEC-dashboard-agent-pick FR-4312)
+    #[tokio::test]
+    async fn tc_4312_board_ask_rejects_unknown_agent_and_fast_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = BoardStore::open(dir.path().join("board")).unwrap();
+        let ws = dir.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let item = store
+            .add(AddItemRequest {
+                title: "Ask validation".to_owned(),
+                kind: Kind::Feature,
+                summary: "Test FR-4312".to_owned(),
+                grade: None,
+                lane: None,
+                source_bot: None,
+                source_channel: None,
+                source_ref: None,
+                workspace: Some(ws.clone()),
+                recommendation: None,
+                options: Vec::new(),
+                plan_hash: None,
+                key: None,
+                by: "owner".to_owned(),
+                state_root: dir.path().to_path_buf(),
+            })
+            .unwrap();
+        let app = router(
+            dir.path().join("board"),
+            dir.path().to_path_buf(),
+            true,
+            &WebAccess::legacy_token_required(String::new(), None),
+        );
+
+        let post_ask = |payload: serde_json::Value| {
+            axum::http::Request::builder()
+                .method("POST")
+                .uri(format!("/api/board/{}/ask", item.id))
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(payload.to_string()))
+                .unwrap()
+        };
+
+        // Unknown agent -> 400, no thread message / no child run.
+        let resp = app
+            .clone()
+            .oneshot(post_ask(serde_json::json!({
+                "text": "hello",
+                "agent": "no-such-runner-xyz"
+            })))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+        assert!(body["error"].as_str().is_some(), "{body}");
+        assert!(store.get(&item.id).unwrap().thread.is_empty());
+
+        // *-fast model -> 400, no thread message / no child run.
+        let resp = app
+            .oneshot(post_ask(serde_json::json!({
+                "text": "hello",
+                "agent": "cursor",
+                "model": "composer-2.5-fast"
+            })))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+        assert!(body["error"].as_str().is_some(), "{body}");
+        assert!(store.get(&item.id).unwrap().thread.is_empty());
     }
 }

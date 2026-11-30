@@ -7,6 +7,7 @@ All notable changes to dmuxai are listed here. Versions follow
 
 ### Added
 
+- Dashboard: pick the agent (and optional model) for board card Send / Ask & revise plan and file chat Ask / Edit; options are the enabled runners, `*-fast` models are refused, the last choice is remembered per workspace, and quota/login errors suggest switching agents (SPEC-dashboard-agent-pick FR-4310..FR-4315, #430).
 - Run diff artifact (SPEC-run-diff-artifact, #328): headless runs record workspace changes as `diff.patch` plus manifest `diff` (diffstat, capped file list, optional masked patch); disable with `[runs] capture_diff = false`. `dmuxai runs show` gains a `Changes:` block and `--patch`; MCP `runs_show` accepts `include_patch`; HTTP adds `diff` on `GET /api/runs/{id}` and `GET /api/runs/{id}/patch` (`text/plain`); dashboard Runs detail shows Changes with a View patch toggle.
 
 - Web model menu & TUI picker: add user-config-only `[models] hide_flash = true` (default `false`) to hide flash models from the model menu (including after **Load models**) and TUI F2 picker without changing the existing fast-model block policy (SPEC-open-model-lists FR-3921, #400).
@@ -16,6 +17,7 @@ All notable changes to dmuxai are listed here. Versions follow
 
 ### Changed
 
+- Dashboard: the board card dialog now uses most of the screen (`min(1600px, 90vw)` x `90vh`) and its work-session log and chat scroll inside it (SPEC-dashboard-agent-pick FR-4316, #431).
 - MISSION model policy: Cursor may run any non-fast model the user picks (Sonnet, Opus, Gemini Neon, flash models, etc.); `composer-2.5` stays the default for graph nodes, subagents, routing and repo graph files, and `*-fast` stays blocked. Docs only; the runtime policy already allowed this (SPEC-model-policy FR-310, FR-2180).
 
 ### Security

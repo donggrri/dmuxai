@@ -2905,7 +2905,7 @@ mod tests {
 
         assert!(BOARD_CSS.contains("align-items: center"));
         assert!(BOARD_CSS.contains("justify-content: center"));
-        assert!(BOARD_CSS.contains("min(960px, 92vw)"));
+        assert!(BOARD_CSS.contains("min(1600px, 90vw)"));
         assert!(BOARD_CSS.contains("max-height: 90vh"));
         assert!(BOARD_CSS.contains("overflow: auto"));
         assert!(BOARD_CSS.contains("body.board-modal-open"));
@@ -3241,5 +3241,86 @@ mod tests {
         );
         assert!(SESSION_JS.contains("/api/spec-reviews/"));
         assert!(SESSION_JS.contains("chat-aux-spec-review"));
+    }
+
+    // TC-4310 (SPEC-dashboard-agent-pick FR-4310, FR-4311, FR-4314)
+    #[test]
+    fn tc_4310_board_and_file_chat_have_agent_picker_and_send_agent() {
+        for (name, js, agent_id, model_id) in [
+            ("board.js", BOARD_JS, "board-chat-agent", "board-chat-model"),
+            (
+                "md-viewer.js",
+                MD_VIEWER_JS,
+                "md-viewer-chat-agent",
+                "md-viewer-chat-model",
+            ),
+        ] {
+            assert!(js.contains(agent_id), "{name} missing {agent_id}");
+            assert!(js.contains(model_id), "{name} missing {model_id}");
+            assert!(
+                js.contains("Planner (default)"),
+                "{name} missing default option"
+            );
+            assert!(
+                js.contains("model (default)"),
+                "{name} missing model placeholder"
+            );
+            assert!(
+                js.contains("/api/runners/status"),
+                "{name} missing /api/runners/status"
+            );
+            assert!(
+                js.contains("r.enabled === false"),
+                "{name} missing enabled runner filter"
+            );
+            assert!(
+                js.contains("dmuxai.askAgent."),
+                "{name} missing localStorage key prefix"
+            );
+            assert!(
+                js.contains("if (chosenAgent)"),
+                "{name} must only send agent/model when chosen"
+            );
+        }
+        assert!(BOARD_JS.contains("agentSel.hidden = !boardLaunchAllowed"));
+        assert!(BOARD_JS.contains("modelInput.hidden = !boardLaunchAllowed"));
+    }
+
+    // TC-4315 (SPEC-dashboard-agent-pick FR-4315)
+    #[test]
+    fn tc_4315_quota_error_shows_pick_agent_hint() {
+        let hint = "Agent unavailable (quota or login). Pick another agent and send again.";
+        for (name, js) in [("board.js", BOARD_JS), ("md-viewer.js", MD_VIEWER_JS)] {
+            assert!(js.contains(hint), "{name} missing quota/auth hint");
+            assert!(
+                js.contains("quota|rate\\s*limit|\\b429\\b|\\b401\\b|\\b403\\b|unauthorized|not logged in|sign in|login|auth"),
+                "{name} missing quota/auth regex"
+            );
+            assert!(
+                js.contains("/ask failed|error:/i"),
+                "{name} missing ask-failed regex"
+            );
+        }
+        assert!(BOARD_JS.contains("var BOARD_ASK_FAILED_RE = /ask failed|error:/i;"));
+        assert!(BOARD_JS.contains(
+            "lastPlanner && BOARD_ASK_FAILED_RE.test(lastPlanner) && BOARD_ASK_QUOTA_RE.test(lastPlanner)"
+        ));
+        assert!(MD_VIEWER_JS.contains("var ASK_FAILED_RE = /ask failed|error:/i;"));
+        assert!(MD_VIEWER_JS.contains(
+            "lastPlanner && ASK_FAILED_RE.test(lastPlanner) && ASK_QUOTA_AUTH_RE.test(lastPlanner)"
+        ));
+    }
+
+    // TC-4316 (SPEC-dashboard-agent-pick FR-4316, NFR-4310)
+    #[test]
+    fn tc_4316_board_dialog_is_viewport_sized_and_scrolls_inside() {
+        assert!(BOARD_CSS.contains("width: min(1600px, 90vw)"));
+        assert!(BOARD_CSS.contains("height: 90vh"));
+        assert!(BOARD_CSS.contains("max-height: 90vh"));
+        assert!(BOARD_CSS.contains(".board-drawer-body"));
+        assert!(BOARD_CSS.contains("min-height: 0"));
+        assert!(BOARD_CSS.contains("overflow: auto"));
+        assert!(BOARD_CSS.contains("@media (max-width: 640px)"));
+        assert!(BOARD_JS.contains("board-drawer-body"));
     }
 }

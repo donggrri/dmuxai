@@ -16,6 +16,9 @@ use crate::workspace_trust::{
 #[doc(hidden)]
 pub use crate::state_path::test_env_lock;
 
+/// Env var overriding `[routing] default_agent` for board `--revise` runs (SPEC-dashboard-agent-pick FR-4313).
+pub const ROUTING_DEFAULT_AGENT_ENV: &str = "DMUXAI_ROUTING_DEFAULT_AGENT";
+
 /// Default UI mode for plain `dmuxai` (FR-2970).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DefaultUiMode {
@@ -1255,8 +1258,21 @@ impl DmuxSettings {
         ) {
             settings.web_theme.require_token = true;
         }
+        settings.apply_routing_default_agent_env(
+            std::env::var(ROUTING_DEFAULT_AGENT_ENV).ok().as_deref(),
+        );
         settings.dedupe_warnings();
         settings
+    }
+
+    /// Env override for `[routing] default_agent` (SPEC-dashboard-agent-pick FR-4313).
+    pub(crate) fn apply_routing_default_agent_env(&mut self, raw: Option<&str>) {
+        if let Some(val) = raw {
+            let canon = crate::runner_id::canonical_runner_id(val);
+            if !canon.is_empty() {
+                self.routing_default_agent = Some(canon);
+            }
+        }
     }
 
     /// SPEC-jira-todos FR-2400: merge one `[jira]` table, validating each key.
