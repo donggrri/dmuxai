@@ -298,6 +298,15 @@
               <button id="accent-reset" type="button" class="btn accent-reset" title="Reset layout">Reset layout</button>
             </div>
           </div>
+          <div class="settings-row">
+            <div class="settings-row-copy">
+              <div class="settings-row-label">Quit dmuxai</div>
+              <div class="settings-row-hint">Stops the TUI and the dashboard</div>
+            </div>
+            <div class="settings-row-control">
+              <button id="settings-quit" type="button" class="btn btn-danger" data-parity="quit">Quit</button>
+            </div>
+          </div>
         </div>
       </div>
       <div id="settings-panel-agent-picks" class="settings-tabpanel" role="tabpanel" aria-labelledby="settings-tab-agent-picks" hidden>
@@ -331,9 +340,11 @@
   <div class="sidebar-header sessions-header">
     <h2 class="sessions-heading">Sessions</h2>
     <div class="sessions-header-actions">
-      <button id="sessions-new" type="button" class="btn btn-primary btn-small" data-parity="new">New</button>
       <button id="sessions-close" type="button" class="btn sidebar-close" aria-label="Close sessions sidebar">&times;</button>
     </div>
+  </div>
+  <div class="sessions-new-row">
+    <button id="sessions-new" type="button" class="btn btn-primary sessions-new" data-parity="new">+ New conversation</button>
   </div>
   <div class="sessions-toolbar">
     <label class="field-label" for="sessions-filter">Filter</label>
