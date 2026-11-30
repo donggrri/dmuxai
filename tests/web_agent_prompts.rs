@@ -9,7 +9,7 @@ use common::{prepare, run_probe, setup_env, start_web};
 
 // TC-1720 (FR-1706): panel renders and saves in owner mode (`dmuxai --web`).
 // View-only `dmuxai serve` disabling agent-prompts write controls is covered by
-// TC-3755 (`tests/web_dashboard_views.rs`).
+// TC-4325 (`tests/web_dashboard_views.rs`).
 #[test]
 #[ignore = "needs Chrome/Chromium; run with --ignored"]
 fn tc_1720_agent_prompts_panel_renders_in_headless_chrome() {
@@ -27,9 +27,9 @@ with sync_playwright() as p:
     b = p.chromium.launch(executable_path=sys.argv[1], args=["--no-sandbox"])
     pg = b.new_page(viewport={"width": 1400, "height": 900}, bypass_csp=True)
     pg.goto(sys.argv[2])
-    pg.wait_for_selector("#more-toggle", timeout=15000)
-    pg.eval_on_selector("#more-toggle", "e => e.click()")
-    pg.wait_for_selector("#more-menu:not([hidden])", timeout=5000)
+    pg.wait_for_selector("#settings-toggle", timeout=15000)
+    pg.click("#settings-toggle")
+    pg.wait_for_selector("#settings:not([hidden])", timeout=5000)
     pg.click("#agent-prompts-toggle")
     pg.wait_for_selector("#agent-prompts-popover:not([hidden])", timeout=15000)
     pg.wait_for_function("document.querySelectorAll('.agent-prompt-row').length >= 1", timeout=15000)

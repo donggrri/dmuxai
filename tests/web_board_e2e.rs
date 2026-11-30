@@ -521,11 +521,14 @@ chrome, url, item_id = sys.argv[1], sys.argv[2], sys.argv[3]
 
 def open_board(page):
     page.goto(url, wait_until='domcontentloaded', timeout=20000)
-    if page.locator('#sessions-sidebar.open').count():
-        page.click('#sessions-close')
-    page.wait_for_selector('#board-toggle', timeout=20000)
+    page.wait_for_selector('#board-toggle', state='attached', timeout=20000)
+    # Board is in the navigation sidebar; close the sidebar once the view is open.
+    if not page.locator('#sessions-sidebar.open').count():
+        page.click('#sessions-toggle')
     page.click('#board-toggle')
     page.wait_for_selector('#board:not([hidden])', timeout=20000)
+    if page.locator('#sessions-sidebar.open').count():
+        page.click('#sessions-close')
     page.wait_for_selector(
         '.board-decision-card[data-item-id="' + item_id + '"]', timeout=20000)
 
@@ -615,7 +618,9 @@ with sync_playwright() as p:
     still = page.evaluate("() => document.getElementById('board-drawer-wrap').classList.contains('open')")
     assert still
 
-    page.locator('#board .center-view-head').click(position={{'x': 4, 'y': 4}}, force=True)
+    # The dialog covers 90vw; click the head's right end, outside the dialog.
+    head = page.locator('#board .center-view-head').bounding_box()
+    page.locator('#board .center-view-head').click(position={{'x': head['width'] - 4, 'y': 4}}, force=True)
     expect_closed()
 
     browser.close()
@@ -1475,8 +1480,8 @@ fn tc_3609_runners_panel_status_masking_and_enable_toggle() {
     let open_runners = r##"
 def open_runners_panel(page):
     page.goto(url, wait_until='domcontentloaded', timeout=20000)
-    page.click('#more-toggle')
-    page.wait_for_selector('#more-menu:not([hidden])', timeout=20000)
+    page.click('#settings-toggle')
+    page.wait_for_selector('#settings:not([hidden])', timeout=20000)
     page.click('#runners-toggle')
     page.wait_for_selector('#runners-popover:not([hidden])', timeout=20000)
     page.wait_for_function(
@@ -2230,10 +2235,13 @@ with sync_playwright() as p:
     page = browser.new_page(viewport={"width": 1280, "height": 800})
     page.on("request", on_request)
     page.goto(url, wait_until='domcontentloaded', timeout=20000)
-    if page.locator('#sessions-sidebar.open').count():
-        page.click('#sessions-close')
+    page.wait_for_selector('#board-toggle', state='attached', timeout=20000)
+    if not page.locator('#sessions-sidebar.open').count():
+        page.click('#sessions-toggle')
     page.click('#board-toggle')
     page.wait_for_selector('#board:not([hidden])', timeout=20000)
+    if page.locator('#sessions-sidebar.open').count():
+        page.click('#sessions-close')
     page.click('#board-rules-toggle')
     page.wait_for_selector('#board-rules-panel:not([hidden])', timeout=10000)
     page.wait_for_function(
@@ -2425,8 +2433,10 @@ with sync_playwright() as p:
     loads = []
     page.on("framenavigated", lambda f: loads.append(f.url) if f == page.main_frame else None)
     page.goto(url, wait_until='domcontentloaded', timeout=20000)
-    if page.locator('#sessions-sidebar.open').count():
-        page.click('#sessions-close')
+    page.wait_for_selector('#chat-toggle', state='attached', timeout=20000)
+    # Board and Chat are in the navigation sidebar; keep it open.
+    if not page.locator('#sessions-sidebar.open').count():
+        page.click('#sessions-toggle')
     page.wait_for_selector('#chat-toggle', timeout=20000)
     page.wait_for_timeout(500)
     out['conns_chat'] = established(port_hex)
@@ -2720,11 +2730,14 @@ chrome, url = sys.argv[1], sys.argv[2]
 
 def open_board_view(page):
     page.goto(url, wait_until='domcontentloaded', timeout=20000)
-    if page.locator('#sessions-sidebar.open').count():
-        page.click('#sessions-close')
-    page.wait_for_selector('#board-toggle', timeout=20000)
+    page.wait_for_selector('#board-toggle', state='attached', timeout=20000)
+    # Board is in the navigation sidebar; close the sidebar once the view is open.
+    if not page.locator('#sessions-sidebar.open').count():
+        page.click('#sessions-toggle')
     page.click('#board-toggle')
     page.wait_for_selector('#board:not([hidden])', timeout=20000)
+    if page.locator('#sessions-sidebar.open').count():
+        page.click('#sessions-close')
     page.wait_for_function(
         "() => !!document.querySelector('#board-kanban .board-lane, #board-my-decisions .board-my-row')",
         timeout=20000)

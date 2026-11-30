@@ -1,9 +1,10 @@
-//! Dashboard top bar views (SPEC-dashboard-feature-coverage FR-3754, FR-3755).
+//! Dashboard views (SPEC-dashboard-feature-coverage FR-3754,
+//! SPEC-dashboard-settings-sidebar FR-4325, FR-4327).
 //!
-//! TC-3754 Chat button returns from every view; TC-3755 More menu. Needs
-//! Chrome/Chromium and python Playwright, so the tests are `#[ignore]`d (and
-//! print `SKIP`, passing, without them); run with
-//! `cargo test --test web_dashboard_views -- --ignored`.
+//! TC-3754 Chat button returns from every view; TC-4325 Settings panels render
+//! inline and keep their view-only behaviour. Needs Chrome/Chromium and python
+//! Playwright, so the tests are `#[ignore]`d (and print `SKIP`, passing,
+//! without them); run with `cargo test --test web_dashboard_views -- --ignored`.
 
 #![cfg(unix)]
 
@@ -33,15 +34,16 @@ def open_page(p):
     page = browser.new_page(viewport={"width": 1400, "height": 900})
     page.goto(url, wait_until='domcontentloaded', timeout=20000)
     page.wait_for_selector('#session textarea.session-input', timeout=20000)
-    # Sessions sidebar docks open on wide screens; keep it out of the way.
-    if page.locator('#sessions-sidebar.open').count():
-        page.click('#sessions-close')
+    # The view buttons are in the navigation sidebar (FR-4321); keep it open.
+    if not page.locator('#sessions-sidebar.open').count():
+        page.click('#sessions-toggle')
+    page.wait_for_selector('#sessions-sidebar.open', timeout=5000)
     return browser, page
 
-def open_more(page):
-    if page.get_attribute('#more-toggle', 'aria-expanded') != 'true':
-        page.click('#more-toggle')
-    page.wait_for_selector('#more-menu:not([hidden])', timeout=5000)
+def open_settings(page):
+    if not visible(page, '#settings'):
+        page.click('#settings-toggle')
+    page.wait_for_selector('#settings:not([hidden])', timeout=5000)
 "##;
 
 // TC-3754 (FR-3754)
@@ -64,14 +66,14 @@ fn tc_3754_chat_button_returns_from_every_view() {
     let script = format!(
         r##"{PROBE_COMMON}
 # Center views overlay the chat (position: fixed); at most one may be open.
-PANELS = ['#docs', '#graph', '#board', '#runs', '#all-projects']
-# (toggle id, panel selector or popover, needs the More menu)
+PANELS = ['#docs', '#graph', '#board', '#runs', '#all-projects', '#settings']
+# (toggle id, panel selector, Settings tab)
 VIEWS = [
     ('board-toggle', '#board', False),
     ('runs-toggle', '#runs', False),
     ('diff-toggle', '#docs', False),
-    ('graph-toggle', '#graph', True),
-    ('all-projects-toggle', '#all-projects', True),
+    ('graph-toggle', '#graph', False),
+    ('all-projects-toggle', '#all-projects', False),
     ('memory-toggle', '#memory-popover', True),
     ('skills-toggle', '#skills-popover', True),
 ]
@@ -83,26 +85,28 @@ with sync_playwright() as p:
         "() => (document.querySelector('#session')?.innerText || '').includes('seed question')",
         timeout=20000)
     out["chat_initial_pressed"] = page.get_attribute('#chat-toggle', 'aria-pressed')
-    for toggle, panel, in_more in VIEWS:
-        if in_more:
-            open_more(page)
+    for toggle, panel, in_settings in VIEWS:
+        if in_settings:
+            open_settings(page)
         page.click('#' + toggle)
         page.wait_for_function(
             "(sel) => {{ const e = document.querySelector(sel); return e && !e.hidden; }}",
             arg=panel, timeout=10000)
         row = {{"toggle": toggle}}
-        row["pressed_open"] = page.get_attribute('#' + toggle, 'aria-pressed')
+        # A Settings tab is pressed through the Settings button.
+        pressed = 'settings-toggle' if in_settings else toggle
+        row["pressed_open"] = page.get_attribute('#' + pressed, 'aria-pressed')
+        if in_settings:
+            row["tab_selected"] = page.get_attribute('#' + toggle, 'aria-selected')
         row["chat_pressed_open"] = page.get_attribute('#chat-toggle', 'aria-pressed')
         row["panel_visible"] = visible(page, panel)
         row["visible_panels"] = [s for s in PANELS if visible(page, s)]
-        if in_more and page.get_attribute('#more-toggle', 'aria-expanded') == 'true':
-            page.keyboard.press('Escape')
         page.click('#chat-toggle')
         page.wait_for_function(
             "() => document.getElementById('chat-toggle').getAttribute('aria-pressed') === 'true'",
             timeout=10000)
         row["chat_pressed_after"] = page.get_attribute('#chat-toggle', 'aria-pressed')
-        row["toggle_pressed_after"] = page.get_attribute('#' + toggle, 'aria-pressed')
+        row["toggle_pressed_after"] = page.get_attribute('#' + pressed, 'aria-pressed')
         row["panel_visible_after"] = visible(page, panel)
         row["visible_panels_after"] = [s for s in PANELS if visible(page, s)]
         row["session_visible_after"] = visible(page, '#session')
@@ -123,15 +127,20 @@ print(json.dumps(out))
     assert_eq!(views.len(), 7, "{result}");
     for row in views {
         // Open: the view toggle is pressed, Chat is not, and the view shows
-        // (a center view alone; the memory/skills popovers sit over the chat).
+        // (a center view alone; Memory and Skills are tabs of Settings).
         assert_eq!(row["pressed_open"], "true", "{row}");
         assert_eq!(row["chat_pressed_open"], "false", "{row}");
         assert_eq!(row["panel_visible"], true, "{row}");
         let toggle = row["toggle"].as_str().unwrap();
-        let popover = toggle == "memory-toggle" || toggle == "skills-toggle";
-        if popover {
-            // Memory and Skills are popovers over the chat, not center views.
-            assert_eq!(row["visible_panels"], serde_json::json!([]), "{row}");
+        let settings_tab = toggle == "memory-toggle" || toggle == "skills-toggle";
+        if settings_tab {
+            // Memory and Skills are tabs inside the Settings center view.
+            assert_eq!(row["tab_selected"], "true", "{row}");
+            assert_eq!(
+                row["visible_panels"],
+                serde_json::json!(["#settings"]),
+                "{row}"
+            );
         } else {
             assert_eq!(
                 row["visible_panels"],
@@ -154,10 +163,10 @@ print(json.dumps(out))
     }
 }
 
-// TC-3755 (FR-3755)
+// TC-4325 (FR-4325, FR-4327)
 #[test]
 #[ignore = "needs Chrome and playwright; run with --ignored"]
-fn tc_3755_more_menu_opens_closes_and_respects_view_only() {
+fn tc_4325_settings_panels_inline_and_view_only() {
     let Some((chrome, python)) = prepare() else {
         return;
     };
@@ -165,114 +174,88 @@ fn tc_3755_more_menu_opens_closes_and_respects_view_only() {
     env.write_chat_agents_config("");
     let (guard, url) = start_web(&env, &[]);
 
-    let script = format!(
-        r##"{PROBE_COMMON}
-PANEL_BUTTONS = ['sessions-toggle', 'memory-toggle', 'skills-toggle',
-                 'agent-prompts-toggle', 'runners-toggle', 'graph-toggle',
-                 'all-projects-toggle']
-POPOVERS = {{
-    'memory-toggle': '#memory-popover',
-    'skills-toggle': '#skills-popover',
-    'agent-prompts-toggle': '#agent-prompts-popover',
-    'runners-toggle': '#runners-popover',
-}}
+    let tabs = r##"
+TABS = [('runners-toggle', '#runners-popover'), ('memory-toggle', '#memory-popover'),
+        ('skills-toggle', '#skills-popover'), ('agent-prompts-toggle', '#agent-prompts-popover')]
 
-def menu_open(page):
-    return page.get_attribute('#more-toggle', 'aria-expanded') == 'true' and visible(page, '#more-menu')
+def wait_panel(page, sel):
+    page.wait_for_function(
+        "(sel) => { const e = document.querySelector(sel); return e && !e.hidden && (e.innerText || '').trim().length > 0; }",
+        arg=sel, timeout=10000)
+"##;
+    let script = format!(
+        r##"{PROBE_COMMON}{tabs}
+INLINE = """(sel) => {{
+  const e = document.querySelector(sel);
+  const s = document.getElementById('settings').getBoundingClientRect();
+  const r = e.getBoundingClientRect();
+  return {{
+    in_tabpanel: !!e.closest('#settings [role="tabpanel"]'),
+    position: getComputedStyle(e).position,
+    inside: r.left >= s.left - 1 && r.right <= s.right + 1 && r.top >= s.top - 1,
+    shown_panels: [...document.querySelectorAll('#settings [role="tabpanel"]')].filter(p => !p.hidden).length
+  }};
+}}"""
 
 out = {{}}
 with sync_playwright() as p:
     browser, page = open_page(p)
-    out["closed_initially"] = not menu_open(page) and page.get_attribute('#more-toggle', 'aria-expanded') == 'false'
-    page.click('#more-toggle')
-    page.wait_for_selector('#more-menu:not([hidden])', timeout=5000)
-    out["opens"] = menu_open(page)
+    open_settings(page)
     out["entries"] = {{
-        t: page.locator('#' + t).count() > 0 and page.locator('#' + t).is_visible()
-        for t in PANEL_BUTTONS
+        t: page.locator('#' + t).is_visible() and page.locator('#' + t).is_enabled()
+        for t, _ in TABS
     }}
-    out["entries_enabled"] = {{
-        t: page.locator('#' + t).is_enabled() for t in PANEL_BUTTONS
-    }}
-    # second click on the toggle closes
-    page.click('#more-toggle')
-    out["toggle_closes"] = not menu_open(page)
-    # Esc closes and returns focus to the toggle
-    page.click('#more-toggle')
-    page.wait_for_selector('#more-menu:not([hidden])', timeout=5000)
-    page.keyboard.press('Escape')
-    out["esc_closes"] = not menu_open(page)
-    out["esc_focus_toggle"] = page.evaluate("() => document.activeElement && document.activeElement.id === 'more-toggle'")
-    # outside click closes
-    page.click('#more-toggle')
-    page.wait_for_selector('#more-menu:not([hidden])', timeout=5000)
-    page.mouse.click(700, 600)
-    out["outside_closes"] = not menu_open(page)
-    # each entry opens its panel
-    opened = {{}}
-    for t, sel in POPOVERS.items():
-        open_more(page)
+    rows = {{}}
+    for t, sel in TABS:
         page.click('#' + t)
-        page.wait_for_function(
-            "(sel) => {{ const e = document.querySelector(sel); return e && !e.hidden; }}",
-            arg=sel, timeout=10000)
-        opened[t] = visible(page, sel)
-        page.keyboard.press('Escape')
-        page.wait_for_function(
-            "(sel) => {{ const e = document.querySelector(sel); return !e || e.hidden; }}",
-            arg=sel, timeout=10000)
-        if menu_open(page):
-            page.keyboard.press('Escape')
-    open_more(page)
-    page.click('#graph-toggle')
-    page.wait_for_selector('#graph:not([hidden])', timeout=10000)
-    opened['graph-toggle'] = visible(page, '#graph')
-    page.click('#chat-toggle')
-    open_more(page)
-    page.click('#all-projects-toggle')
-    page.wait_for_selector('#all-projects:not([hidden])', timeout=10000)
-    opened['all-projects-toggle'] = visible(page, '#all-projects')
-    page.click('#chat-toggle')
-    open_more(page)
-    page.click('#sessions-toggle')
-    page.wait_for_selector('#sessions-sidebar.open', timeout=10000)
-    opened['sessions-toggle'] = True
-    out["opened"] = opened
+        wait_panel(page, sel)
+        row = page.evaluate(INLINE, sel)
+        row["selected"] = page.get_attribute('#' + t, 'aria-selected')
+        # A click elsewhere in the Settings view keeps the panel (no outside-click close).
+        page.click('#settings .center-view-title')
+        row["after_outside_click"] = visible(page, sel)
+        rows[t] = row
+    out["rows"] = rows
+    page.keyboard.press('Escape')
+    page.wait_for_selector('#settings', state='hidden', timeout=5000)
+    out["esc_closes"] = not visible(page, '#settings')
+    out["hidden_after_close"] = {{t: not visible(page, sel) for t, sel in TABS}}
     browser.close()
 print(json.dumps(out))
 "##
     );
     let result = run_probe(&python, &chrome, &script, &[&url]);
-    assert_eq!(result["closed_initially"], true, "{result}");
-    assert_eq!(result["opens"], true, "{result}");
-    for (name, shown) in result["entries"].as_object().unwrap() {
-        assert_eq!(shown, true, "writable --web shows {name}: {result}");
+    for (name, ok) in result["entries"].as_object().unwrap() {
+        assert_eq!(
+            ok, true,
+            "writable --web shows and enables {name}: {result}"
+        );
     }
-    for (name, enabled) in result["entries_enabled"].as_object().unwrap() {
-        assert_eq!(enabled, true, "writable --web enables {name}: {result}");
+    for (name, row) in result["rows"].as_object().unwrap() {
+        assert_eq!(row["in_tabpanel"], true, "{name} inside its tab: {result}");
+        assert_ne!(row["position"], "fixed", "{name} is not floating: {result}");
+        assert_eq!(row["inside"], true, "{name} within Settings: {result}");
+        assert_eq!(
+            row["shown_panels"], 1,
+            "{name}: one panel at a time: {result}"
+        );
+        assert_eq!(row["selected"], "true", "{name}: {result}");
+        assert_eq!(row["after_outside_click"], true, "{name}: {result}");
     }
-    assert_eq!(result["toggle_closes"], true, "{result}");
     assert_eq!(result["esc_closes"], true, "{result}");
-    assert_eq!(result["esc_focus_toggle"], true, "{result}");
-    assert_eq!(result["outside_closes"], true, "{result}");
-    for (name, ok) in result["opened"].as_object().unwrap() {
-        assert_eq!(ok, true, "entry {name} opens its panel: {result}");
+    for (name, hidden) in result["hidden_after_close"].as_object().unwrap() {
+        assert_eq!(hidden, true, "{name} hidden with Settings closed: {result}");
     }
     drop(guard);
 
-    // View-only `serve`: entries that change files or start agents are hidden
-    // or disabled; read-only panels stay available.
+    // View-only `serve`: controls that change files or start agents stay hidden
+    // or disabled; navigation, Settings and browser-local controls stay usable.
     let (_serve, serve_url) = start_serve(&env, &[]);
     let script = format!(
-        r##"{PROBE_COMMON}
-def menu_open(page):
-    return page.get_attribute('#more-toggle', 'aria-expanded') == 'true' and visible(page, '#more-menu')
-
+        r##"{PROBE_COMMON}{tabs}
 out = {{}}
 with sync_playwright() as p:
     browser, page = open_page(p)
-    open_more(page)
-    out["more_opens"] = True
     def state(sel):
         loc = page.locator(sel)
         if loc.count() == 0:
@@ -280,37 +263,45 @@ with sync_playwright() as p:
         if not loc.is_visible():
             return "hidden"
         return "disabled" if not loc.is_enabled() else "enabled"
-    out["buttons"] = {{t: state('#' + t) for t in ['sessions-toggle', 'memory-toggle', 'skills-toggle', 'agent-prompts-toggle', 'runners-toggle', 'graph-toggle', 'all-projects-toggle']}}
-    page.keyboard.press('Escape')
+    out["nav"] = {{t: state('#' + t) for t in ['sessions-toggle', 'workspace-toggle', 'settings-toggle',
+        'chat-toggle', 'board-toggle', 'graph-toggle', 'runs-toggle', 'diff-toggle', 'all-projects-toggle']}}
+    open_settings(page)
+    out["general"] = {{t: state('#' + t) for t in ['theme-select', 'accent-picker', 'accent-reset']}}
     panels = {{}}
     hints = {{}}
-    for t, sel in [('memory-toggle', '#memory-popover'), ('skills-toggle', '#skills-popover'),
-                   ('agent-prompts-toggle', '#agent-prompts-popover'), ('runners-toggle', '#runners-popover')]:
-        open_more(page)
+    for t, sel in TABS:
         page.click('#' + t)
-        page.wait_for_function("(sel) => {{ const e = document.querySelector(sel); return e && !e.hidden; }}", arg=sel, timeout=10000)
+        wait_panel(page, sel)
         page.wait_for_timeout(1200)
         panels[t] = page.evaluate('''(sel) => [...document.querySelectorAll(sel + ' button, ' + sel + ' input, ' + sel + ' textarea, ' + sel + ' select')].map(e => ({{
           tag: e.tagName, label: (e.getAttribute('aria-label') || e.textContent || e.className || '').trim().slice(0, 40),
           shown: !!(e.offsetWidth || e.offsetHeight), disabled: !!e.disabled }}))''', sel)
         hints[t] = page.evaluate('''(sel) => {{ const h = document.querySelector(sel + ' .panel-view-only'); return h && !h.hidden ? (h.textContent || '').trim() : ''; }}''', sel)
-        page.keyboard.press('Escape')
-        if menu_open(page):
-            page.keyboard.press('Escape')
     out["panels"] = panels
     out["hints"] = hints
-    out["view_only_banner"] = page.evaluate("() => document.body.innerText.toLowerCase().includes('view-only') || document.body.innerText.toLowerCase().includes('read-only')")
     out["composer_disabled"] = page.evaluate("() => {{ const t = document.querySelector('#session textarea.session-input'); return !t || t.disabled; }}")
     browser.close()
 print(json.dumps(out))
 "##
     );
     let view_only = run_probe(&python, &chrome, &script, &[&serve_url]);
-    assert_eq!(view_only["more_opens"], true, "{view_only}");
     assert_eq!(view_only["composer_disabled"], true, "{view_only}");
-    // FR-3755 (#387): every write control in More panels (Save/Clear/inputs/selects
-    // in System prompts, Skills, Memory and runner enable switches) must be hidden
-    // or disabled in view-only `serve`, with a short view-only hint.
+    for (name, state) in view_only["nav"].as_object().unwrap() {
+        assert_eq!(
+            state, "enabled",
+            "view-only serve keeps {name}: {view_only}"
+        );
+    }
+    for (name, state) in view_only["general"].as_object().unwrap() {
+        assert_eq!(
+            state, "enabled",
+            "browser-local {name} allowed: {view_only}"
+        );
+    }
+    // FR-4327 (FR-3763, #387): every write control in the Settings panels
+    // (Save/Clear/inputs/selects in System prompts, Skills, Memory and runner
+    // enable switches) stays hidden or disabled in view-only `serve`, with a
+    // short view-only hint.
     let mut writable = Vec::new();
     for (panel, controls) in view_only["panels"].as_object().unwrap() {
         for control in controls.as_array().unwrap() {
@@ -329,13 +320,13 @@ print(json.dumps(out))
     }
     assert!(
         writable.is_empty(),
-        "FR-3755 (#387): view-only serve must disable every write control in More panels, still enabled: {writable:?}\n{view_only}"
+        "FR-4327: view-only serve must disable every write control in Settings panels, still enabled: {writable:?}\n{view_only}"
     );
     for panel in ["skills-toggle", "agent-prompts-toggle", "runners-toggle"] {
         let hint = view_only["hints"][panel].as_str().unwrap_or("");
         assert!(
             hint.to_ascii_lowercase().contains("view-only"),
-            "FR-3755 (#387): expected view-only hint in {panel}, got {hint:?}\n{view_only}"
+            "FR-4327: expected view-only hint in {panel}, got {hint:?}\n{view_only}"
         );
     }
 }

@@ -411,8 +411,9 @@ mod tests {
         assert!(js.contains("window.sessionStorage.getItem(key)"));
         assert!(js.contains("window.sessionStorage.setItem(key, value)"));
         assert!(js.contains("storageGet(TOKEN_KEY)"));
-        // localStorage holds only the theme/accent keys and the graph view mode;
-        // every set/remove targets one of them.
+        // localStorage holds only the theme/accent keys, the graph view mode,
+        // the Settings tab and the saved agent picks (SPEC-dashboard-settings-sidebar
+        // FR-4323, FR-4326); every set/remove targets one of them.
         assert!(js.contains("'dmuxai.theme'"));
         assert!(js.contains("'dmuxai.accent'"));
         assert!(js.contains("'dmuxai.graphView'"));
@@ -426,7 +427,9 @@ mod tests {
                 assert!(
                     line.contains("THEME_KEY")
                         || line.contains("ACCENT_KEY")
-                        || line.contains("GRAPH_VIEW_KEY"),
+                        || line.contains("GRAPH_VIEW_KEY")
+                        || line.contains("SETTINGS_TAB_KEY")
+                        || line.contains("ASK_AGENT_KEY_PREFIX + name"),
                     "unexpected localStorage key in app.js: {line}"
                 );
             }
@@ -1221,16 +1224,17 @@ mod tests {
         assert!(INDEX_HTML.contains("id=\"sessions-toggle\""));
         assert!(INDEX_HTML.contains("aria-controls=\"sessions-sidebar\""));
         assert!(INDEX_HTML.contains("id=\"sessions-sidebar\""));
-        assert!(INDEX_HTML.contains("aria-label=\"Sessions\""));
+        assert!(INDEX_HTML.contains("aria-label=\"Navigation\""));
         assert!(INDEX_HTML.contains("data-parity=\"conversations\""));
         assert!(INDEX_HTML.contains("id=\"sessions-new\""));
         assert!(INDEX_HTML.contains("id=\"sessions-filter\""));
         assert!(INDEX_HTML.contains("id=\"sessions-list\""));
 
-        // Sessions toggle lives in the More menu (FR-2821).
-        assert!(INDEX_HTML.contains("id=\"more-menu\""));
-        assert!(INDEX_HTML.contains("id=\"sessions-toggle\""));
-        assert!(INDEX_HTML.contains("id=\"workspace-toggle\""));
+        // The sidebar toggle sits in the top bar before Workspace (FR-4320).
+        let sessions = INDEX_HTML.find("id=\"sessions-toggle\"").unwrap();
+        let workspace = INDEX_HTML.find("id=\"workspace-toggle\"").unwrap();
+        let top = INDEX_HTML.find("<nav class=\"top-views\"").unwrap();
+        assert!(top < sessions && sessions < workspace);
 
         // Old in-panel aside.session-conversations is removed.
         assert!(!SESSION_JS.contains("session-conversations"));
@@ -1854,7 +1858,7 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing {id}"));
             let tag = &INDEX_HTML[start..INDEX_HTML[start..].find('>').unwrap() + start];
             assert!(
-                tag.contains("class=\"btn sidebar-toggle view-toggle\""),
+                tag.contains("class=\"btn sidebar-nav-item view-toggle\""),
                 "{tag}"
             );
             assert!(tag.contains(&format!("aria-controls=\"{panel}\"")), "{tag}");
@@ -1868,22 +1872,32 @@ mod tests {
         }
         let graph_start = INDEX_HTML
             .find("<button id=\"graph-toggle\"")
-            .expect("graph toggle in More menu");
+            .expect("graph toggle in the sidebar nav");
         let graph_tag =
             &INDEX_HTML[graph_start..INDEX_HTML[graph_start..].find('>').unwrap() + graph_start];
         assert!(graph_tag.contains("data-view=\"graph\""), "{graph_tag}");
         assert!(graph_tag.contains("aria-controls=\"graph\""), "{graph_tag}");
-        assert!(graph_tag.contains("Full graph"), "{graph_tag}");
-        // FR-2820: top bar order Runs | Diff | Chat | Workspace | More.
-        let runs = INDEX_HTML.find("id=\"runs-toggle\"").unwrap();
-        let diff = INDEX_HTML.find("id=\"diff-toggle\"").unwrap();
-        let chat = INDEX_HTML.find("id=\"chat-toggle\"").unwrap();
+        assert!(graph_tag.contains("aria-label=\"Graph\""), "{graph_tag}");
+        // FR-4320: top bar order sidebar toggle | Workspace | Settings.
+        let sessions = INDEX_HTML.find("id=\"sessions-toggle\"").unwrap();
         let workspace = INDEX_HTML.find("id=\"workspace-toggle\"").unwrap();
-        let more = INDEX_HTML.find("id=\"more-toggle\"").unwrap();
+        let settings = INDEX_HTML.find("id=\"settings-toggle\"").unwrap();
         let status = INDEX_HTML.find("<nav id=\"status\"").unwrap();
-        assert!(
-            runs < diff && diff < chat && chat < workspace && workspace < more && more < status
-        );
+        assert!(sessions < workspace && workspace < settings && settings < status);
+        // FR-4321: sidebar nav order Chat | Board | Graph | Runs | Diff | All projects.
+        let nav = INDEX_HTML.find("<nav class=\"sidebar-nav\"").unwrap();
+        let order: Vec<usize> = [
+            "chat-toggle",
+            "board-toggle",
+            "graph-toggle",
+            "runs-toggle",
+            "diff-toggle",
+            "all-projects-toggle",
+        ]
+        .iter()
+        .map(|id| INDEX_HTML.find(&format!("id=\"{id}\"")).unwrap())
+        .collect();
+        assert!(nav < order[0] && order.windows(2).all(|w| w[0] < w[1]));
         assert!(INDEX_HTML.contains("id=\"graph-indicator\""));
         // FR-1215: the chat reminder is the inline approval card (FR-1221),
         // not a separate callout.
@@ -1899,7 +1913,7 @@ mod tests {
         assert!(views_js.contains("approvalAutoOpened[key]"));
         assert!(!views_js.contains("innerHTML"));
         assert!(APP_JS.contains("bindCenterViews();"));
-        assert!(APP_JS.contains("bindMoreMenu();"));
+        assert!(!APP_JS.contains("bindMoreMenu"));
         assert!(APP_JS.contains("syncCenterViewsWithSnapshot(snap);"));
         assert!(DOCS_CSS.contains(".center-view[hidden]"));
         assert!(DOCS_CSS.contains("left: calc(var(--left-dock, 0px) + 14px);"));
@@ -1917,8 +1931,8 @@ mod tests {
         assert!(APP_JS.contains("dmuxai:center-view"));
     }
 
-    // Top bar Chat button: a view tab that returns to the chat from the
-    // Diff/Graph views and the Memory popover.
+    // Sidebar nav Chat button: a view tab that returns to the chat from the
+    // center views (Diff, Graph, Settings with Memory and Skills).
     #[test]
     fn chat_button_assets() {
         let start = INDEX_HTML
@@ -1927,37 +1941,112 @@ mod tests {
         let tag = &INDEX_HTML[start..INDEX_HTML[start..].find('>').unwrap() + start];
         assert!(tag.contains("aria-pressed=\"true\""), "{tag}");
         assert!(tag.contains("aria-controls=\"session\""), "{tag}");
-        // Placed after Runs/Diff and before Workspace/More.
+        // First in the sidebar nav, before Runs/Diff.
+        let nav = INDEX_HTML.find("<nav class=\"sidebar-nav\"").unwrap();
         let runs = INDEX_HTML.find("id=\"runs-toggle\"").unwrap();
         let diff = INDEX_HTML.find("id=\"diff-toggle\"").unwrap();
-        let workspace = INDEX_HTML.find("id=\"workspace-toggle\"").unwrap();
-        assert!(runs < diff && diff < start && start < workspace);
-        for id in [
-            "diff-toggle",
-            "graph-toggle",
-            "memory-toggle",
-            "skills-toggle",
-        ] {
+        assert!(nav < start && start < runs && runs < diff);
+        for id in ["diff-toggle", "graph-toggle", "settings-toggle"] {
             let at = INDEX_HTML.find(&format!("<button id=\"{id}\"")).unwrap();
             let tag = &INDEX_HTML[at..INDEX_HTML[at..].find('>').unwrap() + at];
             assert!(tag.contains("aria-pressed=\"false\""), "{tag}");
+        }
+        for id in ["memory-toggle", "skills-toggle"] {
+            let at = INDEX_HTML.find(&format!("<button id=\"{id}\"")).unwrap();
+            let tag = &INDEX_HTML[at..INDEX_HTML[at..].find('>').unwrap() + at];
+            assert!(tag.contains("role=\"tab\""), "{tag}");
+            assert!(tag.contains("aria-selected=\"false\""), "{tag}");
         }
         let views_js = js_between(APP_JS, "var CENTER_VIEW_KEY", "function bindGraphControls");
         assert!(views_js.contains("toggle.setAttribute('aria-pressed'"));
         assert!(views_js.contains("function syncChatTab"));
         assert!(views_js.contains("function showChat"));
-        assert!(views_js.contains("window.dmuxaiCloseMemory"));
-        assert!(views_js.contains("'dmuxai:memory-popover'"));
         assert!(views_js.contains("preventScroll: true"));
-        assert!(MEMORY_JS.contains("window.dmuxaiCloseMemory"));
-        assert!(MEMORY_JS.contains("'dmuxai:memory-popover'"));
-        assert!(MEMORY_JS.contains("toggle.setAttribute('aria-pressed'"));
-        assert!(views_js.contains("window.dmuxaiCloseSkills"));
-        assert!(views_js.contains("'dmuxai:skills-popover'"));
-        assert!(SKILLS_JS.contains("window.dmuxaiCloseSkills"));
-        assert!(SKILLS_JS.contains("'dmuxai:skills-popover'"));
-        assert!(SKILLS_JS.contains("toggle.setAttribute('aria-pressed'"));
+        assert!(views_js.contains("syncSettingsTabs();"));
+        assert!(APP_JS.contains("'dmuxai:settings-tab'"));
+        assert!(MEMORY_JS.contains("'dmuxai:settings-tab'"));
+        assert!(SKILLS_JS.contains("'dmuxai:settings-tab'"));
         assert!(DOCS_CSS.contains(".sidebar-toggle[aria-pressed=\"true\"]"));
+        assert!(DOCS_CSS.contains(".sidebar-nav .sidebar-nav-item.active"));
+    }
+
+    // TC-4327 (SPEC-dashboard-settings-sidebar NFR-4320, FR-4320, FR-4321,
+    // FR-4323): no More menu; Settings view with a tablist; nav in the sidebar.
+    #[test]
+    fn tc_4327_settings_and_sidebar_nav_markup() {
+        assert!(!INDEX_HTML.contains("more-toggle"));
+        assert!(!INDEX_HTML.contains("more-menu"));
+        assert!(!APP_JS.contains("more-menu"));
+        assert!(!APP_CSS.contains(".more-menu"));
+        assert!(!APP_CSS.contains("more-open"));
+
+        let settings = INDEX_HTML
+            .find("<section id=\"settings\" class=\"panel center-view\" aria-label=\"Settings\" hidden>")
+            .expect("settings center view");
+        let settings_end = settings + INDEX_HTML[settings..].find("</section>").unwrap();
+        let settings_html = &INDEX_HTML[settings..settings_end];
+        assert!(settings_html.contains("data-view=\"settings\""));
+        let tablist = settings_html
+            .find("role=\"tablist\"")
+            .expect("tablist in Settings");
+        let tabs: Vec<usize> = [
+            "id=\"settings-tab-general\"",
+            "id=\"settings-tab-agent-picks\"",
+            "id=\"runners-toggle\"",
+            "id=\"memory-toggle\"",
+            "id=\"skills-toggle\"",
+            "id=\"agent-prompts-toggle\"",
+        ]
+        .iter()
+        .map(|id| settings_html.find(id).unwrap_or_else(|| panic!("{id}")))
+        .collect();
+        assert!(tablist < tabs[0] && tabs.windows(2).all(|w| w[0] < w[1]));
+        assert_eq!(settings_html.matches("role=\"tab\"").count(), 6);
+        assert_eq!(settings_html.matches("role=\"tabpanel\"").count(), 6);
+        for id in [
+            "theme-select",
+            "accent-picker",
+            "accent-reset",
+            "memory-badge",
+            "settings-agent-picks",
+            "runners-popover",
+            "memory-popover",
+            "skills-popover",
+            "agent-prompts-popover",
+        ] {
+            assert!(
+                settings_html.contains(&format!("id=\"{id}\"")),
+                "{id} inside #settings"
+            );
+        }
+
+        let toggle_at = INDEX_HTML.find("<button id=\"settings-toggle\"").unwrap();
+        let toggle = &INDEX_HTML[toggle_at..INDEX_HTML[toggle_at..].find('>').unwrap() + toggle_at];
+        assert!(toggle.contains("aria-controls=\"settings\""), "{toggle}");
+        assert!(toggle.contains("aria-pressed=\"false\""), "{toggle}");
+        let sessions_at = INDEX_HTML.find("<button id=\"sessions-toggle\"").unwrap();
+        let sessions_end = sessions_at + INDEX_HTML[sessions_at..].find("</button>").unwrap();
+        let sessions = &INDEX_HTML[sessions_at..sessions_end];
+        assert!(sessions.contains("aria-label=\"Sidebar\""), "{sessions}");
+        assert!(sessions.contains("aria-expanded=\"false\""), "{sessions}");
+        assert!(sessions.ends_with('☰'), "{sessions}");
+
+        let sidebar = INDEX_HTML
+            .find("<nav id=\"sessions-sidebar\"")
+            .expect("sessions sidebar");
+        let nav = INDEX_HTML.find("<nav class=\"sidebar-nav\"").unwrap();
+        let heading = INDEX_HTML.find("class=\"sessions-heading\"").unwrap();
+        assert!(sidebar < nav && nav < heading);
+
+        assert!(APP_JS.contains("'dmuxai.settingsTab'"));
+        assert!(APP_JS.contains("settings: { panel: 'settings', toggle: 'settings-toggle' }"));
+        assert!(APP_JS.contains("'dmuxai.askAgent.'"));
+        assert!(APP_JS.contains("'No saved agent picks.'"));
+        assert!(SESSION_JS.contains("var SIDEBAR_WIDE_MIN = 1024;"));
+        for js in [MEMORY_JS, RUNNERS_JS, SKILLS_JS, AGENT_PROMPTS_JS] {
+            assert!(js.contains("'dmuxai:settings-tab'"));
+            assert!(!js.contains("'Escape'"));
+        }
     }
 
     // TC-1212 (SPEC-dashboard-fullwidth FR-1217, FR-1218, FR-1219, FR-1220,

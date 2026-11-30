@@ -164,34 +164,26 @@
       .catch(function (err) { render(null, String(err.message || err)); });
   }
 
-  function setOpen(open) {
+  // SPEC-dashboard-settings-sidebar FR-4325: the panel shows inline while the
+  // Settings view (app.js) shows the Skills tab, and loads each time it does.
+  function setShown(open) {
+    var wasShown = !root.hidden;
     root.hidden = !open;
-    toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
-    toggle.setAttribute('aria-pressed', open ? 'true' : 'false');
-    toggle.classList.toggle('active', open);
-    document.dispatchEvent(new CustomEvent('dmuxai:skills-popover', { detail: { open: open } }));
+    if (open && !wasShown) { load(); }
   }
 
-  // The top bar Chat button (app.js) closes this popover and reads its state.
-  window.dmuxaiCloseSkills = function () { if (!root.hidden) { setOpen(false); } };
-  window.dmuxaiSkillsOpen = function () { return !root.hidden; };
-
-  toggle.addEventListener('click', function () {
-    var open = root.hidden;
-    setOpen(open);
-    if (open) { load(); root.focus(); }
+  document.addEventListener('dmuxai:settings-tab', function (ev) {
+    setShown(!!(ev && ev.detail && ev.detail.tab === 'skills'));
   });
+  if (typeof window.dmuxaiSettingsTab === 'function') {
+    setShown(window.dmuxaiSettingsTab() === 'skills');
+  }
   document.addEventListener('dmuxai:snapshot', function (ev) {
     var snap = ev && ev.detail;
     var next = !!(snap && String(snap.source || '') === 'files');
     if (next !== viewOnly) {
       viewOnly = next;
       if (!root.hidden && lastData !== null) { render(lastData, lastError); }
-    }
-  });
-  document.addEventListener('keydown', function (event) {
-    if (event.key === 'Escape' && !root.hidden) {
-      setOpen(false);
     }
   });
 })();

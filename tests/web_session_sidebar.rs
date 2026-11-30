@@ -454,10 +454,8 @@ with sync_playwright() as p:
     page.goto(url, wait_until='domcontentloaded', timeout=20000)
     page.wait_for_selector('#session textarea.session-input', timeout=20000)
     if not page.locator('#sessions-sidebar.open').count():
-        page.click('#more-toggle')
         page.click('#sessions-toggle')
         page.wait_for_selector('#sessions-sidebar.open', timeout=5000)
-        page.keyboard.press('Escape')
 
     send(page, 'alpha question', 'reply to alpha question')
     page.wait_for_function("() => !document.querySelector('.session-transcript .msg-working, .session-transcript .chat-aux-live')", timeout=20000)

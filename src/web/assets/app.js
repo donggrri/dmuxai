@@ -328,95 +328,6 @@ function bindThemeControls() {
   reset.addEventListener('click', resetAccent);
 }
 
-// FR-2821: the More menu holds secondary header controls; Esc and outside
-// clicks close it, and arrow keys move between items.
-function bindMoreMenu() {
-  var moreToggle = $('more-toggle');
-  var menu = $('more-menu');
-  var topHeader = document.querySelector('header.top');
-  if (!moreToggle || !menu) { return; }
-
-  function menuFocusables() {
-    return menu.querySelectorAll(
-      'button[role="menuitem"], #theme-select, #accent-picker'
-    );
-  }
-
-  function isOpen() {
-    return moreToggle.getAttribute('aria-expanded') === 'true';
-  }
-
-  function setOpen(open) {
-    moreToggle.setAttribute('aria-expanded', open ? 'true' : 'false');
-    menu.hidden = !open;
-    if (topHeader) {
-      topHeader.classList.toggle('more-open', open);
-    }
-    if (open) {
-      var items = menuFocusables();
-      if (items.length && typeof items[0].focus === 'function') {
-        items[0].focus();
-      }
-    }
-  }
-
-  function closeMenu() { setOpen(false); }
-
-  moreToggle.addEventListener('click', function (e) {
-    e.stopPropagation();
-    if (isOpen()) { closeMenu(); }
-    else { setOpen(true); }
-  });
-
-  document.addEventListener('click', function (e) {
-    if (!isOpen()) { return; }
-    if (menu.contains(e.target) || moreToggle.contains(e.target)) { return; }
-    closeMenu();
-  });
-
-  document.addEventListener('keydown', function (e) {
-    if (e.key === 'Escape' && isOpen()) {
-      e.preventDefault();
-      closeMenu();
-      moreToggle.focus();
-      return;
-    }
-    if (!isOpen()) { return; }
-    if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') { return; }
-    var active = document.activeElement;
-    if (!active || !menu.contains(active)) { return; }
-    var tag = active.tagName;
-    if (tag === 'SELECT' || tag === 'INPUT') { return; }
-    e.preventDefault();
-    var items = menuFocusables();
-    var idx = Array.prototype.indexOf.call(items, active);
-    if (idx === -1) { idx = 0; }
-    var next = e.key === 'ArrowDown'
-      ? items[(idx + 1) % items.length]
-      : items[(idx - 1 + items.length) % items.length];
-    if (next && typeof next.focus === 'function') { next.focus(); }
-  });
-
-  var closers = menu.querySelectorAll('button[role="menuitem"]');
-  for (var c = 0; c < closers.length; c++) {
-    closers[c].addEventListener('click', function () {
-      if (isOpen()) { closeMenu(); }
-    });
-  }
-  var themeSelect = $('theme-select');
-  if (themeSelect) {
-    themeSelect.addEventListener('change', function () {
-      if (isOpen()) { closeMenu(); }
-    });
-  }
-  var accentPicker = $('accent-picker');
-  if (accentPicker) {
-    accentPicker.addEventListener('change', function () {
-      if (isOpen()) { closeMenu(); }
-    });
-  }
-}
-
 // FR-603: while the user has made no in-session choice, the page follows the
 // snapshot ui.theme / ui.accent (from [web] config); missing or invalid values
 // are ignored. Once the user picks theme or accent, or hits Reset, the flags
@@ -1993,6 +1904,132 @@ function onGraphKeydown(e) {
 }
 
 // ---------------------------------------------------------------------------
+// SPEC-dashboard-settings-sidebar FR-4323..FR-4326: the Settings center view.
+// One tab panel shows at a time; the last tab is kept in localStorage.
+// runners.js, memory.js, skills.js and agent-prompts.js render their panel
+// inline while `dmuxai:settings-tab` names their tab (null while closed).
+// ---------------------------------------------------------------------------
+
+var SETTINGS_TAB_KEY = 'dmuxai.settingsTab';
+var SETTINGS_TABS = ['general', 'agent-picks', 'runners', 'memory', 'skills', 'system-prompts'];
+var ASK_AGENT_KEY_PREFIX = 'dmuxai.askAgent.';
+var settingsTab = 'general';
+
+function readSettingsTab() {
+  var v = null;
+  try { v = window.localStorage.getItem(SETTINGS_TAB_KEY); } catch (err) { v = null; }
+  return SETTINGS_TABS.indexOf(v) !== -1 ? v : 'general';
+}
+
+function visibleSettingsTab() {
+  return centerView === 'settings' ? settingsTab : null;
+}
+
+window.dmuxaiSettingsTab = visibleSettingsTab;
+
+function syncSettingsTabs() {
+  var tabs = document.querySelectorAll('#settings [role="tab"]');
+  for (var i = 0; i < tabs.length; i++) {
+    var on = tabs[i].getAttribute('data-settings-tab') === settingsTab;
+    tabs[i].setAttribute('aria-selected', on ? 'true' : 'false');
+    tabs[i].classList.toggle('active', on);
+    var panel = $(tabs[i].getAttribute('aria-controls'));
+    if (panel) { panel.hidden = !on; }
+  }
+  if (visibleSettingsTab() === 'agent-picks') { renderAgentPicks(); }
+  document.dispatchEvent(new CustomEvent('dmuxai:settings-tab', { detail: { tab: visibleSettingsTab() } }));
+}
+
+function setSettingsTab(name) {
+  settingsTab = SETTINGS_TABS.indexOf(name) !== -1 ? name : 'general';
+  try { window.localStorage.setItem(SETTINGS_TAB_KEY, settingsTab); } catch (err) { /* ignore */ }
+  syncSettingsTabs();
+}
+
+// Opens the Settings view, optionally on one tab (FR-4325: the old popover
+// entry points land here).
+window.dmuxaiOpenSettings = function (tab) {
+  if (tab) { setSettingsTab(tab); }
+  runsAutoOpened = false;
+  setCenterView('settings');
+};
+
+function bindSettingsTabs() {
+  settingsTab = readSettingsTab();
+  var tabs = document.querySelectorAll('#settings [role="tab"]');
+  for (var i = 0; i < tabs.length; i++) {
+    tabs[i].addEventListener('click', function (e) {
+      setSettingsTab(e.currentTarget.getAttribute('data-settings-tab'));
+    });
+  }
+  syncSettingsTabs();
+}
+
+function savedAgentPickKeys() {
+  var keys = [];
+  try {
+    var store = window.localStorage;
+    for (var i = 0; i < store.length; i++) {
+      var key = store.key(i);
+      if (key && key.indexOf(ASK_AGENT_KEY_PREFIX) === 0) { keys.push(key); }
+    }
+  } catch (err) { /* ignore */ }
+  keys.sort();
+  return keys;
+}
+
+function readAgentPick(key) {
+  var pick = { agent: '', model: '' };
+  try {
+    var parsed = JSON.parse(window.localStorage.getItem(key) || 'null');
+    if (parsed && typeof parsed === 'object') {
+      if (typeof parsed.agent === 'string') { pick.agent = parsed.agent; }
+      if (typeof parsed.model === 'string') { pick.model = parsed.model; }
+    }
+  } catch (err) { /* ignore */ }
+  return pick;
+}
+
+// FR-4326: browser-local agent choices from board.js / md-viewer.js (FR-4314).
+function renderAgentPicks() {
+  var root = $('settings-agent-picks');
+  if (!root) { return; }
+  root.textContent = '';
+  var keys = savedAgentPickKeys();
+  if (!keys.length) {
+    root.appendChild(el('p', 'empty agent-picks-empty', 'No saved agent picks.'));
+    return;
+  }
+  keys.forEach(function (key) {
+    var name = key.slice(ASK_AGENT_KEY_PREFIX.length);
+    var pick = readAgentPick(key);
+    var row = el('div', 'settings-row agent-pick-row');
+    row.setAttribute('data-key', key);
+    var copy = el('div', 'settings-row-copy');
+    copy.appendChild(el('div', 'settings-row-label agent-pick-workspace', name));
+    var hint = el('div', 'settings-row-hint');
+    hint.appendChild(el('span', 'agent-pick-agent', pick.agent || 'Planner (default)'));
+    hint.appendChild(document.createTextNode(' \u00b7 '));
+    hint.appendChild(el('span', 'agent-pick-model', pick.model || 'default'));
+    copy.appendChild(hint);
+    row.appendChild(copy);
+    var control = el('div', 'settings-row-control');
+    var clear = el('button', 'btn btn-secondary btn-small agent-pick-clear', 'Clear');
+    clear.type = 'button';
+    clear.setAttribute('aria-label', 'Clear agent pick for ' + name);
+    clear.addEventListener('click', function () {
+      try { window.localStorage.removeItem(ASK_AGENT_KEY_PREFIX + name); } catch (err) { /* ignore */ }
+      renderAgentPicks();
+      var next = root.querySelector('.agent-pick-clear') || $('settings-tab-agent-picks');
+      if (next) { next.focus(); }
+    });
+    control.appendChild(clear);
+    row.appendChild(control);
+    root.appendChild(row);
+  });
+}
+
+// ---------------------------------------------------------------------------
 // SPEC-dashboard-fullwidth FR-1211..FR-1216: Diff and Graph are center views
 // opened from header buttons. Chat stays the main center content; at most one
 // view is open, it covers the center area between the docked sidebars, and
@@ -2005,7 +2042,8 @@ var CENTER_VIEWS = {
   graph: { panel: 'graph', toggle: 'graph-toggle' },
   board: { panel: 'board', toggle: 'board-toggle' },
   runs: { panel: 'runs', toggle: 'runs-toggle' },
-  'all-projects': { panel: 'all-projects', toggle: 'all-projects-toggle' }
+  'all-projects': { panel: 'all-projects', toggle: 'all-projects-toggle' },
+  settings: { panel: 'settings', toggle: 'settings-toggle' }
 };
 var centerView = null;
 var graphViewOverride = null;
@@ -2060,6 +2098,7 @@ function setCenterView(next, opts) {
   });
   document.body.classList.toggle('center-view-open', !!next);
   document.dispatchEvent(new CustomEvent('dmuxai:center-view', { detail: { view: next } }));
+  if (next === 'settings' || prev === 'settings') { syncSettingsTabs(); }
   if (opts.persist !== false) { writeCenterView(next); }
   if (next === 'diff') {
     // The Diff view is the change list; show it expanded.
@@ -2109,8 +2148,7 @@ function maybeYieldRunsToConversation(snap) {
 function syncChatTab() {
   var chat = $('chat-toggle');
   if (!chat) { return; }
-  var active = !centerView && !(window.dmuxaiMemoryOpen && window.dmuxaiMemoryOpen()) &&
-    !(window.dmuxaiSkillsOpen && window.dmuxaiSkillsOpen());
+  var active = !centerView;
   chat.classList.toggle('active', active);
   chat.setAttribute('aria-pressed', active ? 'true' : 'false');
 }
@@ -2118,8 +2156,6 @@ function syncChatTab() {
 function showChat(opts) {
   opts = opts || {};
   runsAutoOpened = false;
-  if (window.dmuxaiCloseMemory) { window.dmuxaiCloseMemory(); }
-  if (window.dmuxaiCloseSkills) { window.dmuxaiCloseSkills(); }
   setCenterView(null, { focus: false });
   syncChatTab();
   if (opts.focus !== false) {
@@ -2320,8 +2356,6 @@ function bindCenterViews() {
   // sees their state before they close.
   window.addEventListener('keydown', function (e) {
     if (e.key !== 'Escape' || !centerView || e.defaultPrevented) { return; }
-    var moreMenu = $('more-menu');
-    if (moreMenu && !moreMenu.hidden) { return; }
     // Inner layers close first: the document preview, node details, the
     // command palette and the plan edit box keep their own Esc.
     var preview = document.querySelector('.doc-overlay');
@@ -2341,8 +2375,7 @@ function bindCenterViews() {
   document.addEventListener('dmuxai:snapshot', function (e) {
     if (e && e.detail) { maybeYieldRunsToConversation(e.detail); }
   });
-  document.addEventListener('dmuxai:memory-popover', syncChatTab);
-  document.addEventListener('dmuxai:skills-popover', syncChatTab);
+  bindSettingsTabs();
   setCenterView(readCenterView(), { persist: false, focus: false });
   syncChatTab();
 }
@@ -4921,7 +4954,6 @@ window.addEventListener('pagehide', function() {
 function init() {
   // Theme controls work even without a token (the panel is header-visible).
   bindThemeControls();
-  bindMoreMenu();
   // A stored choice counts as already-made: snapshot values must not override it.
   var stored = storedTheme();
   userThemeChosen = validTheme(stored);

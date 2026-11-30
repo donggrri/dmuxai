@@ -15,6 +15,7 @@
   var SHARE_TARGETS = ['codex', 'cursor-agent', 'agy'];
 
   var SESSIONS_OPEN_PREFIX = 'dmuxai.sessions.open.';
+  var SIDEBAR_WIDE_MIN = 1024;
 
   function storageGet(key) {
     try { return window.sessionStorage.getItem(key); } catch (err) { return null; }
@@ -146,7 +147,8 @@
     } else if (saved === '0') {
       setSessionsOpen(false, false);
     } else {
-      setSessionsOpen(window.innerWidth > 1200, false);
+      // SPEC-dashboard-settings-sidebar FR-4322: open by default on wide screens.
+      setSessionsOpen(window.innerWidth >= SIDEBAR_WIDE_MIN, false);
     }
   }
 
@@ -498,6 +500,17 @@
     if (ui.sessionsClose) {
       ui.sessionsClose.addEventListener('click', function () {
         setSessionsOpen(false, true);
+      });
+    }
+    // FR-4322: on narrow screens the sidebar overlays the view, so picking a
+    // view closes it (without changing the stored state).
+    var nav = ui.sessionsSidebar ? ui.sessionsSidebar.querySelector('.sidebar-nav') : null;
+    if (nav) {
+      nav.addEventListener('click', function (e) {
+        var item = e.target && e.target.closest ? e.target.closest('button') : null;
+        if (item && sessionsOpen && window.innerWidth < SIDEBAR_WIDE_MIN) {
+          setSessionsOpen(false, false);
+        }
       });
     }
     if (ui.sessionsBackdrop) {
