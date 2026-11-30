@@ -615,7 +615,7 @@ with sync_playwright() as p:
     still = page.evaluate("() => document.getElementById('board-drawer-wrap').classList.contains('open')")
     assert still
 
-    page.locator('#board .center-view-head').click(force=True)
+    page.locator('#board .center-view-head').click(position={{'x': 4, 'y': 4}}, force=True)
     expect_closed()
 
     browser.close()
