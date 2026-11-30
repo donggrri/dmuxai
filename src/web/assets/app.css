@@ -266,11 +266,6 @@ body {
   z-index: 2;
 }
 
-/* FR-2821: only while the More dropdown is open (avoids blocking header-adjacent UI). */
-.top.more-open {
-  z-index: 30;
-}
-
 h1.brand {
   margin: 0;
   font-size: 1em;
@@ -317,7 +312,7 @@ h1.brand {
   max-width: 16em;
 }
 
-/* Top bar views (SPEC-dashboard-tab-trim FR-2820) and More menu (FR-2821). */
+/* Top bar: sidebar toggle, Workspace, Settings (SPEC-dashboard-settings-sidebar FR-4320). */
 
 .top-views {
   display: inline-flex;
@@ -326,44 +321,91 @@ h1.brand {
   align-items: center;
 }
 
-.more-menu-wrap {
-  position: relative;
+/* Settings center view (SPEC-dashboard-settings-sidebar FR-4323..FR-4326). */
+
+.settings-layout {
+  display: flex;
+  gap: 16px;
+  align-items: flex-start;
 }
 
-.more-menu {
-  position: absolute;
-  top: calc(100% + 4px);
-  left: 0;
-  z-index: 25;
+.settings-tabs {
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  min-width: 12em;
-  padding: 8px;
-  background: var(--bg-panel);
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.25);
+  gap: 2px;
+  flex: 0 0 11em;
 }
 
-.more-menu[hidden] {
+.settings-tab {
+  padding: 6px 10px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: none;
+  color: var(--text);
+  font: inherit;
+  font-size: 0.9em;
+  text-align: left;
+  cursor: pointer;
+}
+
+.settings-tab:hover {
+  background: var(--bg-chip);
+}
+
+.settings-tab.active,
+.settings-tab[aria-selected="true"] {
+  border-color: var(--line);
+  background: var(--bg-chip);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.settings-tab:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.settings-tabpanel {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.settings-tabpanel[hidden] {
   display: none;
 }
 
-.more-menu-item {
-  width: 100%;
-  justify-content: flex-start;
-  text-align: left;
+.settings-tabpanel > .hint {
+  margin: 0 0 8px;
 }
 
-.more-menu-label {
-  margin-top: 4px;
-}
-
-.more-menu .theme-select,
-.more-menu .accent-picker {
-  width: 100%;
+/* FR-4325: the former popovers render inline in their tab panel. */
+#settings .memory-popover {
+  position: static;
+  z-index: auto;
+  width: auto;
   max-width: none;
+  max-height: none;
+  overflow: visible;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  box-shadow: none;
+}
+
+.agent-picks .empty {
+  margin: 0;
+}
+
+@media (max-width: 700px) {
+  .settings-layout {
+    flex-direction: column;
+  }
+  .settings-tabs {
+    flex: none;
+    flex-direction: row;
+    flex-wrap: wrap;
+  }
 }
 
 /* Header theme controls (SPEC-theme-colors UX-600). */

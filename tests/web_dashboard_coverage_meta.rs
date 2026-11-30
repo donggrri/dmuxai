@@ -17,7 +17,6 @@ const BROWSER_TESTS: &[(&str, &str, bool)] = &[
         false,
     ),
     ("tests/web_dashboard_views.rs", "tc_3754_", true),
-    ("tests/web_dashboard_views.rs", "tc_3755_", true),
     ("tests/web_board_e2e.rs", "tc_3756_", false),
     ("tests/web_board_e2e.rs", "tc_3757_", false),
     ("tests/web_attachments.rs", "tc_3758_", true),
@@ -30,7 +29,6 @@ const BROWSER_TESTS: &[(&str, &str, bool)] = &[
 /// must use the shared temp-env helper, not hand-rolled environments.
 const NEW_BROWSER_TESTS: &[(&str, &str)] = &[
     ("tests/web_dashboard_views.rs", "tc_3754_"),
-    ("tests/web_dashboard_views.rs", "tc_3755_"),
     ("tests/web_board_e2e.rs", "tc_3756_"),
     ("tests/web_board_e2e.rs", "tc_3757_"),
     ("tests/web_attachments.rs", "tc_3758_"),
@@ -165,7 +163,7 @@ fn tc_3764_new_browser_tests_use_shared_env_and_deadline() {
 #[test]
 fn tc_3764_spec_names_exist_in_the_listed_files() {
     let spec = read("docs/specs/SPEC-dashboard-feature-coverage.md");
-    for tc in 3750..=3764 {
+    for tc in (3750..=3764).filter(|tc| *tc != 3755) {
         assert!(spec.contains(&format!("| TC-{tc} |")), "spec lists TC-{tc}");
     }
     for (file, prefix, _) in BROWSER_TESTS {

@@ -1,4 +1,5 @@
-//! Browser tests for SPEC-dashboard-tab-trim (FR-2820–FR-2822, FR-2825, FR-2828).
+//! Browser tests for SPEC-dashboard-tab-trim (FR-2822, FR-2824, FR-2825, FR-2828)
+//! and SPEC-dashboard-settings-sidebar (FR-4320–FR-4324, FR-4326).
 //! Needs Chrome/Chromium, so the tests are `#[ignore]`d. Every wait is bounded.
 
 use std::fs;
@@ -355,6 +356,10 @@ struct ChromeSession {
 }
 
 fn open_dashboard_in_chrome(url: &str) -> Option<ChromeSession> {
+    open_dashboard_in_chrome_sized(url, 1280, 800)
+}
+
+fn open_dashboard_in_chrome_sized(url: &str, width: u32, height: u32) -> Option<ChromeSession> {
     let chrome_bin = find_chrome_binary()?;
     let cdp_port = {
         let listener = TcpListener::bind("127.0.0.1:0").ok()?;
@@ -368,7 +373,7 @@ fn open_dashboard_in_chrome(url: &str) -> Option<ChromeSession> {
             "--disable-gpu",
             &format!("--remote-debugging-port={cdp_port}"),
             &format!("--user-data-dir={}", user_data_dir.path().display()),
-            "--window-size=1280,800",
+            &format!("--window-size={width},{height}"),
             url,
         ])
         .stdin(Stdio::null())
@@ -523,6 +528,15 @@ fn tc_2825_reset_layout() {
         5,
     );
 
+    // Reset layout lives in Settings > General (FR-4324).
+    click_until_truthy(
+        &mut session,
+        "(() => { const s = document.getElementById('settings'); if (s && s.hidden) document.getElementById('settings-toggle').click(); \
+           const g = document.getElementById('settings-tab-general'); if (g) g.click(); })()",
+        "(() => { const b = document.getElementById('accent-reset'); return !!b && b.offsetParent !== null; })()",
+        "Settings General with Reset layout",
+        20,
+    );
     click_until_truthy(
         &mut session,
         "(() => { const b = document.getElementById('accent-reset'); if (b) b.click(); })()",
@@ -583,7 +597,7 @@ fn tc_2828_system_prompt_preview_placeholder() {
 
     click_until_truthy(
         &mut session,
-        "(() => { const m = document.getElementById('more-menu'); if (m && m.hidden) document.getElementById('more-toggle').click(); const b = document.getElementById('agent-prompts-toggle'); if (b) b.click(); })()",
+        "(() => { const s = document.getElementById('settings'); if (s && s.hidden) document.getElementById('settings-toggle').click(); const b = document.getElementById('agent-prompts-toggle'); if (b) b.click(); })()",
         "(() => { const p = document.getElementById('agent-prompts-popover'); return !!p && !p.hidden; })()",
         "system prompts popover",
         20,
@@ -642,405 +656,6 @@ fn tc_2828_system_prompt_preview_placeholder() {
         tail_in_dom.as_bool(),
         Some(false),
         "full prompt tail must not appear in the System prompts UI"
-    );
-}
-
-// TC-2820 / FR-2820: top bar shows exactly Board, Runs, Diff, Chat, Workspace, More.
-#[test]
-#[ignore]
-fn tc_2820_top_bar_controls() {
-    let chrome_bin = find_chrome_binary();
-    if chrome_bin.is_none() {
-        println!("skipping tc_2820_top_bar_controls: chrome binary not found");
-        return;
-    }
-
-    let fixture = ServeFixture::new_with_config("");
-    let mut session = open_dashboard_in_chrome(&fixture.dashboard_url).expect("open chrome");
-
-    wait_for_truthy(
-        &mut session,
-        "!!document.getElementById('board-toggle')",
-        "board toggle",
-        15,
-    );
-    let labels = session
-        .cdp
-        .eval(
-            "(() => [...document.querySelectorAll('nav.top-views > button, nav.top-views > .more-menu-wrap > button')]
-              .map(b => b.textContent.replace(/\\s+/g, ' ').trim().replace(/\\s\\d+$/, '')))()",
-        )
-        .expect("top bar labels");
-    let arr = labels.as_array().expect("array");
-    assert_eq!(arr.len(), 6, "expected six top-level controls");
-    assert_eq!(arr[0].as_str(), Some("Board"));
-    assert_eq!(arr[1].as_str(), Some("Runs"));
-    assert_eq!(arr[2].as_str(), Some("Diff"));
-    assert_eq!(arr[3].as_str(), Some("Chat"));
-    assert_eq!(arr[4].as_str(), Some("Workspace"));
-    assert_eq!(arr[5].as_str(), Some("More"));
-
-    let stray = session
-        .cdp
-        .eval(
-            "(() => !document.querySelector('header.top > #sessions-toggle') \
-              && !document.querySelector('header.top > #memory-toggle') \
-              && !document.querySelector('header.top > #theme-select'))()",
-        )
-        .expect("no stray controls");
-    assert_eq!(
-        stray.as_bool(),
-        Some(true),
-        "secondary controls not in top bar"
-    );
-}
-
-// TC-2821 / FR-2821: More menu stacks above an open center view and accepts pointer hits.
-#[test]
-#[ignore]
-fn tc_2821_more_menu_above_center_view() {
-    let chrome_bin = find_chrome_binary();
-    if chrome_bin.is_none() {
-        println!("skipping tc_2821_more_menu_above_center_view: chrome binary not found");
-        return;
-    }
-
-    let fixture = ServeFixture::new_with_config("");
-    let mut session = open_dashboard_in_chrome(&fixture.dashboard_url).expect("open chrome");
-
-    wait_for_truthy(
-        &mut session,
-        "!!document.getElementById('diff-toggle')",
-        "diff toggle",
-        15,
-    );
-    click_until_truthy(
-        &mut session,
-        "(() => { const d = document.getElementById('docs'); if (d && !d.classList.contains('open')) document.getElementById('diff-toggle').click(); })()",
-        "document.getElementById('docs').classList.contains('open')",
-        "diff center open",
-        20,
-    );
-
-    click_until_truthy(
-        &mut session,
-        "(() => { const m = document.getElementById('more-menu'); if (m && m.hidden) document.getElementById('more-toggle').click(); })()",
-        "!document.getElementById('more-menu').hidden",
-        "more menu visible",
-        20,
-    );
-    wait_for_truthy(
-        &mut session,
-        "(() => { const h = document.querySelector('header.top'); return h && h.classList.contains('more-open') && getComputedStyle(h).zIndex === '30'; })()",
-        "header more-open z-index 30",
-        5,
-    );
-
-    let hits = session
-        .cdp
-        .eval(
-            r##"(() => {
-  const menu = document.getElementById('more-menu');
-  function inMenu(x, y) {
-    let el = document.elementFromPoint(x, y);
-    while (el) {
-      if (el === menu) return true;
-      el = el.parentElement;
-    }
-    return false;
-  }
-  const r = menu.getBoundingClientRect();
-  const probes = [];
-  probes.push({ label: 'menu-top+60', ok: inMenu(r.left + r.width / 2, r.top + 60) });
-  for (const el of menu.querySelectorAll('button[role="menuitem"], #theme-select, #accent-picker')) {
-    const b = el.getBoundingClientRect();
-    const x = b.left + b.width / 2;
-    const y = b.top + b.height / 2;
-    probes.push({ id: el.id, x, y, ok: inMenu(x, y) });
-  }
-  const skills = document.getElementById('skills-toggle');
-  const sr = skills.getBoundingClientRect();
-  return {
-    probes,
-    skillsX: sr.left + sr.width / 2,
-    skillsY: sr.top + sr.height / 2
-  };
-})()"##,
-        )
-        .expect("hit probes");
-    let probes = hits
-        .get("probes")
-        .and_then(|v| v.as_array())
-        .expect("probes array");
-    for probe in probes {
-        assert_eq!(
-            probe.get("ok").and_then(|v| v.as_bool()),
-            Some(true),
-            "elementFromPoint must hit #more-menu: {probe:?}"
-        );
-    }
-
-    let skills_x = hits
-        .get("skillsX")
-        .and_then(|v| v.as_f64())
-        .expect("skillsX");
-    let skills_y = hits
-        .get("skillsY")
-        .and_then(|v| v.as_f64())
-        .expect("skillsY");
-    session
-        .cdp
-        .dispatch_mouse_click(skills_x, skills_y)
-        .expect("click skills via pointer");
-    wait_for_truthy(
-        &mut session,
-        "!document.getElementById('skills-popover').hidden",
-        "skills popover open after pointer click",
-        10,
-    );
-    wait_for_truthy(
-        &mut session,
-        "(() => { const h = document.querySelector('header.top'); return h && !h.classList.contains('more-open') && getComputedStyle(h).zIndex === '2'; })()",
-        "header z-index 2 after menu closed",
-        5,
-    );
-}
-
-// TC-2821 / FR-2821: More menu lists secondary items with correct aria and Esc.
-#[test]
-#[ignore]
-fn tc_2821_more_menu_items() {
-    let chrome_bin = find_chrome_binary();
-    if chrome_bin.is_none() {
-        println!("skipping tc_2821_more_menu_items: chrome binary not found");
-        return;
-    }
-
-    let fixture = ServeFixture::new_with_config("");
-    let mut session = open_dashboard_in_chrome(&fixture.dashboard_url).expect("open chrome");
-
-    wait_for_truthy(
-        &mut session,
-        "!!document.getElementById('more-toggle')",
-        "more toggle",
-        15,
-    );
-    let popup = session
-        .cdp
-        .eval("document.getElementById('more-toggle').getAttribute('aria-haspopup')")
-        .expect("aria-haspopup");
-    assert_eq!(popup.as_str(), Some("menu"));
-
-    click_until_truthy(
-        &mut session,
-        "(() => { const m = document.getElementById('more-menu'); if (m && m.hidden) document.getElementById('more-toggle').click(); })()",
-        "(() => { const m = document.getElementById('more-menu'); const t = document.getElementById('more-toggle'); \
-           return !!m && !m.hidden && t && t.getAttribute('aria-expanded') === 'true'; })()",
-        "more menu open",
-        20,
-    );
-
-    let items = session
-        .cdp
-        .eval(
-            "(() => [...document.querySelectorAll('#more-menu button[role=\"menuitem\"], #more-menu #theme-select, #more-menu #accent-picker')]
-              .map(el => (el.tagName === 'SELECT' ? 'Theme' : (el.id === 'accent-picker' ? 'Accent' : el.textContent.trim().replace(/\\s+(Off|On)$/, '').split('\\n')[0]))))()",
-        )
-        .expect("menu items");
-    let names: Vec<String> = items
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|v| v.as_str().map(|s| s.to_string()))
-        .collect();
-    assert!(
-        names.windows(2).any(|w| w == ["Sessions", "Memory"]),
-        "Sessions then Memory: {names:?}"
-    );
-    assert!(names.iter().any(|n| n.contains("Skills")), "{names:?}");
-    assert!(
-        names.iter().any(|n| n.contains("System prompts")),
-        "{names:?}"
-    );
-    assert!(names.iter().any(|n| n == "Full graph"), "{names:?}");
-    assert!(names.iter().any(|n| n == "Theme"), "{names:?}");
-    assert!(names.iter().any(|n| n == "Accent"), "{names:?}");
-    assert!(
-        names.iter().any(|n| n.contains("Reset layout")),
-        "{names:?}"
-    );
-
-    click_until_truthy(
-        &mut session,
-        "(() => { const p = document.getElementById('memory-popover'); if (p && p.hidden) document.getElementById('memory-toggle').click(); })()",
-        "(() => { const m = document.getElementById('more-menu'); const p = document.getElementById('memory-popover'); \
-           return !!m && m.hidden && p && !p.hidden; })()",
-        "memory popover open after pick",
-        20,
-    );
-
-    session
-        .cdp
-        .eval("document.getElementById('more-toggle').click()")
-        .expect("reopen more");
-    session
-        .cdp
-        .eval(
-            "document.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', bubbles: true}))",
-        )
-        .expect("esc");
-    wait_for_truthy(
-        &mut session,
-        "document.getElementById('more-menu').hidden",
-        "menu closed on esc",
-        5,
-    );
-
-    session
-        .cdp
-        .eval("document.getElementById('more-toggle').click()")
-        .expect("open more again");
-    wait_for_truthy(
-        &mut session,
-        "!document.getElementById('more-menu').hidden",
-        "menu visible for outside click",
-        5,
-    );
-    session
-        .cdp
-        .eval("document.getElementById('runs-toggle').click()")
-        .expect("click outside menu");
-    wait_for_truthy(
-        &mut session,
-        "document.getElementById('more-menu').hidden",
-        "menu closed on outside click",
-        5,
-    );
-
-    session
-        .cdp
-        .eval("document.getElementById('more-toggle').click()")
-        .expect("open more for tab");
-    session
-        .cdp
-        .eval("document.getElementById('theme-select').focus()")
-        .expect("focus theme");
-    let tab_reachable = session
-        .cdp
-        .eval("document.activeElement && document.activeElement.id === 'theme-select'")
-        .expect("theme focused");
-    assert_eq!(
-        tab_reachable.as_bool(),
-        Some(true),
-        "Theme select must be focusable while More is open"
-    );
-    session
-        .cdp
-        .eval("document.getElementById('accent-picker').focus()")
-        .expect("focus accent");
-    let accent_focused = session
-        .cdp
-        .eval("document.activeElement && document.activeElement.id === 'accent-picker'")
-        .expect("accent focused");
-    assert_eq!(
-        accent_focused.as_bool(),
-        Some(true),
-        "Accent picker must be focusable while More is open"
-    );
-
-    session
-        .cdp
-        .eval("document.getElementById('diff-toggle').click()")
-        .expect("open diff center");
-    wait_for_truthy(
-        &mut session,
-        "document.getElementById('docs').classList.contains('open')",
-        "diff center open",
-        10,
-    );
-    session
-        .cdp
-        .eval("document.getElementById('more-toggle').click()")
-        .expect("open more over center");
-    wait_for_truthy(
-        &mut session,
-        "!document.getElementById('more-menu').hidden",
-        "menu over center",
-        5,
-    );
-    session
-        .cdp
-        .eval(
-            "document.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', bubbles: true}))",
-        )
-        .expect("esc with center");
-    wait_for_truthy(
-        &mut session,
-        "document.getElementById('more-menu').hidden",
-        "menu closed while center stays",
-        5,
-    );
-    let diff_still_open = session
-        .cdp
-        .eval("document.getElementById('docs').classList.contains('open')")
-        .expect("diff still open");
-    assert_eq!(
-        diff_still_open.as_bool(),
-        Some(true),
-        "Esc must close More without stealing center-view close"
-    );
-
-    session
-        .cdp
-        .eval("document.getElementById('more-toggle').click()")
-        .expect("open more for keyboard");
-    session
-        .cdp
-        .eval("document.getElementById('sessions-toggle').focus()")
-        .expect("focus first menu item");
-    session
-        .cdp
-        .eval(
-            "document.dispatchEvent(new KeyboardEvent('keydown', {key: 'ArrowDown', bubbles: true}))",
-        )
-        .expect("arrow between menu items");
-    let moved = session
-        .cdp
-        .eval("document.activeElement && document.activeElement.id !== 'sessions-toggle'")
-        .expect("moved focus");
-    assert_eq!(
-        moved.as_bool(),
-        Some(true),
-        "ArrowDown must move between More menu buttons"
-    );
-
-    session
-        .cdp
-        .eval("document.getElementById('theme-select').focus()")
-        .expect("focus theme for arrows");
-    session
-        .cdp
-        .eval(
-            "document.dispatchEvent(new KeyboardEvent('keydown', {key: 'ArrowDown', bubbles: true}))",
-        )
-        .expect("arrow on select");
-    let select_still_focused = session
-        .cdp
-        .eval("document.activeElement && document.activeElement.id === 'theme-select'")
-        .expect("theme still focused");
-    assert_eq!(
-        select_still_focused.as_bool(),
-        Some(true),
-        "ArrowDown on Theme must not hijack focus away from the native select"
-    );
-    let menu_open = session
-        .cdp
-        .eval("!document.getElementById('more-menu').hidden")
-        .expect("menu still open");
-    assert_eq!(
-        menu_open.as_bool(),
-        Some(true),
-        "Arrow keys on Theme select must not close the More menu"
     );
 }
 
@@ -1410,4 +1025,510 @@ fn tc_2824_open_in_graph_retarget() {
         "Runs opens and selects headless run on serve approval auto-open",
         10,
     );
+}
+
+fn eval_json(session: &mut ChromeSession, expr: &str) -> serde_json::Value {
+    session
+        .cdp
+        .eval(expr)
+        .unwrap_or_else(|e| panic!("eval {expr}: {e}"))
+}
+
+/// Clicks a button with a real pointer event at its center, after checking the
+/// point hits it (not covered, not inert).
+fn pointer_click(session: &mut ChromeSession, id: &str) {
+    let probe = eval_json(
+        session,
+        &format!(
+            "(() => {{ const b = document.getElementById('{id}'); const r = b.getBoundingClientRect(); \
+               const x = r.left + r.width / 2, y = r.top + r.height / 2; \
+               const hit = document.elementFromPoint(x, y); \
+               return {{ x, y, hits: !!hit && !!hit.closest && hit.closest('button') === b }}; }})()"
+        ),
+    );
+    assert_eq!(probe["hits"], true, "pointer reaches #{id}: {probe}");
+    session
+        .cdp
+        .dispatch_mouse_click(
+            probe["x"].as_f64().expect("x"),
+            probe["y"].as_f64().expect("y"),
+        )
+        .expect("pointer click");
+}
+
+fn open_settings_view(session: &mut ChromeSession) {
+    click_until_truthy(
+        session,
+        "(() => { const s = document.getElementById('settings'); if (s && s.hidden) document.getElementById('settings-toggle').click(); })()",
+        "(() => { const s = document.getElementById('settings'); return !!s && !s.hidden && s.classList.contains('open'); })()",
+        "Settings view open",
+        20,
+    );
+}
+
+// TC-4320 / FR-4320: the top bar holds exactly the sidebar toggle, Workspace
+// and Settings; the More menu is gone and the status strip stays.
+#[test]
+#[ignore]
+fn tc_4320_top_bar_has_sidebar_workspace_settings() {
+    if find_chrome_binary().is_none() {
+        println!(
+            "skipping tc_4320_top_bar_has_sidebar_workspace_settings: chrome binary not found"
+        );
+        return;
+    }
+    let fixture = ServeFixture::new_with_config("");
+    let mut session = open_dashboard_in_chrome(&fixture.dashboard_url).expect("open chrome");
+    wait_for_truthy(
+        &mut session,
+        "typeof applySnapshot === 'function' && snapshot !== null",
+        "dashboard ready",
+        15,
+    );
+
+    let top = eval_json(
+        &mut session,
+        "(() => { const q = id => document.getElementById(id); \
+           const s = q('sessions-toggle'), w = q('workspace-toggle'), st = q('settings-toggle'); \
+           return { \
+             ids: [...document.querySelectorAll('header.top nav.top-views > *')].map(e => e.id), \
+             sidebar_text: s.textContent.trim(), sidebar_label: s.getAttribute('aria-label'), \
+             sidebar_expanded: s.getAttribute('aria-expanded'), \
+             workspace_label: w.getAttribute('aria-label'), \
+             settings_text: st.textContent.trim(), settings_controls: st.getAttribute('aria-controls'), \
+             settings_pressed: st.getAttribute('aria-pressed'), \
+             more: !!q('more-toggle') || !!q('more-menu'), \
+             status: !!document.querySelector('header.top > nav#status #run-status') \
+           }; })()",
+    );
+    assert_eq!(
+        top["ids"],
+        serde_json::json!(["sessions-toggle", "workspace-toggle", "settings-toggle"]),
+        "{top}"
+    );
+    assert_eq!(top["sidebar_text"], "☰", "{top}");
+    assert_eq!(top["sidebar_label"], "Sidebar", "{top}");
+    assert!(top["sidebar_expanded"].is_string(), "{top}");
+    assert!(
+        top["workspace_label"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("Workspace, "),
+        "{top}"
+    );
+    assert_eq!(top["settings_text"], "Settings", "{top}");
+    assert_eq!(top["settings_controls"], "settings", "{top}");
+    assert_eq!(top["settings_pressed"], "false", "{top}");
+    assert_eq!(top["more"], false, "{top}");
+    assert_eq!(top["status"], true, "{top}");
+
+    open_settings_view(&mut session);
+    let pressed = eval_json(
+        &mut session,
+        "document.getElementById('settings-toggle').getAttribute('aria-pressed')",
+    );
+    assert_eq!(pressed, "true");
+}
+
+// TC-4321 / FR-4321: the navigation sidebar lists Chat, Board, Graph, Runs,
+// Diff, All projects above Sessions; each opens its view and is marked active.
+#[test]
+#[ignore]
+fn tc_4321_sidebar_nav_opens_views() {
+    if find_chrome_binary().is_none() {
+        println!("skipping tc_4321_sidebar_nav_opens_views: chrome binary not found");
+        return;
+    }
+    let fixture = ServeFixture::new_with_config("");
+    let mut session = open_dashboard_in_chrome(&fixture.dashboard_url).expect("open chrome");
+    wait_for_truthy(
+        &mut session,
+        "typeof applySnapshot === 'function' && snapshot !== null",
+        "dashboard ready",
+        15,
+    );
+
+    let nav = eval_json(
+        &mut session,
+        "(() => { const nav = document.querySelector('#sessions-sidebar nav.sidebar-nav'); \
+           const heading = document.querySelector('#sessions-sidebar .sessions-heading'); \
+           return { \
+             label: nav.getAttribute('aria-label'), \
+             sidebar_label: document.getElementById('sessions-sidebar').getAttribute('aria-label'), \
+             ids: [...nav.querySelectorAll(':scope > button')].map(b => b.id), \
+             graph_text: document.getElementById('graph-toggle').firstChild.textContent.trim(), \
+             above_sessions: !!(nav.compareDocumentPosition(heading) & Node.DOCUMENT_POSITION_FOLLOWING), \
+             list_below: !!document.querySelector('#sessions-sidebar #sessions-list') \
+           }; })()",
+    );
+    assert_eq!(
+        nav["ids"],
+        serde_json::json!([
+            "chat-toggle",
+            "board-toggle",
+            "graph-toggle",
+            "runs-toggle",
+            "diff-toggle",
+            "all-projects-toggle"
+        ]),
+        "{nav}"
+    );
+    assert_eq!(nav["label"], "Dashboard views", "{nav}");
+    assert_eq!(nav["sidebar_label"], "Navigation", "{nav}");
+    assert_eq!(nav["graph_text"], "Graph", "{nav}");
+    assert_eq!(nav["above_sessions"], true, "{nav}");
+    assert_eq!(nav["list_below"], true, "{nav}");
+
+    // Fresh storage at 1280px: the sidebar is open (FR-4322) and its buttons take clicks.
+    wait_for_truthy(
+        &mut session,
+        "document.body.classList.contains('left-sidebar-open')",
+        "navigation sidebar open",
+        10,
+    );
+    std::thread::sleep(Duration::from_millis(400));
+    for (toggle, panel) in [
+        ("board-toggle", "board"),
+        ("graph-toggle", "graph"),
+        ("runs-toggle", "runs"),
+        ("diff-toggle", "docs"),
+        ("all-projects-toggle", "all-projects"),
+    ] {
+        // Start from Chat so every click opens (not toggles off) its view.
+        session
+            .cdp
+            .eval("window.dmuxaiShowChat()")
+            .expect("show chat");
+        wait_for_truthy(
+            &mut session,
+            "document.getElementById('chat-toggle').classList.contains('active')",
+            "chat active",
+            5,
+        );
+        pointer_click(&mut session, toggle);
+        wait_for_truthy(
+            &mut session,
+            &format!(
+                "(() => {{ const p = document.getElementById('{panel}'); const b = document.getElementById('{toggle}'); \
+                   const c = document.getElementById('chat-toggle'); \
+                   return !p.hidden && p.classList.contains('open') && b.classList.contains('active') \
+                     && b.getAttribute('aria-pressed') === 'true' && !c.classList.contains('active') \
+                     && document.querySelectorAll('#sessions-sidebar .sidebar-nav-item.active').length === 1; }})()"
+            ),
+            &format!("{toggle} opens #{panel} and is active"),
+            10,
+        );
+    }
+    pointer_click(&mut session, "chat-toggle");
+    wait_for_truthy(
+        &mut session,
+        "(() => { const c = document.getElementById('chat-toggle'); \
+           return c.classList.contains('active') && c.getAttribute('aria-pressed') === 'true' \
+             && !document.body.classList.contains('center-view-open'); })()",
+        "Chat returns to the conversation and is active",
+        10,
+    );
+}
+
+// TC-4322 / FR-4322: with no stored state the navigation sidebar is open at
+// 1280px and closed at 800px; a stored closed state wins; on narrow screens a
+// nav pick closes the sidebar.
+#[test]
+#[ignore]
+fn tc_4322_sidebar_default_open_on_wide_viewport() {
+    if find_chrome_binary().is_none() {
+        println!("skipping tc_4322_sidebar_default_open_on_wide_viewport: chrome binary not found");
+        return;
+    }
+    let fixture = ServeFixture::new_with_config("");
+    let ready = "typeof applySnapshot === 'function' && snapshot !== null";
+    let open = "document.body.classList.contains('left-sidebar-open') \
+        && document.getElementById('sessions-sidebar').classList.contains('open') \
+        && document.getElementById('sessions-toggle').getAttribute('aria-expanded') === 'true'";
+    let closed = "!document.body.classList.contains('left-sidebar-open') \
+        && !document.getElementById('sessions-sidebar').classList.contains('open') \
+        && document.getElementById('sessions-toggle').getAttribute('aria-expanded') === 'false'";
+
+    // Wide, fresh profile: open.
+    let mut wide =
+        open_dashboard_in_chrome_sized(&fixture.dashboard_url, 1280, 800).expect("open chrome");
+    wait_for_truthy(&mut wide, ready, "dashboard ready (wide)", 15);
+    wait_for_truthy(&mut wide, open, "sidebar open at 1280px", 10);
+    let stored = eval_json(
+        &mut wide,
+        "Object.keys(localStorage).filter(k => k.startsWith('dmuxai.sessions.open.')).length",
+    );
+    assert_eq!(stored, 0, "default open stores nothing");
+
+    // A stored closed state wins at 1280px after a reload.
+    click_until_truthy(
+        &mut wide,
+        "(() => { if (document.body.classList.contains('left-sidebar-open')) document.getElementById('sessions-close').click(); })()",
+        closed,
+        "sidebar closed by the user",
+        10,
+    );
+    wide.cdp.eval("location.reload()").expect("reload");
+    std::thread::sleep(Duration::from_millis(500));
+    wait_for_truthy(&mut wide, ready, "dashboard ready after reload", 15);
+    wait_for_truthy(&mut wide, closed, "stored closed state wins", 10);
+    std::thread::sleep(Duration::from_millis(1000));
+    let still_closed = eval_json(&mut wide, &format!("(() => {closed})()"));
+    assert_eq!(still_closed, true, "sidebar stays closed after reload");
+    drop(wide);
+
+    // Narrow, fresh profile: closed; a nav pick closes the opened overlay.
+    let mut narrow =
+        open_dashboard_in_chrome_sized(&fixture.dashboard_url, 800, 800).expect("open chrome");
+    wait_for_truthy(&mut narrow, ready, "dashboard ready (narrow)", 15);
+    wait_for_truthy(&mut narrow, closed, "sidebar closed at 800px", 10);
+    std::thread::sleep(Duration::from_millis(500));
+    let still_closed = eval_json(&mut narrow, &format!("(() => {closed})()"));
+    assert_eq!(still_closed, true, "sidebar stays closed at 800px");
+    narrow
+        .cdp
+        .eval("window.dmuxaiShowChat()")
+        .expect("show chat");
+    click_until_truthy(
+        &mut narrow,
+        "(() => { if (!document.body.classList.contains('left-sidebar-open')) document.getElementById('sessions-toggle').click(); })()",
+        open,
+        "sidebar opened by the toggle",
+        10,
+    );
+    std::thread::sleep(Duration::from_millis(400));
+    pointer_click(&mut narrow, "board-toggle");
+    wait_for_truthy(
+        &mut narrow,
+        &format!(
+            "(() => {{ const b = document.getElementById('board'); return !b.hidden && b.classList.contains('open') && ({closed}); }})()"
+        ),
+        "nav pick opens Board and closes the narrow sidebar",
+        10,
+    );
+}
+
+// TC-4323 / FR-4323, FR-4324: Settings opens the center view with ARIA tabs;
+// General holds Theme, Accent and Reset layout; one panel at a time; the last
+// tab survives a reload; Esc closes the view.
+#[test]
+#[ignore]
+fn tc_4323_settings_view_tabs_and_general() {
+    if find_chrome_binary().is_none() {
+        println!("skipping tc_4323_settings_view_tabs_and_general: chrome binary not found");
+        return;
+    }
+    let fixture = ServeFixture::new_with_config("");
+    let mut session = open_dashboard_in_chrome(&fixture.dashboard_url).expect("open chrome");
+    wait_for_truthy(
+        &mut session,
+        "typeof applySnapshot === 'function' && snapshot !== null",
+        "dashboard ready",
+        15,
+    );
+    open_settings_view(&mut session);
+
+    let tabs_js = "(() => { const tabs = [...document.querySelectorAll('#settings [role=\"tablist\"] [role=\"tab\"]')]; \
+        return { \
+          names: tabs.map(t => t.firstChild.textContent.trim()), \
+          ids: tabs.map(t => t.id), \
+          selected: tabs.map(t => t.getAttribute('aria-selected')), \
+          panels_ok: tabs.every(t => { const p = document.getElementById(t.getAttribute('aria-controls')); \
+            return !!p && p.getAttribute('role') === 'tabpanel' && p.hidden === (t.getAttribute('aria-selected') !== 'true'); }), \
+          shown: [...document.querySelectorAll('#settings [role=\"tabpanel\"]')].filter(p => !p.hidden).map(p => p.id), \
+          stored: localStorage.getItem('dmuxai.settingsTab'), \
+          view: sessionStorage.getItem('dmuxai.centerView') \
+        }; })()";
+    let first = eval_json(&mut session, tabs_js);
+    assert_eq!(
+        first["names"],
+        serde_json::json!([
+            "General",
+            "Agent picks",
+            "Runners",
+            "Memory",
+            "Skills",
+            "System prompts"
+        ]),
+        "{first}"
+    );
+    assert_eq!(
+        first["ids"],
+        serde_json::json!([
+            "settings-tab-general",
+            "settings-tab-agent-picks",
+            "runners-toggle",
+            "memory-toggle",
+            "skills-toggle",
+            "agent-prompts-toggle"
+        ]),
+        "{first}"
+    );
+    assert_eq!(
+        first["selected"][0], "true",
+        "General is the default: {first}"
+    );
+    assert_eq!(first["panels_ok"], true, "{first}");
+    assert_eq!(
+        first["shown"],
+        serde_json::json!(["settings-panel-general"]),
+        "{first}"
+    );
+    assert_eq!(first["view"], "settings", "{first}");
+
+    let general = eval_json(
+        &mut session,
+        "(() => { const p = document.getElementById('settings-panel-general'); \
+           const inRow = id => !!p.querySelector('.settings-group .settings-row #' + id); \
+           return { theme: inRow('theme-select'), accent: inRow('accent-picker'), reset: inRow('accent-reset'), \
+             theme_label: !!p.querySelector('label[for=\"theme-select\"]') }; })()",
+    );
+    assert_eq!(
+        general,
+        serde_json::json!({"theme": true, "accent": true, "reset": true, "theme_label": true}),
+        "{general}"
+    );
+    // Theme behaviour unchanged (FR-2825 / SPEC-theme-colors).
+    session
+        .cdp
+        .eval(
+            "(() => { const s = document.getElementById('theme-select'); s.value = 'light'; \
+               s.dispatchEvent(new Event('change', { bubbles: true })); })()",
+        )
+        .expect("pick light theme");
+    wait_for_truthy(
+        &mut session,
+        "document.documentElement.dataset.theme === 'light' && localStorage.getItem('dmuxai.theme') === 'light'",
+        "theme applied from Settings",
+        5,
+    );
+
+    pointer_click(&mut session, "skills-toggle");
+    wait_for_truthy(
+        &mut session,
+        "!document.getElementById('skills-popover').hidden",
+        "Skills panel shown",
+        10,
+    );
+    let skills = eval_json(&mut session, tabs_js);
+    assert_eq!(
+        skills["selected"],
+        serde_json::json!(["false", "false", "false", "false", "true", "false"]),
+        "{skills}"
+    );
+    assert_eq!(
+        skills["shown"],
+        serde_json::json!(["settings-panel-skills"]),
+        "{skills}"
+    );
+    assert_eq!(skills["panels_ok"], true, "{skills}");
+    assert_eq!(skills["stored"], "skills", "{skills}");
+
+    session.cdp.eval("location.reload()").expect("reload");
+    std::thread::sleep(Duration::from_millis(500));
+    wait_for_truthy(
+        &mut session,
+        "(() => { const s = document.getElementById('settings'); const t = document.getElementById('skills-toggle'); \
+           return !!s && !s.hidden && t.getAttribute('aria-selected') === 'true' \
+             && !document.getElementById('skills-popover').hidden; })()",
+        "Settings reopens on the Skills tab after reload",
+        15,
+    );
+
+    session
+        .cdp
+        .eval(
+            "document.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', bubbles: true}))",
+        )
+        .expect("esc");
+    wait_for_truthy(
+        &mut session,
+        "(() => { const s = document.getElementById('settings'); \
+           return s.hidden && document.getElementById('settings-toggle').getAttribute('aria-pressed') === 'false' \
+             && document.getElementById('skills-popover').hidden; })()",
+        "Esc closes Settings",
+        5,
+    );
+}
+
+// TC-4326 / FR-4326: Agent picks lists the saved dmuxai.askAgent.* keys and
+// Clear removes one; empty state text.
+#[test]
+#[ignore]
+fn tc_4326_agent_picks_list_and_clear() {
+    if find_chrome_binary().is_none() {
+        println!("skipping tc_4326_agent_picks_list_and_clear: chrome binary not found");
+        return;
+    }
+    let fixture = ServeFixture::new_with_config("");
+    let mut session = open_dashboard_in_chrome(&fixture.dashboard_url).expect("open chrome");
+    wait_for_truthy(
+        &mut session,
+        "typeof applySnapshot === 'function' && snapshot !== null",
+        "dashboard ready",
+        15,
+    );
+    open_settings_view(&mut session);
+    let rows_js = "(() => { const root = document.getElementById('settings-agent-picks'); \
+        return { text: root.innerText.trim(), \
+          rows: [...root.querySelectorAll('.agent-pick-row')].map(r => ({ \
+            key: r.getAttribute('data-key'), \
+            workspace: r.querySelector('.agent-pick-workspace').textContent, \
+            agent: r.querySelector('.agent-pick-agent').textContent, \
+            model: r.querySelector('.agent-pick-model').textContent, \
+            clear: r.querySelector('button').textContent })) }; })()";
+
+    click_until_truthy(
+        &mut session,
+        "document.getElementById('settings-tab-agent-picks').click()",
+        "!document.getElementById('settings-panel-agent-picks').hidden",
+        "Agent picks tab shown",
+        10,
+    );
+    let empty = eval_json(&mut session, rows_js);
+    assert_eq!(empty["text"], "No saved agent picks.", "{empty}");
+
+    // Seed picks as board.js / md-viewer.js store them, then re-show the tab.
+    session
+        .cdp
+        .eval(
+            "(() => { localStorage.setItem('dmuxai.askAgent.demo', JSON.stringify({agent: 'codex', model: 'gpt-5'})); \
+               localStorage.setItem('dmuxai.askAgent.other', JSON.stringify({agent: '', model: ''})); \
+               localStorage.setItem('dmuxai.unrelated', 'x'); \
+               document.getElementById('settings-tab-general').click(); \
+               document.getElementById('settings-tab-agent-picks').click(); })()",
+        )
+        .expect("seed picks");
+    let listed = eval_json(&mut session, rows_js);
+    assert_eq!(
+        listed["rows"],
+        serde_json::json!([
+            {"key": "dmuxai.askAgent.demo", "workspace": "demo", "agent": "codex", "model": "gpt-5", "clear": "Clear"},
+            {"key": "dmuxai.askAgent.other", "workspace": "other", "agent": "Planner (default)", "model": "default", "clear": "Clear"}
+        ]),
+        "{listed}"
+    );
+
+    session
+        .cdp
+        .eval("document.querySelector('.agent-pick-row[data-key=\"dmuxai.askAgent.demo\"] button').click()")
+        .expect("clear demo");
+    let after = eval_json(
+        &mut session,
+        &format!(
+            "(() => {{ const r = {rows_js}; r.demo = localStorage.getItem('dmuxai.askAgent.demo'); \
+               r.other = localStorage.getItem('dmuxai.askAgent.other'); r.unrelated = localStorage.getItem('dmuxai.unrelated'); return r; }})()"
+        ),
+    );
+    assert!(after["demo"].is_null(), "Clear removes the key: {after}");
+    assert!(after["other"].is_string(), "other pick kept: {after}");
+    assert_eq!(after["unrelated"], "x", "{after}");
+    assert_eq!(after["rows"].as_array().map(Vec::len), Some(1), "{after}");
+
+    session
+        .cdp
+        .eval("document.querySelector('.agent-pick-row button').click()")
+        .expect("clear other");
+    let cleared = eval_json(&mut session, rows_js);
+    assert_eq!(cleared["text"], "No saved agent picks.", "{cleared}");
 }

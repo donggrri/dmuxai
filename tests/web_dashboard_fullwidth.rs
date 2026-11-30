@@ -311,13 +311,7 @@ fn tc_1207_center_views_toggle_in_headless_chrome() {
 import sys, json
 from playwright.sync_api import sync_playwright
 
-def open_more(pg):
-    if pg.evaluate("() => document.getElementById('more-menu').hidden"):
-        pg.eval_on_selector("#more-toggle", "e => e.click()")
-        pg.wait_for_selector("#more-menu:not([hidden])", timeout=5000)
-
 def click_graph(pg):
-    open_more(pg)
     pg.eval_on_selector("#graph-toggle", "e => e.click()")
 
 STATE = """() => {
@@ -343,7 +337,7 @@ with sync_playwright() as p:
     pg = b.new_page(viewport={"width": 1440, "height": 900}, bypass_csp=True)
     pg.on("pageerror", lambda e: print("PAGEERROR", e, file=sys.stderr))
     pg.goto(sys.argv[2])
-    pg.wait_for_selector("#more-toggle", timeout=15000)
+    pg.wait_for_selector("#settings-toggle", timeout=15000)
     pg.wait_for_function("() => document.querySelector('#graph-id').textContent.length > 0", timeout=15000)
     out["initial"] = pg.evaluate(STATE)
     click_graph(pg)
@@ -358,7 +352,7 @@ with sync_playwright() as p:
     click_graph(pg)
     out["switch_to_graph"] = pg.evaluate(STATE)
     pg.reload()
-    pg.wait_for_selector("#more-toggle", timeout=15000)
+    pg.wait_for_selector("#settings-toggle", timeout=15000)
     pg.wait_for_timeout(500)
     out["after_reload"] = pg.evaluate(STATE)
     pg.keyboard.press("Escape")
@@ -705,13 +699,7 @@ fn tc_1218_per_turn_run_rows_and_session_graphs_in_headless_chrome() {
 import sys, json, copy
 from playwright.sync_api import sync_playwright
 
-def open_more(pg):
-    if pg.evaluate("() => document.getElementById('more-menu').hidden"):
-        pg.eval_on_selector("#more-toggle", "e => e.click()")
-        pg.wait_for_selector("#more-menu:not([hidden])", timeout=5000)
-
 def click_graph(pg):
-    open_more(pg)
     pg.eval_on_selector("#graph-toggle", "e => e.click()")
 
 ROWS = """() => {
@@ -997,7 +985,7 @@ with sync_playwright() as p:
     pg.goto(sys.argv[2])
     pg.wait_for_selector("#sessions-list li.sessions-group", timeout=15000)
     if not pg.evaluate("() => document.querySelector('#sessions-sidebar').classList.contains('open')"):
-        pg.evaluate("() => { const m = document.getElementById('more-menu'); if (m.hidden) document.getElementById('more-toggle').click(); document.getElementById('sessions-toggle').click(); }")
+        pg.evaluate("() => document.getElementById('sessions-toggle').click()")
     pg.wait_for_function("() => [...document.querySelectorAll('#sessions-list .sessions-row')].some(r => r.getAttribute('aria-disabled') !== 'true' && r.getAttribute('data-id') === 'api-0' && !r.title.includes('not available'))", timeout=15000)
     out["initial"] = pg.evaluate(GROUPS)
     pg.click("li.sessions-group[data-workspace='/home/u/src/api'] .sessions-more-btn")
@@ -1310,7 +1298,7 @@ with sync_playwright() as p:
     pg.goto(sys.argv[2])
     pg.wait_for_selector(".sessions-row[data-id='stored']", timeout=15000)
     if not pg.evaluate("() => document.querySelector('#sessions-sidebar').classList.contains('open')"):
-        pg.evaluate("() => { const m = document.getElementById('more-menu'); if (m.hidden) document.getElementById('more-toggle').click(); document.getElementById('sessions-toggle').click(); }")
+        pg.evaluate("() => document.getElementById('sessions-toggle').click()")
     pg.wait_for_selector(".sessions-row[data-id='stored'] .sessions-row-badge", timeout=15000)
     if pg.query_selector(".sessions-more-btn"):
         pg.click(".sessions-more-btn")
@@ -1336,8 +1324,8 @@ with sync_playwright() as p:
     assert_eq!(v["unknown"]["model"], "m1", "{v}");
 }
 
-// Top bar Chat button: returns to the chat from the Graph/Diff views and the
-// Memory popover, keeping the transcript scroll position and the draft.
+// Sidebar nav Chat button: returns to the chat from the Graph/Diff views and the
+// Settings Memory/Skills tabs, keeping the transcript scroll position and the draft.
 #[test]
 #[ignore = "needs Chrome/Chromium; run with --ignored"]
 fn chat_button_returns_from_views_in_headless_chrome() {
@@ -1351,25 +1339,27 @@ fn chat_button_returns_from_views_in_headless_chrome() {
 import sys, json
 from playwright.sync_api import sync_playwright
 
-def open_more(pg):
-    if pg.evaluate("() => document.getElementById('more-menu').hidden"):
-        pg.eval_on_selector("#more-toggle", "e => e.click()")
-        pg.wait_for_selector("#more-menu:not([hidden])", timeout=5000)
+def click_graph(pg):
+    pg.eval_on_selector("#graph-toggle", "e => e.click()")
 
-def click_in_more(pg, sel):
-    open_more(pg)
+def open_settings_tab(pg, sel):
+    if pg.evaluate("() => document.getElementById('settings').hidden"):
+        pg.eval_on_selector("#settings-toggle", "e => e.click()")
+        pg.wait_for_selector("#settings:not([hidden])", timeout=5000)
     pg.eval_on_selector(sel, "e => e.click()")
 
 STATE = """() => {
   const q = s => document.querySelector(s);
   const pressed = s => q(s).getAttribute('aria-pressed');
+  // A Settings tab counts as pressed while Settings is open on it.
+  const tab = s => String(pressed('#settings-toggle') === 'true' && q(s).getAttribute('aria-selected') === 'true');
   const t = q('#session .session-transcript');
   const input = q('#session textarea.session-input');
   const a = document.activeElement;
   return {
     chat: pressed('#chat-toggle'), chat_active: q('#chat-toggle').classList.contains('active'),
-    graph: pressed('#graph-toggle'), diff: pressed('#diff-toggle'), memory: pressed('#memory-toggle'),
-    skills: pressed('#skills-toggle'), skills_hidden: q('#skills-popover').hidden,
+    graph: pressed('#graph-toggle'), diff: pressed('#diff-toggle'), memory: tab('#memory-toggle'),
+    skills: tab('#skills-toggle'), skills_hidden: q('#skills-popover').hidden,
     graph_hidden: q('#graph').hidden, docs_hidden: q('#docs').hidden, memory_hidden: q('#memory-popover').hidden,
     chat_visible: !q('#session').hidden && q('#session').getClientRects().length > 0,
     draft: input ? input.value : null, scroll: t ? t.scrollTop : null,
@@ -1425,15 +1415,15 @@ with sync_playwright() as p:
     pg.click("#chat-toggle")
     pg.wait_for_timeout(200)
     out["back"] = pg.evaluate(STATE)
-    click_in_more(pg, "#graph-toggle")
+    click_graph(pg)
     out["graph_again"] = pg.evaluate(STATE)
-    click_in_more(pg, "#graph-toggle")
+    click_graph(pg)
     out["graph_toggled_off"] = pg.evaluate(STATE)
-    click_in_more(pg, "#memory-toggle")
+    open_settings_tab(pg, "#memory-toggle")
     out["memory_open"] = pg.evaluate(STATE)
     pg.click("#chat-toggle")
     out["memory_back"] = pg.evaluate(STATE)
-    click_in_more(pg, "#skills-toggle")
+    open_settings_tab(pg, "#skills-toggle")
     out["skills_open"] = pg.evaluate(STATE)
     pg.click("#chat-toggle")
     out["skills_back"] = pg.evaluate(STATE)
@@ -1441,7 +1431,6 @@ with sync_playwright() as p:
     pg.focus("#chat-toggle")
     pg.keyboard.press("Enter")
     out["diff_back_keyboard"] = pg.evaluate(STATE)
-    open_more(pg)
     pg.focus("#graph-toggle")
     pg.keyboard.press("Enter")
     pg.keyboard.press("Escape")
@@ -1493,7 +1482,7 @@ with sync_playwright() as p:
     assert_eq!(v["graph_toggled_off"]["graph_hidden"], true, "{v}");
     assert_eq!(v["graph_toggled_off"]["chat"], "true", "{v}");
 
-    // Memory popover: pressed while open; Chat closes it.
+    // Settings on the Memory tab: pressed while open; Chat closes it.
     assert_eq!(v["memory_open"]["memory_hidden"], false, "{v}");
     assert_eq!(v["memory_open"]["memory"], "true", "{v}");
     assert_eq!(v["memory_open"]["chat"], "false", "{v}");
@@ -1502,7 +1491,7 @@ with sync_playwright() as p:
     assert_eq!(v["memory_back"]["chat"], "true", "{v}");
     assert_eq!(v["memory_back"]["draft"], "DRAFT-KEEP", "{v}");
 
-    // Skills popover behaves the same way.
+    // The Skills tab behaves the same way.
     assert_eq!(v["skills_open"]["skills_hidden"], false, "{v}");
     assert_eq!(v["skills_open"]["skills"], "true", "{v}");
     assert_eq!(v["skills_open"]["chat"], "false", "{v}");

@@ -69,22 +69,11 @@
   var root = document.getElementById('memory-popover');
   if (!root || !toggle) { return; }
 
-  var popoverOpen = false;
-
-  function setPopoverOpen(open) {
-    popoverOpen = !!open;
-    root.hidden = !popoverOpen;
-    toggle.setAttribute('aria-expanded', popoverOpen ? 'true' : 'false');
-    toggle.setAttribute('aria-pressed', popoverOpen ? 'true' : 'false');
-    toggle.classList.toggle('active', popoverOpen);
-    document.dispatchEvent(new CustomEvent('dmuxai:memory-popover', { detail: { open: popoverOpen } }));
-    if (popoverOpen) {
-      root.focus();
-    }
+  // SPEC-dashboard-settings-sidebar FR-4325: the panel shows inline while the
+  // Settings view (app.js) shows the Memory tab.
+  function setShown(open) {
+    root.hidden = !open;
   }
-
-  window.dmuxaiCloseMemory = function () { if (popoverOpen) { setPopoverOpen(false); } };
-  window.dmuxaiMemoryOpen = function () { return popoverOpen; };
 
   function updateBadge(enabled) {
     if (!badge) { return; }
@@ -94,23 +83,12 @@
     badge.hidden = false;
   }
 
-  toggle.addEventListener('click', function (e) {
-    e.stopPropagation();
-    setPopoverOpen(!popoverOpen);
+  document.addEventListener('dmuxai:settings-tab', function (ev) {
+    setShown(!!(ev && ev.detail && ev.detail.tab === 'memory'));
   });
-
-  document.addEventListener('click', function (e) {
-    if (!popoverOpen) { return; }
-    if (root.contains(e.target) || toggle.contains(e.target)) { return; }
-    setPopoverOpen(false);
-  });
-
-  document.addEventListener('keydown', function (e) {
-    if (e.key === 'Escape' && popoverOpen) {
-      setPopoverOpen(false);
-      toggle.focus();
-    }
-  });
+  if (typeof window.dmuxaiSettingsTab === 'function') {
+    setShown(window.dmuxaiSettingsTab() === 'memory');
+  }
 
   var state = {
     project: '',

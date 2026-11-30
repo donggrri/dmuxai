@@ -927,7 +927,7 @@ fn wait_until(session: &mut ChromeSession, expr: &str) {
 }
 
 // Wait for the initial /api/state render so handlers installed by init() (including
-// the More menu) are bound before a test clicks. Mirrors web_tab_trim.rs.
+// the sidebar nav) are bound before a test clicks. Mirrors web_tab_trim.rs.
 fn wait_for_dashboard_ready(session: &mut ChromeSession) {
     wait_until(
         session,
@@ -935,19 +935,19 @@ fn wait_for_dashboard_ready(session: &mut ChromeSession) {
     );
 }
 
-// Click the same #more-toggle the user clicks, retrying until the menu opens.
-// The click is skipped while the menu is already open so a retry cannot toggle it closed.
-fn open_more_menu(session: &mut ChromeSession) {
+// Click the same #sessions-toggle the user clicks, retrying until the navigation
+// sidebar (SPEC-dashboard-settings-sidebar FR-4321) is open. The toggle only opens.
+fn open_nav_sidebar(session: &mut ChromeSession) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline {
         let _ = session.cdp.eval(
-            "(() => { const m = document.getElementById('more-menu'); \
-             if (m && m.hidden) document.getElementById('more-toggle').click(); })()",
+            "(() => { if (!document.body.classList.contains('left-sidebar-open')) \
+             document.getElementById('sessions-toggle').click(); })()",
         );
         std::thread::sleep(Duration::from_millis(100));
         if session
             .cdp
-            .eval("(() => { const m = document.getElementById('more-menu'); return !!m && !m.hidden; })()")
+            .eval("document.body.classList.contains('left-sidebar-open')")
             .ok()
             .and_then(|v| v.as_bool())
             == Some(true)
@@ -955,7 +955,7 @@ fn open_more_menu(session: &mut ChromeSession) {
             return;
         }
     }
-    panic!("timed out waiting for more menu to open");
+    panic!("timed out waiting for the navigation sidebar to open");
 }
 
 // TC-2984 / FR-2984: All projects UI renders projects with counts, active-run marker,
@@ -1013,7 +1013,7 @@ fn tc_2984_all_projects_view_renders_projects_conversations_runs() {
     let mut chrome = open_in_chrome(&url);
 
     wait_for_dashboard_ready(&mut chrome);
-    open_more_menu(&mut chrome);
+    open_nav_sidebar(&mut chrome);
     chrome
         .cdp
         .eval("document.querySelector('#all-projects-toggle').click()")
@@ -1121,7 +1121,7 @@ fn tc_2985_open_project_attaches_and_loads_conversation_disabled_in_serve() {
     let (serve_url, _serve_guard) = spawn_dashboard("serve", &ws1, &env);
     let mut serve_chrome = open_in_chrome(&serve_url);
     wait_for_dashboard_ready(&mut serve_chrome);
-    open_more_menu(&mut serve_chrome);
+    open_nav_sidebar(&mut serve_chrome);
     serve_chrome
         .cdp
         .eval("document.querySelector('#all-projects-toggle').click()")
@@ -1155,7 +1155,7 @@ fn tc_2985_open_project_attaches_and_loads_conversation_disabled_in_serve() {
     let (web_url, _web_guard) = spawn_dashboard("web", &ws1, &env);
     let mut web_chrome = open_in_chrome(&web_url);
     wait_for_dashboard_ready(&mut web_chrome);
-    open_more_menu(&mut web_chrome);
+    open_nav_sidebar(&mut web_chrome);
     web_chrome
         .cdp
         .eval("document.querySelector('#all-projects-toggle').click()")

@@ -186,17 +186,12 @@
     root.appendChild(list);
   }
 
-  function setOpen(open) {
+  // SPEC-dashboard-settings-sidebar FR-4325: the panel shows inline while the
+  // Settings view (app.js) shows the Runners tab, and loads each time it does.
+  function setShown(open) {
+    var wasShown = !root.hidden;
     root.hidden = !open;
-    toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
-    toggle.setAttribute('aria-pressed', open ? 'true' : 'false');
-    toggle.classList.toggle('active', open);
-  }
-
-  toggle.addEventListener('click', function () {
-    var open = root.hidden;
-    setOpen(open);
-    if (open) {
+    if (open && !wasShown) {
       loading = true;
       error = null;
       render();
@@ -210,20 +205,21 @@
         error = String(err.message || err);
         render();
       });
-      root.focus();
     }
+  }
+
+  document.addEventListener('dmuxai:settings-tab', function (ev) {
+    setShown(!!(ev && ev.detail && ev.detail.tab === 'runners'));
   });
+  if (typeof window.dmuxaiSettingsTab === 'function') {
+    setShown(window.dmuxaiSettingsTab() === 'runners');
+  }
   document.addEventListener('dmuxai:snapshot', function (ev) {
     var snap = ev && ev.detail;
     var next = !!(snap && String(snap.source || '') === 'files');
     if (next !== viewOnly) {
       viewOnly = next;
       if (!root.hidden) { render(); }
-    }
-  });
-  document.addEventListener('keydown', function (event) {
-    if (event.key === 'Escape' && !root.hidden) {
-      setOpen(false);
     }
   });
 })();

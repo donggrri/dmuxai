@@ -138,29 +138,26 @@
       .catch(function (err) { render(null, String(err.message || err)); });
   }
 
-  function setOpen(open) {
+  // SPEC-dashboard-settings-sidebar FR-4325: the panel shows inline while the
+  // Settings view (app.js) shows the System prompts tab, and loads each time it does.
+  function setShown(open) {
+    var wasShown = !root.hidden;
     root.hidden = !open;
-    toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
-    toggle.setAttribute('aria-pressed', open ? 'true' : 'false');
-    toggle.classList.toggle('active', open);
+    if (open && !wasShown) { load(); }
   }
 
-  toggle.addEventListener('click', function () {
-    var open = root.hidden;
-    setOpen(open);
-    if (open) { load(); root.focus(); }
+  document.addEventListener('dmuxai:settings-tab', function (ev) {
+    setShown(!!(ev && ev.detail && ev.detail.tab === 'system-prompts'));
   });
+  if (typeof window.dmuxaiSettingsTab === 'function') {
+    setShown(window.dmuxaiSettingsTab() === 'system-prompts');
+  }
   document.addEventListener('dmuxai:snapshot', function (ev) {
     var snap = ev && ev.detail;
     var next = !!(snap && String(snap.source || '') === 'files');
     if (next !== viewOnly) {
       viewOnly = next;
       if (!root.hidden && lastData !== null) { render(lastData, lastError); }
-    }
-  });
-  document.addEventListener('keydown', function (event) {
-    if (event.key === 'Escape' && !root.hidden) {
-      setOpen(false);
     }
   });
 })();

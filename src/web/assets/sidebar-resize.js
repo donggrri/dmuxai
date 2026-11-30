@@ -193,10 +193,10 @@
   }
 
   // FR-2825: restore the default open/closed state through the modules that own
-  // it, so their in-memory flags stay in sync. Sessions open by default on wide
-  // screens; the Files/To-dos sidebar is closed by default.
+  // it, so their in-memory flags stay in sync. The navigation sidebar opens by
+  // default on wide screens (FR-4322); the Files/To-dos sidebar is closed.
   function resetOpenState() {
-    var leftDefaultOpen = window.innerWidth > 1200;
+    var leftDefaultOpen = window.innerWidth >= 1024;
     if (isLeftOpen() !== leftDefaultOpen) {
       if (isLeftOpen()) {
         var leftClose = document.getElementById('sessions-close');

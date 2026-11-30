@@ -908,6 +908,41 @@ body.sidebar-resizing .sidebar-resize-handle.is-dragging::after {
   background: var(--bg-chip);
 }
 
+/* SPEC-dashboard-settings-sidebar FR-4321: view links above the Sessions list. */
+.sidebar-nav {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px;
+  border-bottom: 1px solid var(--line);
+}
+
+.sidebar-nav .sidebar-nav-item {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  width: 100%;
+  min-height: 32px;
+  padding: 6px 10px;
+  border-color: transparent;
+  background: none;
+  color: var(--text);
+  font-size: 0.9em;
+  text-align: left;
+}
+
+.sidebar-nav .sidebar-nav-item:hover:not(:disabled) {
+  border-color: var(--line);
+  background: var(--bg-chip);
+}
+
+.sidebar-nav .sidebar-nav-item.active {
+  border-color: var(--line);
+  background: var(--bg-chip);
+  color: var(--accent);
+  font-weight: 600;
+}
+
 .sessions-heading {
   margin: 0;
   font-size: 0.9em;
