@@ -956,6 +956,14 @@ body.sidebar-resizing .sidebar-resize-handle.is-dragging::after {
   gap: 6px;
 }
 
+.sessions-new-row {
+  padding: 10px 12px 0;
+}
+
+.sessions-new-row .sessions-new {
+  width: 100%;
+}
+
 .sessions-toolbar {
   display: flex;
   gap: 8px;

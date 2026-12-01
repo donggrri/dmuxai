@@ -578,3 +578,96 @@ print(json.dumps(out))
         "B has its own run row: {result}"
     );
 }
+
+// TC-4332 / FR-4332 (SPEC-chat-toolbar-move): `#sessions-new` reads
+// "+ New conversation", sits under the Sessions heading above the filter at
+// full width, is the only New conversation control, and starts a new
+// conversation.
+#[test]
+#[ignore = "needs Chrome and playwright; run with --ignored"]
+fn tc_4332_sidebar_new_conversation_button() {
+    let Some((chrome, python)) = common::prepare() else {
+        return;
+    };
+    let env = common::setup_env();
+    env.write_chat_agents_config("");
+    let (_guard, url) = common::start_web(&env, &[]);
+
+    let script = r##"
+import json, sys
+from playwright.sync_api import sync_playwright
+
+chrome, url = sys.argv[1], sys.argv[2]
+out = {'commands': []}
+
+def on_request(r):
+    if r.method == 'POST' and '/api/command' in r.url:
+        out['commands'].append(r.post_data or '')
+
+with sync_playwright() as p:
+    browser = p.chromium.launch(
+        executable_path=chrome, headless=True, args=["--no-sandbox"])
+    page = browser.new_page(viewport={"width": 1400, "height": 900})
+    page.on('request', on_request)
+    page.goto(url, wait_until='domcontentloaded', timeout=20000)
+    page.wait_for_selector('#session textarea.session-input', timeout=20000)
+    if not page.locator('#sessions-sidebar.open').count():
+        page.click('#sessions-toggle')
+    page.wait_for_selector('#sessions-sidebar.open', timeout=5000)
+    page.wait_for_function("() => !document.getElementById('sessions-new').disabled", timeout=20000)
+    page.wait_for_timeout(400)
+    out['layout'] = page.evaluate("""() => {
+      const b = document.getElementById('sessions-new');
+      const heading = document.querySelector('#sessions-sidebar .sessions-heading');
+      const filter = document.getElementById('sessions-filter');
+      const list = document.getElementById('sessions-list');
+      const sidebar = document.getElementById('sessions-sidebar');
+      const r = b.getBoundingClientRect(), h = heading.getBoundingClientRect(), f = filter.getBoundingClientRect();
+      return {
+        text: b.textContent.trim(), parity: b.getAttribute('data-parity'),
+        below_heading: r.top >= h.bottom - 1,
+        above_filter: r.bottom <= f.top + 1,
+        dom_order: !!(heading.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING)
+          && !!(b.compareDocumentPosition(filter) & Node.DOCUMENT_POSITION_FOLLOWING)
+          && !!(b.compareDocumentPosition(list) & Node.DOCUMENT_POSITION_FOLLOWING),
+        full_width: r.width >= sidebar.clientWidth - 40,
+        new_controls: document.querySelectorAll('[data-parity="new"]').length,
+        bar_new: [...document.querySelectorAll('.session-bar button')].some(x => /^New$/.test(x.textContent.trim())),
+      };
+    }""")
+
+    page.fill('#session textarea.session-input', 'alpha question')
+    page.press('#session textarea.session-input', 'Enter')
+    page.wait_for_function(
+        "() => (document.querySelector('.session-transcript')?.innerText || '').includes('reply to alpha question')",
+        timeout=20000)
+    before = page.evaluate("() => document.querySelector('#sessions-list .sessions-row[aria-current=\"true\"]')?.getAttribute('data-id') || ''")
+    page.click('#sessions-new')
+    page.wait_for_function(
+        "() => !(document.querySelector('.session-transcript')?.innerText || '').includes('alpha question')",
+        timeout=15000)
+    out['before'] = before
+    out['after'] = page.evaluate("() => document.querySelector('#sessions-list .sessions-row[aria-current=\"true\"]')?.getAttribute('data-id') || ''")
+    browser.close()
+print(json.dumps(out))
+"##;
+    let v = common::run_probe(&python, &chrome, script, &[&url]);
+
+    assert_eq!(
+        v["layout"],
+        serde_json::json!({
+            "text": "+ New conversation", "parity": "new",
+            "below_heading": true, "above_filter": true, "dom_order": true,
+            "full_width": true, "new_controls": 1, "bar_new": false
+        }),
+        "{v}"
+    );
+    let commands = v["commands"].as_array().expect("commands");
+    assert!(
+        commands
+            .iter()
+            .any(|body| body.as_str().unwrap_or("").contains("new_conversation")),
+        "{v}"
+    );
+    assert_ne!(v["before"], v["after"], "{v}");
+}

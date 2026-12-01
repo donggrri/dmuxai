@@ -9,6 +9,14 @@
 .session-select:disabled { opacity: .55; }
 .session-actions { display: flex; flex-wrap: wrap; gap: .4rem; margin-left: auto; }
 .session-actions .btn-on { border-color: var(--accent); color: var(--accent); }
+/* FR-4330, FR-4331: the ⋯ button and its small menu, right-aligned. */
+.session-more-wrap { position: relative; }
+.session-more { min-width: 2.2rem; font-weight: 700; letter-spacing: .05em; }
+.session-more-menu { position: absolute; right: 0; top: calc(100% + .25rem); z-index: 30; display: flex; flex-direction: column; gap: .2rem; min-width: 11rem; padding: .3rem; background: var(--bg-panel); border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 6px 20px rgba(0, 0, 0, .25); }
+.session-more-menu[hidden] { display: none; }
+.session-more-menu .session-more-item { width: 100%; text-align: left; border-color: transparent; }
+.session-more-menu .session-more-item:hover:not(:disabled) { border-color: var(--line); background: var(--bg-chip); }
+.session-more-menu .session-more-item.btn-on { border-color: var(--accent); }
 /* SPEC-dashboard-fullwidth FR-1205..FR-1208, UX-1201..UX-1203: ChatGPT-style chat.
    The panel spans the whole center area and the viewport height below the
    sticky header; the transcript scrolls on its own and the composer stays at

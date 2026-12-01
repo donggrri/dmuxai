@@ -536,6 +536,54 @@
     window.setInterval(refreshOpenFolders, 5000);
   }
 
+  function quitDmuxai() {
+    var cachedFolders = (openFolders || []).slice();
+    fetch(apiUrl('/api/workspaces'), {
+      headers: authHeaders(),
+      cache: 'no-store'
+    }).then(function (resp) {
+      if (!resp.ok) { throw new Error('HTTP ' + resp.status); }
+      return resp.json();
+    }).then(function (data) {
+      var next = (data && Array.isArray(data.workspaces)) ? data.workspaces : cachedFolders;
+      openFolders = next;
+      var running = (openFolders || []).filter(function (f) { return f && f.running; });
+      var text = 'Quit dmuxai? This stops the TUI and the dashboard.';
+      if (running.length) {
+        text = 'Quit dmuxai? Turns are still running in: ' + running.map(function (f) { return f.name; }).join(', ') + '. Quitting stops them.';
+      }
+      if (window.confirm(text)) { command({ command: 'quit' }); }
+    }).catch(function () {
+      var running = cachedFolders.filter(function (f) { return f && f.running; });
+      var text = 'Quit dmuxai? This stops the TUI and the dashboard.';
+      if (running.length) {
+        text = 'Quit dmuxai? Turns are still running in: ' + running.map(function (f) { return f.name; }).join(', ') + '. Quitting stops them.';
+      }
+      if (window.confirm(text)) { command({ command: 'quit' }); }
+    });
+  }
+
+  function setMoreOpen(open, refocus) {
+    ui.moreMenu.hidden = !open;
+    ui.more.setAttribute('aria-expanded', open ? 'true' : 'false');
+    ui.more.classList.toggle('btn-on', open);
+    if (open) {
+      var first = ui.moreMenu.querySelector('[role="menuitem"]:not(:disabled)');
+      if (first) { first.focus(); }
+    } else if (refocus) {
+      ui.more.focus();
+    }
+  }
+
+  function moreItem(label, parity, onClick) {
+    var b = button(label, parity, function () {
+      setMoreOpen(false, false);
+      onClick();
+    }, 'session-more-item');
+    b.setAttribute('role', 'menuitem');
+    return b;
+  }
+
   function build() {
     root.textContent = '';
     root.classList.add('session');
@@ -557,38 +605,42 @@
     ui.cancel = button('Cancel', 'cancel', function () {
       command({ command: 'cancel', agent: session.selected_agent });
     }, 'btn-danger');
-    ui.newConv = button('New', 'new', function () { command({ command: 'new_conversation' }); });
-    ui.status = button('Status', 'status', function () { command({ command: 'status' }); });
-    ui.details = button('Details', 'details', function () { command({ command: 'toggle_details' }); });
-    ui.share = button('Share', 'share', function () { openShare(); });
-    ui.palette = button('Commands (Ctrl+K)', null, function () { openPalette(''); });
-    ui.quit = button('Quit', 'quit', function () {
-      var cachedFolders = (openFolders || []).slice();
-      fetch(apiUrl('/api/workspaces'), {
-        headers: authHeaders(),
-        cache: 'no-store'
-      }).then(function (resp) {
-        if (!resp.ok) { throw new Error('HTTP ' + resp.status); }
-        return resp.json();
-      }).then(function (data) {
-        var next = (data && Array.isArray(data.workspaces)) ? data.workspaces : cachedFolders;
-        openFolders = next;
-        var running = (openFolders || []).filter(function (f) { return f && f.running; });
-        var text = 'Quit dmuxai? This stops the TUI and the dashboard.';
-        if (running.length) {
-          text = 'Quit dmuxai? Turns are still running in: ' + running.map(function (f) { return f.name; }).join(', ') + '. Quitting stops them.';
-        }
-        if (window.confirm(text)) { command({ command: 'quit' }); }
-      }).catch(function () {
-        var running = cachedFolders.filter(function (f) { return f && f.running; });
-        var text = 'Quit dmuxai? This stops the TUI and the dashboard.';
-        if (running.length) {
-          text = 'Quit dmuxai? Turns are still running in: ' + running.map(function (f) { return f.name; }).join(', ') + '. Quitting stops them.';
-        }
-        if (window.confirm(text)) { command({ command: 'quit' }); }
-      });
+    // FR-4330, FR-4331: Status, Details, Share and Commands live in the ⋯ menu.
+    var more = el('div', 'session-more-wrap');
+    ui.more = button('\u22EF', null, function () { setMoreOpen(ui.moreMenu.hidden, false); }, 'session-more');
+    ui.more.id = 'session-more';
+    ui.more.setAttribute('aria-label', 'More chat actions');
+    ui.more.setAttribute('aria-haspopup', 'menu');
+    ui.more.setAttribute('aria-expanded', 'false');
+    ui.more.setAttribute('aria-controls', 'session-more-menu');
+    ui.moreMenu = el('div', 'session-more-menu');
+    ui.moreMenu.id = 'session-more-menu';
+    ui.moreMenu.setAttribute('role', 'menu');
+    ui.moreMenu.setAttribute('aria-label', 'More chat actions');
+    ui.moreMenu.hidden = true;
+    ui.status = moreItem('Status', 'status', function () { command({ command: 'status' }); });
+    ui.details = moreItem('Details', 'details', function () { command({ command: 'toggle_details' }); });
+    ui.share = moreItem('Share', 'share', function () { openShare(); });
+    ui.palette = moreItem('Commands (Ctrl+K)', null, function () { openPalette(''); });
+    [ui.status, ui.details, ui.share, ui.palette].forEach(function (b) {
+      ui.moreMenu.appendChild(b);
     });
-    [ui.cancel, ui.newConv, ui.status, ui.details, ui.share, ui.palette, ui.quit].forEach(function (b) {
+    more.appendChild(ui.more);
+    more.appendChild(ui.moreMenu);
+    more.addEventListener('keydown', function (e) {
+      if (e.key === 'Escape' && !ui.moreMenu.hidden) {
+        e.preventDefault();
+        e.stopPropagation();
+        setMoreOpen(false, true);
+      }
+    });
+    document.addEventListener('click', function (e) {
+      if (!ui.moreMenu.hidden && !more.contains(e.target)) { setMoreOpen(false, false); }
+    });
+    // FR-4333: Quit moved to Settings › General.
+    ui.quit = document.getElementById('settings-quit');
+    if (ui.quit) { ui.quit.addEventListener('click', quitDmuxai); }
+    [ui.cancel, more].forEach(function (b) {
       actions.appendChild(b);
     });
     bar.appendChild(actions);
@@ -2282,8 +2334,8 @@
       ui.input.placeholder = (session && session.run_active && !viewOnly) ? 'Send follow-up' : INPUT_PLACEHOLDER;
     }
     ui.details.classList.toggle('btn-on', !!session.details_expanded);
-    [ui.newConv, ui.status, ui.details, ui.share, ui.palette, ui.quit, ui.send].forEach(function (b) {
-      b.disabled = viewOnly;
+    [ui.status, ui.details, ui.share, ui.palette, ui.quit, ui.send].forEach(function (b) {
+      if (b) { b.disabled = viewOnly; }
     });
     if (promptInFlight && ui.send) { ui.send.disabled = true; }
     if (ui.attachBtn) { ui.attachBtn.disabled = viewOnly; }
@@ -3395,7 +3447,7 @@
     } else if (viewOnly) {
       root.classList.add('session-disabled');
       session = null;
-      [ui.agentPicker, ui.input, ui.send].forEach(function (c) { if (c) { c.disabled = true; } });
+      [ui.agentPicker, ui.input, ui.send, ui.status, ui.details, ui.share, ui.palette, ui.quit].forEach(function (c) { if (c) { c.disabled = true; } });
       renderGateBanner();
       renderConversations();
       renderChatAux();

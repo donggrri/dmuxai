@@ -1,6 +1,8 @@
-//! Browser tests for SPEC-dashboard-tab-trim (FR-2822, FR-2824, FR-2825, FR-2828)
-//! and SPEC-dashboard-settings-sidebar (FR-4320–FR-4324, FR-4326).
-//! Needs Chrome/Chromium, so the tests are `#[ignore]`d. Every wait is bounded.
+//! Browser tests for SPEC-dashboard-tab-trim (FR-2822, FR-2824, FR-2825, FR-2828),
+//! SPEC-dashboard-settings-sidebar (FR-4320–FR-4324, FR-4326) and
+//! SPEC-chat-toolbar-move (FR-4330, FR-4331, FR-4333).
+//! Needs Chrome/Chromium (and python Playwright for the TC-433x tests), so the
+//! tests are `#[ignore]`d. Every wait is bounded.
 
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -9,6 +11,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
+
+#[cfg(unix)]
+mod common;
 
 struct ChildGuard(Option<Child>);
 
@@ -1531,4 +1536,229 @@ fn tc_4326_agent_picks_list_and_clear() {
         .expect("clear other");
     let cleared = eval_json(&mut session, rows_js);
     assert_eq!(cleared["text"], "No saved agent picks.", "{cleared}");
+}
+
+#[cfg(unix)]
+const TOOLBAR_PROBE_COMMON: &str = r##"
+import json, sys
+from playwright.sync_api import sync_playwright
+
+chrome, url = sys.argv[1], sys.argv[2]
+
+def open_page(p):
+    browser = p.chromium.launch(
+        executable_path=chrome, headless=True, args=["--no-sandbox"])
+    page = browser.new_page(viewport={"width": 1400, "height": 900})
+    page.goto(url, wait_until='domcontentloaded', timeout=20000)
+    page.wait_for_selector('#session textarea.session-input', timeout=20000)
+    page.wait_for_function(
+        "() => { const b = document.querySelector('#session-more-menu [data-parity=\"status\"]'); return !!b && !b.disabled; }",
+        timeout=20000)
+    return browser, page
+"##;
+
+// TC-4330 / FR-4330, FR-4331: the chat header row holds only Cancel (hidden
+// while idle) and ⋯; ⋯ opens a menu with Status, Details, Share, Commands;
+// Esc, a second click, a click outside and choosing an item close it;
+// Details toggles its on state and Commands opens the palette.
+#[cfg(unix)]
+#[test]
+#[ignore = "needs Chrome and playwright; run with --ignored"]
+fn tc_4330_chat_header_more_menu() {
+    let Some((chrome, python)) = common::prepare() else {
+        return;
+    };
+    let env = common::setup_env();
+    env.write_chat_agents_config("");
+    let (_guard, url) = common::start_web(&env, &[]);
+
+    let script = format!(
+        r##"{TOOLBAR_PROBE_COMMON}
+STATE = """() => {{
+  const row = document.querySelector('.session-bar .session-actions');
+  const more = document.getElementById('session-more');
+  const menu = document.getElementById('session-more-menu');
+  const details = menu.querySelector('[data-parity="details"]');
+  return {{
+    row: [...row.querySelectorAll('button')].filter(b => !menu.contains(b)).map(b => ({{
+      text: b.textContent.trim(), parity: b.getAttribute('data-parity'), id: b.id, hidden: b.hidden }})),
+    more_label: more.getAttribute('aria-label'),
+    more_popup: more.getAttribute('aria-haspopup'),
+    expanded: more.getAttribute('aria-expanded'),
+    menu_role: menu.getAttribute('role'),
+    menu_open: !menu.hidden && getComputedStyle(menu).display !== 'none',
+    items: [...menu.querySelectorAll('[role="menuitem"]')].map(b => [b.textContent.trim(), b.getAttribute('data-parity')]),
+    details_on: details.classList.contains('btn-on'),
+    focus_more: document.activeElement === more,
+    palette: !!document.querySelector('.session-overlay[aria-label="Commands"]'),
+  }};
+}}"""
+
+out = {{}}
+with sync_playwright() as p:
+    browser, page = open_page(p)
+    out['idle'] = page.evaluate(STATE)
+    page.click('#session-more')
+    page.wait_for_selector('#session-more-menu:not([hidden])', timeout=5000)
+    out['opened'] = page.evaluate(STATE)
+    page.keyboard.press('Escape')
+    page.wait_for_selector('#session-more-menu[hidden]', state='attached', timeout=5000)
+    out['after_esc'] = page.evaluate(STATE)
+    page.click('#session-more')
+    page.click('#session-more')
+    out['after_second_click'] = page.evaluate(STATE)
+    page.click('#session-more')
+    page.click('.session-head .panel-title')
+    out['after_outside'] = page.evaluate(STATE)
+    page.click('#session-more')
+    page.click('#session-more-menu [data-parity="details"]')
+    page.wait_for_function(
+        "() => document.querySelector('#session-more-menu [data-parity=\"details\"]').classList.contains('btn-on')",
+        timeout=10000)
+    out['after_details'] = page.evaluate(STATE)
+    page.click('#session-more')
+    page.click('#session-more-menu [role="menuitem"]:has-text("Commands")')
+    page.wait_for_selector('.session-overlay[aria-label="Commands"]', timeout=5000)
+    out['after_commands'] = page.evaluate(STATE)
+    browser.close()
+print(json.dumps(out))
+"##
+    );
+    let v = common::run_probe(&python, &chrome, &script, &[&url]);
+
+    let idle = &v["idle"];
+    assert_eq!(
+        idle["row"],
+        serde_json::json!([
+            {"text": "Cancel", "parity": "cancel", "id": "", "hidden": true},
+            {"text": "⋯", "parity": null, "id": "session-more", "hidden": false}
+        ]),
+        "{v}"
+    );
+    assert_eq!(idle["more_label"], "More chat actions", "{v}");
+    assert_eq!(idle["more_popup"], "menu", "{v}");
+    assert_eq!(idle["expanded"], "false", "{v}");
+    assert_eq!(idle["menu_role"], "menu", "{v}");
+    assert_eq!(idle["menu_open"], false, "{v}");
+    assert_eq!(idle["details_on"], false, "{v}");
+
+    let opened = &v["opened"];
+    assert_eq!(opened["menu_open"], true, "{v}");
+    assert_eq!(opened["expanded"], "true", "{v}");
+    assert_eq!(
+        opened["items"],
+        serde_json::json!([
+            ["Status", "status"],
+            ["Details", "details"],
+            ["Share", "share"],
+            ["Commands (Ctrl+K)", null]
+        ]),
+        "{v}"
+    );
+
+    for key in ["after_esc", "after_second_click", "after_outside"] {
+        assert_eq!(v[key]["menu_open"], false, "{key}: {v}");
+        assert_eq!(v[key]["expanded"], "false", "{key}: {v}");
+    }
+    assert_eq!(v["after_esc"]["focus_more"], true, "{v}");
+    assert_eq!(v["after_details"]["menu_open"], false, "{v}");
+    assert_eq!(v["after_details"]["details_on"], true, "{v}");
+    assert_eq!(v["after_commands"]["menu_open"], false, "{v}");
+    assert_eq!(v["after_commands"]["palette"], true, "{v}");
+}
+
+// TC-4333 / FR-4333: Settings › General shows the Quit dmuxai row; clicking
+// #settings-quit shows the same confirm dialog and, when dismissed, sends no
+// `quit` command.
+#[cfg(unix)]
+#[test]
+#[ignore = "needs Chrome and playwright; run with --ignored"]
+fn tc_4333_settings_general_quit_confirms() {
+    let Some((chrome, python)) = common::prepare() else {
+        return;
+    };
+    let env = common::setup_env();
+    env.write_chat_agents_config("");
+    let (_guard, url) = common::start_web(&env, &[]);
+
+    let script = format!(
+        r##"{TOOLBAR_PROBE_COMMON}
+out = {{'dialogs': [], 'commands': []}}
+
+def on_dialog(d):
+    out['dialogs'].append({{'type': d.type, 'message': d.message}})
+    d.dismiss()
+
+def on_request(r):
+    if r.method == 'POST' and '/api/command' in r.url:
+        out['commands'].append(r.post_data or '')
+
+with sync_playwright() as p:
+    browser, page = open_page(p)
+    page.on('dialog', on_dialog)
+    page.on('request', on_request)
+    page.click('#settings-toggle')
+    page.wait_for_selector('#settings:not([hidden])', timeout=5000)
+    out['row'] = page.evaluate("""() => {{
+      const b = document.querySelector('#settings-panel-general .settings-group .settings-row #settings-quit');
+      if (!b) {{ return null; }}
+      const row = b.closest('.settings-row');
+      return {{ text: b.textContent.trim(), parity: b.getAttribute('data-parity'),
+        danger: b.classList.contains('btn-danger'), disabled: b.disabled,
+        label: row.querySelector('.settings-row-label').textContent.trim(),
+        visible: b.getBoundingClientRect().width > 0 }};
+    }}""")
+    page.click('#settings-quit')
+    for _ in range(50):
+        if out['dialogs']:
+            break
+        page.wait_for_timeout(100)
+    page.wait_for_timeout(700)
+    out['commands_after_quit'] = list(out['commands'])
+    # The request listener does see commands: Status from the ⋯ menu.
+    page.keyboard.press('Escape')
+    page.wait_for_selector('#settings', state='hidden', timeout=5000)
+    page.click('#session-more')
+    page.click('#session-more-menu [data-parity="status"]')
+    for _ in range(50):
+        if any('"status"' in c for c in out['commands']):
+            break
+        page.wait_for_timeout(100)
+    browser.close()
+print(json.dumps(out))
+"##
+    );
+    let v = common::run_probe(&python, &chrome, &script, &[&url]);
+
+    assert_eq!(
+        v["row"],
+        serde_json::json!({
+            "text": "Quit", "parity": "quit", "danger": true, "disabled": false,
+            "label": "Quit dmuxai", "visible": true
+        }),
+        "{v}"
+    );
+    let dialogs = v["dialogs"].as_array().expect("dialogs");
+    assert_eq!(dialogs.len(), 1, "{v}");
+    assert_eq!(dialogs[0]["type"], "confirm", "{v}");
+    assert_eq!(
+        dialogs[0]["message"], "Quit dmuxai? This stops the TUI and the dashboard.",
+        "{v}"
+    );
+    let has = |key: &str, needle: &str| {
+        v[key]
+            .as_array()
+            .expect(key)
+            .iter()
+            .any(|body| body.as_str().unwrap_or("").contains(needle))
+    };
+    assert!(
+        !has("commands_after_quit", "\"quit\""),
+        "dismissed confirm must not send quit: {v}"
+    );
+    assert!(!has("commands", "\"quit\""), "{v}");
+    assert!(
+        has("commands", "\"status\""),
+        "the request listener records commands: {v}"
+    );
 }

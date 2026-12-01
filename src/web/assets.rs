@@ -3412,4 +3412,69 @@ mod tests {
         assert!(BOARD_CSS.contains("@media (max-width: 640px)"));
         assert!(BOARD_JS.contains("board-drawer-body"));
     }
+
+    // TC-4334 (SPEC-chat-toolbar-move FR-4334, NFR-4330; also FR-4330..FR-4333):
+    // the chat header row holds Cancel and ⋯ only; New and Quit moved out; the
+    // moved controls are disabled in view-only; the parity ids still exist.
+    #[test]
+    fn tc_4334_chat_toolbar_moved_markup() {
+        let bar = js_between(
+            SESSION_JS,
+            "var actions = el('div', 'session-actions');",
+            "root.appendChild(bar);",
+        );
+        assert!(bar.contains("ui.more.id = 'session-more';"));
+        assert!(bar.contains("'aria-label', 'More chat actions'"));
+        assert!(bar.contains("'aria-haspopup', 'menu'"));
+        assert!(bar.contains("'aria-expanded', 'false'"));
+        assert!(bar.contains("ui.moreMenu.id = 'session-more-menu';"));
+        assert!(bar.contains("ui.moreMenu.setAttribute('role', 'menu');"));
+        assert!(bar.contains("[ui.cancel, more].forEach"));
+        for item in [
+            "moreItem('Status', 'status', function",
+            "moreItem('Details', 'details', function",
+            "moreItem('Share', 'share', function",
+            "moreItem('Commands (Ctrl+K)', null, function",
+        ] {
+            assert!(bar.contains(item), "{item}");
+        }
+        assert!(!bar.contains("button('New'"));
+        assert!(!bar.contains("button('Quit'"));
+        assert!(!SESSION_JS.contains("ui.newConv"));
+        assert!(SESSION_JS.contains("b.setAttribute('role', 'menuitem');"));
+        assert!(bar.contains("ui.quit = document.getElementById('settings-quit');"));
+        assert!(bar.contains("ui.quit.addEventListener('click', quitDmuxai)"));
+        assert!(SESSION_JS.contains("'/quit': function () { ui.quit.click(); }"));
+        assert!(SESSION_JS.contains(
+            "[ui.status, ui.details, ui.share, ui.palette, ui.quit, ui.send].forEach(function (b) {\n      if (b) { b.disabled = viewOnly; }"
+        ));
+        assert!(SESSION_JS.contains("ui.sessionsNew.disabled = viewOnly"));
+        assert!(SESSION_JS.contains("ui.details.classList.toggle('btn-on'"));
+
+        let general_at = INDEX_HTML.find("id=\"settings-panel-general\"").unwrap();
+        let general_end = general_at
+            + INDEX_HTML[general_at..]
+                .find("id=\"settings-panel-agent-picks\"")
+                .unwrap();
+        let general = &INDEX_HTML[general_at..general_end];
+        assert!(general.contains("Quit dmuxai"));
+        assert!(general.contains(
+            "<button id=\"settings-quit\" type=\"button\" class=\"btn btn-danger\" data-parity=\"quit\">Quit</button>"
+        ));
+        assert!(INDEX_HTML.contains("data-parity=\"new\">+ New conversation</button>"));
+        let heading = INDEX_HTML.find("class=\"sessions-heading\"").unwrap();
+        let new_btn = INDEX_HTML.find("id=\"sessions-new\"").unwrap();
+        let filter = INDEX_HTML.find("class=\"sessions-toolbar\"").unwrap();
+        assert!(heading < new_btn && new_btn < filter);
+        assert_eq!(INDEX_HTML.matches("data-parity=\"new\"").count(), 1);
+        assert!(DOCS_CSS.contains(".sessions-new-row .sessions-new"));
+        assert!(SESSION_CSS.contains(".session-more-menu[hidden]"));
+
+        for control in ["new", "status", "details", "share", "quit"] {
+            assert!(
+                crate::web::parity::dashboard_has_control(SESSION_JS, APP_JS, INDEX_HTML, control),
+                "parity control {control}"
+            );
+        }
+    }
 }
