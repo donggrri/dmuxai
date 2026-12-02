@@ -3313,9 +3313,9 @@ mod tests {
         assert!(APP_CSS.contains("white-space: pre-wrap;"));
     }
 
-    // SPEC-spec-review-gate UX-4300, UX-4302 / TC-4302 (#421, #422)
+    // SPEC-spec-review-gate UX-4340, UX-4342 / TC-4342 (#421, #422)
     #[test]
-    fn tc_4302_update_run_status_awaiting_spec_review() {
+    fn tc_4342_update_run_status_awaiting_spec_review() {
         let start = APP_JS
             .find("function updateRunStatus")
             .expect("updateRunStatus in app.js");

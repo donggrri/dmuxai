@@ -1229,7 +1229,7 @@
     return li;
   }
 
-  // SPEC-spec-review-gate UX-4300, UX-4303: inline spec review card in Chat when a graph
+  // SPEC-spec-review-gate UX-4340, UX-4343: inline spec review card in Chat when a graph
   // run pauses in `awaiting_spec_review`.
   var specReviewCache = { runId: null, record: null, fetchedMs: 0, inFlight: false, drafts: {}, focused: false };
   function refreshSpecReview(graph) {
