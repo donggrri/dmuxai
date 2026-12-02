@@ -1844,7 +1844,7 @@ pub struct App {
     /// shown as read-only history in `last_graph_run`. Live node details are
     /// keyed by node id only, so they are not applied to it.
     graph_history_run_id: Option<String>,
-    /// FR-4303: plan ids for which the interrupted-during-spec-review notice
+    /// FR-4343: plan ids for which the interrupted-during-spec-review notice
     /// has already been emitted in this process.
     interrupted_spec_review_notified: HashSet<String>,
     pub(crate) dirty: bool,
@@ -45925,12 +45925,12 @@ out3
         );
     }
 
-    // TC-4303 / FR-4301, FR-3704: a LIVE run waiting for spec review resumes
+    // TC-4343 / FR-4341, FR-3704: a LIVE run waiting for spec review resumes
     // and dispatches the dependent implement step after the record is decided
     // through the same path the dashboard POST uses (`SpecReviewStore::decide`
     // with `by = "owner"`) followed by `poll_spec_review()`.
     #[test]
-    fn tc_4303_live_spec_review_resumes_after_dashboard_decide() {
+    fn tc_4343_live_spec_review_resumes_after_dashboard_decide() {
         let (mut app, sent) = test_app();
         let ws = tempfile::tempdir().unwrap();
         let state = tempfile::tempdir().unwrap();
@@ -45955,7 +45955,7 @@ out3
         };
         let mut session = GraphRunSession::new(GraphRun {
             plan: GraphPlan {
-                id: "tc-4303-live-review".to_owned(),
+                id: "tc-4343-live-review".to_owned(),
                 user_prompt: "live spec review".to_owned(),
                 nodes: vec![
                     node("spec-1", NodeRole::Spec),
@@ -45983,8 +45983,8 @@ out3
                 heartbeat_interval: Duration::from_secs(3600),
             },
             ws.path().to_path_buf(),
-            "tc-4303-live-review".to_owned(),
-            "run-tc-4303".to_owned(),
+            "tc-4343-live-review".to_owned(),
+            "run-tc-4343".to_owned(),
             "live spec review".to_owned(),
             "docs/specs",
         );
@@ -46039,16 +46039,16 @@ out3
         );
     }
 
-    // TC-4304 / FR-4303: a stored `AwaitingSpecReview` run with no live owner
+    // TC-4344 / FR-4343: a stored `AwaitingSpecReview` run with no live owner
     // is displayed as `Cancelled` (file on disk untouched) and emits the
     // restart notice once per run id; a live waiting run held in
     // `graph_session` is preserved and never shown as cancelled.
     #[test]
-    fn tc_4304_restart_displays_orphaned_awaiting_spec_review_cancelled() {
+    fn tc_4344_restart_displays_orphaned_awaiting_spec_review_cancelled() {
         let (mut app, _sent) = test_app();
         let ws = tempfile::tempdir().unwrap();
         app.workspace_root = ws.path().to_path_buf();
-        let run_id = format!("tc-4304-restart-{}", std::process::id());
+        let run_id = format!("tc-4344-restart-{}", std::process::id());
         let run = GraphRun {
             plan: GraphPlan {
                 id: run_id.clone(),
@@ -46103,7 +46103,7 @@ out3
         live_app.workspace_root = ws.path().to_path_buf();
         let live_run = GraphRun {
             plan: GraphPlan {
-                id: format!("tc-4304-live-{}", std::process::id()),
+                id: format!("tc-4344-live-{}", std::process::id()),
                 user_prompt: "live feature".to_owned(),
                 ..Default::default()
             },

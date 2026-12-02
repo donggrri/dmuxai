@@ -530,7 +530,7 @@ struct SpecReviewsQuery {
     all: Option<String>,
 }
 
-/// SPEC-spec-review-gate FR-4300, FR-4302: list spec reviews for this workspace.
+/// SPEC-spec-review-gate FR-4340, FR-4342: list spec reviews for this workspace.
 /// Defaults to pending reviews only; `?graph_id=<id>` or `?all=1` includes decided records.
 async fn get_spec_reviews(Ws(ws): Ws, Query(query): Query<SpecReviewsQuery>) -> Response {
     let workspace = ws.hub.snapshot().workspace;
@@ -575,7 +575,7 @@ fn spec_review_err_response(error: crate::graph::spec_review::ReviewError) -> Re
     error_json(status, &error.to_string())
 }
 
-/// SPEC-spec-review-gate FR-4301: decide a pending spec review from the dashboard
+/// SPEC-spec-review-gate FR-4341: decide a pending spec review from the dashboard
 /// (chat/graph run or board-linked run). Human-only (FR-3708); view-only `serve` gets 403.
 async fn post_spec_review_decide(
     State(state): State<AppState>,
@@ -10731,13 +10731,13 @@ esac
         assert_eq!(dirs, vec!["sub"]);
     }
 
-    // SPEC-spec-review-gate FR-4300, FR-4301 / TC-4300 (#421):
+    // SPEC-spec-review-gate FR-4340, FR-4341 / TC-4340 (#421):
     // GET /api/spec-reviews lists pending reviews for this workspace, and
     // POST /api/spec-reviews/{review_id} enforces human headers, view-only
     // serve rejection, digest mismatch (409), empty request_changes feedback (400),
     // and updates the record on approve.
     #[tokio::test]
-    async fn tc_4300_spec_reviews_api() {
+    async fn tc_4340_spec_reviews_api() {
         use crate::graph::spec_review::{ReviewStatus, SpecReviewRecord, SpecReviewStore};
 
         let tmp = tempfile::tempdir().unwrap();
@@ -10747,11 +10747,11 @@ esac
         std::fs::create_dir_all(&state_dir).unwrap();
 
         let store = SpecReviewStore::new(&state_dir);
-        let review_id = "graph-tc-4300";
+        let review_id = "graph-tc-4340";
         let record = SpecReviewRecord {
             review_id: review_id.to_owned(),
             graph_id: review_id.to_owned(),
-            run_id: "run-tc-4300".to_owned(),
+            run_id: "run-tc-4340".to_owned(),
             workspace: ws_dir.to_string_lossy().into_owned(),
             prompt_summary: "Fix dashboard spec review".to_owned(),
             spec_paths: vec!["docs/specs/SPEC-spec-review-gate.md".to_owned()],
@@ -10868,7 +10868,7 @@ esac
             .unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 
-        // 5b. Workspace mismatch on POST -> 404 (FR-4302).
+        // 5b. Workspace mismatch on POST -> 404 (FR-4342).
         let other_ws = tmp.path().join("other-ws");
         std::fs::create_dir_all(&other_ws).unwrap();
         let other_hub =
@@ -10900,7 +10900,7 @@ esac
         let decided = store.load(review_id).unwrap();
         assert_eq!(decided.status, ReviewStatus::Approved);
 
-        // 7. Default GET /api/spec-reviews omits decided records, while ?graph_id= returns it (FR-4302).
+        // 7. Default GET /api/spec-reviews omits decided records, while ?graph_id= returns it (FR-4342).
         let resp = router
             .clone()
             .oneshot(json_request("GET", "/api/spec-reviews", token, ""))

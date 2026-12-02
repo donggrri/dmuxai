@@ -3550,23 +3550,23 @@ with sync_playwright() as p:
     );
 }
 
-// SPEC-spec-review-gate UX-4300, UX-4301, UX-4302 / TC-4301, TC-4302 (#421, #422)
+// SPEC-spec-review-gate UX-4340, UX-4341, UX-4342 / TC-4341, TC-4342 (#421, #422)
 #[test]
 #[ignore = "needs Chrome and playwright; run with --ignored"]
-fn tc_4301_web_spec_review_card_renders() {
+fn tc_4341_web_spec_review_card_renders() {
     let Some((chrome, python)) = prepare() else {
         return;
     };
     let env = setup_env();
     let (_guard, url) = start_web(&env, &[]);
 
-    let review_id = "graph-tc-4301";
+    let review_id = "graph-tc-4341";
     let digest = "cafebabe01234567";
     let store = dmuxai::graph::spec_review::SpecReviewStore::new(&env.state);
     let record = dmuxai::graph::spec_review::SpecReviewRecord {
         review_id: review_id.to_owned(),
         graph_id: review_id.to_owned(),
-        run_id: "run-tc-4301".to_owned(),
+        run_id: "run-tc-4341".to_owned(),
         workspace: env.workspace.to_string_lossy().into_owned(),
         prompt_summary: "Spec review card e2e".to_owned(),
         spec_paths: vec!["docs/specs/SPEC-spec-review-gate.md".to_owned()],
@@ -3710,7 +3710,7 @@ with sync_playwright() as p:
         decided.status,
         dmuxai::graph::spec_review::ReviewStatus::Approved
     );
-    // UX-4303: after approve, card renders terminal approved state with no buttons and no "Loading…".
+    // UX-4343: after approve, card renders terminal approved state with no buttons and no "Loading…".
     assert_eq!(
         result["after"]["title"].as_str(),
         Some("Spec review approved (round 1)"),
