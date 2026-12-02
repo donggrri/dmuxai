@@ -6,6 +6,15 @@ All notable changes to dmuxai are listed here. Versions follow
 
 ## Unreleased
 
+### Added
+
+- `dmuxai self-update [--check] [--version X.Y.Z] [--force] [--json]`: downloads the latest (or a pinned) GitHub release asset for x86_64 Linux (musl), verifies it against `SHA256SUMS` (fails closed), and atomically replaces the running executable; `--check` only compares versions (exit `0` up to date, `10` update available). No new dependencies (SPEC-self-update FR-4400..FR-4409).
+- `docs/RELEASE-PROCESS.md` has a Versioning section (plain `MAJOR.MINOR.PATCH`, tag `vX.Y.Z`, no zero-padding).
+
+### Fixed
+
+- README "Linux / WSL release binary" install steps used `VERSION=v0.5.0` and `dmuxai-v0.5.0-...` file names, but release assets are named without the `v`; the example now uses `VERSION=0.5.1` with `/releases/download/v${VERSION}/dmuxai-${VERSION}-...` (SPEC-first-run FR-816).
+
 ## [0.5.1] - 2026-12-02
 
 ### Added
