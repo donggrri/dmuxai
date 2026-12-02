@@ -5,6 +5,8 @@ All notable changes to dmuxai are listed here. Versions follow
 
 ## Unreleased
 
+## [0.5.1] - 2026-12-02
+
 ### Added
 
 - Dashboard: pick the agent (and optional model) for board card Send / Ask & revise plan and file chat Ask / Edit; options are the enabled runners, `*-fast` models are refused, the last choice is remembered per workspace, and quota/login errors suggest switching agents (SPEC-dashboard-agent-pick FR-4310..FR-4315, #430).
@@ -29,6 +31,7 @@ All notable changes to dmuxai are listed here. Versions follow
 
 ### Fixed
 
+- Spec IDs: SPEC-spec-review-gate FR/UX/TC-4300..4304 were renumbered to 4340..4344 so they no longer collide with SPEC-run-diff-artifact (`tc_471`, #437).
 - Spec review after a restart: a stored graph run left in `awaiting_spec_review` by a previous dashboard/TUI process (no live owner) is now shown as cancelled (stored file untouched) with a one-time notice to start it again with `/plan`, instead of looking stuck while approvals are ignored; a live waiting run still resumes after a dashboard decision. The dashboard spec-review card renders the decided state instead of an endless "Loading spec review…", `GET /api/spec-reviews?graph_id=` returns decided records, and `POST /api/spec-reviews/{id}` rejects reviews from another workspace (SPEC-spec-review-gate FR-4342, FR-4343, UX-4343).
 
 - Web dashboard (#421, #422; SPEC-spec-review-gate FR-4340..FR-4341, UX-4340..UX-4342): add `GET /api/spec-reviews` and `POST /api/spec-reviews/{review_id}` (human-only headers, view-only `serve` 403, `SpecReviewStore::decide` semantics, board item sync when linked), render a `Spec review (round N)` card in Chat (and a link banner in Graph) when `graph.phase === "awaiting_spec_review"`, and show `Waiting for spec review` in the header run pill instead of `✓ Done`.
@@ -964,6 +967,7 @@ Changes since v0.1.1 (2026-08-24), PRs #1-#38.
   - the non-Windows `dmuxai-launcher` stub (#17)
   - bash-only spec-index tests are gated on Windows (#24)
 
+[0.5.1]: https://github.com/donggrri/dmuxai/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/donggrri/dmuxai/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/donggrri/dmuxai/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/donggrri/dmuxai/compare/v0.3.1...v0.4.0
