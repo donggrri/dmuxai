@@ -93,7 +93,7 @@ include an honest graph execution report as described in [MISSION.md](MISSION.md
 
 ## Releases
 
-Releases follow [docs/RELEASE-PROCESS.md](docs/RELEASE-PROCESS.md), including the
+Releases follow [docs/RELEASE-PROCESS.md](docs/RELEASE-PROCESS.md) (version numbers: [Versioning](docs/RELEASE-PROCESS.md#versioning)), including the
 [manual TC template](docs/RELEASE-PROCESS.md#manual-tc-template) for test cases without automation.
 
 ## Security

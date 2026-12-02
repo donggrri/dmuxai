@@ -616,9 +616,9 @@ Linux distro, including WSL) and `dmuxai-<version>-x86_64-linux-gnu` — along
 with `SHA256SUMS`. Download a pinned release version and verify its checksum:
 
 ```bash
-VERSION=v0.5.0   # check https://github.com/donggrri/dmuxai/releases for the latest tag
-curl -LO "https://github.com/donggrri/dmuxai/releases/download/${VERSION}/dmuxai-${VERSION}-x86_64-linux-musl"
-curl -LO "https://github.com/donggrri/dmuxai/releases/download/${VERSION}/SHA256SUMS"
+VERSION=0.5.1   # no leading "v"; check https://github.com/donggrri/dmuxai/releases for the latest
+curl -LO "https://github.com/donggrri/dmuxai/releases/download/v${VERSION}/dmuxai-${VERSION}-x86_64-linux-musl"
+curl -LO "https://github.com/donggrri/dmuxai/releases/download/v${VERSION}/SHA256SUMS"
 sha256sum -c --ignore-missing SHA256SUMS
 ```
 
@@ -640,6 +640,13 @@ Then check the install:
 ```bash
 dmuxai --version
 ```
+
+To update later, run `dmuxai self-update`: it downloads the latest release (or
+`--version X.Y.Z`), verifies it against `SHA256SUMS`, and replaces the running
+binary. `dmuxai self-update --check` only reports whether a newer release
+exists (exit `0` up to date, `10` update available). The release assets are
+named without the `v` (`dmuxai-0.5.1-...`), while the tag and download path
+keep it (`/releases/download/v0.5.1/`).
 
 ## Run from source
 

@@ -1,7 +1,8 @@
 # Changelog
 
 All notable changes to dmuxai are listed here. Versions follow
-[Semantic Versioning](https://semver.org/); dates are Asia/Seoul.
+[Semantic Versioning](https://semver.org/) (see
+[Versioning](docs/RELEASE-PROCESS.md#versioning)); dates are Asia/Seoul.
 
 ## Unreleased
 
