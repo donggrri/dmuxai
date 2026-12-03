@@ -17,6 +17,10 @@ All notable changes to dmuxai are listed here. Versions follow
 
 ### Fixed
 
+- Grill interview numbering: question numbers continue across rounds (round 2 starts at `Q6`), so the dashboard card now labels questions `Q{n}` instead of a list restarting at 1, the placeholder shows the real numbers, and answers accept the real numbers plus `1..k` by position in the current round as a fallback (before, `1 yes` in round 2 silently became one note) (SPEC-grill-interview FR-3930).
+- Grill interview card with many questions: the question list scrolls inside the card, so the header, answer box and buttons stay in view above the composer (SPEC-web-grill-card-palette-board FR-4012).
+- Grill interview answer box: a hint (and the composer placeholder while a round waits) says that a bare `yes` accepts every recommendation and other text without numbers is one round note (SPEC-grill-interview FR-3931).
+- CLI: writing to a closed stdout pipe (`dmuxai interview show <id> | head`) ends quietly instead of panicking with "Broken pipe" (SPEC-grill-interview FR-3932).
 - Dashboard grill interview: the Grill interview card now sits at the end of the chat, directly above the composer, and is brought into view for each new round (it used to stay under the first prompt, thousands of pixels above the composer), and plain text typed in the composer while a round waits is sent as that round's answer instead of failing with "a grill interview is open" (SPEC-web-grill-card-palette-board FR-4010, FR-4011).
 - README "Linux / WSL release binary" install steps used `VERSION=v0.5.0` and `dmuxai-v0.5.0-...` file names, but release assets are named without the `v`; the example now uses `VERSION=0.5.1` with `/releases/download/v${VERSION}/dmuxai-${VERSION}-...` (SPEC-first-run FR-816).
 
