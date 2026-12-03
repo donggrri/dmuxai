@@ -1163,3 +1163,34 @@ fn wait_for_review(sandbox: &Sandbox, round: u64) -> Value {
         std::thread::sleep(std::time::Duration::from_millis(200));
     }
 }
+
+// SPEC-grill-interview FR-3932 / TC-3932
+#[cfg(unix)]
+#[test]
+fn tc_3932_closed_stdout_pipe_is_quiet() {
+    let sandbox = Sandbox::new();
+    let (id, _) = sandbox.start();
+
+    for _ in 0..5 {
+        let mut child = sandbox
+            .command(&["interview", "show", &id], None)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn dmuxai interview show");
+        // Drop the read end immediately so stdout writes hit EPIPE.
+        drop(child.stdout.take());
+        let out = child.wait_with_output().expect("wait dmuxai");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_ne!(
+            out.status.code(),
+            Some(101),
+            "closed stdout pipe must not panic (exit 101): stderr={stderr}"
+        );
+        assert!(
+            !stderr.contains("panicked") && !stderr.contains("Broken pipe"),
+            "closed stdout pipe must be quiet: stderr={stderr}"
+        );
+    }
+}

@@ -3739,11 +3739,15 @@ fn setup_grill_fake_runner(env: &Env) {
         "❓ **Q1** - **Scope**: Keep the connect test small?\n\n➡️ Yes, one file.\n\n---\n",
     )
     .expect("round1");
-    fs::write(
-        dir.join("round2.txt"),
-        "❓ **Q1** - **Format**: Which TCP connect parameters?\n\n➡️ Timeout 3s, 2 retries.\n\n---\n",
-    )
-    .expect("round2");
+    let round2_text = (2..=13)
+        .map(|n| {
+            format!(
+                "❓ **Q{n}** - **Param {n}**: Which TCP connect parameter {n}?\n\n➡️ Timeout {n}s, 2 retries.\n"
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(dir.join("round2.txt"), format!("{round2_text}\n---\n")).expect("round2");
     fs::write(
         dir.join("round3.txt"),
         "❓ **Q1** - **Errors**: How to treat RST(ECONNREFUSED)?\n\n➡️ Fail fast.\n\nAfter you answer, round 4 will cover: RST(ECONNREFUSED) handling, TCP connect parameters, equipment test procedure.\n\n---\n",
@@ -3821,7 +3825,7 @@ timeout_secs = 60
     .expect("dmuxai.toml");
 }
 
-// SPEC-web-grill-card-palette-board FR-4010 / TC-4010
+// SPEC-web-grill-card-palette-board FR-4010, FR-4012 / TC-4010
 #[test]
 #[ignore = "needs Chrome and playwright; run with --ignored"]
 fn tc_4010_web_grill_card_stays_above_composer_across_rounds() {
@@ -3859,16 +3863,22 @@ with sync_playwright() as p:
           const list = document.querySelector('ol.session-transcript');
           const card = document.querySelector('li.chat-aux-interview');
           const comp = document.querySelector('textarea.session-input');
-          if (!list || !card || !comp) return null;
+          const qlist = card ? card.querySelector('.chat-aux-interview-questions') : null;
+          if (!list || !card || !comp || !qlist) return null;
           const items = Array.from(list.querySelectorAll(':scope > li'));
           const r = card.getBoundingClientRect();
           const cr = comp.getBoundingClientRect();
+          const tr = list.getBoundingClientRect();
           return {{
             isLast: items[items.length - 1] === card,
             top: r.top,
             bottom: r.bottom,
             compTop: cr.top,
+            tTop: tr.top,
+            tBottom: tr.bottom,
             title: (card.querySelector('.chat-aux-text') || {{}}).textContent || '',
+            qScrollHeight: qlist.scrollHeight,
+            qClientHeight: qlist.clientHeight,
           }};
         }}""")
         rounds.append(st)
@@ -3904,11 +3914,21 @@ with sync_playwright() as p:
         let top = st["top"].as_f64().expect("top");
         let bottom = st["bottom"].as_f64().expect("bottom");
         let comp_top = st["compTop"].as_f64().expect("compTop");
+        let t_top = st["tTop"].as_f64().expect("tTop");
+        let t_bottom = st["tBottom"].as_f64().expect("tBottom");
         assert!(
-            top >= 0.0 && bottom <= comp_top + 2.0,
-            "round {} card rect [{top}, {bottom}] should lie inside viewport above composer ({comp_top}): {st}",
+            top >= t_top - 1.0 && bottom <= comp_top + 2.0 && bottom <= t_bottom + 2.0,
+            "round {} card rect [{top}, {bottom}] should lie inside the transcript [{t_top}, {t_bottom}] and above the composer ({comp_top}): {st}",
             idx + 1
         );
+        if idx == 1 {
+            let sh = st["qScrollHeight"].as_f64().expect("qScrollHeight");
+            let ch = st["qClientHeight"].as_f64().expect("qClientHeight");
+            assert!(
+                sh > ch,
+                "round 2 (12 questions) should scroll inside .chat-aux-interview-questions (scrollHeight={sh}, clientHeight={ch}): {st}"
+            );
+        }
     }
 }
 
@@ -4030,4 +4050,168 @@ with sync_playwright() as p:
         notice.contains("interview card") || notice.contains("grill interview"),
         "expected notice mentioning interview card, got: {notice:?}"
     );
+}
+
+// SPEC-grill-interview FR-3930, FR-3931 / TC-3931
+#[test]
+#[ignore = "needs Chrome and playwright; run with --ignored"]
+fn tc_3931_web_card_real_numbers_and_hint() {
+    let Some((chrome, python)) = prepare() else {
+        return;
+    };
+    let env = setup_env();
+    let (_guard, url) = start_web(&env, &[]);
+
+    let run_id = "run-tc-3931";
+    let mut rec = dmuxai::graph::interview::InterviewRecord::new(
+        "abcdef0123456789".to_owned(),
+        run_id.to_owned(),
+        "conv-tc-3931".to_owned(),
+        None,
+        &env.workspace,
+        "add a helper",
+        "codex",
+        5,
+    );
+    let r1 = (1..=5)
+        .map(|n| format!("❓ **Q{n}** - **Topic {n}**: Choice {n}?\n\n➡️ Yes {n}.\n"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    rec.apply_turn_reply(&r1);
+    rec.record_answers("yes", "dashboard")
+        .expect("record round 1 answers");
+    let r2 = (6..=9)
+        .map(|n| format!("❓ **Q{n}** - **Topic {n}**: Choice {n}?\n\n➡️ Yes {n}.\n"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    rec.apply_turn_reply(&r2);
+    let answers_json = rec.public_json(None).to_string();
+
+    rec.record_answers("Q6 yes, 7 no", "dashboard")
+        .expect("record round 2 answers");
+    rec.apply_turn_reply("Decisions summary\nDMUXAI_INTERVIEW_DONE\n");
+    let confirm_json = rec.public_json(None).to_string();
+
+    let script = format!(
+        r##"{OPEN_BOARD}
+answers_rec = json.loads(sys.argv[4])
+confirm_rec = json.loads(sys.argv[5])
+run_id = answers_rec["run_id"]
+current = {{"record": answers_rec}}
+
+with sync_playwright() as p:
+    browser = p.chromium.launch(executable_path=chrome, headless=True, args=["--no-sandbox"])
+    page = browser.new_page(viewport={{"width": 1280, "height": 800}})
+
+    def on_events(route):
+        route.abort()
+
+    def on_snapshot(route):
+        resp = route.fetch()
+        body = json.loads(resp.text())
+        body["graph"] = {{
+            "id": run_id,
+            "phase": "awaiting_interview",
+            "title": "Grill test",
+            "nodes": [],
+        }}
+        route.fulfill(
+            status=200,
+            content_type="application/json",
+            body=json.dumps(body),
+        )
+
+    def on_interviews(route):
+        route.fulfill(
+            status=200,
+            content_type="application/json",
+            body=json.dumps({{"interviews": [current["record"]]}}),
+        )
+
+    page.route("**/api/events*", on_events)
+    page.route("**/api/state*", on_snapshot)
+    page.route("**/api/interviews*", on_interviews)
+
+    page.goto(url, wait_until="domcontentloaded")
+    chat_btn = page.locator('[data-view="chat"]')
+    if chat_btn.count():
+        chat_btn.first.click()
+    page.wait_for_selector("li.chat-aux-interview .chat-aux-interview-questions", timeout=15000)
+
+    answers_state = page.evaluate("""() => {{
+      const card = document.querySelector('li.chat-aux-interview');
+      const qlist = card.querySelector('.chat-aux-interview-questions');
+      const listStyleType = qlist ? getComputedStyle(qlist).listStyleType : '';
+      const labels = Array.from(card.querySelectorAll('.chat-aux-interview-q strong')).map(e => e.textContent.trim());
+      const ta = card.querySelector('textarea.chat-aux-interview-answer');
+      const hint = card.querySelector('.chat-aux-interview-hint');
+      const comp = document.querySelector('textarea.session-input');
+      return {{
+        listStyleType,
+        labels,
+        taPlaceholder: ta ? ta.placeholder : '',
+        hintText: hint ? hint.textContent.trim() : null,
+        compPlaceholder: comp ? comp.placeholder : '',
+      }};
+    }}""")
+
+    current["record"] = confirm_rec
+    page.goto(url, wait_until="domcontentloaded")
+    page.wait_for_selector("li.chat-aux-interview .chat-aux-interview-confirm", timeout=15000)
+
+    confirm_state = page.evaluate("""() => {{
+      const card = document.querySelector('li.chat-aux-interview');
+      const hint = card ? card.querySelector('.chat-aux-interview-hint') : null;
+      const comp = document.querySelector('textarea.session-input');
+      return {{
+        hasHint: !!hint,
+        compPlaceholder: comp ? comp.placeholder : '',
+      }};
+    }}""")
+
+    browser.close()
+    print(json.dumps({{"ok": True, "answers": answers_state, "confirm": confirm_state}}))
+"##
+    );
+
+    let result = run_probe_for(
+        python,
+        &chrome,
+        &script,
+        &[&url, "", &answers_json, &confirm_json],
+        Duration::from_secs(60),
+    );
+    assert_eq!(result["ok"].as_bool(), Some(true), "{result}");
+
+    let ans = &result["answers"];
+    assert_eq!(ans["listStyleType"].as_str(), Some("none"), "{result}");
+    let labels: Vec<&str> = ans["labels"]
+        .as_array()
+        .expect("labels")
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert_eq!(labels.len(), 4, "{result}");
+    for (idx, qn) in (6..=9).enumerate() {
+        assert!(
+            labels[idx].starts_with(&format!("Q{qn} ")),
+            "expected Q{qn} prefix, got {:?}: {result}",
+            labels[idx]
+        );
+    }
+    let ta_ph = ans["taPlaceholder"].as_str().unwrap_or("");
+    assert!(ta_ph.contains("Q6"), "textarea placeholder: {ta_ph:?}");
+    let hint = ans["hintText"].as_str().expect("hint should exist");
+    assert!(
+        hint.contains("Q6") && hint.contains("yes") && hint.contains("note"),
+        "hint text: {hint:?}"
+    );
+    let comp_ph = ans["compPlaceholder"].as_str().unwrap_or("");
+    assert!(
+        comp_ph.contains("Q6") && comp_ph.contains("yes") && comp_ph.contains("note"),
+        "composer placeholder while round waits: {comp_ph:?}"
+    );
+
+    let conf = &result["confirm"];
+    assert_eq!(conf["hasHint"].as_bool(), Some(false), "{result}");
 }

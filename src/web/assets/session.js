@@ -74,6 +74,9 @@
   var attachIdCounter = 0;
   var messageNodes = {};
   var stickToBottom = true;
+  // Ignore scroll events caused by rebuilding the transcript so a follow
+  // decision made before the rebuild is not cleared by it.
+  var suppressStick = false;
   // Last full dashboard snapshot (graph, agents) for the inline activity rows.
   var lastSnap = null;
   var gateInFlight = false;
@@ -656,6 +659,7 @@
     ui.transcript = el('ol', 'session-transcript');
     ui.transcript.setAttribute('aria-live', 'polite');
     ui.transcript.addEventListener('scroll', function () {
+      if (suppressStick) { return; }
       var t = ui.transcript;
       stickToBottom = t.scrollHeight - t.scrollTop - t.clientHeight < 40;
     });
@@ -1162,6 +1166,50 @@
     });
   }
 
+  function interviewExampleNums(questions) {
+    var nums = [];
+    (questions || []).forEach(function (q) {
+      if (nums.length < 3 && q && q.n != null) { nums.push(q.n); }
+    });
+    return nums;
+  }
+
+  function interviewAnswerPlaceholder(questions) {
+    var nums = interviewExampleNums(questions);
+    if (!nums.length) { return '1 yes, 2 the second option, 3 no, because \u2026'; }
+    if (nums.length === 1) { return 'Q' + nums[0] + ' yes, or explain \u2026'; }
+    if (nums.length === 2) { return 'Q' + nums[0] + ' yes, ' + nums[1] + ' no, because \u2026'; }
+    return 'Q' + nums[0] + ' yes, ' + nums[1] + ' no, Q' + nums[2] + ' because \u2026';
+  }
+
+  function interviewHintText(questions) {
+    var nums = interviewExampleNums(questions);
+    var ex = !nums.length ? '1 yes, 2 no, because \u2026'
+      : nums.length === 1 ? 'Q' + nums[0] + ' yes, because \u2026'
+      : 'Q' + nums[0] + ' yes, ' + nums[1] + ' no, because \u2026';
+    return 'Answer by number (' + ex + '). A bare "yes" accepts every recommendation; other text without numbers is saved as one note for this round and accepts nothing.';
+  }
+
+  function interviewComposerPlaceholder(questions) {
+    var nums = interviewExampleNums(questions);
+    var ex = !nums.length ? '1 yes, 2 no \u2026'
+      : nums.length === 1 ? 'Q' + nums[0] + ' yes \u2026'
+      : 'Q' + nums[0] + ' yes, ' + nums[1] + ' no \u2026';
+    return 'Answer the grill round: ' + ex + ' (bare "yes" accepts all, other text is one note)';
+  }
+
+  function syncComposerPlaceholder() {
+    if (!ui.input) { return; }
+    var graph = lastSnap && lastSnap.graph;
+    var active = graph && (graph.phase === 'interviewing' || graph.phase === 'awaiting_interview');
+    var record = active && interviewCache.runId === graph.id ? interviewCache.record : null;
+    if (record && !viewOnly && interviewState(record) === interviewNextEnum().ANSWERS) {
+      ui.input.placeholder = interviewComposerPlaceholder(record.questions);
+    } else {
+      ui.input.placeholder = (session && session.run_active && !viewOnly) ? 'Send follow-up' : INPUT_PLACEHOLDER;
+    }
+  }
+
   function interviewRow(graph) {
     if (!graph || (graph.phase !== 'interviewing' && graph.phase !== 'awaiting_interview')) { return null; }
     refreshInterview(graph);
@@ -1194,10 +1242,11 @@
     li.appendChild(head);
     if (!record) { return li; }
     if (st === nextEnum.ANSWERS) {
-      var list = el('ol', 'chat-aux-interview-questions');
+      var list = el('ul', 'chat-aux-interview-questions');
       (record.questions || []).forEach(function (q) {
         var item = el('li', 'chat-aux-interview-q');
-        item.appendChild(el('strong', null, q.title || ''));
+        var label = (q.n != null ? 'Q' + q.n + ' ' : '') + (q.title || '');
+        item.appendChild(el('strong', null, label));
         if (q.body) { item.appendChild(el('div', 'chat-aux-interview-body', q.body)); }
         if (q.recommended) { item.appendChild(el('div', 'chat-aux-interview-rec', '\u27a1\ufe0f ' + q.recommended)); }
         list.appendChild(item);
@@ -1215,7 +1264,7 @@
       ta = document.createElement('textarea');
       ta.className = 'chat-aux-interview-answer';
       ta.rows = 2;
-      ta.placeholder = '1 yes, 2 the second option, 3 no, because \u2026';
+      ta.placeholder = interviewAnswerPlaceholder(record.questions);
       ta.setAttribute('aria-label', 'Interview answers');
       ta.disabled = viewOnly;
       // Snapshots re-render the row; keep the draft and the focus.
@@ -1231,6 +1280,7 @@
         }, 0);
       }
       li.appendChild(ta);
+      li.appendChild(el('div', 'chat-aux-interview-hint', interviewHintText(record.questions)));
     }
     var actions = el('div', 'chat-aux-actions');
     var specs = st === nextEnum.ANSWERS
@@ -1559,8 +1609,33 @@
     ui.gateBanner.hidden = false;
   }
 
+  // FR-4012: size the question list from the transcript's visible height so the
+  // card header stays inside the chat panel. The CSS max-height is the fallback.
+  // Padding and the card's margin sit below the card once it is scrolled to the
+  // end, so they come out of the list height along with a 12px gap.
+  function fitInterviewQuestionList() {
+    var t = ui.transcript;
+    if (!t) { return; }
+    var card = t.querySelector(':scope > li.chat-aux-interview');
+    if (!card) { return; }
+    var list = card.querySelector('.chat-aux-interview-questions');
+    if (!list) { return; }
+    var chrome = card.offsetHeight - list.offsetHeight;
+    var tStyle = window.getComputedStyle(t);
+    var cStyle = window.getComputedStyle(card);
+    var below = (parseFloat(tStyle.paddingBottom) || 0) + (parseFloat(cStyle.marginBottom) || 0);
+    var avail = t.clientHeight - chrome - below - 12;
+    list.style.maxHeight = Math.max(96, avail) + 'px';
+  }
+
+  window.addEventListener('resize', fitInterviewQuestionList);
+
   function renderChatAux() {
     if (!ui.transcript) { return; }
+    // Captured before aux rows are removed. Rebuilding the list fires scroll
+    // events that would otherwise clear this and skip the follow-up scroll.
+    var follow = stickToBottom;
+    suppressStick = true;
     var t = ui.transcript;
     var active = document.activeElement;
     var focusKey = active && active.closest && t.contains(active) && active.getAttribute('data-aux-key');
@@ -1624,6 +1699,7 @@
     var ivRow = graph ? interviewRow(graph) : null;
     if (ivRow) {
       t.appendChild(ivRow);
+      fitInterviewQuestionList();
       var ivRec = interviewCache.runId === graph.id ? interviewCache.record : null;
       var ivNext = interviewNextEnum();
       var ivSt = interviewState(ivRec);
@@ -1631,12 +1707,18 @@
         var roundKey = ivRec.interview_id + ':' + ivRec.round + ':' + ivSt;
         if (interviewCache.lastSeenRound !== roundKey) {
           interviewCache.lastSeenRound = roundKey;
-          if (stickToBottom) {
-            scrollTranscriptToEnd();
-          }
         }
       }
+      // The card is removed and recreated on every snapshot and interview
+      // fetch. Follow the latest messages after that rebuild too. A reader
+      // who scrolled up (follow === false) stays put.
+      if (follow) {
+        stickToBottom = true;
+        scrollTranscriptToEnd();
+      }
     }
+    suppressStick = false;
+    syncComposerPlaceholder();
     if (focusKey) {
       var again = t.querySelector('button[data-aux-key="' + String(focusKey).replace(/["\\]/g, '\\$&') + '"]');
       if (again) { again.focus(); }
@@ -1651,7 +1733,19 @@
     var header = document.querySelector('header.top');
     if (!header) { return; }
     var sync = function () {
-      document.documentElement.style.setProperty('--top-h', header.offsetHeight + 'px');
+      var next = header.offsetHeight + 'px';
+      if (document.documentElement.style.getPropertyValue('--top-h') === next) { return; }
+      // Measuring the real header shrinks the transcript. Keep a reader who
+      // was at the bottom there, and refit the grill card to the new height.
+      var follow = stickToBottom;
+      suppressStick = true;
+      document.documentElement.style.setProperty('--top-h', next);
+      fitInterviewQuestionList();
+      if (follow) {
+        stickToBottom = true;
+        scrollTranscriptToEnd();
+      }
+      suppressStick = false;
     };
     sync();
     if (typeof window.ResizeObserver === 'function') {
@@ -2422,9 +2516,7 @@
     if (ui.stop) {
       ui.stop.hidden = !(session && session.run_active && !viewOnly);
     }
-    if (ui.input) {
-      ui.input.placeholder = (session && session.run_active && !viewOnly) ? 'Send follow-up' : INPUT_PLACEHOLDER;
-    }
+    syncComposerPlaceholder();
     ui.details.classList.toggle('btn-on', !!session.details_expanded);
     [ui.status, ui.details, ui.share, ui.palette, ui.quit, ui.send].forEach(function (b) {
       if (b) { b.disabled = viewOnly; }
