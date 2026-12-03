@@ -74,6 +74,9 @@
   var attachIdCounter = 0;
   var messageNodes = {};
   var stickToBottom = true;
+  // Ignore scroll events caused by rebuilding the transcript so a follow
+  // decision made before the rebuild is not cleared by it.
+  var suppressStick = false;
   // Last full dashboard snapshot (graph, agents) for the inline activity rows.
   var lastSnap = null;
   var gateInFlight = false;
@@ -656,6 +659,7 @@
     ui.transcript = el('ol', 'session-transcript');
     ui.transcript.setAttribute('aria-live', 'polite');
     ui.transcript.addEventListener('scroll', function () {
+      if (suppressStick) { return; }
       var t = ui.transcript;
       stickToBottom = t.scrollHeight - t.scrollTop - t.clientHeight < 40;
     });
@@ -1628,6 +1632,10 @@
 
   function renderChatAux() {
     if (!ui.transcript) { return; }
+    // Captured before aux rows are removed. Rebuilding the list fires scroll
+    // events that would otherwise clear this and skip the follow-up scroll.
+    var follow = stickToBottom;
+    suppressStick = true;
     var t = ui.transcript;
     var active = document.activeElement;
     var focusKey = active && active.closest && t.contains(active) && active.getAttribute('data-aux-key');
@@ -1699,12 +1707,17 @@
         var roundKey = ivRec.interview_id + ':' + ivRec.round + ':' + ivSt;
         if (interviewCache.lastSeenRound !== roundKey) {
           interviewCache.lastSeenRound = roundKey;
-          if (stickToBottom) {
-            scrollTranscriptToEnd();
-          }
         }
       }
+      // The card is removed and recreated on every snapshot and interview
+      // fetch. Follow the latest messages after that rebuild too. A reader
+      // who scrolled up (follow === false) stays put.
+      if (follow) {
+        stickToBottom = true;
+        scrollTranscriptToEnd();
+      }
     }
+    suppressStick = false;
     syncComposerPlaceholder();
     if (focusKey) {
       var again = t.querySelector('button[data-aux-key="' + String(focusKey).replace(/["\\]/g, '\\$&') + '"]');
@@ -1720,7 +1733,19 @@
     var header = document.querySelector('header.top');
     if (!header) { return; }
     var sync = function () {
-      document.documentElement.style.setProperty('--top-h', header.offsetHeight + 'px');
+      var next = header.offsetHeight + 'px';
+      if (document.documentElement.style.getPropertyValue('--top-h') === next) { return; }
+      // Measuring the real header shrinks the transcript. Keep a reader who
+      // was at the bottom there, and refit the grill card to the new height.
+      var follow = stickToBottom;
+      suppressStick = true;
+      document.documentElement.style.setProperty('--top-h', next);
+      fitInterviewQuestionList();
+      if (follow) {
+        stickToBottom = true;
+        scrollTranscriptToEnd();
+      }
+      suppressStick = false;
     };
     sync();
     if (typeof window.ResizeObserver === 'function') {
