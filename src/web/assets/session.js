@@ -769,7 +769,6 @@
       }
     });
 
-    composerTop.appendChild(runControls);
     composerTop.appendChild(ui.input);
     form.appendChild(composerTop);
     var sendCol = el('div', 'session-send-col');
@@ -812,6 +811,7 @@
       }
     });
 
+    root.appendChild(runControls);
     root.appendChild(form);
     var parityModel = el('span', 'session-parity-anchor');
     parityModel.hidden = true;
