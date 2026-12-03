@@ -1605,6 +1605,27 @@
     ui.gateBanner.hidden = false;
   }
 
+  // FR-4012: size the question list from the transcript's visible height so the
+  // card header stays inside the chat panel. The CSS max-height is the fallback.
+  // Padding and the card's margin sit below the card once it is scrolled to the
+  // end, so they come out of the list height along with a 12px gap.
+  function fitInterviewQuestionList() {
+    var t = ui.transcript;
+    if (!t) { return; }
+    var card = t.querySelector(':scope > li.chat-aux-interview');
+    if (!card) { return; }
+    var list = card.querySelector('.chat-aux-interview-questions');
+    if (!list) { return; }
+    var chrome = card.offsetHeight - list.offsetHeight;
+    var tStyle = window.getComputedStyle(t);
+    var cStyle = window.getComputedStyle(card);
+    var below = (parseFloat(tStyle.paddingBottom) || 0) + (parseFloat(cStyle.marginBottom) || 0);
+    var avail = t.clientHeight - chrome - below - 12;
+    list.style.maxHeight = Math.max(96, avail) + 'px';
+  }
+
+  window.addEventListener('resize', fitInterviewQuestionList);
+
   function renderChatAux() {
     if (!ui.transcript) { return; }
     var t = ui.transcript;
@@ -1670,6 +1691,7 @@
     var ivRow = graph ? interviewRow(graph) : null;
     if (ivRow) {
       t.appendChild(ivRow);
+      fitInterviewQuestionList();
       var ivRec = interviewCache.runId === graph.id ? interviewCache.record : null;
       var ivNext = interviewNextEnum();
       var ivSt = interviewState(ivRec);

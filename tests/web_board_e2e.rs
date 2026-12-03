@@ -3868,11 +3868,14 @@ with sync_playwright() as p:
           const items = Array.from(list.querySelectorAll(':scope > li'));
           const r = card.getBoundingClientRect();
           const cr = comp.getBoundingClientRect();
+          const tr = list.getBoundingClientRect();
           return {{
             isLast: items[items.length - 1] === card,
             top: r.top,
             bottom: r.bottom,
             compTop: cr.top,
+            tTop: tr.top,
+            tBottom: tr.bottom,
             title: (card.querySelector('.chat-aux-text') || {{}}).textContent || '',
             qScrollHeight: qlist.scrollHeight,
             qClientHeight: qlist.clientHeight,
@@ -3911,9 +3914,11 @@ with sync_playwright() as p:
         let top = st["top"].as_f64().expect("top");
         let bottom = st["bottom"].as_f64().expect("bottom");
         let comp_top = st["compTop"].as_f64().expect("compTop");
+        let t_top = st["tTop"].as_f64().expect("tTop");
+        let t_bottom = st["tBottom"].as_f64().expect("tBottom");
         assert!(
-            top >= 0.0 && bottom <= comp_top + 2.0,
-            "round {} card rect [{top}, {bottom}] should lie inside viewport above composer ({comp_top}): {st}",
+            top >= t_top - 1.0 && bottom <= comp_top + 2.0 && bottom <= t_bottom + 2.0,
+            "round {} card rect [{top}, {bottom}] should lie inside the transcript [{t_top}, {t_bottom}] and above the composer ({comp_top}): {st}",
             idx + 1
         );
         if idx == 1 {
