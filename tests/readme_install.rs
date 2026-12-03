@@ -23,8 +23,9 @@ fn tc_815_readme_matches_release_layout() {
         "dmuxai-<version>-x86_64-linux-musl",
         "dmuxai-<version>-x86_64-linux-gnu",
         "SHA256SUMS",
-        "curl -LO \"https://github.com/donggrri/dmuxai/releases/download/${VERSION}/dmuxai-${VERSION}-x86_64-linux-musl\"",
-        "curl -LO \"https://github.com/donggrri/dmuxai/releases/download/${VERSION}/SHA256SUMS\"",
+        "VERSION=0.5.1",
+        "curl -LO \"https://github.com/donggrri/dmuxai/releases/download/v${VERSION}/dmuxai-${VERSION}-x86_64-linux-musl\"",
+        "curl -LO \"https://github.com/donggrri/dmuxai/releases/download/v${VERSION}/SHA256SUMS\"",
         "sha256sum -c --ignore-missing SHA256SUMS",
         "mkdir -p ~/.local/bin",
         "install -m 0755 \"dmuxai-${VERSION}-x86_64-linux-musl\" ~/.local/bin/dmuxai",
@@ -33,6 +34,46 @@ fn tc_815_readme_matches_release_layout() {
     ] {
         assert!(readme.contains(step), "README is missing: {step}");
     }
+    // Release assets have no `v`; the tag in the download path does (FR-816).
+    assert!(
+        !readme.contains("dmuxai-v0."),
+        "README must not use a v-prefixed asset name"
+    );
+}
+
+// TC-4409 / FR-4409 (SPEC-self-update): README and CHANGELOG document `dmuxai self-update`.
+#[test]
+fn tc_4409_readme_and_changelog_document_self_update() {
+    let readme = read("README.md");
+    let section = readme
+        .split("## Linux / WSL release binary")
+        .nth(1)
+        .and_then(|rest| rest.split("\n## ").next())
+        .expect("Linux / WSL release binary section");
+    for needle in [
+        "dmuxai self-update",
+        "--check",
+        "`10`",
+        "VERSION=0.5.1",
+        "download/v${VERSION}/dmuxai-${VERSION}-",
+        "download/v${VERSION}/SHA256SUMS",
+    ] {
+        assert!(
+            section.contains(needle),
+            "README release binary section is missing {needle}: {section}"
+        );
+    }
+
+    let changelog = read("CHANGELOG.md");
+    let unreleased = changelog
+        .split("## Unreleased")
+        .nth(1)
+        .and_then(|rest| rest.split("\n## ").next())
+        .expect("CHANGELOG Unreleased section");
+    assert!(
+        unreleased.contains("self-update"),
+        "CHANGELOG Unreleased must mention self-update: {unreleased}"
+    );
 }
 
 // TC-2508 / FR-2504 (SPEC-workspace-state-gitignore): README documents the

@@ -49,6 +49,7 @@ Canonical interview `next` values (emitted in `GET /api/interviews`, `GET /api/i
 | `dmuxai board` | see [Decision board](#decision-board) | Coordinator items (user-level store) |
 | `dmuxai skills` | `[list\|sync\|approve <source>]` | Stage skill map, git source sync, or commit approval |
 | `dmuxai mcp` | — | stdio MCP server (see §3) |
+| `dmuxai self-update` | `[--check]`, `[--version X.Y.Z]`, `[--force]`, `[--json]` | Replaces the binary with a `SHA256SUMS`-verified x86_64 Linux release; `--json` prints `{current, latest, update_available, action, path}`; exit `10` with `--check` when an update is available |
 
 Notes:
 
