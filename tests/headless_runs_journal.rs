@@ -61,7 +61,9 @@ impl Sandbox {
             .env_remove("DMUXAI_STATE_DIR")
             .env_remove("DMUXAI_WEB_TOKEN")
             .env_remove("DMUXAI_OPENCODE_BIN")
-            .env_remove("DMUXAI_GROK_BIN");
+            .env_remove("DMUXAI_GROK_BIN")
+            .env_remove("DMUXAI_REQUESTER")
+            .env_remove("DMUXAI_REQUEST_NOTE");
         for (k, v) in env {
             cmd.env(k, v);
         }
@@ -764,4 +766,222 @@ timeout_secs = 60
             .is_none_or(|summary| summary.get("approved_by_run_id").is_none()),
         "the awaiting run must not record an approver"
     );
+}
+
+fn read_manifest(runs_dir: &Path, run_id: &str) -> Value {
+    let content = fs::read_to_string(runs_dir.join(run_id).join("manifest.json"))
+        .unwrap_or_else(|e| panic!("read manifest of {run_id}: {e}"));
+    serde_json::from_str(&content).expect("parse manifest")
+}
+
+fn tagged_run(sandbox: &Sandbox, args: &[&str], env: &[(&str, &str)]) -> (Value, Value) {
+    let output = sandbox.run_with_env(args, env);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{args:?}\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let json = stdout_json(&output);
+    let run_id = json["run_id"].as_str().expect("run_id string").to_owned();
+    let manifest = read_manifest(&sandbox.repo_runs_dir(), &run_id);
+    (json, manifest)
+}
+
+// TC-4450 / FR-4450 (and FR-4451 exit 2 before any journal file): `run`,
+// `run --graph` and `todo run` store `requester` / `request_note` from flags
+// or env (a flag beats its env var); untagged runs have neither field; the
+// `--json` outcome carries them only when set; an old manifest still loads.
+#[cfg(unix)]
+#[test]
+fn tc_4450_requester_tag() {
+    let sandbox = Sandbox::new(&fake_agent_config("jsonl"));
+    let run = ["run", "hello", "--agent", "fake", "--json"];
+
+    // Flags; the note's newline collapses to one space.
+    let mut args = run.to_vec();
+    args.extend(["--requester", "grok", "--request-note", "fix #123\nnow"]);
+    let (json, manifest) = tagged_run(&sandbox, &args, &[]);
+    assert_eq!(json["requester"], "grok");
+    assert_eq!(json["request_note"], "fix #123 now");
+    assert_eq!(json["exit_code"], 0);
+    assert_eq!(manifest["requester"], "grok");
+    assert_eq!(manifest["request_note"], "fix #123 now");
+    assert_eq!(manifest["schema_version"], 1);
+    assert_eq!(manifest["status"], "completed");
+
+    // Env variant.
+    let env = [
+        ("DMUXAI_REQUESTER", "envbot"),
+        ("DMUXAI_REQUEST_NOTE", "from env"),
+    ];
+    let (json, manifest) = tagged_run(&sandbox, &run, &env);
+    assert_eq!(json["requester"], "envbot");
+    assert_eq!(json["request_note"], "from env");
+    assert_eq!(manifest["requester"], "envbot");
+    assert_eq!(manifest["request_note"], "from env");
+
+    // Flag over env.
+    let mut args = run.to_vec();
+    args.extend(["--requester", "grok", "--request-note", "flag note"]);
+    let (_, manifest) = tagged_run(&sandbox, &args, &env);
+    assert_eq!(manifest["requester"], "grok");
+    assert_eq!(manifest["request_note"], "flag note");
+
+    // A secret-looking note is stored masked, not rejected.
+    let mut args = run.to_vec();
+    args.extend([
+        "--requester",
+        "grok",
+        "--request-note",
+        "use sk-1234567890abcdefghij",
+    ]);
+    let (json, manifest) = tagged_run(&sandbox, &args, &[]);
+    for value in [&json["request_note"], &manifest["request_note"]] {
+        let note = value.as_str().expect("note string");
+        assert!(note.contains("[REDACTED]"), "{note}");
+        assert!(!note.contains("sk-1234567890abcdefghij"), "{note}");
+    }
+
+    // None: both fields absent from the outcome and the manifest.
+    let (json, manifest) = tagged_run(&sandbox, &run, &[]);
+    for value in [&json, &manifest] {
+        assert!(value.get("requester").is_none(), "{value}");
+        assert!(value.get("request_note").is_none(), "{value}");
+    }
+
+    // `todo run`.
+    let added = sandbox.run(&["todo", "add", "Echo", "me", "--json"]);
+    assert_eq!(added.status.code(), Some(0));
+    let todo_id = stdout_json(&added)["id"]
+        .as_str()
+        .expect("todo id")
+        .to_owned();
+    let (json, manifest) = tagged_run(
+        &sandbox,
+        &[
+            "todo",
+            "run",
+            &todo_id,
+            "--agent",
+            "fake",
+            "--json",
+            "--requester",
+            "grok",
+            "--request-note",
+            "todo note",
+        ],
+        &[],
+    );
+    assert_eq!(json["requester"], "grok");
+    assert_eq!(manifest["requester"], "grok");
+    assert_eq!(manifest["request_note"], "todo note");
+
+    // `run --graph`.
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("fake-agent.sh");
+    let graph_config = format!(
+        r#"[routing]
+default_agent = "fake"
+
+[graph]
+allowed_runners = ["fake"]
+
+[[agents.custom]]
+name = "fake"
+command = ["sh", "{fixture}", "jsonl", "{{prompt}}"]
+prompt_via = "arg"
+output = "jsonl"
+text_path = "/part/text"
+text_when = {{ path = "/type", equals = "text" }}
+error_path = "/error/message"
+default_model = "test-model-1"
+timeout_secs = 30
+"#,
+        fixture = fixture.display().to_string().replace('\\', "/"),
+    );
+    let graph_sandbox = Sandbox::new(&graph_config);
+    let (json, manifest) = tagged_run(
+        &graph_sandbox,
+        &[
+            "run",
+            "hello",
+            "--graph",
+            "--json",
+            "--requester",
+            "grok",
+            "--request-note",
+            "graph note",
+        ],
+        &[],
+    );
+    assert_eq!(json["requester"], "grok");
+    assert_eq!(json["request_note"], "graph note");
+    assert!(manifest["links"]["graph_id"].is_string(), "{manifest}");
+    assert_eq!(manifest["requester"], "grok");
+    assert_eq!(manifest["request_note"], "graph note");
+
+    // FR-4451: usage errors exit 2 before any run journal file is written.
+    let fresh = Sandbox::new(&fake_agent_config("jsonl"));
+    let too_long = "x".repeat(281);
+    for (extra, env) in [
+        (vec!["--requester", "owner"], vec![]),
+        (vec!["--requester", "Bad!"], vec![]),
+        (
+            vec!["--requester", "grok", "--request-note", &too_long],
+            vec![],
+        ),
+        (vec!["--request-note", "orphan"], vec![]),
+        (vec![], vec![("DMUXAI_REQUEST_NOTE", "orphan from env")]),
+        (vec![], vec![("DMUXAI_REQUESTER", "owner")]),
+    ] {
+        let mut args = run.to_vec();
+        args.extend(extra.iter().copied());
+        let output = fresh.run_with_env(&args, &env);
+        assert_eq!(output.status.code(), Some(2), "{extra:?} {env:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("error:"), "{stderr}");
+        assert!(
+            !fresh.repo_runs_dir().exists(),
+            "{extra:?} {env:?} must not create the run journal"
+        );
+    }
+
+    // An old manifest without the fields still loads.
+    let runs_dir = sandbox.repo_runs_dir();
+    let old_id = "0123456789abcdef";
+    fs::create_dir_all(runs_dir.join(old_id)).unwrap();
+    fs::write(
+        runs_dir.join(old_id).join("manifest.json"),
+        json!({
+            "schema_version": 1,
+            "run_id": old_id,
+            "origin": "cli_headless",
+            "status": "completed",
+            "created_at_ms": 1,
+            "completed_at_ms": 2,
+            "duration_ms": 1,
+            "requested_runner": "codex",
+            "resolved_runner": "codex",
+            "links": {},
+            "diagnostics": { "stderr_bytes": 0 },
+            "end_summary": null
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let loaded = dmuxai::run_journal::JournalStore::new(runs_dir)
+        .load(old_id)
+        .expect("old manifest loads");
+    assert_eq!(loaded.requester, None);
+    assert_eq!(loaded.request_note, None);
+    let shown = sandbox.run(&["runs", "show", old_id, "--json"]);
+    assert_eq!(shown.status.code(), Some(0));
+    let shown = stdout_json(&shown);
+    assert_eq!(shown["run_id"], old_id);
+    assert!(shown.get("requester").is_none(), "{shown}");
+    assert!(shown["run"].get("requester").is_none(), "{shown}");
 }

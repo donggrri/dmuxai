@@ -500,3 +500,160 @@ fn tc_2566_io_failure_handling_and_exit_codes() {
         );
     }
 }
+
+const TC_4452_SECRET: &str = "sk-1234567890abcdefghij";
+
+fn tc_4452_manifest(run_id: &str, created_at_ms: u64, tag: Option<(&str, &str)>) -> String {
+    let mut manifest = serde_json::json!({
+        "schema_version": 1,
+        "run_id": run_id,
+        "origin": "cli_headless",
+        "status": "completed",
+        "created_at_ms": created_at_ms,
+        "completed_at_ms": created_at_ms + 10,
+        "duration_ms": 10,
+        "requested_runner": "codex",
+        "resolved_runner": "codex",
+        "dmuxai_exit_code": 0,
+        "links": {},
+        "diagnostics": { "stderr_bytes": 0, "tail_sample": null },
+        "end_summary": null
+    });
+    if let Some((requester, note)) = tag {
+        manifest["requester"] = serde_json::json!(requester);
+        manifest["request_note"] = serde_json::json!(note);
+    }
+    manifest.to_string()
+}
+
+/// Three runs: `grok` (note with a raw secret written straight to disk), `ci`, and untagged.
+fn tc_4452_sandbox() -> Sandbox {
+    let sandbox = Sandbox::new();
+    sandbox.create_run_fixture(
+        "4452000000000001",
+        &tc_4452_manifest(
+            "4452000000000001",
+            300,
+            Some(("grok", &format!("fix #123 with {TC_4452_SECRET}"))),
+        ),
+    );
+    sandbox.create_run_fixture(
+        "4452000000000002",
+        &tc_4452_manifest("4452000000000002", 200, Some(("ci", "nightly"))),
+    );
+    sandbox.create_run_fixture(
+        "4452000000000003",
+        &tc_4452_manifest("4452000000000003", 100, None),
+    );
+    sandbox
+}
+
+fn stdout_value(out: &Output) -> serde_json::Value {
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).expect("json stdout")
+}
+
+/// TC-4452 / FR-4452: `runs list [--requester R]` text and `--json` carry the
+/// masked requester fields; the filter is exact; unknown -> empty; malformed -> exit 2.
+#[test]
+fn tc_4452_runs_list_requester() {
+    let sandbox = tc_4452_sandbox();
+
+    let all = stdout_value(&sandbox.run(&["runs", "list", "--json"]));
+    let rows = all["runs"].as_array().expect("runs array");
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0]["requester"], "grok");
+    let note = rows[0]["request_note"].as_str().expect("note");
+    assert!(note.contains("[REDACTED]"), "{note}");
+    assert!(!note.contains(TC_4452_SECRET), "{note}");
+    assert_eq!(rows[1]["requester"], "ci");
+    assert_eq!(rows[1]["request_note"], "nightly");
+    assert!(rows[2].get("requester").is_none(), "{}", rows[2]);
+    assert!(rows[2].get("request_note").is_none(), "{}", rows[2]);
+
+    let grok = stdout_value(&sandbox.run(&["runs", "list", "--requester", "grok", "--json"]));
+    let ids: Vec<&str> = grok["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["run_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["4452000000000001"]);
+    let ci = stdout_value(&sandbox.run(&["runs", "list", "--requester", "ci", "--json"]));
+    assert_eq!(ci["runs"].as_array().unwrap().len(), 1);
+    assert_eq!(ci["runs"][0]["run_id"], "4452000000000002");
+    let gro = stdout_value(&sandbox.run(&["runs", "list", "--requester", "gro", "--json"]));
+    assert_eq!(gro["runs"], serde_json::json!([]));
+    let unknown = stdout_value(&sandbox.run(&["runs", "list", "--requester", "nobody", "--json"]));
+    assert_eq!(unknown["runs"], serde_json::json!([]));
+
+    for bad in ["Grok", "bad!", "-x", ""] {
+        let out = sandbox.run(&["runs", "list", "--requester", bad]);
+        assert_eq!(out.status.code(), Some(2), "{bad:?}");
+        assert!(out.stdout.is_empty(), "{bad:?}");
+    }
+
+    let text = sandbox.run(&["runs", "list"]);
+    assert_eq!(text.status.code(), Some(0));
+    let text = String::from_utf8_lossy(&text.stdout).into_owned();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 3, "{text}");
+    assert!(
+        lines[0].starts_with("4452000000000001\tcompleted\tcodex/-\tgrok\tcli_headless\t"),
+        "{text}"
+    );
+    assert!(
+        lines[1].starts_with("4452000000000002\tcompleted\tcodex/-\tci\t"),
+        "{text}"
+    );
+    assert!(
+        lines[2].starts_with("4452000000000003\tcompleted\tcodex/-\t-\tcli_headless\t"),
+        "{text}"
+    );
+    assert!(!text.contains(TC_4452_SECRET), "{text}");
+
+    let filtered = sandbox.run(&["runs", "list", "--requester", "grok"]);
+    let filtered = String::from_utf8_lossy(&filtered.stdout).into_owned();
+    assert_eq!(filtered.lines().count(), 1, "{filtered}");
+}
+
+/// TC-4452 / FR-4452: `runs show` text and `--json` include the masked fields.
+#[test]
+fn tc_4452_runs_show_requester() {
+    let sandbox = tc_4452_sandbox();
+
+    let shown = stdout_value(&sandbox.run(&["runs", "show", "4452000000000001", "--json"]));
+    for value in [&shown, &shown["run"], &shown["manifest"]] {
+        assert_eq!(value["requester"], "grok", "{value}");
+        let note = value["request_note"].as_str().expect("note");
+        assert!(note.starts_with("fix #123 with "), "{note}");
+        assert!(note.contains("[REDACTED]"), "{note}");
+    }
+    assert!(!shown.to_string().contains(TC_4452_SECRET));
+
+    let plain = stdout_value(&sandbox.run(&["runs", "show", "4452000000000003", "--json"]));
+    for value in [&plain, &plain["run"], &plain["manifest"]] {
+        assert!(value.get("requester").is_none(), "{value}");
+        assert!(value.get("request_note").is_none(), "{value}");
+    }
+
+    let text = sandbox.run(&["runs", "show", "4452000000000001"]);
+    assert_eq!(text.status.code(), Some(0));
+    let text = String::from_utf8_lossy(&text.stdout).into_owned();
+    assert!(text.contains("Requester: grok\n"), "{text}");
+    assert!(
+        text.contains("Note:      fix #123 with [REDACTED]"),
+        "{text}"
+    );
+    assert!(!text.contains(TC_4452_SECRET), "{text}");
+
+    let text = sandbox.run(&["runs", "show", "4452000000000003"]);
+    let text = String::from_utf8_lossy(&text.stdout).into_owned();
+    assert!(!text.contains("Requester:"), "{text}");
+    assert!(!text.contains("Note:"), "{text}");
+}

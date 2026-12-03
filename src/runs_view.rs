@@ -197,6 +197,24 @@ pub struct RunItem {
     pub pid: Option<u32>,
     pub stale: bool,
     pub stalled: bool,
+    /// SPEC-grokbot-panel FR-4452.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub requester: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_note: Option<String>,
+}
+
+/// FR-4452: a `requester` list filter; unset or empty is no filter, a value
+/// outside the requester pattern is `Err`.
+pub fn parse_requester_filter(raw: Option<&str>) -> Result<Option<String>, String> {
+    match raw {
+        None | Some("") => Ok(None),
+        Some(value) if crate::run_journal::valid_requester(value) => Ok(Some(value.to_owned())),
+        Some(value) => Err(format!(
+            "invalid --requester filter '{}': use 1-32 characters of a-z, 0-9, _ or -, starting with a letter or digit",
+            mask_sensitive_tokens(value)
+        )),
+    }
 }
 
 fn mask_opt_string(value: &Option<String>) -> Option<String> {
@@ -238,6 +256,8 @@ pub fn run_item_from_manifest(store: &JournalStore, manifest: &RunManifest) -> R
         pid: manifest.pid,
         stale: run_stale(manifest),
         stalled: run_stalled(store, &manifest.run_id, &manifest.status),
+        requester: mask_opt_string(&manifest.requester),
+        request_note: mask_opt_string(&manifest.request_note),
     }
 }
 
@@ -274,19 +294,31 @@ pub fn list_manifests(store: &JournalStore) -> Vec<RunManifest> {
     manifests
 }
 
-/// Runs newest first, keeping only `statuses` when non-empty, at most `limit`.
-pub fn list_runs(store: &JournalStore, statuses: &[String], limit: usize) -> Vec<RunItem> {
+/// Runs newest first, keeping only `statuses` when non-empty and only runs of
+/// `requester` when set (FR-4452), at most `limit`.
+pub fn list_runs(
+    store: &JournalStore,
+    statuses: &[String],
+    requester: Option<&str>,
+    limit: usize,
+) -> Vec<RunItem> {
     list_manifests(store)
         .into_iter()
         .filter(|manifest| statuses.is_empty() || statuses.contains(&manifest.status))
+        .filter(|manifest| requester.is_none_or(|r| manifest.requester.as_deref() == Some(r)))
         .take(limit)
         .map(|manifest| run_item_from_manifest(store, &manifest))
         .collect()
 }
 
-/// `{"runs":[...]}` as returned by `GET /api/runs` (FR-2806).
-pub fn list_json(store: &JournalStore, statuses: &[String], limit: usize) -> Value {
-    json!({ "runs": list_runs(store, statuses, limit) })
+/// `{"runs":[...]}` as returned by `GET /api/runs` (FR-2806, FR-4452).
+pub fn list_json(
+    store: &JournalStore,
+    statuses: &[String],
+    requester: Option<&str>,
+    limit: usize,
+) -> Value {
+    json!({ "runs": list_runs(store, statuses, requester, limit) })
 }
 
 fn load_graph_view(workspace_root: &Path, graph_id: &str) -> Option<Value> {
@@ -559,7 +591,7 @@ pub fn mcp_invoke_in(
     let result = match name {
         "runs_list" => status_args(args).and_then(|statuses| {
             let limit = limit_arg(args, "limit", RUNS_LIMIT_DEFAULT, 1, RUNS_LIMIT_MAX)?;
-            Ok(list_json(store, &statuses, limit))
+            Ok(list_json(store, &statuses, None, limit))
         }),
         "runs_show" => {
             let id = args
@@ -669,6 +701,8 @@ mod tests {
                 }],
                 ..RunDiff::default()
             }),
+            requester: None,
+            request_note: None,
         };
         store.save_relaxed(&manifest).unwrap();
         store
