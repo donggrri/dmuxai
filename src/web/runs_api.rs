@@ -16,7 +16,7 @@ use tokio_stream::wrappers::UnboundedReceiverStream;
 use crate::run_journal::{JournalStore, mask_json_value, mask_sensitive_tokens, valid_run_id};
 use crate::runs_view::{RunLookupError, run_item_from_manifest};
 pub(crate) use crate::runs_view::{
-    is_run_active, list_manifests, open_regular_nofollow, parse_runs_limit,
+    is_run_active, list_manifests, open_regular_nofollow, parse_requester_filter, parse_runs_limit,
 };
 use crate::web::server::{AppState, Ws, error_json, json_ok};
 
@@ -66,6 +66,7 @@ pub(crate) fn redact_token_in_value(value: &mut serde_json::Value, token: &str) 
 #[derive(serde::Deserialize, Default)]
 pub(crate) struct RunsListQuery {
     pub(crate) limit: Option<String>,
+    pub(crate) requester: Option<String>,
 }
 
 fn workspace_root_from_events(path: &Path) -> Option<PathBuf> {
@@ -83,8 +84,13 @@ fn journal_for(ws: &crate::web::directory::WorkspaceEntry) -> Option<(PathBuf, J
     Some((root, JournalStore::new(dir)))
 }
 
-pub(crate) fn list_response(store: &JournalStore, limit: usize, token: &str) -> Response {
-    let mut payload = crate::runs_view::list_json(store, &[], limit);
+pub(crate) fn list_response(
+    store: &JournalStore,
+    limit: usize,
+    requester: Option<&str>,
+    token: &str,
+) -> Response {
+    let mut payload = crate::runs_view::list_json(store, &[], requester, limit);
     redact_token_in_value(&mut payload, token);
     json_ok(StatusCode::OK, &payload)
 }
@@ -97,10 +103,13 @@ pub(crate) async fn list(
     let Some(limit) = parse_runs_limit(params.limit.as_deref()) else {
         return error_json(StatusCode::BAD_REQUEST, "invalid limit");
     };
+    let Ok(requester) = parse_requester_filter(params.requester.as_deref()) else {
+        return error_json(StatusCode::BAD_REQUEST, "invalid requester");
+    };
     let Some((_, store)) = journal_for(&ws) else {
         return json_ok(StatusCode::OK, &serde_json::json!({ "runs": [] }));
     };
-    list_response(&store, limit, state.token())
+    list_response(&store, limit, requester.as_deref(), state.token())
 }
 
 pub(crate) fn detail_response(
@@ -431,6 +440,8 @@ mod tests {
                 patch_bytes: 10,
                 ..RunDiff::default()
             }),
+            requester: None,
+            request_note: None,
         };
         store.save_relaxed(&manifest).unwrap();
         store

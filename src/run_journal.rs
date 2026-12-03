@@ -156,6 +156,103 @@ pub struct RunManifest {
     pub workspace_root: Option<String>,
     #[serde(default)]
     pub diff: Option<crate::run_diff::RunDiff>,
+    /// SPEC-grokbot-panel FR-4450: who asked for the run (a label, not an identity).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requester: Option<String>,
+    /// FR-4450: one masked line saying why the run was started (never the prompt).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_note: Option<String>,
+}
+
+/// Environment fallback for `--requester` (SPEC-grokbot-panel FR-4450).
+pub const REQUESTER_ENV: &str = "DMUXAI_REQUESTER";
+/// Environment fallback for `--request-note` (FR-4450).
+pub const REQUEST_NOTE_ENV: &str = "DMUXAI_REQUEST_NOTE";
+/// Maximum request note length in Unicode scalar values (FR-4451).
+pub const REQUEST_NOTE_MAX_CHARS: usize = 280;
+/// Requester name reserved for the human owner (FR-4451, NFR-4465).
+pub const RESERVED_REQUESTER: &str = "owner";
+
+/// FR-4451: `^[a-z0-9][a-z0-9_-]{0,31}$`. `owner` matches the pattern; callers
+/// that store a requester also refuse it.
+pub fn valid_requester(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    (1..=32).contains(&bytes.len())
+        && matches!(bytes[0], b'a'..=b'z' | b'0'..=b'9')
+        && bytes[1..]
+            .iter()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'))
+}
+
+/// Validated requester tag of a run (FR-4450, FR-4451).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RequestTag {
+    pub requester: Option<String>,
+    pub request_note: Option<String>,
+}
+
+/// FR-4451: trims the note, collapses whitespace runs (newlines included) to
+/// single spaces, caps it at [`REQUEST_NOTE_MAX_CHARS`] and masks secrets.
+/// An empty note is absent.
+pub fn normalize_request_note(raw: &str, source: &str) -> Result<Option<String>, String> {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return Ok(None);
+    }
+    let chars = collapsed.chars().count();
+    if chars > REQUEST_NOTE_MAX_CHARS {
+        return Err(format!(
+            "{source} is {chars} characters; at most {REQUEST_NOTE_MAX_CHARS} are allowed"
+        ));
+    }
+    Ok(Some(mask_sensitive_tokens(&collapsed)))
+}
+
+/// FR-4450, FR-4451: resolves `--requester` / `--request-note` with the
+/// `DMUXAI_REQUESTER` / `DMUXAI_REQUEST_NOTE` fallback (a flag beats its env
+/// var; an empty env var is unset). Errors are usage messages.
+pub fn resolve_request_tag(
+    flag_requester: Option<&str>,
+    flag_note: Option<&str>,
+    env: impl Fn(&str) -> Option<String>,
+) -> Result<RequestTag, String> {
+    let env_value = |key: &str| env(key).filter(|value| !value.is_empty());
+    let requester = match flag_requester {
+        Some(value) => Some((value.to_owned(), "--requester")),
+        None => env_value(REQUESTER_ENV).map(|value| (value, REQUESTER_ENV)),
+    };
+    let note = match flag_note {
+        Some(value) => Some((value.to_owned(), "--request-note")),
+        None => env_value(REQUEST_NOTE_ENV).map(|value| (value, REQUEST_NOTE_ENV)),
+    };
+    let requester = match requester {
+        Some((value, source)) => {
+            if !valid_requester(&value) {
+                return Err(format!(
+                    "invalid {source} '{}': use 1-32 characters of a-z, 0-9, _ or -, starting with a letter or digit",
+                    mask_sensitive_tokens(&value)
+                ));
+            }
+            if value == RESERVED_REQUESTER {
+                return Err(format!("{source} '{RESERVED_REQUESTER}' is reserved"));
+            }
+            Some(value)
+        }
+        None => None,
+    };
+    let request_note = match note {
+        Some((value, source)) => normalize_request_note(&value, source)?,
+        None => None,
+    };
+    if request_note.is_some() && requester.is_none() {
+        return Err(format!(
+            "--request-note needs --requester (or {REQUESTER_ENV})"
+        ));
+    }
+    Ok(RequestTag {
+        requester,
+        request_note,
+    })
 }
 
 /// Normalizes legacy `"cursor"` `"agent"` / `"runner"` fields inside one JSONL
@@ -1702,6 +1799,8 @@ mod tests {
             end_summary: None,
             workspace_root: None,
             diff: None,
+            requester: None,
+            request_note: None,
         };
         store.save_relaxed(&fresh).unwrap();
         let saved_raw = std::fs::read_to_string(dir.path().join(fresh_id).join("manifest.json"))
@@ -1715,5 +1814,134 @@ mod tests {
             saved_json["resolved_runner"],
             crate::runner_id::CURSOR_RUNNER_ID
         );
+    }
+
+    // TC-4451 / FR-4451: requester pattern, reserved `owner`, 280-char note cap
+    // (Unicode scalars), whitespace collapse, secret masking, orphan and empty notes.
+    #[test]
+    fn tc_4451_requester_validation() {
+        use super::{
+            REQUEST_NOTE_ENV, REQUEST_NOTE_MAX_CHARS, REQUESTER_ENV, RequestTag,
+            resolve_request_tag, valid_requester,
+        };
+        let no_env = |_: &str| None::<String>;
+
+        for good in ["grok", "a", "0", "ci-bot_2", &"a".repeat(32)] {
+            assert!(valid_requester(good), "{good:?} must be valid");
+            let tag = resolve_request_tag(Some(good), None, no_env).expect(good);
+            assert_eq!(tag.requester.as_deref(), Some(good));
+            assert_eq!(tag.request_note, None);
+        }
+        for bad in [
+            "",
+            "Grok",
+            "-grok",
+            "_grok",
+            "gr ok",
+            "grok!",
+            "grök",
+            &"a".repeat(33),
+        ] {
+            assert!(!valid_requester(bad), "{bad:?} must be invalid");
+            let err = resolve_request_tag(Some(bad), None, no_env).unwrap_err();
+            assert!(err.contains("--requester"), "{err}");
+        }
+        assert!(valid_requester("owner"));
+        let err = resolve_request_tag(Some("owner"), None, no_env).unwrap_err();
+        assert!(err.contains("reserved"), "{err}");
+
+        let exact = "é".repeat(REQUEST_NOTE_MAX_CHARS);
+        let tag = resolve_request_tag(Some("grok"), Some(&exact), no_env).unwrap();
+        assert_eq!(tag.request_note.as_deref(), Some(exact.as_str()));
+        let ascii = "x".repeat(REQUEST_NOTE_MAX_CHARS);
+        assert!(resolve_request_tag(Some("grok"), Some(&ascii), no_env).is_ok());
+        for over in [
+            "é".repeat(REQUEST_NOTE_MAX_CHARS + 1),
+            "x".repeat(REQUEST_NOTE_MAX_CHARS + 1),
+        ] {
+            let err = resolve_request_tag(Some("grok"), Some(&over), no_env).unwrap_err();
+            assert!(err.contains("280"), "{err}");
+        }
+
+        let tag =
+            resolve_request_tag(Some("grok"), Some("  fix #123\n\nthen\t ship  "), no_env).unwrap();
+        assert_eq!(tag.request_note.as_deref(), Some("fix #123 then ship"));
+
+        let tag = resolve_request_tag(
+            Some("grok"),
+            Some("use sk-1234567890abcdefghij please"),
+            no_env,
+        )
+        .unwrap();
+        let note = tag.request_note.clone().unwrap();
+        assert!(note.contains("[REDACTED]"), "{note}");
+        assert!(!note.contains("sk-1234567890abcdefghij"), "{note}");
+
+        let err = resolve_request_tag(None, Some("why"), no_env).unwrap_err();
+        assert!(err.contains("needs --requester"), "{err}");
+        assert_eq!(
+            resolve_request_tag(None, Some(" \n "), no_env).unwrap(),
+            RequestTag::default()
+        );
+        assert_eq!(
+            resolve_request_tag(Some("grok"), Some(""), no_env).unwrap(),
+            RequestTag {
+                requester: Some("grok".to_owned()),
+                request_note: None,
+            }
+        );
+        assert_eq!(
+            resolve_request_tag(None, None, no_env).unwrap(),
+            RequestTag::default()
+        );
+
+        let env = |key: &str| match key {
+            REQUESTER_ENV => Some("Bad Name".to_owned()),
+            REQUEST_NOTE_ENV => Some("x".repeat(REQUEST_NOTE_MAX_CHARS + 1)),
+            _ => None,
+        };
+        let err = resolve_request_tag(None, None, env).unwrap_err();
+        assert!(err.contains(REQUESTER_ENV), "{err}");
+        let err = resolve_request_tag(Some("grok"), None, env).unwrap_err();
+        assert!(err.contains(REQUEST_NOTE_ENV), "{err}");
+        assert!(resolve_request_tag(Some("grok"), Some("ok"), env).is_ok());
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = super::JournalStore::new(dir.path().to_path_buf());
+        let run_id = "4451445144514451";
+        let manifest = RunManifest {
+            schema_version: 1,
+            run_id: run_id.to_owned(),
+            origin: "cli_headless".to_owned(),
+            status: "completed".to_owned(),
+            created_at_ms: 1,
+            completed_at_ms: Some(2),
+            duration_ms: Some(1),
+            requested_runner: None,
+            resolved_runner: None,
+            requested_model: None,
+            resolved_model: None,
+            dmuxai_version: None,
+            build_commit: None,
+            pid: None,
+            dmuxai_exit_code: Some(0),
+            child_exit_code: None,
+            child_signal: None,
+            error_kind: None,
+            error_summary: None,
+            links: RunLinks::default(),
+            diagnostics: RunDiagnosticsRef::default(),
+            end_summary: None,
+            workspace_root: None,
+            diff: None,
+            requester: tag.requester,
+            request_note: tag.request_note,
+        };
+        store.save_relaxed(&manifest).unwrap();
+        let raw = std::fs::read_to_string(dir.path().join(run_id).join("manifest.json")).unwrap();
+        assert!(!raw.contains("sk-1234567890abcdefghij"), "{raw}");
+        let loaded = store.load(run_id).unwrap();
+        assert_eq!(loaded.requester.as_deref(), Some("grok"));
+        assert_eq!(loaded.request_note.as_deref(), Some(note.as_str()));
     }
 }

@@ -242,6 +242,8 @@ fn make_manifest(
         workspace_root: workspace_root
             .map(|p| fs::canonicalize(p).unwrap().to_string_lossy().into_owned()),
         diff: None,
+        requester: None,
+        request_note: None,
     }
 }
 

@@ -67,9 +67,10 @@ pub enum AgentCommand {
         failed: bool,
         json: bool,
     },
-    /// `runs list [--status S]... [--limit N] [--json]` (FR-3855).
+    /// `runs list [--status S]... [--requester R] [--limit N] [--json]` (FR-3855, FR-4452).
     RunsList {
         statuses: Vec<String>,
+        requester: Option<String>,
         limit: usize,
         json: bool,
     },
@@ -356,6 +357,11 @@ pub struct RunOptions {
     /// Hidden (ask during a live board run, FR-3834): run in a new
     /// conversation seeded with the work-session summary.
     pub fork_summary: bool,
+    /// SPEC-grokbot-panel FR-4450: `--requester`; after [`execute`] resolves
+    /// the env fallback, the validated requester.
+    pub requester: Option<String>,
+    /// FR-4450: `--request-note`; after resolution, the normalized masked note.
+    pub request_note: Option<String>,
 }
 
 /// First arguments that select an agent-facing subcommand.
@@ -513,6 +519,10 @@ Options:
   --no-grill               Skip the grill interview for this run only (recorded on the run)
   --interview ID           Continue grill interview ID (exit 8 while it waits; requires --graph)
   --progress               Stream one JSON line per agent activity to stderr
+  --requester NAME         Tag the run with who asked for it (a-z, 0-9, _ or -, max 32;
+                           `owner` is reserved; env DMUXAI_REQUESTER)
+  --request-note TEXT      One line on why the run was started (max 280 chars, needs a
+                           requester; env DMUXAI_REQUEST_NOTE)
   --json                   Print machine-readable JSON on stdout
   --trust-workspace-config Trust workspace configuration without prompting
   -h, --help               Print help information
@@ -538,6 +548,9 @@ Options for `todo run`:
   --allow-sensitive        Confirm every sensitive gate
   --graph                  Use the graph planner
   --progress               Stream activity progress events to stderr
+  --requester NAME         Tag the run with who asked for it (env DMUXAI_REQUESTER)
+  --request-note TEXT      One line on why the run was started (max 280 chars, needs a
+                           requester; env DMUXAI_REQUEST_NOTE)
   --json                   Print machine-readable JSON on stdout
   --trust-workspace-config Trust workspace configuration without prompting
   -h, --help               Print help information
@@ -622,14 +635,14 @@ Options:
 
 pub const RUNS_USAGE: &str = "\
 Usage: dmuxai runs [--limit N] [--failed] [--json]
-       dmuxai runs list [--status S]... [--limit N] [--json]
+       dmuxai runs list [--status S]... [--requester R] [--limit N] [--json]
        dmuxai runs show <id> [--progress N] [--json] [--patch]
 
 List or inspect recorded execution runs.
 
 Subcommands:
   list                     List runs newest first with the dashboard fields
-                           (status, runner/model, elapsed, exit code, stale)
+                           (status, runner/model, requester, elapsed, exit code, stale)
   show <id>                Show a run: manifest, graph view, approval hint
                            and the last progress lines
 
@@ -638,6 +651,7 @@ Options:
                            `list`: default 50, max 200)
   --failed                 Only list failed runs
   --status S               `list`: only runs with status S (repeatable)
+  --requester R            `list`: only runs tagged with requester R
   --progress N             `show`: progress lines to print (default 50, max 200)
   --json                   Print machine-readable JSON on stdout
   -h, --help               Print help information
@@ -1999,6 +2013,16 @@ pub const RUN_FLAGS: &[FlagSpec] = &[
         takes_value: false,
         hidden: false,
     },
+    FlagSpec {
+        names: &["--requester"],
+        takes_value: true,
+        hidden: false,
+    },
+    FlagSpec {
+        names: &["--request-note"],
+        takes_value: true,
+        hidden: false,
+    },
 ];
 
 /// `todo run` flags: same as [`RUN_FLAGS`] except fan-out-only options.
@@ -2066,6 +2090,16 @@ pub const TODO_RUN_FLAGS: &[FlagSpec] = &[
     FlagSpec {
         names: &["--trust-workspace-config"],
         takes_value: false,
+        hidden: false,
+    },
+    FlagSpec {
+        names: &["--requester"],
+        takes_value: true,
+        hidden: false,
+    },
+    FlagSpec {
+        names: &["--request-note"],
+        takes_value: true,
         hidden: false,
     },
 ];
@@ -2209,6 +2243,11 @@ pub const RUNS_LIST_FLAGS: &[FlagSpec] = &[
         hidden: false,
     },
     FlagSpec {
+        names: &["--requester"],
+        takes_value: true,
+        hidden: false,
+    },
+    FlagSpec {
         names: &["--limit"],
         takes_value: true,
         hidden: false,
@@ -2341,6 +2380,8 @@ fn parse_run_options_with_flags(
         board_item: parsed.flags.get("--board-item").cloned().flatten(),
         fresh_session: parsed.flags.contains_key("--fresh-session"),
         fork_summary: parsed.flags.contains_key("--fork-summary"),
+        requester: parsed.flags.get("--requester").cloned().flatten(),
+        request_note: parsed.flags.get("--request-note").cloned().flatten(),
     };
     validate_conversation_options(&options)?;
     // FR-3866: plan-only never executes, so it rejects every flag that approves
@@ -2655,8 +2696,15 @@ pub fn parse(args: &[String]) -> Result<AgentCommand, String> {
                     .iter()
                     .map(|raw| dmuxai::runs_view::parse_status_filter(raw))
                     .collect::<Result<Vec<_>, _>>()?;
+                let requester = match parsed.flags.get("--requester").cloned().flatten() {
+                    Some(raw) if raw.is_empty() => {
+                        return Err("--requester filter must not be empty".to_owned());
+                    }
+                    raw => dmuxai::runs_view::parse_requester_filter(raw.as_deref())?,
+                };
                 return Ok(AgentCommand::RunsList {
                     statuses,
+                    requester,
                     limit,
                     json: parsed.flags.contains_key("--json"),
                 });
@@ -5454,6 +5502,37 @@ fn fail(error: ApiError, json_out: bool) -> i32 {
     error.code
 }
 
+fn env_var(key: &str) -> Option<String> {
+    std::env::var(key).ok()
+}
+
+/// FR-4450, FR-4451: replaces the raw `--requester` / `--request-note` values
+/// with the validated tag (env fallback included). A bad tag prints the
+/// message on stderr (and the error object with `--json`) and is exit 2.
+fn apply_request_tag(
+    options: &mut RunOptions,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<(), i32> {
+    match dmuxai::run_journal::resolve_request_tag(
+        options.requester.as_deref(),
+        options.request_note.as_deref(),
+        env,
+    ) {
+        Ok(tag) => {
+            options.requester = tag.requester;
+            options.request_note = tag.request_note;
+            Ok(())
+        }
+        Err(message) => {
+            eprintln!("error: {message}");
+            if options.json {
+                print_json(&ApiError::new(exit::USAGE, message).to_json());
+            }
+            Err(exit::USAGE)
+        }
+    }
+}
+
 /// Runs an agent subcommand and returns the process exit code.
 pub async fn execute(command: AgentCommand) -> i32 {
     // FR-3709: spec reviews live in the state directory; no workspace needed.
@@ -5465,6 +5544,19 @@ pub async fn execute(command: AgentCommand) -> i32 {
             Some(code) => return code,
             None => AgentCommand::Interview(command),
         },
+        // SPEC-grokbot-panel FR-4451: before any run starts or file is written.
+        AgentCommand::Run(mut options) => {
+            if let Err(code) = apply_request_tag(&mut options, &env_var) {
+                return code;
+            }
+            AgentCommand::Run(options)
+        }
+        AgentCommand::TodoRun { id, mut run } => {
+            if let Err(code) = apply_request_tag(&mut run, &env_var) {
+                return code;
+            }
+            AgentCommand::TodoRun { id, run }
+        }
         other => other,
     };
     let workspace_root = match dmuxai::workspace::resolve_workspace_root() {
@@ -5566,9 +5658,16 @@ pub async fn execute(command: AgentCommand) -> i32 {
         } => execute_runs(&workspace_root, limit, failed, json),
         AgentCommand::RunsList {
             statuses,
+            requester,
             limit,
             json,
-        } => execute_runs_list(&workspace_root, &statuses, limit, json),
+        } => execute_runs_list(
+            &workspace_root,
+            &statuses,
+            requester.as_deref(),
+            limit,
+            json,
+        ),
         AgentCommand::RunsShow {
             id,
             progress,
@@ -6234,10 +6333,19 @@ fn runs_store(workspace_root: &Path) -> Result<dmuxai::run_journal::JournalStore
 }
 
 /// Executes `dmuxai runs list` (FR-3855).
-fn execute_runs_list(workspace_root: &Path, statuses: &[String], limit: usize, json: bool) -> i32 {
+fn execute_runs_list(
+    workspace_root: &Path,
+    statuses: &[String],
+    requester: Option<&str>,
+    limit: usize,
+    json: bool,
+) -> i32 {
     match runs_store(workspace_root) {
         Ok(store) => {
-            print!("{}", runs_list_output(&store, statuses, limit, json));
+            print!(
+                "{}",
+                runs_list_output(&store, statuses, requester, limit, json)
+            );
             exit::OK
         }
         Err(code) => code,
@@ -6287,10 +6395,11 @@ fn execute_runs_show(
 fn runs_list_output(
     store: &dmuxai::run_journal::JournalStore,
     statuses: &[String],
+    requester: Option<&str>,
     limit: usize,
     json: bool,
 ) -> String {
-    let runs = dmuxai::runs_view::list_runs(store, statuses, limit);
+    let runs = dmuxai::runs_view::list_runs(store, statuses, requester, limit);
     if json {
         let value = serde_json::json!({ "runs": runs });
         return format!(
@@ -6321,11 +6430,12 @@ fn runs_list_output(
             flags.push("stalled");
         }
         out.push_str(&format!(
-            "{}\t{}\t{}/{}\t{}\t{}ms\texit={}\t{}\t{}\n",
+            "{}\t{}\t{}/{}\t{}\t{}\t{}ms\texit={}\t{}\t{}\n",
             run.run_id,
             run.status,
             runner,
             model,
+            run.requester.as_deref().unwrap_or("-"),
             run.origin,
             run.elapsed_ms,
             exit_code,
@@ -6381,6 +6491,8 @@ fn runs_show_output(
         ("Elapsed", "elapsed_ms"),
         ("Runner", "resolved_runner"),
         ("Model", "resolved_model"),
+        ("Requester", "requester"),
+        ("Note", "request_note"),
         ("Exit code", "dmuxai_exit_code"),
         ("Error kind", "error_kind"),
         ("Error", "error_summary"),
@@ -6643,7 +6755,15 @@ async fn run_and_report(
     match run_headless(workspace_root, &options, prompt, todo_id).await {
         Ok((outcome, first_seq, last_seq)) => {
             if json_out {
-                print_json(&outcome_json(&outcome, first_seq, last_seq));
+                let mut value = outcome_json(&outcome, first_seq, last_seq);
+                // SPEC-grokbot-panel FR-4450: only when the run is tagged.
+                if let Some(requester) = &options.requester {
+                    value["requester"] = json!(requester);
+                }
+                if let Some(note) = &options.request_note {
+                    value["request_note"] = json!(note);
+                }
+                print_json(&value);
             } else {
                 if !outcome.text.is_empty() {
                     println!("{}", outcome.text);
@@ -6731,6 +6851,8 @@ fn start_headless_journal(
                 .unwrap_or_else(|_| workspace_root.display().to_string()),
         ),
         diff: None,
+        requester: options.requester.clone(),
+        request_note: options.request_note.clone(),
     };
     if let Err(e) = store.save_relaxed(&manifest) {
         eprintln!("warning: run journal unavailable: {e}");
@@ -10415,6 +10537,7 @@ mod tests {
                 statuses,
                 limit,
                 json,
+                ..
             }) => {
                 assert_eq!(statuses, ["failed", "completed"]);
                 assert_eq!(limit, 5);
@@ -10427,6 +10550,7 @@ mod tests {
                 statuses,
                 limit,
                 json,
+                ..
             }) => {
                 assert!(statuses.is_empty());
                 assert_eq!(limit, 50);
@@ -10465,7 +10589,8 @@ mod tests {
         );
         let store = dmuxai::run_journal::JournalStore::new(runs);
 
-        let out: Value = serde_json::from_str(&runs_list_output(&store, &[], 50, true)).unwrap();
+        let out: Value =
+            serde_json::from_str(&runs_list_output(&store, &[], None, 50, true)).unwrap();
         let rows = out["runs"].as_array().unwrap();
         let ids: Vec<&str> = rows.iter().map(|r| r["run_id"].as_str().unwrap()).collect();
         assert_eq!(
@@ -10486,15 +10611,21 @@ mod tests {
         assert_eq!(rows[0]["dmuxai_exit_code"], 1);
         assert_eq!(rows[0]["error_kind"], "provider");
 
-        let failed: Value =
-            serde_json::from_str(&runs_list_output(&store, &["failed".to_owned()], 50, true))
-                .unwrap();
+        let failed: Value = serde_json::from_str(&runs_list_output(
+            &store,
+            &["failed".to_owned()],
+            None,
+            50,
+            true,
+        ))
+        .unwrap();
         assert_eq!(failed["runs"].as_array().unwrap().len(), 1);
         assert_eq!(failed["runs"][0]["run_id"], "0000000000000002");
-        let limited: Value = serde_json::from_str(&runs_list_output(&store, &[], 1, true)).unwrap();
+        let limited: Value =
+            serde_json::from_str(&runs_list_output(&store, &[], None, 1, true)).unwrap();
         assert_eq!(limited["runs"].as_array().unwrap().len(), 1);
 
-        let text = runs_list_output(&store, &[], 50, false);
+        let text = runs_list_output(&store, &[], None, 50, false);
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines.len(), 3, "one line per run: {text}");
         assert!(
@@ -10504,9 +10635,125 @@ mod tests {
         assert!(lines[0].contains("exit=1\tprovider"), "{text}");
 
         let empty = dmuxai::run_journal::JournalStore::new(dir.path().join("missing"));
-        let out: Value = serde_json::from_str(&runs_list_output(&empty, &[], 50, true)).unwrap();
+        let out: Value =
+            serde_json::from_str(&runs_list_output(&empty, &[], None, 50, true)).unwrap();
         assert_eq!(out["runs"], json!([]));
-        assert_eq!(runs_list_output(&empty, &[], 50, false), "");
+        assert_eq!(runs_list_output(&empty, &[], None, 50, false), "");
+    }
+
+    // TC-4451 / FR-4450, FR-4451: `run` and `todo run` take the raw tag flags;
+    // an invalid requester, `owner`, an over-length note or a note without a
+    // requester is exit 2 before the workspace or any run journal is touched;
+    // a flag beats its env var; `runs list --requester` rejects a malformed value.
+    #[tokio::test]
+    async fn tc_4451_requester_usage_errors() {
+        let tagged = |extra: &[&str]| -> RunOptions {
+            let mut argv = vec!["run", "hello", "--agent", "agy"];
+            argv.extend_from_slice(extra);
+            match parse(&args(&argv)) {
+                Ok(AgentCommand::Run(options)) => options,
+                other => panic!("unexpected parse: {other:?}"),
+            }
+        };
+        let options = tagged(&["--requester", "grok", "--request-note", "fix\n#123"]);
+        assert_eq!(options.requester.as_deref(), Some("grok"));
+        assert_eq!(options.request_note.as_deref(), Some("fix\n#123"));
+        match parse(&args(&[
+            "todo",
+            "run",
+            "abc",
+            "--requester",
+            "grok",
+            "--request-note",
+            "n",
+        ])) {
+            Ok(AgentCommand::TodoRun { run, .. }) => {
+                assert_eq!(run.requester.as_deref(), Some("grok"));
+                assert_eq!(run.request_note.as_deref(), Some("n"));
+            }
+            other => panic!("unexpected parse: {other:?}"),
+        }
+        assert!(parse(&args(&["run", "x", "--requester"])).is_err());
+
+        let no_env = |_: &str| None::<String>;
+        let long_note = "x".repeat(dmuxai::run_journal::REQUEST_NOTE_MAX_CHARS + 1);
+        for extra in [
+            &["--requester", "Grok"][..],
+            &["--requester", "owner"],
+            &["--requester", ""],
+            &["--requester", "grok", "--request-note", &long_note],
+            &["--request-note", "why"],
+        ] {
+            let mut options = tagged(extra);
+            assert_eq!(
+                apply_request_tag(&mut options, &no_env),
+                Err(exit::USAGE),
+                "{extra:?}"
+            );
+        }
+
+        let mut options = tagged(&["--requester", "grok", "--request-note", " a\n b "]);
+        assert_eq!(apply_request_tag(&mut options, &no_env), Ok(()));
+        assert_eq!(options.requester.as_deref(), Some("grok"));
+        assert_eq!(options.request_note.as_deref(), Some("a b"));
+
+        let env = |key: &str| match key {
+            "DMUXAI_REQUESTER" => Some("envbot".to_owned()),
+            "DMUXAI_REQUEST_NOTE" => Some("from env".to_owned()),
+            _ => None,
+        };
+        let mut options = tagged(&[]);
+        assert_eq!(apply_request_tag(&mut options, &env), Ok(()));
+        assert_eq!(options.requester.as_deref(), Some("envbot"));
+        assert_eq!(options.request_note.as_deref(), Some("from env"));
+        let mut options = tagged(&["--requester", "grok", "--request-note", "flag"]);
+        assert_eq!(apply_request_tag(&mut options, &env), Ok(()));
+        assert_eq!(options.requester.as_deref(), Some("grok"));
+        assert_eq!(options.request_note.as_deref(), Some("flag"));
+        let mut options = tagged(&["--request-note", "orphan"]);
+        assert_eq!(apply_request_tag(&mut options, &env), Ok(()));
+        assert_eq!(options.requester.as_deref(), Some("envbot"));
+        let bad_env = |key: &str| (key == "DMUXAI_REQUESTER").then(|| "owner".to_owned());
+        let mut options = tagged(&[]);
+        assert_eq!(apply_request_tag(&mut options, &bad_env), Err(exit::USAGE));
+
+        // Flag-only failures do not depend on the process env; `execute`
+        // returns 2 before it resolves the workspace or opens the journal.
+        for extra in [
+            &["--requester", "Bad!"][..],
+            &["--requester", "owner"],
+            &["--requester", "grok", "--request-note", &long_note],
+        ] {
+            assert_eq!(
+                execute(AgentCommand::Run(tagged(extra))).await,
+                exit::USAGE,
+                "{extra:?}"
+            );
+            let mut todo = tagged(extra);
+            todo.prompt = String::new();
+            assert_eq!(
+                execute(AgentCommand::TodoRun {
+                    id: "abc".to_owned(),
+                    run: todo,
+                })
+                .await,
+                exit::USAGE,
+                "todo run {extra:?}"
+            );
+        }
+
+        match parse(&args(&["runs", "list", "--requester", "grok"])) {
+            Ok(AgentCommand::RunsList { requester, .. }) => {
+                assert_eq!(requester.as_deref(), Some("grok"));
+            }
+            other => panic!("unexpected parse: {other:?}"),
+        }
+        for bad in ["Grok", "a b", "", "-x"] {
+            assert!(
+                parse(&args(&["runs", "list", "--requester", bad])).is_err(),
+                "{bad:?} must be a usage error"
+            );
+        }
     }
 
     // TC-3856 / FR-3856: `runs show` prints the approval hint and the
