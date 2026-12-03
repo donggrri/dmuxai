@@ -1162,6 +1162,50 @@
     });
   }
 
+  function interviewExampleNums(questions) {
+    var nums = [];
+    (questions || []).forEach(function (q) {
+      if (nums.length < 3 && q && q.n != null) { nums.push(q.n); }
+    });
+    return nums;
+  }
+
+  function interviewAnswerPlaceholder(questions) {
+    var nums = interviewExampleNums(questions);
+    if (!nums.length) { return '1 yes, 2 the second option, 3 no, because \u2026'; }
+    if (nums.length === 1) { return 'Q' + nums[0] + ' yes, or explain \u2026'; }
+    if (nums.length === 2) { return 'Q' + nums[0] + ' yes, ' + nums[1] + ' no, because \u2026'; }
+    return 'Q' + nums[0] + ' yes, ' + nums[1] + ' no, Q' + nums[2] + ' because \u2026';
+  }
+
+  function interviewHintText(questions) {
+    var nums = interviewExampleNums(questions);
+    var ex = !nums.length ? '1 yes, 2 no, because \u2026'
+      : nums.length === 1 ? 'Q' + nums[0] + ' yes, because \u2026'
+      : 'Q' + nums[0] + ' yes, ' + nums[1] + ' no, because \u2026';
+    return 'Answer by number (' + ex + '). A bare "yes" accepts every recommendation; other text without numbers is saved as one note for this round and accepts nothing.';
+  }
+
+  function interviewComposerPlaceholder(questions) {
+    var nums = interviewExampleNums(questions);
+    var ex = !nums.length ? '1 yes, 2 no \u2026'
+      : nums.length === 1 ? 'Q' + nums[0] + ' yes \u2026'
+      : 'Q' + nums[0] + ' yes, ' + nums[1] + ' no \u2026';
+    return 'Answer the grill round: ' + ex + ' (bare "yes" accepts all, other text is one note)';
+  }
+
+  function syncComposerPlaceholder() {
+    if (!ui.input) { return; }
+    var graph = lastSnap && lastSnap.graph;
+    var active = graph && (graph.phase === 'interviewing' || graph.phase === 'awaiting_interview');
+    var record = active && interviewCache.runId === graph.id ? interviewCache.record : null;
+    if (record && !viewOnly && interviewState(record) === interviewNextEnum().ANSWERS) {
+      ui.input.placeholder = interviewComposerPlaceholder(record.questions);
+    } else {
+      ui.input.placeholder = (session && session.run_active && !viewOnly) ? 'Send follow-up' : INPUT_PLACEHOLDER;
+    }
+  }
+
   function interviewRow(graph) {
     if (!graph || (graph.phase !== 'interviewing' && graph.phase !== 'awaiting_interview')) { return null; }
     refreshInterview(graph);
@@ -1194,10 +1238,11 @@
     li.appendChild(head);
     if (!record) { return li; }
     if (st === nextEnum.ANSWERS) {
-      var list = el('ol', 'chat-aux-interview-questions');
+      var list = el('ul', 'chat-aux-interview-questions');
       (record.questions || []).forEach(function (q) {
         var item = el('li', 'chat-aux-interview-q');
-        item.appendChild(el('strong', null, q.title || ''));
+        var label = (q.n != null ? 'Q' + q.n + ' ' : '') + (q.title || '');
+        item.appendChild(el('strong', null, label));
         if (q.body) { item.appendChild(el('div', 'chat-aux-interview-body', q.body)); }
         if (q.recommended) { item.appendChild(el('div', 'chat-aux-interview-rec', '\u27a1\ufe0f ' + q.recommended)); }
         list.appendChild(item);
@@ -1215,7 +1260,7 @@
       ta = document.createElement('textarea');
       ta.className = 'chat-aux-interview-answer';
       ta.rows = 2;
-      ta.placeholder = '1 yes, 2 the second option, 3 no, because \u2026';
+      ta.placeholder = interviewAnswerPlaceholder(record.questions);
       ta.setAttribute('aria-label', 'Interview answers');
       ta.disabled = viewOnly;
       // Snapshots re-render the row; keep the draft and the focus.
@@ -1231,6 +1276,7 @@
         }, 0);
       }
       li.appendChild(ta);
+      li.appendChild(el('div', 'chat-aux-interview-hint', interviewHintText(record.questions)));
     }
     var actions = el('div', 'chat-aux-actions');
     var specs = st === nextEnum.ANSWERS
@@ -1637,6 +1683,7 @@
         }
       }
     }
+    syncComposerPlaceholder();
     if (focusKey) {
       var again = t.querySelector('button[data-aux-key="' + String(focusKey).replace(/["\\]/g, '\\$&') + '"]');
       if (again) { again.focus(); }
@@ -2422,9 +2469,7 @@
     if (ui.stop) {
       ui.stop.hidden = !(session && session.run_active && !viewOnly);
     }
-    if (ui.input) {
-      ui.input.placeholder = (session && session.run_active && !viewOnly) ? 'Send follow-up' : INPUT_PLACEHOLDER;
-    }
+    syncComposerPlaceholder();
     ui.details.classList.toggle('btn-on', !!session.details_expanded);
     [ui.status, ui.details, ui.share, ui.palette, ui.quit, ui.send].forEach(function (b) {
       if (b) { b.disabled = viewOnly; }

@@ -191,6 +191,10 @@ button.chat-aux-head:focus-visible, .chat-aux-step-btn:focus-visible { outline: 
 .chat-aux-approval > .chat-aux-actions { display: flex; flex-wrap: wrap; gap: .4rem; margin-top: -.4rem; padding: .45rem .75rem .55rem; border: 1px solid var(--warn); border-top: 0; border-radius: 0 0 .75rem .75rem; background: var(--bg-panel); }
 .chat-aux-note { color: var(--faint); font-size: .75rem; }
 .chat-aux-neutral { color: var(--faint); }
+/* FR-3930, FR-3931, FR-4012: grill interview question list + hint. */
+.chat-aux-interview-questions { list-style: none; padding-left: 0; padding-right: .35rem; margin: .35rem 0; max-height: min(45vh, 340px); overflow-y: auto; }
+.chat-aux-interview-q + .chat-aux-interview-q { margin-top: .35rem; }
+.chat-aux-interview-hint { margin: .25rem 0 .4rem; color: var(--faint); font-size: .75rem; line-height: 1.35; }
 /* FR-1223, FR-1224: run rows carry a small "Open in Graph" link. */
 .session-transcript > li.chat-aux-run { display: flex; flex-wrap: wrap; align-items: center; column-gap: .6rem; }
 .session-transcript > li.chat-aux-run > .chat-aux-steps { flex-basis: 100%; }

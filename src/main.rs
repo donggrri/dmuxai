@@ -445,7 +445,23 @@ fn format_main_error(error: &dyn Error) -> String {
     }
 }
 
+fn install_broken_pipe_panic_hook() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let msg = info
+            .payload()
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| info.payload().downcast_ref::<&str>().copied());
+        if msg.is_some_and(|m| m.starts_with("failed printing to stdout")) {
+            std::process::exit(0);
+        }
+        default_hook(info);
+    }));
+}
+
 fn main() -> std::process::ExitCode {
+    install_broken_pipe_panic_hook();
     match run_main() {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {

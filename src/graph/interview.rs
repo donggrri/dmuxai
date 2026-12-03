@@ -942,6 +942,20 @@ pub fn parse_answers(text: &str, questions: &[InterviewQuestion]) -> Vec<Intervi
             last = n;
         }
     }
+    if cuts.is_empty() {
+        // FR-3930 positional fallback: when no marker names a real question of
+        // this round, accept 1..=questions.len() in strictly increasing order
+        // and map them to the round's questions in order.
+        let mut last_pos = 0usize;
+        for caps in marker.captures_iter(text) {
+            let whole = caps.get(0).expect("match");
+            let pos: usize = caps[1].parse().unwrap_or(0);
+            if pos >= 1 && pos <= questions.len() && pos > last_pos {
+                cuts.push((whole.start(), whole.end(), questions[pos - 1].n));
+                last_pos = pos;
+            }
+        }
+    }
     let mut answers = Vec::new();
     if cuts.is_empty() {
         let kind = classify_answer(text);
@@ -1743,5 +1757,88 @@ mod tests {
         }
         assert_eq!(hits, 500_000);
         assert!(t.elapsed() < Duration::from_secs(1));
+    }
+
+    // TC-3930 / FR-3930: real question numbers always win; positional 1..k
+    // fallback applies only when no marker names a real question of the round.
+    #[test]
+    fn tc_3930_answers_accept_real_and_positional_numbers() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rec = record(dir.path(), "Add a grill helper");
+        let r1 = (1..=5)
+            .map(|n| format!("❓ **Q{n}** - **Topic {n}**: Choice {n}?\n\n➡️ Yes {n}.\n"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        rec.apply_turn_reply(&r1);
+        assert_eq!(
+            rec.current_round()
+                .unwrap()
+                .questions
+                .iter()
+                .map(|q| q.n)
+                .collect::<Vec<_>>(),
+            vec![1, 2, 3, 4, 5]
+        );
+        rec.record_answers("yes", "cli").unwrap();
+
+        let r2 = (6..=9)
+            .map(|n| format!("❓ **Q{n}** - **Topic {n}**: Choice {n}?\n\n➡️ Yes {n}.\n"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        rec.apply_turn_reply(&r2);
+        let qs = &rec.current_round().unwrap().questions;
+        assert_eq!(qs.iter().map(|q| q.n).collect::<Vec<_>>(), vec![6, 7, 8, 9]);
+
+        // 1. Real numbers map to Q6..Q9.
+        let real = parse_answers("Q6 yes, 7 no", qs);
+        assert_eq!(real.len(), 2);
+        assert_eq!(real[0].question, 6);
+        assert_eq!(real[0].kind, AnswerKind::AcceptRecommended);
+        assert_eq!(real[1].question, 7);
+        assert_eq!(real[1].kind, AnswerKind::AgainstRecommendation);
+        assert_eq!(real[1].text, "no");
+
+        // 2. Positional fallback maps 1..k to Q6..Q8 in order.
+        let pos = parse_answers("1 yes, 2 no, 3 custom", qs);
+        assert_eq!(pos.len(), 3);
+        assert_eq!(pos[0].question, 6);
+        assert_eq!(pos[0].kind, AnswerKind::AcceptRecommended);
+        assert_eq!(pos[1].question, 7);
+        assert_eq!(pos[1].text, "no");
+        assert_eq!(pos[2].question, 8);
+        assert_eq!(pos[2].text, "custom");
+
+        // 3. Mixed real + positional is read as real numbers only.
+        let mixed = parse_answers("1 yes, Q7 no", qs);
+        assert_eq!(mixed.len(), 2);
+        assert_eq!(mixed[0].question, 0);
+        assert_eq!(mixed[0].kind, AnswerKind::Custom);
+        assert_eq!(mixed[1].question, 7);
+        assert_eq!(mixed[1].text, "no");
+
+        // 4. Bare "yes" accepts all questions in round 2.
+        let bare_yes = parse_answers("yes", qs);
+        assert_eq!(
+            bare_yes.iter().map(|a| a.question).collect::<Vec<_>>(),
+            vec![6, 7, 8, 9]
+        );
+        assert!(
+            bare_yes
+                .iter()
+                .all(|a| a.kind == AnswerKind::AcceptRecommended)
+        );
+
+        // 5. Free text is one round note (question 0).
+        let free = parse_answers("please keep the interface small", qs);
+        assert_eq!(free.len(), 1);
+        assert_eq!(free[0].question, 0);
+        assert_eq!(free[0].kind, AnswerKind::Custom);
+
+        // 6. Recording positional answers never touches round 1.
+        let r1_answers_before = rec.rounds[0].answers.clone();
+        rec.record_answers("1 yes, 2 no", "dashboard").unwrap();
+        assert_eq!(rec.rounds[0].answers, r1_answers_before);
+        assert_eq!(rec.rounds[1].answers[0].question, 6);
+        assert_eq!(rec.rounds[1].answers[1].question, 7);
     }
 }
