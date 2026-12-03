@@ -344,6 +344,9 @@
       return data || true;
     }).catch(function (err) {
       notify(err.message, true);
+      if (ui.transcript && ui.transcript.querySelector(':scope > li.chat-aux-interview')) {
+        scrollInterviewCardIntoView();
+      }
       return false;
     });
   }
@@ -1081,7 +1084,40 @@
   // SPEC-grill-interview FR-3910: the grill round (or confirmation card) of a
   // run that waits before planning. Answers are owner-only POSTs with the
   // FR-3138 human headers; view-only serve shows the questions only.
-  var interviewCache = { runId: null, record: null, fetchedMs: 0, inFlight: false, drafts: {}, focused: false };
+  var interviewCache = { runId: null, record: null, fetchedMs: 0, inFlight: false, drafts: {}, focused: false, lastSeenRound: null };
+  function interviewNextEnum() {
+    return window.DMUXAI_INTERVIEW_NEXT || {
+      ANSWERS: 'answers', CONFIRM: 'confirm', WRITE_DOCS: 'write_docs', DONE: 'done', CANCELLED: 'cancelled'
+    };
+  }
+  function interviewState(record) {
+    if (!record) { return null; }
+    return typeof window.dmuxaiInterviewState === 'function'
+      ? window.dmuxaiInterviewState(record) : record.next;
+  }
+  function activeInterviewGraph() {
+    var graph = lastSnap && lastSnap.graph;
+    if (!graph || (graph.phase !== 'interviewing' && graph.phase !== 'awaiting_interview')) {
+      return null;
+    }
+    return graph;
+  }
+  function answerableInterview() {
+    var graph = activeInterviewGraph();
+    if (!graph) { return null; }
+    var rec = interviewCache.runId === graph.id ? interviewCache.record : null;
+    if (!rec) { return null; }
+    return interviewState(rec) === interviewNextEnum().ANSWERS ? rec : null;
+  }
+  function scrollInterviewCardIntoView() {
+    if (!ui.transcript) { return; }
+    var card = ui.transcript.querySelector(':scope > li.chat-aux-interview');
+    if (card && typeof card.scrollIntoView === 'function') {
+      card.scrollIntoView({ block: 'nearest' });
+    } else {
+      scrollTranscriptToEnd();
+    }
+  }
   function refreshInterview(graph) {
     var now = Date.now();
     if (interviewCache.inFlight) { return; }
@@ -1113,13 +1149,17 @@
           var msg = (payload && payload.error) || ('HTTP ' + res.status);
           if (res.status === 403) { msg = 'Refused (403): answer with a click in the dashboard.'; }
           notify(msg, true);
-          return;
+          return false;
         }
         interviewCache.record = payload;
         interviewCache.fetchedMs = Date.now();
         renderChatAux();
+        return true;
       });
-    }).catch(function (err) { notify(String(err && err.message || err), true); });
+    }).catch(function (err) {
+      notify(String(err && err.message || err), true);
+      return false;
+    });
   }
 
   function interviewRow(graph) {
@@ -1132,11 +1172,8 @@
     li.setAttribute('aria-label', 'Grill interview');
     li.setAttribute('data-parity', 'interview');
     var head = el('div', 'chat-aux-head');
-    var nextEnum = window.DMUXAI_INTERVIEW_NEXT || {
-      ANSWERS: 'answers', CONFIRM: 'confirm', WRITE_DOCS: 'write_docs', DONE: 'done', CANCELLED: 'cancelled'
-    };
-    var st = record && (typeof window.dmuxaiInterviewState === 'function'
-      ? window.dmuxaiInterviewState(record) : record.next);
+    var nextEnum = interviewNextEnum();
+    var st = interviewState(record);
     var waiting = st === nextEnum.ANSWERS || st === nextEnum.CONFIRM;
     var terminal = st === nextEnum.DONE || st === nextEnum.CANCELLED;
     if (waiting) {
@@ -1550,7 +1587,7 @@
         var end = exchangeEnd(user);
         if (band.run_id === graph.id) {
           placed = true;
-          var apprHere = approvalRow(graph) || interviewRow(graph) || specReviewRow(graph);
+          var apprHere = approvalRow(graph) || specReviewRow(graph);
           if (apprHere) { insertAfter(apprHere, end); }
           var cur = graphRunRow(graph);
           if (cur) { cur.setAttribute('data-run-id', String(graph.id)); insertAfter(cur, end); }
@@ -1562,7 +1599,7 @@
       if (!placed) {
         var anchor = graphAnchor(graph);
         var runRow = graphRunRow(graph);
-        var appr = approvalRow(graph) || interviewRow(graph) || specReviewRow(graph);
+        var appr = approvalRow(graph) || specReviewRow(graph);
         if (appr) { insertAfter(appr, anchor); }
         if (runRow) { runRow.setAttribute('data-run-id', String(graph.id)); insertAfter(runRow, anchor); }
       }
@@ -1581,6 +1618,24 @@
           t.appendChild(row);
         }
       });
+    }
+    // SPEC-web-grill-card-palette-board FR-4010: always render the Grill
+    // interview card at the end of the transcript, directly above the composer.
+    var ivRow = graph ? interviewRow(graph) : null;
+    if (ivRow) {
+      t.appendChild(ivRow);
+      var ivRec = interviewCache.runId === graph.id ? interviewCache.record : null;
+      var ivNext = interviewNextEnum();
+      var ivSt = interviewState(ivRec);
+      if (ivRec && (ivSt === ivNext.ANSWERS || ivSt === ivNext.CONFIRM)) {
+        var roundKey = ivRec.interview_id + ':' + ivRec.round + ':' + ivSt;
+        if (interviewCache.lastSeenRound !== roundKey) {
+          interviewCache.lastSeenRound = roundKey;
+          if (stickToBottom) {
+            scrollTranscriptToEnd();
+          }
+        }
+      }
     }
     if (focusKey) {
       var again = t.querySelector('button[data-aux-key="' + String(focusKey).replace(/["\\]/g, '\\$&') + '"]');
@@ -2250,6 +2305,43 @@
       .filter(function (item) { return item.status === 'ready' && item.name; })
       .map(function (item) { return item.name; });
     var isSlashCommand = (text.indexOf('/') === 0) && (text.indexOf('//') !== 0);
+    // SPEC-web-grill-card-palette-board FR-4011: plain text in the composer
+    // answers an open grill round waiting for answers; other open interview
+    // states keep the text and point the user to the card.
+    if (!isSlashCommand) {
+      var ivRecord = answerableInterview();
+      if (ivRecord) {
+        ui.send.disabled = true;
+        promptInFlight = true;
+        notify('');
+        interviewAction(ivRecord, 'answer', { text: text.trim() }).then(function (ok) {
+          promptInFlight = false;
+          ui.send.disabled = viewOnly;
+          if (ok) {
+            ui.input.value = '';
+            autoGrowInput();
+            stickToBottom = true;
+            scrollTranscriptToEnd();
+          }
+          ui.input.focus();
+        });
+        return;
+      }
+      var ivGraph = activeInterviewGraph();
+      if (ivGraph) {
+        var openRec = interviewCache.runId === ivGraph.id ? interviewCache.record : null;
+        var openState = interviewState(openRec);
+        var ivNext = interviewNextEnum();
+        if (openRec && openState !== ivNext.ANSWERS && openState !== ivNext.DONE && openState !== ivNext.CANCELLED) {
+          var ivMsg = openState === ivNext.CONFIRM
+            ? 'A grill interview is open: use the Grill interview card above the composer (confirm or cancel it there).'
+            : 'A grill interview is open: wait for the next round or use the Grill interview card above the composer.';
+          notify(ivMsg, true);
+          scrollInterviewCardIntoView();
+          return;
+        }
+      }
+    }
     var echoItems = pendingAttachments.filter(function (item) { return item.status === 'ready'; });
     ui.send.disabled = true;
     promptInFlight = true;

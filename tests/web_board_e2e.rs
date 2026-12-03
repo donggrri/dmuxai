@@ -3730,3 +3730,304 @@ with sync_playwright() as p:
         "{result}"
     );
 }
+
+fn setup_grill_fake_runner(env: &Env) {
+    let dir = env._root.path().join("grill");
+    fs::create_dir_all(&dir).expect("grill dir");
+    fs::write(
+        dir.join("round1.txt"),
+        "❓ **Q1** - **Scope**: Keep the connect test small?\n\n➡️ Yes, one file.\n\n---\n",
+    )
+    .expect("round1");
+    fs::write(
+        dir.join("round2.txt"),
+        "❓ **Q1** - **Format**: Which TCP connect parameters?\n\n➡️ Timeout 3s, 2 retries.\n\n---\n",
+    )
+    .expect("round2");
+    fs::write(
+        dir.join("round3.txt"),
+        "❓ **Q1** - **Errors**: How to treat RST(ECONNREFUSED)?\n\n➡️ Fail fast.\n\nAfter you answer, round 4 will cover: RST(ECONNREFUSED) handling, TCP connect parameters, equipment test procedure.\n\n---\n",
+    )
+    .expect("round3");
+    fs::write(
+        dir.join("round4.txt"),
+        "❓ **Q1** - **Procedure**: Equipment test procedure?\n\n➡️ Manual.\n\n---\n",
+    )
+    .expect("round4");
+    fs::write(
+        dir.join("done.txt"),
+        "Decisions:\n- a\nDMUXAI_SLUG: demo-flow\nDMUXAI_INTERVIEW_DONE\n",
+    )
+    .expect("done");
+
+    let script_path = dir.join("fake-grill-runner.sh");
+    let count_file = dir.join("grill-count");
+    let dir_str = dir.to_string_lossy();
+    let count_str = count_file.to_string_lossy();
+    write_executable(
+        &script_path,
+        &format!(
+            r#"#!/bin/sh
+for last; do :; done
+case "$last" in
+  *'dmuxai grill interview'*)
+    n=$(cat '{count_str}' 2>/dev/null || echo 0)
+    n=$((n+1))
+    echo "$n" > '{count_str}'
+    sleep 2
+    if [ "$n" -le 4 ]; then
+      cat "{dir_str}/round$n.txt"
+    else
+      cat '{dir_str}/done.txt'
+    fi
+    ;;
+  *'DmuxAI triage judge'*)
+    echo '{{"route":"complex","reason":"several steps"}}'
+    ;;
+  *)
+    echo done
+    ;;
+esac
+"#
+        ),
+    );
+
+    let cfg_dir = env.config.join("dmuxai");
+    fs::create_dir_all(&cfg_dir).expect("dmuxai config dir");
+    let script_str = script_path.to_string_lossy();
+    fs::write(
+        cfg_dir.join("dmuxai.toml"),
+        format!(
+            r#"[workflow]
+spec_first = "off"
+grill_interview = "on"
+
+[routing]
+default_agent = "fake"
+
+[graph]
+allowed_runners = ["fake"]
+
+[[agents.custom]]
+name = "fake"
+command = ["{script_str}", "{{prompt}}"]
+prompt_via = "arg"
+output = "text"
+default_model = "composer-2.5"
+timeout_secs = 60
+"#
+        ),
+    )
+    .expect("dmuxai.toml");
+}
+
+// SPEC-web-grill-card-palette-board FR-4010 / TC-4010
+#[test]
+#[ignore = "needs Chrome and playwright; run with --ignored"]
+fn tc_4010_web_grill_card_stays_above_composer_across_rounds() {
+    let Some((chrome, python)) = prepare() else {
+        return;
+    };
+    let env = setup_env();
+    setup_grill_fake_runner(&env);
+    let (_guard, url) = start_web(&env, &[]);
+
+    let script = format!(
+        r##"{OPEN_BOARD}
+with sync_playwright() as p:
+    browser = p.chromium.launch(executable_path=chrome, headless=True, args=["--no-sandbox"])
+    page = browser.new_page(viewport={{"width": 1280, "height": 800}})
+    page.goto(url, wait_until="domcontentloaded")
+    chat_btn = page.locator('[data-view="chat"]')
+    if chat_btn.count():
+        chat_btn.first.click()
+    page.wait_for_selector("textarea.session-input", timeout=15000)
+    inp = page.locator("textarea.session-input")
+    inp.fill("add a TCP connect test for the board")
+    inp.press("Enter")
+
+    rounds = []
+    for rnd in (1, 2, 3):
+        page.wait_for_selector("li.chat-aux-interview textarea.chat-aux-interview-answer", timeout=60000)
+        page.wait_for_function(
+            "(r) => {{ const t = document.querySelector('li.chat-aux-interview .chat-aux-text'); return t && t.textContent.includes('round ' + r); }}",
+            arg=rnd,
+            timeout=60000,
+        )
+        page.wait_for_timeout(300)
+        st = page.evaluate("""() => {{
+          const list = document.querySelector('ol.session-transcript');
+          const card = document.querySelector('li.chat-aux-interview');
+          const comp = document.querySelector('textarea.session-input');
+          if (!list || !card || !comp) return null;
+          const items = Array.from(list.querySelectorAll(':scope > li'));
+          const r = card.getBoundingClientRect();
+          const cr = comp.getBoundingClientRect();
+          return {{
+            isLast: items[items.length - 1] === card,
+            top: r.top,
+            bottom: r.bottom,
+            compTop: cr.top,
+            title: (card.querySelector('.chat-aux-text') || {{}}).textContent || '',
+          }};
+        }}""")
+        rounds.append(st)
+        page.locator("li.chat-aux-interview .chat-aux-interview-accept").click()
+        page.wait_for_function(
+            "(r) => {{ const t = document.querySelector('li.chat-aux-interview .chat-aux-text'); return t && t.textContent.includes('round ' + r); }}",
+            arg=rnd + 1,
+            timeout=60000,
+        )
+
+    browser.close()
+    print(json.dumps({{"ok": True, "rounds": rounds}}))
+"##
+    );
+
+    let result = run_probe_for(
+        python,
+        &chrome,
+        &script,
+        &[&url, ""],
+        Duration::from_secs(120),
+    );
+    assert_eq!(result["ok"].as_bool(), Some(true), "{result}");
+    let rounds = result["rounds"].as_array().expect("rounds array");
+    assert_eq!(rounds.len(), 3, "{result}");
+    for (idx, st) in rounds.iter().enumerate() {
+        assert_eq!(
+            st["isLast"].as_bool(),
+            Some(true),
+            "round {} card should be last transcript item: {st}",
+            idx + 1
+        );
+        let top = st["top"].as_f64().expect("top");
+        let bottom = st["bottom"].as_f64().expect("bottom");
+        let comp_top = st["compTop"].as_f64().expect("compTop");
+        assert!(
+            top >= 0.0 && bottom <= comp_top + 2.0,
+            "round {} card rect [{top}, {bottom}] should lie inside viewport above composer ({comp_top}): {st}",
+            idx + 1
+        );
+    }
+}
+
+// SPEC-web-grill-card-palette-board FR-4011 / TC-4011
+#[test]
+#[ignore = "needs Chrome and playwright; run with --ignored"]
+fn tc_4011_web_composer_text_answers_open_grill_round() {
+    let Some((chrome, python)) = prepare() else {
+        return;
+    };
+    let env = setup_env();
+    setup_grill_fake_runner(&env);
+    let (_guard, url) = start_web(&env, &[]);
+
+    let script = format!(
+        r##"{OPEN_BOARD}
+with sync_playwright() as p:
+    browser = p.chromium.launch(executable_path=chrome, headless=True, args=["--no-sandbox"])
+    page = browser.new_page(viewport={{"width": 1280, "height": 800}})
+    page.goto(url, wait_until="domcontentloaded")
+    chat_btn = page.locator('[data-view="chat"]')
+    if chat_btn.count():
+        chat_btn.first.click()
+    page.wait_for_selector("textarea.session-input", timeout=15000)
+    inp = page.locator("textarea.session-input")
+    inp.fill("add a TCP connect test for the board")
+    inp.press("Enter")
+
+    for rnd in (1, 2, 3):
+        page.wait_for_selector("li.chat-aux-interview textarea.chat-aux-interview-answer", timeout=60000)
+        page.wait_for_function(
+            "(r) => {{ const t = document.querySelector('li.chat-aux-interview .chat-aux-text'); return t && t.textContent.includes('round ' + r); }}",
+            arg=rnd,
+            timeout=60000,
+        )
+        page.locator("li.chat-aux-interview .chat-aux-interview-accept").click()
+        page.wait_for_function(
+            "(r) => {{ const t = document.querySelector('li.chat-aux-interview .chat-aux-text'); return t && t.textContent.includes('round ' + r); }}",
+            arg=rnd + 1,
+            timeout=60000,
+        )
+
+    page.wait_for_selector("li.chat-aux-interview textarea.chat-aux-interview-answer", timeout=60000)
+
+    prompt_posts = []
+    answer_posts = []
+
+    def on_prompt(route):
+        prompt_posts.append(route.request.post_data)
+        route.abort()
+
+    def on_answer(route):
+        answer_posts.append({{
+            "human": route.request.headers.get("x-dmuxai-human"),
+            "body": json.loads(route.request.post_data or "{{}}"),
+        }})
+        route.continue_()
+
+    page.route("**/api/prompt*", on_prompt)
+    page.route("**/api/interviews/*/answer", on_answer)
+
+    inp.fill("1 yes, fail fast")
+    inp.press("Enter")
+
+    page.wait_for_function(
+        "() => {{ const t = document.querySelector('li.chat-aux-interview .chat-aux-text'); return t && t.textContent.includes('Confirm the interview decisions'); }}",
+        timeout=60000,
+    )
+    after_answer_input = inp.input_value()
+
+    # Now at confirmation step: typing plain text should NOT send a prompt,
+    # keep the text in the composer, and show a notice mentioning the card.
+    inp.fill("hello")
+    inp.press("Enter")
+    page.wait_for_timeout(400)
+    confirm_input = inp.input_value()
+    notice_text = page.evaluate("""() => {{
+      const el = document.querySelector('.session-notice');
+      return el ? el.textContent.trim() : '';
+    }}""")
+
+    browser.close()
+    print(json.dumps({{
+        "ok": True,
+        "promptPosts": prompt_posts,
+        "answerPosts": answer_posts,
+        "afterAnswerInput": after_answer_input,
+        "confirmInput": confirm_input,
+        "noticeText": notice_text,
+    }}))
+"##
+    );
+
+    let result = run_probe_for(
+        python,
+        &chrome,
+        &script,
+        &[&url, ""],
+        Duration::from_secs(120),
+    );
+    assert_eq!(result["ok"].as_bool(), Some(true), "{result}");
+    assert_eq!(
+        result["promptPosts"].as_array().map(|a| a.len()),
+        Some(0),
+        "expected no POST /api/prompt: {result}"
+    );
+    let answers = result["answerPosts"].as_array().expect("answerPosts");
+    assert_eq!(answers.len(), 1, "{result}");
+    assert_eq!(answers[0]["human"].as_str(), Some("1"), "{result}");
+    assert_eq!(
+        answers[0]["body"]["text"].as_str(),
+        Some("1 yes, fail fast"),
+        "{result}"
+    );
+    assert_eq!(result["afterAnswerInput"].as_str(), Some(""), "{result}");
+    assert_eq!(result["confirmInput"].as_str(), Some("hello"), "{result}");
+    let notice = result["noticeText"].as_str().unwrap_or("").to_lowercase();
+    assert!(
+        notice.contains("interview card") || notice.contains("grill interview"),
+        "expected notice mentioning interview card, got: {notice:?}"
+    );
+}
