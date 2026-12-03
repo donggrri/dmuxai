@@ -94,7 +94,7 @@
 /* Composer: a rounded box pinned under the transcript; Send sits inside it. */
 .session-prompt { flex: none; box-sizing: border-box; display: flex; flex-direction: column; gap: .35rem; width: calc(100% - 2rem); max-width: calc(var(--chat-col) - 2rem); margin: .5rem auto 0; padding: .6rem .75rem .5rem; background: var(--bg-chip); border: 1px solid var(--line); border-radius: 1.5rem; box-shadow: 0 2px 10px rgba(0, 0, 0, .06); }
 .session-prompt:focus-within { border-color: var(--accent); }
-.session-composer-top { display: flex; align-items: flex-end; gap: .5rem; width: 100%; }
+.session-composer-top { display: block; width: 100%; }
 .session-agent-picker { flex: 0 1 auto; display: inline-flex; align-items: center; gap: .35rem; max-width: 18rem; min-width: 0; padding: .25rem .55rem; border: 1px solid var(--line); border-radius: 999px; background: var(--bg); color: var(--text); font: inherit; font-size: .78rem; cursor: pointer; }
 .session-agent-picker-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .session-agent-picker::before { content: ""; width: .5rem; height: .5rem; border-radius: 50%; background: var(--agent-picker-dot, var(--accent)); flex: none; }
@@ -140,13 +140,14 @@
 .session-send-col .session-picker { flex-direction: row; align-items: center; gap: .35rem; min-width: 0; }
 .session-send-col .btn-primary { border-radius: 999px; padding: .3rem .9rem; }
 .session-plan-gate { display: none; }
-.session-input { width: 100%; box-sizing: border-box; resize: none; min-height: 1.6rem; max-height: 12rem; overflow-y: auto; background: transparent; color: var(--text); border: 0; padding: .25rem .25rem; font: inherit; line-height: 1.5; }
+.session-input { width: 100%; box-sizing: border-box; resize: none; min-height: 3rem; max-height: 12rem; overflow-y: auto; background: transparent; color: var(--text); border: 0; padding: .25rem .25rem; font: inherit; line-height: 1.5; }
 .session-input:focus { outline: none; }
 .session-disabled .session-bar, .session-disabled .session-prompt { opacity: .6; }
 @media (max-width: 560px) {
   .session { height: calc(100dvh - var(--top-h, 56px) - 24px); min-height: 26rem; }
   .session-transcript > li { padding: 0 .25rem; }
   .session-gate-banner { width: 100%; max-width: none; border-radius: .5rem; }
+  .session-run-controls { width: 100%; max-width: none; }
   .session-prompt { width: 100%; max-width: none; border-radius: 1rem; }
   .session-transcript .msg-user .msg-text { max-width: 90%; }
 }
@@ -252,22 +253,19 @@ button.chat-aux-head:focus-visible, .chat-aux-step-btn:focus-visible { outline: 
 .sessions-group-state { margin-left: 6px; color: var(--muted); font-size: .75rem; }
 .sessions-group-running .spinner { display: inline-block; width: .7rem; height: .7rem; margin-left: 6px; border: 2px solid var(--muted); border-top-color: var(--accent); border-radius: 50%; animation: session-picker-spin .8s linear infinite; vertical-align: middle; }
 
-/* Run controls (SPEC-dashboard-settings-ux FR-2360, FR-2361).
-   One shrinking row: pill and route select share the pill height.
+/* Run controls (SPEC-dashboard-settings-ux FR-2360, FR-2361, FR-4410).
+   One row above the prompt box, aligned to the same chat column.
    nowrap so the route select cannot drop onto a second line. */
 .session-run-controls {
+  flex: none;
+  box-sizing: border-box;
   display: flex;
   align-items: center;
   gap: 8px;
   flex-wrap: nowrap;
-  min-width: 0;
-  flex: 0 1 auto;
-  max-width: 100%;
-}
-.session-composer-top .session-input {
-  flex: 1 1 auto;
-  min-width: 0;
-  width: auto;
+  width: calc(100% - 2rem);
+  max-width: calc(var(--chat-col) - 2rem);
+  margin: .5rem auto 0;
 }
 .session-run-controls .session-agent-picker,
 .session-run-controls .session-select {

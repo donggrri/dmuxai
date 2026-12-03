@@ -1506,3 +1506,71 @@ with sync_playwright() as p:
     assert_eq!(v["graph_esc"]["chat"], "true", "{v}");
     assert_eq!(v["graph_esc"]["scroll"].as_f64().unwrap(), scroll, "{v}");
 }
+
+// TC-4410
+#[test]
+#[ignore = "needs Chrome/Chromium; run with --ignored"]
+fn tc_4410_chat_composer_layout_in_headless_chrome() {
+    let Some((chrome, python)) = prepare() else {
+        return;
+    };
+    let workspace = tempfile::tempdir().expect("temp workspace");
+    let home = tempfile::tempdir().expect("temp home");
+    let (_guard, url) = start_serve(workspace.path(), home.path());
+
+    let script = r##"
+import sys, json
+from playwright.sync_api import sync_playwright
+
+SNAP = {"source": "tui", "workspace": "/tmp/x", "agents": [], "session": {
+    "conversation_id": "c1", "conversation_title": "t", "selected_agent": "demo", "details_expanded": False,
+    "agents": [{"id": "demo", "label": "demo", "allowed": True, "busy": False, "modes": ["ask"], "mode": "ask",
+                "models": ["demo-1"], "model": "demo-1", "effort": None, "models_loading": False}],
+    "conversations": [], "transcript_omitted": 0, "transcript": []}}
+
+with sync_playwright() as p:
+    b = p.chromium.launch(executable_path=sys.argv[1], args=["--no-sandbox"])
+    pg = b.new_page(viewport={"width": 1280, "height": 800}, bypass_csp=True)
+    pg.on("pageerror", lambda e: print("PAGEERROR", e, file=sys.stderr))
+    pg.goto(sys.argv[2])
+    pg.wait_for_selector("#session:not([hidden]) .session-prompt", timeout=15000)
+    pg.evaluate("snap => document.dispatchEvent(new CustomEvent('dmuxai:snapshot', {detail: snap}))", SNAP)
+    pg.wait_for_selector("#session:not([hidden]) .session-agent-picker", timeout=15000)
+    out = pg.evaluate("""() => {
+        const prompt = document.querySelector('.session-prompt');
+        const picker = document.querySelector('.session-agent-picker');
+        const input = document.querySelector('.session-input');
+        const pr = prompt.getBoundingClientRect();
+        const ar = picker.getBoundingClientRect();
+        const ir = input.getBoundingClientRect();
+        return {
+            picker_bottom: ar.bottom,
+            prompt_top: pr.top,
+            picker_in_prompt: prompt.contains(picker),
+            prompt_client_width: prompt.clientWidth,
+            input_width: ir.width
+        };
+    }""")
+    print(json.dumps(out))
+    b.close()
+"##;
+
+    let v = run_probe(python, &chrome, &url, script);
+    let picker_bottom = v["picker_bottom"].as_f64().unwrap();
+    let prompt_top = v["prompt_top"].as_f64().unwrap();
+    let prompt_client_width = v["prompt_client_width"].as_f64().unwrap();
+    let input_width = v["input_width"].as_f64().unwrap();
+
+    assert_eq!(
+        v["picker_in_prompt"], false,
+        "agent picker must not be a descendant of .session-prompt: {v}"
+    );
+    assert!(
+        picker_bottom <= prompt_top + 2.0,
+        "agent picker bottom ({picker_bottom}) must be at or above prompt top ({prompt_top}): {v}"
+    );
+    assert!(
+        (prompt_client_width - input_width).abs() <= 24.0,
+        "textarea width ({input_width}) must be within 24px of prompt clientWidth ({prompt_client_width}): {v}"
+    );
+}

@@ -2412,6 +2412,56 @@ mod tests {
             SESSION_JS.contains("runControls.appendChild(ui.route.parentNode)"),
             "route selector stays in the run-controls row"
         );
+        assert!(
+            SESSION_JS.contains("root.appendChild(runControls)"),
+            "run controls are appended to root above the prompt form"
+        );
+        assert!(
+            !SESSION_JS.contains("composerTop.appendChild(runControls)"),
+            "run controls are not appended inside composerTop"
+        );
+    }
+
+    // TC-4410
+    #[test]
+    fn tc_4410_run_controls_above_prompt() {
+        let run_idx = SESSION_JS
+            .find("root.appendChild(runControls)")
+            .expect("SESSION_JS must append runControls to root");
+        let form_idx = SESSION_JS
+            .find("root.appendChild(form)")
+            .expect("SESSION_JS must append form to root");
+        assert!(
+            run_idx < form_idx,
+            "runControls must be appended to root above form"
+        );
+        assert!(
+            !SESSION_JS.contains("composerTop.appendChild(runControls)"),
+            "runControls must not be appended inside composerTop"
+        );
+        assert!(
+            SESSION_CSS.contains(".session-input { width: 100%;"),
+            "textarea must span the full width of the prompt box"
+        );
+        assert!(
+            !SESSION_CSS.contains(".session-composer-top .session-input"),
+            "in-box shrinking textarea override must be removed"
+        );
+        assert!(
+            !SESSION_CSS.contains("min-height: 1.6rem"),
+            "old single-line min-height must be raised"
+        );
+        let aligned_run_controls = SESSION_CSS
+            .split(".session-run-controls {")
+            .skip(1)
+            .filter_map(|s| s.split('}').next())
+            .any(|rule| {
+                rule.contains("calc(100% - 2rem)") && rule.contains("calc(var(--chat-col) - 2rem)")
+            });
+        assert!(
+            aligned_run_controls,
+            "run controls row must align with the prompt box column"
+        );
     }
 
     #[test]
