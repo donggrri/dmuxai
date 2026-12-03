@@ -6,6 +6,8 @@ All notable changes to dmuxai are listed here. Versions follow
 
 ## Unreleased
 
+## [0.5.2] - 2026-12-03
+
 ### Added
 
 - `dmuxai self-update [--check] [--version X.Y.Z] [--force] [--json]`: downloads the latest (or a pinned) GitHub release asset for x86_64 Linux (musl), verifies it against `SHA256SUMS` (fails closed), and atomically replaces the running executable; `--check` only compares versions (exit `0` up to date, `10` update available). No new dependencies (SPEC-self-update FR-4400..FR-4409).
@@ -986,6 +988,7 @@ Changes since v0.1.1 (2026-08-24), PRs #1-#38.
   - the non-Windows `dmuxai-launcher` stub (#17)
   - bash-only spec-index tests are gated on Windows (#24)
 
+[0.5.2]: https://github.com/donggrri/dmuxai/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/donggrri/dmuxai/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/donggrri/dmuxai/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/donggrri/dmuxai/compare/v0.4.0...v0.4.1
