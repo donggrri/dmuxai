@@ -53,7 +53,7 @@ Exit codes: `0` success or already up to date; `1` runtime failure (network, no 
 | FR-4406 | Must | Replacement is atomic: the verified bytes are written to a temp file in the same directory as the resolved executable (`std::env::current_exe()` canonicalized, so a symlink's target is replaced), fsynced, set to mode `0755`, then renamed over the executable. The temp file is removed on any failure. A non-writable directory or file fails with exit `1` and a message naming the directory and suggesting a writable install location or `sudo` | TC-4406 |
 | FR-4407 | Must | When the target version equals the current version, nothing is downloaded and the command exits `0` with "already up to date", unless `--force` (reinstall). When the target is older than the current (only possible with `--version`), it installs it. A successful update prints `updated <old> -> <new>` and the path | TC-4407 |
 | FR-4408 | Must | `--json` prints one JSON object on stdout and nothing else there: `{"current": "X.Y.Z", "latest": "X.Y.Z", "update_available": bool, "action": "up_to_date"\|"available"\|"updated"\|"reinstalled", "path": "<exe path>"\|null}`; failures print `{"error": "<message>"}` and keep the exit code. Human output goes to stdout, diagnostics to stderr | TC-4408 |
-| FR-4409 | Must | README "Linux / WSL release binary" documents `dmuxai self-update`, `--check` and its exit codes; CHANGELOG `Unreleased` has an entry | TC-4409 |
+| FR-4409 | Must | README "Linux / WSL release binary" documents `dmuxai self-update`, `--check` and its exit codes; CHANGELOG has an entry (under Unreleased, or under the version heading once that release ships) | TC-4409 |
 
 ## 5. Acceptance scenarios and test design
 
@@ -70,7 +70,7 @@ No test touches the network: release JSON, `SHA256SUMS` text and asset bytes are
 | TC-4406 | FR-4406 | unit | Temp dir with an old executable, a symlink to it, and a read-only dir (Unix, skipped as root) | Replace with new bytes; replace in read-only dir; simulate failure | New bytes and mode `0755`; symlink target replaced and link kept; clear error; no temp file left | `src/self_update.rs` `tc_4406_*` |
 | TC-4407 | FR-4407 | unit | Decision helper | Same version with and without `--force`; older target via `--version` | No-op / reinstall / install as specified | `src/self_update.rs` `tc_4407_*` |
 | TC-4408 | FR-4408 | unit | Result renderer | Render each action and an error as JSON | Single object with exactly the specified keys; `error` object on failure | `src/self_update.rs` `tc_4408_*` |
-| TC-4409 | FR-4409 | unit (doc) | README.md, CHANGELOG.md | Read files | README names `dmuxai self-update`, `--check`, exit `10`; CHANGELOG mentions self-update; README uses `VERSION=0.5.1` and `download/v${VERSION}/dmuxai-${VERSION}-` (extends TC-815) | `tests/readme_install.rs` `tc_4409_*` |
+| TC-4409 | FR-4409 | unit (doc) | README.md, CHANGELOG.md | Read files | README names `dmuxai self-update`, `--check`, exit `10`; CHANGELOG mentions self-update (Unreleased or the shipping version section); README uses `VERSION=0.5.1` and `download/v${VERSION}/dmuxai-${VERSION}-` (extends TC-815) | `tests/readme_install.rs` `tc_4409_*` |
 
 ## 6. Decisions (Dongjin 2026-12-03)
 

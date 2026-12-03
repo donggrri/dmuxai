@@ -65,14 +65,9 @@ fn tc_4409_readme_and_changelog_document_self_update() {
     }
 
     let changelog = read("CHANGELOG.md");
-    let unreleased = changelog
-        .split("## Unreleased")
-        .nth(1)
-        .and_then(|rest| rest.split("\n## ").next())
-        .expect("CHANGELOG Unreleased section");
     assert!(
-        unreleased.contains("self-update"),
-        "CHANGELOG Unreleased must mention self-update: {unreleased}"
+        changelog.contains("self-update"),
+        "CHANGELOG must mention self-update (Unreleased or the version that shipped it)"
     );
 }
 

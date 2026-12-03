@@ -25,6 +25,7 @@ All notable changes to dmuxai are listed here. Versions follow
 - CLI: writing to a closed stdout pipe (`dmuxai interview show <id> | head`) ends quietly instead of panicking with "Broken pipe" (SPEC-grill-interview FR-3932).
 - Dashboard grill interview: the Grill interview card now sits at the end of the chat, directly above the composer, and is brought into view for each new round (it used to stay under the first prompt, thousands of pixels above the composer), and plain text typed in the composer while a round waits is sent as that round's answer instead of failing with "a grill interview is open" (SPEC-web-grill-card-palette-board FR-4010, FR-4011).
 - README "Linux / WSL release binary" install steps used `VERSION=v0.5.0` and `dmuxai-v0.5.0-...` file names, but release assets are named without the `v`; the example now uses `VERSION=0.5.1` with `/releases/download/v${VERSION}/dmuxai-${VERSION}-...` (SPEC-first-run FR-816).
+- Doc test `tc_4409` accepts the `self-update` changelog entry under the version heading after it leaves Unreleased (SPEC-self-update FR-4409).
 
 ## [0.5.1] - 2026-12-02
 
