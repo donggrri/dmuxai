@@ -109,6 +109,8 @@ pub enum AgentCommand {
         run_id: Option<String>,
         all: bool,
     },
+    /// `self-update [--check] [--version X.Y.Z] [--force] [--json]` (FR-4400).
+    SelfUpdate(dmuxai::self_update::Options),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -357,7 +359,7 @@ pub struct RunOptions {
 }
 
 /// First arguments that select an agent-facing subcommand.
-pub const SUBCOMMANDS: [&str; 15] = [
+pub const SUBCOMMANDS: [&str; 16] = [
     "run",
     "todo",
     "status",
@@ -373,6 +375,7 @@ pub const SUBCOMMANDS: [&str; 15] = [
     "fanout",
     "spec-review",
     "interview",
+    "self-update",
 ];
 
 pub const BOARD_USAGE: &str = "\
@@ -581,6 +584,27 @@ Options:
   --workspace              Write configuration to workspace instead of user config
   --force                  Overwrite existing configuration file
   -h, --help               Print help information
+";
+
+pub const SELF_UPDATE_USAGE: &str = "\
+Usage: dmuxai self-update [--check] [--version X.Y.Z] [--force] [--json]
+
+Replace this binary with a release of donggrri/dmuxai from GitHub (x86_64 Linux
+musl asset), verified against the release's SHA256SUMS.
+
+Options:
+  --check                  Only compare the current and latest version; change nothing
+  --version X.Y.Z          Install this release instead of the latest (leading v allowed)
+  --force                  Reinstall when already on the target version
+  --json                   Print one JSON object on stdout
+  -h, --help               Print help information
+
+Exit codes:
+  0   Updated, or already up to date
+  1   Failed (network, no such release, missing asset or checksum, checksum
+      mismatch, not writable, unsupported platform)
+  2   Usage error
+  10  An update is available (--check only)
 ";
 
 pub const TRUST_USAGE: &str = "\
@@ -1508,6 +1532,7 @@ pub fn subcommand_usage(name: &str) -> Option<&'static str> {
         "fanout" => Some(FANOUT_USAGE),
         "spec-review" => Some(SPEC_REVIEW_USAGE),
         "interview" => Some(INTERVIEW_USAGE),
+        "self-update" => Some(SELF_UPDATE_USAGE),
         _ => None,
     }
 }
@@ -2113,6 +2138,29 @@ pub const INIT_FLAGS: &[FlagSpec] = &[
     },
 ];
 
+pub const SELF_UPDATE_FLAGS: &[FlagSpec] = &[
+    FlagSpec {
+        names: &["--check"],
+        takes_value: false,
+        hidden: false,
+    },
+    FlagSpec {
+        names: &["--version"],
+        takes_value: true,
+        hidden: false,
+    },
+    FlagSpec {
+        names: &["--force"],
+        takes_value: false,
+        hidden: false,
+    },
+    FlagSpec {
+        names: &["--json"],
+        takes_value: false,
+        hidden: false,
+    },
+];
+
 pub const TRUST_FLAGS: &[FlagSpec] = &[
     FlagSpec {
         names: &["--status"],
@@ -2525,6 +2573,28 @@ pub fn parse(args: &[String]) -> Result<AgentCommand, String> {
                 workspace: parsed.flags.contains_key("--workspace"),
                 force: parsed.flags.contains_key("--force"),
             })
+        }
+        "self-update" => {
+            let parsed = parse_flags(rest, SELF_UPDATE_FLAGS, false)?;
+            let version = match parsed.flags.get("--version").cloned().flatten() {
+                Some(raw) => {
+                    Some(dmuxai::self_update::Version::parse(&raw).ok_or_else(|| {
+                        format!("--version must be MAJOR.MINOR.PATCH (got '{raw}')")
+                    })?)
+                }
+                None => None,
+            };
+            let check = parsed.flags.contains_key("--check");
+            let force = parsed.flags.contains_key("--force");
+            if check && force {
+                return Err("--check cannot be used with --force".to_owned());
+            }
+            Ok(AgentCommand::SelfUpdate(dmuxai::self_update::Options {
+                check,
+                version,
+                force,
+                json: parsed.flags.contains_key("--json"),
+            }))
         }
         "trust" => {
             let parsed = parse_flags(rest, TRUST_FLAGS, false)?;
@@ -5389,6 +5459,8 @@ pub async fn execute(command: AgentCommand) -> i32 {
     // FR-3709: spec reviews live in the state directory; no workspace needed.
     let command = match command {
         AgentCommand::SpecReview(command) => return execute_spec_review(command),
+        // FR-4400: self-update replaces the binary; no workspace needed.
+        AgentCommand::SelfUpdate(options) => return dmuxai::self_update::run(options).await,
         AgentCommand::Interview(command) => match execute_interview_offline(&command) {
             Some(code) => return code,
             None => AgentCommand::Interview(command),
@@ -5667,6 +5739,7 @@ pub async fn execute(command: AgentCommand) -> i32 {
         AgentCommand::Term(command) => execute_term(&workspace_root, command),
         AgentCommand::Board(command) => execute_board(&workspace_root, command),
         AgentCommand::SpecReview(command) => execute_spec_review(command),
+        AgentCommand::SelfUpdate(options) => dmuxai::self_update::run(options).await,
         AgentCommand::Interview(command) => {
             execute_interview_continue(&workspace_root, command).await
         }
@@ -7864,6 +7937,70 @@ mod tests {
         assert!(parse(&args(&["init", "extra"])).is_err());
     }
 
+    // TC-4400 / FR-4400: `self-update` flags, usage errors and help text.
+    #[test]
+    fn tc_4400_self_update_parse_and_usage() {
+        use dmuxai::self_update::{Options, Version};
+        assert_eq!(
+            parse(&args(&["self-update"])),
+            Ok(AgentCommand::SelfUpdate(Options::default()))
+        );
+        assert_eq!(
+            parse(&args(&["self-update", "--check", "--json"])),
+            Ok(AgentCommand::SelfUpdate(Options {
+                check: true,
+                json: true,
+                ..Options::default()
+            }))
+        );
+        let pinned = Some(Version {
+            major: 0,
+            minor: 6,
+            patch: 0,
+        });
+        for raw in ["0.6.0", "v0.6.0"] {
+            assert_eq!(
+                parse(&args(&["self-update", "--version", raw, "--force"])),
+                Ok(AgentCommand::SelfUpdate(Options {
+                    version: pinned,
+                    force: true,
+                    ..Options::default()
+                }))
+            );
+        }
+        for bad in [
+            &["self-update", "--version", "0.6"][..],
+            &["self-update", "--version", "0.06.0"],
+            &["self-update", "--version", "0.6.0-rc1"],
+            &["self-update", "--version"],
+            &["self-update", "--check", "--force"],
+            &["self-update", "--bogus"],
+            &["self-update", "latest"],
+        ] {
+            assert!(parse(&args(bad)).is_err(), "{bad:?} must be a usage error");
+        }
+
+        assert!(SUBCOMMANDS.contains(&"self-update"));
+        assert_eq!(subcommand_usage("self-update"), Some(SELF_UPDATE_USAGE));
+        assert!(SELF_UPDATE_USAGE.starts_with(
+            "Usage: dmuxai self-update [--check] [--version X.Y.Z] [--force] [--json]\n"
+        ));
+        for needle in [
+            "Exit codes:",
+            "  0 ",
+            "  1 ",
+            "  2 ",
+            "  10 ",
+            "--check only",
+        ] {
+            assert!(
+                SELF_UPDATE_USAGE.contains(needle),
+                "SELF_UPDATE_USAGE missing {needle}"
+            );
+        }
+        assert!(crate::USAGE.contains("dmuxai self-update [--check]"));
+    }
+
     // TC-2915 / FR-2915: fan-out JSON leg order and stable leg fields via outcome_json.
     #[test]
     fn tc_2915_json_output_shape_and_leg_order() {
@@ -9315,6 +9452,7 @@ mod tests {
             (RUNNERS_USAGE, RUNNERS_FLAGS),
             (RUNNERS_USAGE, RUNNERS_STATUS_FLAGS),
             (MODELS_USAGE, MODELS_FLAGS),
+            (SELF_UPDATE_USAGE, SELF_UPDATE_FLAGS),
         ];
 
         for (usage, specs) in cases {

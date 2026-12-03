@@ -3,6 +3,17 @@
 This is the release process for dmuxai. Every release follows these steps in order. A release
 ships only after the owner approves it (step 7) and is published by hand (step 8).
 
+## Versioning
+
+dmuxai uses plain [Semantic Versioning](https://semver.org/): `MAJOR.MINOR.PATCH`, tagged
+`vX.Y.Z`. Numbers have no zero-padding (Cargo rejects `0.5.01`); `PATCH` simply keeps growing
+(`0.5.9` -> `0.5.10`). The tag keeps the leading `v`; `Cargo.toml` and the release asset names
+(`dmuxai-X.Y.Z-...`) do not.
+
+- **PATCH**: bug fixes and small improvements (for example `0.5.0` -> `0.5.1`).
+- **MINOR**: new features. Reset `PATCH` to `0` (`0.5.3` -> `0.6.0`).
+- **MAJOR**: breaking changes. It stays `0` until the stable `1.0.0`.
+
 ## Steps
 
 0. **Create the release-candidate branch.** Branch from the latest `main` and name it

@@ -129,6 +129,7 @@ Usage:
   dmuxai skills [list|sync|approve <source>]
   dmuxai mcp
   dmuxai init [--workspace] [--force]
+  dmuxai self-update [--check] [--version X.Y.Z] [--force] [--json]
 
 Options:
   -h, --help             Print this help message and exit
@@ -164,6 +165,9 @@ Options:
   mcp              Serve DmuxAI as an MCP server over stdio
   init             Write a commented starter dmuxai.toml to the user config
                    (or the workspace with --workspace); --force overwrites
+  self-update      Replace this binary with a checksum-verified GitHub release
+                   (x86_64 Linux); --check only compares versions (exit 0 up
+                   to date, 10 update available)
   --json           Print machine-readable JSON on stdout
   --progress       Stream one JSON line per agent activity to stderr while the run works
 
@@ -1810,6 +1814,7 @@ mod tests {
             "models",
             "fanout",
             "spec-review",
+            "self-update",
         ];
         for sub in subcommands {
             for flag in ["--help", "-h"] {
