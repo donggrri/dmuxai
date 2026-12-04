@@ -7,7 +7,7 @@ use std::fs;
 use std::io::Read;
 use std::path::Path;
 use std::sync::LazyLock;
-use std::time::UNIX_EPOCH;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use regex::Regex;
 use serde::Serialize;
@@ -16,15 +16,29 @@ use serde_json::{Value, json};
 use crate::agent_api::{ApiError, exit};
 use crate::graph::GraphRun;
 use crate::run_journal::{
-    JournalError, JournalStore, RunManifest, RunStatus, mask_json_value, mask_sensitive_tokens,
-    valid_run_id,
+    JournalError, JournalStore, RunManifest, RunStatus, is_symlink, mask_json_value,
+    mask_sensitive_tokens, process_start_time, valid_run_id,
 };
+use crate::state_path::valid_pending_plan_hash;
 use crate::web::snapshot;
 
 pub const RUNS_LIMIT_DEFAULT: usize = 50;
 pub const RUNS_LIMIT_MAX: usize = 200;
 pub const PROGRESS_DEFAULT: usize = 50;
 pub const PROGRESS_MAX: usize = 200;
+
+/// Max run directories scanned per reconcile pass (FR-4475).
+const RECONCILE_SCAN_MAX: usize = 500;
+
+/// Legacy manifests without `pid_start_time` are abandoned only after this idle window (FR-4473).
+pub const LEGACY_ABANDON_GRACE_MS: u64 = 3_600_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProcessLiveness {
+    Alive,
+    Dead,
+    Unknown,
+}
 
 static GRAPH_ID_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_-]{1,128}$").unwrap());
@@ -99,7 +113,7 @@ pub fn parse_status_filter(raw: &str) -> Result<String, String> {
         .map(|status| status.as_status_str().to_owned())
         .map_err(|_| {
             format!(
-                "invalid run status '{value}' (expected active, running, completed, failed, cancelled, awaiting_approval or approved)"
+                "invalid run status '{value}' (expected active, running, completed, failed, cancelled, abandoned, awaiting_approval, awaiting_interview or approved)"
             )
         })
 }
@@ -113,21 +127,243 @@ fn proc_alive(pid: u32) -> bool {
     Path::new(&format!("/proc/{pid}")).exists()
 }
 
-fn run_stale(manifest: &RunManifest) -> bool {
+fn run_process_liveness(manifest: &RunManifest) -> ProcessLiveness {
     if !is_run_active(&manifest.status) {
-        return false;
+        return ProcessLiveness::Unknown;
     }
-    let Some(pid) = manifest.pid else {
-        return false;
-    };
     #[cfg(target_os = "linux")]
     {
-        !proc_alive(pid)
+        if let (Some(pid), Some(expected)) = (manifest.pid, manifest.pid_start_time) {
+            if !proc_alive(pid) {
+                return ProcessLiveness::Dead;
+            }
+            return match process_start_time(pid) {
+                Some(actual) if actual == expected => ProcessLiveness::Alive,
+                Some(_) => ProcessLiveness::Dead,
+                None => ProcessLiveness::Alive,
+            };
+        }
+        if let Some(pid) = manifest.pid {
+            if proc_alive(pid) {
+                return ProcessLiveness::Alive;
+            }
+            return ProcessLiveness::Dead;
+        }
+        ProcessLiveness::Unknown
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = pid;
-        false
+        let _ = manifest;
+        ProcessLiveness::Unknown
+    }
+}
+
+fn last_progress_write_ms(store: &JournalStore, id: &str, manifest: &RunManifest) -> u64 {
+    progress_mtime_ms(store, id).unwrap_or(manifest.created_at_ms)
+}
+
+fn should_abandon_active(store: &JournalStore, manifest: &RunManifest) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        if let (Some(_pid), Some(_start)) = (manifest.pid, manifest.pid_start_time) {
+            if run_process_liveness(manifest) == ProcessLiveness::Dead {
+                return Some("process gone (pid reused or exited)".to_owned());
+            }
+            return None;
+        }
+        if manifest.pid.is_some() {
+            if run_process_liveness(manifest) != ProcessLiveness::Dead {
+                return None;
+            }
+            let last = last_progress_write_ms(store, &manifest.run_id, manifest);
+            let now = snapshot::now_ms();
+            if now.saturating_sub(last) > LEGACY_ABANDON_GRACE_MS {
+                return Some("process gone (pid reused or exited)".to_owned());
+            }
+        }
+        None
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (store, manifest);
+        None
+    }
+}
+
+fn approval_scope_equal(a: &RunManifest, b: &RunManifest) -> bool {
+    a.workspace_root == b.workspace_root
+        && a.origin == b.origin
+        && a.links.conversation_id == b.links.conversation_id
+}
+
+fn superseded_by(manifest: &RunManifest, candidates: &[RunManifest]) -> Option<String> {
+    candidates
+        .iter()
+        .filter(|other| other.run_id != manifest.run_id && other.status == "awaiting_approval")
+        .filter(|other| other.created_at_ms > manifest.created_at_ms)
+        .filter(|other| approval_scope_equal(manifest, other))
+        .max_by_key(|other| other.created_at_ms)
+        .map(|other| other.run_id.clone())
+}
+
+fn pending_plan_invalid(state_base: &Path, manifest: &RunManifest) -> bool {
+    let hash = manifest
+        .end_summary
+        .as_ref()
+        .and_then(|summary| summary.get("plan_hash"))
+        .and_then(|value| value.as_str());
+    let Some(hash) = hash else {
+        return true;
+    };
+    if !valid_pending_plan_hash(hash) {
+        return true;
+    }
+    let pending_dir = state_base.join("graph-pending");
+    if !pending_dir.is_dir() {
+        return false;
+    }
+    let path = pending_dir.join(format!("{hash}.json"));
+    if !path.exists() {
+        return true;
+    }
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(_) => return true,
+    };
+    let plan: crate::board::PendingPlanFile = match serde_json::from_slice(&bytes) {
+        Ok(plan) => plan,
+        Err(_) => return true,
+    };
+    match plan.json_and_hash() {
+        Ok((_, computed)) => computed != hash,
+        Err(_) => true,
+    }
+}
+
+fn should_abandon_awaiting(
+    state_base: Option<&Path>,
+    manifest: &RunManifest,
+    candidates: &[RunManifest],
+) -> Option<String> {
+    if let Some(newer) = superseded_by(manifest, candidates) {
+        return Some(format!("superseded by {newer}"));
+    }
+    if let Some(base) = state_base
+        && pending_plan_invalid(base, manifest)
+    {
+        return Some("pending plan invalid".to_owned());
+    }
+    None
+}
+
+fn apply_abandoned(manifest: &mut RunManifest, summary: &str, now_ms: u64) {
+    manifest.status = RunStatus::Abandoned.as_status_str().to_owned();
+    manifest.completed_at_ms = Some(now_ms);
+    manifest.duration_ms = Some(now_ms.saturating_sub(manifest.created_at_ms));
+    manifest.error_kind = Some("abandoned".to_owned());
+    manifest.error_summary = Some(mask_sensitive_tokens(summary));
+}
+
+fn newest_run_ids(store: &JournalStore, max_scan: usize) -> Vec<String> {
+    let root = store.root();
+    if !root.is_dir() {
+        return Vec::new();
+    }
+    let Ok(entries) = fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut candidates: Vec<(String, SystemTime)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if is_symlink(&path).unwrap_or(true) {
+            continue;
+        }
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !valid_run_id(name) {
+            continue;
+        }
+        let modified = fs::symlink_metadata(&path)
+            .and_then(|meta| meta.modified())
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        candidates.push((name.to_owned(), modified));
+    }
+    candidates.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+    candidates.truncate(max_scan);
+    candidates.into_iter().map(|(id, _)| id).collect()
+}
+
+/// Marks dead `running`/`active` runs and unapprovable `awaiting_approval` runs as `abandoned`
+/// (FR-4474..FR-4476). Returns the number of manifests rewritten.
+pub fn reconcile_runs(store: &JournalStore, state_base: Option<&Path>) -> usize {
+    let ids = newest_run_ids(store, RECONCILE_SCAN_MAX);
+    let mut loaded: Vec<RunManifest> = Vec::new();
+    for id in &ids {
+        if let Ok(manifest) = store.load(id) {
+            loaded.push(manifest);
+        }
+    }
+
+    let now_ms = snapshot::now_ms();
+    let mut changed = 0usize;
+    for id in ids {
+        let Some(manifest) = loaded.iter().find(|m| m.run_id == id) else {
+            continue;
+        };
+        let abandon_summary = if is_run_active(&manifest.status) {
+            should_abandon_active(store, manifest)
+        } else if manifest.status == "awaiting_approval" {
+            should_abandon_awaiting(state_base, manifest, &loaded)
+        } else {
+            None
+        };
+        let Some(summary) = abandon_summary else {
+            continue;
+        };
+
+        let Ok(fresh) = store.load(&id) else {
+            continue;
+        };
+        if is_run_active(&fresh.status) {
+            if should_abandon_active(store, &fresh) != Some(summary.clone()) {
+                continue;
+            }
+        } else if fresh.status == "awaiting_approval" {
+            if should_abandon_awaiting(state_base, &fresh, &loaded) != Some(summary.clone()) {
+                continue;
+            }
+        } else {
+            continue;
+        }
+
+        let mut updated = fresh;
+        apply_abandoned(&mut updated, &summary, now_ms);
+        if let Err(error) = store.save(&updated) {
+            eprintln!(
+                "warning: could not reconcile run '{}': {error}",
+                updated.run_id
+            );
+            continue;
+        }
+        changed += 1;
+        if let Some(slot) = loaded.iter_mut().find(|m| m.run_id == id) {
+            *slot = updated;
+        }
+    }
+    changed
+}
+
+fn run_stale(_store: &JournalStore, manifest: &RunManifest) -> bool {
+    if !is_run_active(&manifest.status) {
+        return false;
+    }
+    match run_process_liveness(manifest) {
+        ProcessLiveness::Dead => true,
+        ProcessLiveness::Alive | ProcessLiveness::Unknown => false,
     }
 }
 
@@ -236,7 +472,7 @@ pub fn run_item_from_manifest(store: &JournalStore, manifest: &RunManifest) -> R
             .map(|s| mask_sensitive_tokens(s)),
         approved_by_run_id: approved_by_run_id(manifest),
         pid: manifest.pid,
-        stale: run_stale(manifest),
+        stale: run_stale(store, manifest),
         stalled: run_stalled(store, &manifest.run_id, &manifest.status),
     }
 }
@@ -244,6 +480,9 @@ pub fn run_item_from_manifest(store: &JournalStore, manifest: &RunManifest) -> R
 /// Every loadable manifest under the store root, newest first. A missing
 /// root, symlinks, invalid ids and malformed manifests are skipped.
 pub fn list_manifests(store: &JournalStore) -> Vec<RunManifest> {
+    let state_base = crate::state_path::state_base().ok();
+    reconcile_runs(store, state_base.as_deref());
+
     let root = store.root();
     if !root.is_dir() {
         return Vec::new();
@@ -476,6 +715,9 @@ pub fn run_detail(
     if !valid_run_id(id) {
         return Err(RunLookupError::InvalidId);
     }
+    let state_base = crate::state_path::state_base().ok();
+    reconcile_runs(store, state_base.as_deref());
+
     let run_dir = store.root().join(id);
     match fs::symlink_metadata(&run_dir) {
         Ok(meta) if meta.file_type().is_symlink() => {
@@ -647,6 +889,7 @@ mod tests {
             dmuxai_version: None,
             build_commit: None,
             pid: None,
+            pid_start_time: None,
             dmuxai_exit_code: Some(0),
             child_exit_code: None,
             child_signal: None,
@@ -696,6 +939,265 @@ mod tests {
         assert!(patch.len() <= crate::run_diff::MCP_PATCH_MAX_BYTES + 1);
         if patch.len() >= crate::run_diff::MCP_PATCH_MAX_BYTES {
             assert_eq!(with_patch["patch_truncated"], true);
+        }
+    }
+
+    fn test_manifest(run_id: &str, status: &str, created_at_ms: u64) -> RunManifest {
+        RunManifest {
+            schema_version: 1,
+            run_id: run_id.to_owned(),
+            origin: "cli_headless".to_owned(),
+            status: status.to_owned(),
+            created_at_ms,
+            completed_at_ms: None,
+            duration_ms: None,
+            requested_runner: None,
+            resolved_runner: None,
+            requested_model: None,
+            resolved_model: None,
+            dmuxai_version: None,
+            build_commit: None,
+            pid: None,
+            pid_start_time: None,
+            dmuxai_exit_code: None,
+            child_exit_code: None,
+            child_signal: None,
+            error_kind: None,
+            error_summary: None,
+            links: RunLinks::default(),
+            diagnostics: RunDiagnosticsRef::default(),
+            end_summary: None,
+            workspace_root: Some("/tmp/ws".to_owned()),
+            diff: None,
+        }
+    }
+
+    fn dead_child_pid() -> u32 {
+        let mut child = std::process::Command::new("true")
+            .spawn()
+            .expect("spawn true");
+        let pid = child.id();
+        let _ = child.wait();
+        pid
+    }
+
+    // TC-4470 / FR-4470
+    #[test]
+    fn tc_4470_reconcile_marks_dead_running_abandoned() {
+        let tmp = TempDir::new().unwrap();
+        let store = JournalStore::new(tmp.path().to_path_buf());
+        let dead_pid = dead_child_pid();
+        let mut manifest = test_manifest("1111111111111111", "running", 1_000);
+        manifest.pid = Some(dead_pid);
+        manifest.pid_start_time = Some(1);
+        store.save_relaxed(&manifest).unwrap();
+        let n = reconcile_runs(&store, None);
+        assert_eq!(n, 1);
+        let loaded = store.load("1111111111111111").unwrap();
+        assert_eq!(loaded.status, "abandoned");
+        assert_eq!(loaded.error_kind.as_deref(), Some("abandoned"));
+        assert!(loaded.completed_at_ms.is_some());
+        assert!(loaded.duration_ms.is_some());
+        let items = list_runs(&store, &[], 10);
+        assert!(!items.iter().any(|r| is_run_active(&r.status)));
+    }
+
+    // TC-4472 / FR-4472
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tc_4472_liveness_pid_and_start_time() {
+        let tmp = TempDir::new().unwrap();
+        let store = JournalStore::new(tmp.path().to_path_buf());
+        let own_pid = std::process::id();
+        let own_start = process_start_time(own_pid).expect("own start time");
+
+        let dead_pid = dead_child_pid();
+        let mut killed = test_manifest("2222222222222222", "active", 2_000);
+        killed.pid = Some(dead_pid);
+        killed.pid_start_time = Some(42);
+        store.save_relaxed(&killed).unwrap();
+
+        let mut reused = test_manifest("3333333333333333", "running", 3_000);
+        reused.pid = Some(own_pid);
+        reused.pid_start_time = Some(own_start.saturating_sub(1));
+        store.save_relaxed(&reused).unwrap();
+
+        let mut alive = test_manifest("4444444444444444", "running", 4_000);
+        alive.pid = Some(own_pid);
+        alive.pid_start_time = Some(own_start);
+        store.save_relaxed(&alive).unwrap();
+
+        reconcile_runs(&store, None);
+        assert_eq!(store.load("2222222222222222").unwrap().status, "abandoned");
+        assert_eq!(store.load("3333333333333333").unwrap().status, "abandoned");
+        let alive_loaded = store.load("4444444444444444").unwrap();
+        assert!(is_run_active(&alive_loaded.status));
+        let item = run_item_from_manifest(&store, &alive_loaded);
+        assert!(!item.stale);
+    }
+
+    // TC-4473 / FR-4473
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tc_4473_legacy_manifest_conservative() {
+        let tmp = TempDir::new().unwrap();
+        let store = JournalStore::new(tmp.path().to_path_buf());
+        let dead_pid = dead_child_pid();
+        let now = snapshot::now_ms();
+
+        let mut old_progress = test_manifest("aaaaaaaaaaaaaaaa", "running", 1);
+        old_progress.pid = Some(dead_pid);
+        store.save_relaxed(&old_progress).unwrap();
+
+        let mut fresh_progress = test_manifest("bbbbbbbbbbbbbbbb", "active", now);
+        fresh_progress.pid = Some(dead_child_pid());
+        store.save_relaxed(&fresh_progress).unwrap();
+
+        let mut live = test_manifest("cccccccccccccccc", "running", 1);
+        live.pid = Some(std::process::id());
+        store.save_relaxed(&live).unwrap();
+
+        let no_pid = test_manifest("dddddddddddddddd", "running", 1);
+        store.save_relaxed(&no_pid).unwrap();
+
+        reconcile_runs(&store, None);
+        assert_eq!(store.load("aaaaaaaaaaaaaaaa").unwrap().status, "abandoned");
+        assert!(is_run_active(
+            &store.load("bbbbbbbbbbbbbbbb").unwrap().status
+        ));
+        assert!(run_item_from_manifest(&store, &store.load("bbbbbbbbbbbbbbbb").unwrap()).stale);
+        assert!(is_run_active(
+            &store.load("cccccccccccccccc").unwrap().status
+        ));
+        assert!(is_run_active(
+            &store.load("dddddddddddddddd").unwrap().status
+        ));
+    }
+
+    // TC-4474 / FR-4474
+    #[test]
+    fn tc_4474_awaiting_approval_rules() {
+        let tmp = TempDir::new().unwrap();
+        let state_base = tmp.path().join("state");
+        std::fs::create_dir_all(state_base.join("graph-pending")).unwrap();
+        let store = JournalStore::new(tmp.path().join("runs"));
+
+        let plan = crate::board::PendingPlanFile {
+            prompt: "p".to_owned(),
+            tasks: Vec::new(),
+            steps: Vec::new(),
+            dynamic_cap: None,
+            interview: None,
+        };
+        let (plan_json, valid_hash) = plan.json_and_hash().unwrap();
+        let pending_path = state_base
+            .join("graph-pending")
+            .join(format!("{valid_hash}.json"));
+        std::fs::write(&pending_path, plan_json).unwrap();
+
+        let mut older = test_manifest("eeeeeeeeeeeeeeee", "awaiting_approval", 10);
+        older.links.conversation_id = Some("c1".to_owned());
+        older.end_summary = Some(json!({ "plan_hash": valid_hash }));
+        store.save_relaxed(&older).unwrap();
+
+        let mut newer = test_manifest("ffffffffffffffff", "awaiting_approval", 20);
+        newer.links.conversation_id = Some("c1".to_owned());
+        newer.end_summary = Some(json!({ "plan_hash": valid_hash }));
+        store.save_relaxed(&newer).unwrap();
+
+        let mut other_conv = test_manifest("1010101010101010", "awaiting_approval", 15);
+        other_conv.links.conversation_id = Some("c2".to_owned());
+        other_conv.end_summary = Some(json!({ "plan_hash": valid_hash }));
+        store.save_relaxed(&other_conv).unwrap();
+
+        let mut lone = test_manifest("2020202020202020", "awaiting_approval", 30);
+        lone.links.conversation_id = Some("lonely".to_owned());
+        lone.end_summary = Some(json!({ "plan_hash": valid_hash }));
+        store.save_relaxed(&lone).unwrap();
+
+        let mut missing_plan = test_manifest("3030303030303030", "awaiting_approval", 40);
+        missing_plan.end_summary = Some(json!({ "plan_hash": "abcd1234abcd1234" }));
+        store.save_relaxed(&missing_plan).unwrap();
+
+        let interview = test_manifest("4040404040404040", "awaiting_interview", 50);
+        store.save_relaxed(&interview).unwrap();
+        let mut approved = test_manifest("5050505050505050", "approved", 60);
+        approved.completed_at_ms = Some(61);
+        store.save_relaxed(&approved).unwrap();
+
+        reconcile_runs(&store, Some(&state_base));
+        assert_eq!(
+            store
+                .load("eeeeeeeeeeeeeeee")
+                .unwrap()
+                .error_summary
+                .as_deref(),
+            Some("superseded by ffffffffffffffff")
+        );
+        assert_eq!(
+            store.load("ffffffffffffffff").unwrap().status,
+            "awaiting_approval"
+        );
+        assert_eq!(
+            store.load("1010101010101010").unwrap().status,
+            "awaiting_approval"
+        );
+        assert_eq!(
+            store.load("2020202020202020").unwrap().status,
+            "awaiting_approval"
+        );
+        assert_eq!(store.load("3030303030303030").unwrap().status, "abandoned");
+        assert_eq!(
+            store.load("4040404040404040").unwrap().status,
+            "awaiting_interview"
+        );
+        assert_eq!(store.load("5050505050505050").unwrap().status, "approved");
+    }
+
+    // TC-4476 / FR-4476
+    #[test]
+    fn tc_4476_concurrent_reconcile() {
+        let tmp = TempDir::new().unwrap();
+        let store = JournalStore::new(tmp.path().to_path_buf());
+        let dead_pid = dead_child_pid();
+        let mut manifest = test_manifest("6161616161616161", "running", 5_000);
+        manifest.pid = Some(dead_pid);
+        manifest.pid_start_time = Some(99);
+        store.save_relaxed(&manifest).unwrap();
+
+        let mut handles = Vec::new();
+        for _ in 0..16 {
+            let root = tmp.path().to_path_buf();
+            handles.push(std::thread::spawn(move || {
+                let store = JournalStore::new(root);
+                reconcile_runs(&store, None)
+            }));
+        }
+        for handle in handles {
+            let _ = handle.join().expect("thread");
+        }
+        let loaded = store.load("6161616161616161").unwrap();
+        assert_eq!(loaded.status, "abandoned");
+
+        let mut racing = test_manifest("7171717171717171", "running", 6_000);
+        racing.pid = Some(dead_child_pid());
+        racing.pid_start_time = Some(1);
+        store.save_relaxed(&racing).unwrap();
+        let mut completed = store.load("7171717171717171").unwrap();
+        completed.status = "completed".to_owned();
+        completed.completed_at_ms = Some(9_999);
+        completed.duration_ms = Some(3_999);
+        store.save(&completed).unwrap();
+        reconcile_runs(&store, None);
+        assert_eq!(store.load("7171717171717171").unwrap().status, "completed");
+
+        for entry in std::fs::read_dir(tmp.path()).unwrap().flatten() {
+            let name = entry.file_name();
+            let lossy = name.to_string_lossy();
+            assert!(
+                !lossy.starts_with(".manifest-"),
+                "temp manifest left behind: {lossy}"
+            );
         }
     }
 }

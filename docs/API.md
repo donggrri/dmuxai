@@ -53,6 +53,7 @@ Canonical interview `next` values (emitted in `GET /api/interviews`, `GET /api/i
 
 Notes:
 
+- Run status `abandoned` (terminal, `error_kind: "abandoned"`): a `running`/`active` run whose process is gone (PID and process start time, Linux; manifest field `pid_start_time`), or an `awaiting_approval` run that a newer request in the same workspace and conversation replaced or whose pending plan is invalid. `runs list`, `runs show`, `/api/runs` and `dmuxai serve` start set it; a live run is never changed, and an `awaiting_approval` run is not abandoned just because its process ended (exit 7, then `--approve-plan-id`). Older dmuxai binaries cannot load an `abandoned` manifest (`invalid run status`): they skip it in lists and `prune` keeps it.
 - `run` accepts either `--agent` or `--graph`, not both. `--graph` selects the
   graph planner, conflicts with `--agent`, `--agents`, `--model`, and
   `--conversation`, and is required for `--plan-only` and `--approve-plan-id`.

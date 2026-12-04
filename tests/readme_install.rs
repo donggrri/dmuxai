@@ -8,6 +8,23 @@ fn read(relative: &str) -> String {
     std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
 }
 
+// TC-4477 / FR-4477
+#[test]
+fn tc_4477_abandoned_compat_documented() {
+    let changelog = read("CHANGELOG.md");
+    let api = read("docs/API.md");
+    for doc in [&changelog, &api] {
+        assert!(
+            doc.contains("abandoned"),
+            "doc must mention abandoned status"
+        );
+        assert!(
+            doc.contains("invalid run status"),
+            "doc must mention invalid run status for older binaries"
+        );
+    }
+}
+
 #[test]
 fn tc_815_readme_matches_release_layout() {
     let readme = read("README.md");
