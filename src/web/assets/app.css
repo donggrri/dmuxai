@@ -2850,6 +2850,12 @@ main {
   border: 1px solid var(--badge-skipped-line);
 }
 
+.run-status-abandoned {
+  color: var(--badge-skipped-text);
+  background: var(--badge-skipped-bg);
+  border: 1px solid var(--badge-skipped-line);
+}
+
 .run-status-awaiting_approval {
   color: var(--badge-waiting_gate-text);
   background: var(--badge-waiting_gate-bg);

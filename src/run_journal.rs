@@ -22,6 +22,28 @@ pub fn valid_run_id(id: &str) -> bool {
     valid_pending_plan_hash(id)
 }
 
+/// Parses field 22 (starttime) from a `/proc/<pid>/stat` line (after the last `)`).
+pub fn proc_stat_start_time(stat: &str) -> Option<u64> {
+    let after_comm = stat.rfind(')')? + 2;
+    let fields: Vec<&str> = stat[after_comm..].split_whitespace().collect();
+    fields.get(19)?.parse().ok()
+}
+
+/// Linux process start time in clock ticks from `/proc/<pid>/stat`, if readable.
+pub fn process_start_time(pid: u32) -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let path = format!("/proc/{pid}/stat");
+        let contents = std::fs::read_to_string(&path).ok()?;
+        proc_stat_start_time(&contents)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
 /// Generates a new random 16-character lowercase hex run ID.
 pub fn generate_run_id() -> String {
     let raw = uuid::Uuid::new_v4().simple().to_string();
@@ -64,6 +86,8 @@ pub enum RunStatus {
     /// SPEC-grill-interview FR-3911: exit 8, the grill interview waits.
     AwaitingInterview,
     Approved,
+    /// SPEC-abandoned-runs FR-4470: dead process or unapprovable plan.
+    Abandoned,
 }
 
 impl RunStatus {
@@ -86,6 +110,7 @@ impl RunStatus {
             RunStatus::AwaitingApproval => "awaiting_approval",
             RunStatus::AwaitingInterview => "awaiting_interview",
             RunStatus::Approved => "approved",
+            RunStatus::Abandoned => "abandoned",
         }
     }
 }
@@ -103,6 +128,7 @@ impl std::str::FromStr for RunStatus {
             "awaiting_approval" => Ok(RunStatus::AwaitingApproval),
             "awaiting_interview" => Ok(RunStatus::AwaitingInterview),
             "approved" => Ok(RunStatus::Approved),
+            "abandoned" => Ok(RunStatus::Abandoned),
             _ => Err("unknown run status"),
         }
     }
@@ -143,6 +169,9 @@ pub struct RunManifest {
     pub build_commit: Option<String>,
     #[serde(default)]
     pub pid: Option<u32>,
+    /// Linux `/proc/<pid>/stat` field 22 (starttime ticks), written at run start (FR-4471).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid_start_time: Option<u64>,
     #[serde(default)]
     pub dmuxai_exit_code: Option<i32>,
     pub child_exit_code: Option<i32>,
@@ -1692,6 +1721,7 @@ mod tests {
             dmuxai_version: None,
             build_commit: None,
             pid: None,
+            pid_start_time: None,
             dmuxai_exit_code: None,
             child_exit_code: None,
             child_signal: None,
@@ -1715,5 +1745,114 @@ mod tests {
             saved_json["resolved_runner"],
             crate::runner_id::CURSOR_RUNNER_ID
         );
+    }
+
+    // TC-4470 / FR-4470
+    #[test]
+    fn tc_4470_abandoned_status_roundtrip() {
+        assert_eq!(
+            "abandoned".parse::<RunStatus>().expect("parse abandoned"),
+            RunStatus::Abandoned
+        );
+        assert_eq!(
+            serde_json::to_value(RunStatus::Abandoned).expect("serialize abandoned"),
+            serde_json::Value::String("abandoned".to_owned())
+        );
+        assert_eq!(RunStatus::Abandoned.as_status_str(), "abandoned");
+        assert!(RunStatus::Abandoned.is_terminal());
+        assert!(!RunStatus::Abandoned.is_active());
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = super::JournalStore::new(dir.path().to_path_buf());
+        let id = "abcd0123abcd0123";
+        let old_ms = 1_000u64;
+        let manifest = RunManifest {
+            schema_version: 1,
+            run_id: id.to_owned(),
+            origin: "cli_headless".to_owned(),
+            status: RunStatus::Abandoned.as_status_str().to_owned(),
+            created_at_ms: old_ms,
+            completed_at_ms: Some(old_ms + 10),
+            duration_ms: Some(10),
+            requested_runner: None,
+            resolved_runner: None,
+            requested_model: None,
+            resolved_model: None,
+            dmuxai_version: None,
+            build_commit: None,
+            pid: None,
+            pid_start_time: None,
+            dmuxai_exit_code: None,
+            child_exit_code: None,
+            child_signal: None,
+            error_kind: Some("abandoned".to_owned()),
+            error_summary: Some("process gone (pid reused or exited)".to_owned()),
+            links: RunLinks::default(),
+            diagnostics: RunDiagnosticsRef::default(),
+            end_summary: None,
+            workspace_root: None,
+            diff: None,
+        };
+        store.save(&manifest).unwrap();
+
+        let cfg = super::JournalConfig {
+            max_age_ms: 1,
+            ..Default::default()
+        };
+        let now = old_ms + 100;
+        let report = store.prune(&cfg, now).expect("prune");
+        assert_eq!(report.deleted_runs, 1, "prune treats abandoned as terminal");
+        assert!(!dir.path().join(id).exists());
+    }
+
+    // TC-4471 / FR-4471
+    #[test]
+    fn tc_4471_pid_start_time() {
+        let stat = "4242 (name with spaces) and more) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 99988877";
+        assert_eq!(super::proc_stat_start_time(stat), Some(99988877));
+
+        let legacy_json = r#"{
+            "schema_version": 1,
+            "run_id": "0123456789abcdef",
+            "origin": "cli_headless",
+            "status": "completed",
+            "created_at_ms": 1,
+            "completed_at_ms": 2,
+            "duration_ms": 1,
+            "links": {},
+            "diagnostics": { "stderr_bytes": 0 }
+        }"#;
+        let loaded: RunManifest = serde_json::from_str(legacy_json).expect("legacy json");
+        assert_eq!(loaded.pid_start_time, None);
+
+        let manifest = RunManifest {
+            schema_version: 1,
+            run_id: "fedcba9876543210".to_owned(),
+            origin: "cli_headless".to_owned(),
+            status: "completed".to_owned(),
+            created_at_ms: 1,
+            completed_at_ms: Some(2),
+            duration_ms: Some(1),
+            requested_runner: None,
+            resolved_runner: None,
+            requested_model: None,
+            resolved_model: None,
+            dmuxai_version: None,
+            build_commit: None,
+            pid: None,
+            pid_start_time: None,
+            dmuxai_exit_code: None,
+            child_exit_code: None,
+            child_signal: None,
+            error_kind: None,
+            error_summary: None,
+            links: RunLinks::default(),
+            diagnostics: RunDiagnosticsRef::default(),
+            end_summary: None,
+            workspace_root: None,
+            diff: None,
+        };
+        let value = serde_json::to_value(&manifest).expect("serialize");
+        assert!(value.get("pid_start_time").is_none());
     }
 }
