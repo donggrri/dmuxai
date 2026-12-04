@@ -657,3 +657,106 @@ fn tc_4452_runs_show_requester() {
     assert!(!text.contains("Requester:"), "{text}");
     assert!(!text.contains("Note:"), "{text}");
 }
+
+fn dead_child_pid() -> u32 {
+    let mut child = Command::new("true").spawn().expect("spawn true");
+    let pid = child.id();
+    let _ = child.wait();
+    pid
+}
+
+fn dead_running_manifest(run_id: &str, pid: u32) -> String {
+    serde_json::json!({
+        "schema_version": 1,
+        "run_id": run_id,
+        "origin": "cli_headless",
+        "status": "running",
+        "created_at_ms": 1_000,
+        "completed_at_ms": null,
+        "duration_ms": null,
+        "requested_runner": "codex",
+        "resolved_runner": null,
+        "requested_model": null,
+        "resolved_model": null,
+        "dmuxai_version": null,
+        "build_commit": null,
+        "pid": pid,
+        "pid_start_time": 1,
+        "dmuxai_exit_code": null,
+        "child_exit_code": null,
+        "child_signal": null,
+        "error_kind": null,
+        "error_summary": null,
+        "links": { "conversation_id": null, "turn_id": null, "graph_id": null, "node_id": null, "attempt_index": null },
+        "diagnostics": { "stderr_bytes": 0, "tail_sample": null },
+        "end_summary": null
+    })
+    .to_string()
+}
+
+// TC-4470 / FR-4470
+#[test]
+fn tc_4470_runs_status_abandoned() {
+    let sandbox = Sandbox::new();
+    let dead_pid = dead_child_pid();
+    let run_id = "aabbccddeeff0011";
+    sandbox.create_run_fixture(run_id, &dead_running_manifest(run_id, dead_pid));
+
+    let list = sandbox.run(&["runs", "list", "--status", "abandoned", "--json"]);
+    assert_eq!(
+        list.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&list.stderr)
+    );
+    let json: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&list.stdout).trim()).expect("list json");
+    assert_eq!(
+        json["runs"].as_array().expect("runs")[0]["status"],
+        "abandoned"
+    );
+
+    let bogus = sandbox.run(&["runs", "list", "--status", "bogus"]);
+    assert_ne!(bogus.status.code(), Some(0));
+    let err = String::from_utf8_lossy(&bogus.stderr);
+    assert!(
+        err.contains("abandoned"),
+        "bogus status must list abandoned: {err}"
+    );
+}
+
+// TC-4475 / FR-4475
+#[test]
+fn tc_4475_cli_reconcile_on_list_and_show() {
+    let sandbox = Sandbox::new();
+    let dead_pid = dead_child_pid();
+    let run_id = "1122334455667788";
+    sandbox.create_run_fixture(run_id, &dead_running_manifest(run_id, dead_pid));
+
+    let corrupt_id = "9999999999999999";
+    let corrupt_dir = sandbox.create_run_fixture(corrupt_id, r#"not json at all"#);
+    let corrupt_path = corrupt_dir.join("manifest.json");
+
+    let list = sandbox.run(&["runs", "list", "--json"]);
+    assert_eq!(list.status.code(), Some(0));
+    let list_json: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&list.stdout).trim()).expect("list json");
+    let row = list_json["runs"]
+        .as_array()
+        .expect("runs")
+        .iter()
+        .find(|r| r["run_id"] == run_id)
+        .expect("reconciled run in list");
+    assert_eq!(row["status"], "abandoned");
+
+    let show = sandbox.run(&["runs", "show", run_id, "--json"]);
+    assert_eq!(show.status.code(), Some(0));
+    let show_json: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&show.stdout).trim()).expect("show json");
+    assert_eq!(show_json["run"]["status"], "abandoned");
+
+    assert_eq!(
+        fs::read_to_string(&corrupt_path).expect("corrupt preserved"),
+        "not json at all"
+    );
+}

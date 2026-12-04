@@ -231,6 +231,7 @@ fn make_manifest(
         dmuxai_version: Some("0.4.0".to_owned()),
         build_commit: None,
         pid: None,
+        pid_start_time: None,
         dmuxai_exit_code: if status == "completed" { Some(0) } else { None },
         child_exit_code: None,
         child_signal: None,

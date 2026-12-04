@@ -263,15 +263,20 @@ fn tc_2806_runs_list() {
     let done = "cccccccccccccccc";
     let bad = "dddddddddddddddd";
 
-    let mut m1 = base_manifest(alive, 4_000, "active");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("time")
+        .as_millis() as u64;
+
+    let mut m1 = base_manifest(alive, now + 2_000, "active");
     m1["pid"] = json!(std::process::id());
     write_manifest(&runs.join(alive), &m1);
 
-    let mut m2 = base_manifest(dead, 3_000, "active");
+    let mut m2 = base_manifest(dead, now + 1_000, "active");
     m2["pid"] = json!(999_999);
     write_manifest(&runs.join(dead), &m2);
 
-    let mut m3 = base_manifest(done, 2_000, "completed");
+    let mut m3 = base_manifest(done, now, "completed");
     m3["completed_at_ms"] = json!(2_100);
     m3["duration_ms"] = json!(100);
     write_manifest(&runs.join(done), &m3);
@@ -737,4 +742,95 @@ fn tc_4452_api_runs_requester() {
         assert!(value.get("requester").is_none(), "{value}");
         assert!(value.get("request_note").is_none(), "{value}");
     }
+}
+
+fn dead_child_pid() -> u32 {
+    let mut child = Command::new("true").spawn().expect("spawn true");
+    let pid = child.id();
+    let _ = child.wait();
+    pid
+}
+
+// TC-4475 / FR-4475
+#[test]
+fn tc_4475_api_reconcile() {
+    let fixture = ServeFixture::new();
+    let runs = fixture.runs_dir();
+    let run_id = "aabbaabbaabbaabb";
+    let dead_pid = dead_child_pid();
+    let mut manifest = base_manifest(run_id, 5_000, "active");
+    manifest["pid"] = json!(dead_pid);
+    manifest["pid_start_time"] = json!(1);
+    write_manifest(&runs.join(run_id), &manifest);
+
+    let (status, body) = http_get(&fixture.authority, "/api/runs", Some(&fixture.token));
+    assert_eq!(status, 200);
+    let list = json_body(&body);
+    let row = list["runs"]
+        .as_array()
+        .expect("runs")
+        .iter()
+        .find(|r| r["run_id"] == run_id)
+        .expect("run in list");
+    assert_eq!(row["status"], "abandoned");
+
+    let (status, body) = http_get(
+        &fixture.authority,
+        &format!("/api/runs/{run_id}"),
+        Some(&fixture.token),
+    );
+    assert_eq!(status, 200);
+    let detail = json_body(&body);
+    assert_eq!(detail["run"]["status"], "abandoned");
+
+    let (status, body) = http_get(
+        &fixture.authority,
+        "/api/global/projects",
+        Some(&fixture.token),
+    );
+    assert_eq!(status, 200);
+    let projects = json_body(&body);
+    let key = dmuxai::state_path::repo_key(&fixture.workspace).expect("repo key");
+    let project = projects["projects"]
+        .as_array()
+        .expect("projects")
+        .iter()
+        .find(|p| p["repo_key"] == key)
+        .expect("project row");
+    assert_eq!(project["active_run_count"], 0);
+}
+
+// TC-4476 / FR-4476
+#[test]
+fn tc_4476_runs_list_while_serve_runs() {
+    let fixture = ServeFixture::new();
+    let dead_pid = dead_child_pid();
+    let run_id = "ccbbaabbaabbaacc";
+    let mut manifest = base_manifest(run_id, 6_000, "running");
+    manifest["pid"] = json!(dead_pid);
+    manifest["pid_start_time"] = json!(1);
+    write_manifest(&fixture.runs_dir().join(run_id), &manifest);
+
+    let state_home = fixture.workspace.join("state");
+    let out = Command::new(env!("CARGO_BIN_EXE_dmuxai"))
+        .args(["runs", "list", "--json"])
+        .current_dir(&fixture.workspace)
+        .env("DMUXAI_WORKSPACE", &fixture.workspace)
+        .env("XDG_DATA_HOME", &fixture.data_home)
+        .env("XDG_STATE_HOME", &state_home)
+        .env_remove("DMUXAI_STATE_DIR")
+        .stdin(Stdio::null())
+        .output()
+        .expect("runs list");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr.contains("database is locked"),
+        "must not touch sqlite: {stderr}"
+    );
 }

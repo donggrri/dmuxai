@@ -985,3 +985,145 @@ timeout_secs = 30
     assert!(shown.get("requester").is_none(), "{shown}");
     assert!(shown["run"].get("requester").is_none(), "{shown}");
 }
+
+// TC-4471 / FR-4471
+#[cfg(target_os = "linux")]
+#[test]
+fn tc_4471_manifest_records_start_time() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("fake-agent.sh");
+    let config = format!(
+        r#"[routing]
+default_agent = "fake"
+
+[[agents.custom]]
+name = "fake"
+command = ["sh", "{fixture}", "sleep5", "{{prompt}}"]
+prompt_via = "arg"
+output = "text"
+default_model = "composer-2.5"
+timeout_secs = 60
+"#,
+        fixture = fixture.display().to_string().replace('\\', "/"),
+    );
+    let sandbox = Sandbox::new(&config);
+    let mut child = sandbox.spawn_with_env(&["run", "hello journal", "--json"], &[]);
+    let runs_dir = sandbox.repo_runs_dir();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let (pid, start) = loop {
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            panic!("timed out waiting for active manifest with pid_start_time");
+        }
+        let Ok(entries) = fs::read_dir(&runs_dir) else {
+            std::thread::sleep(Duration::from_millis(50));
+            continue;
+        };
+        let mut found = None;
+        for entry in entries.flatten() {
+            let path = entry.path().join("manifest.json");
+            let Ok(raw) = fs::read_to_string(&path) else {
+                continue;
+            };
+            let Ok(manifest) = serde_json::from_str::<Value>(&raw) else {
+                continue;
+            };
+            if manifest["status"] != "active" {
+                continue;
+            }
+            let Some(pid) = manifest["pid"].as_u64() else {
+                continue;
+            };
+            let Some(start) = manifest["pid_start_time"].as_u64() else {
+                continue;
+            };
+            found = Some((pid as u32, start));
+            break;
+        }
+        if let Some(pair) = found {
+            break pair;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(
+        start,
+        dmuxai::run_journal::process_start_time(pid).expect("live start time")
+    );
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+// TC-4474 / FR-4474
+#[cfg(unix)]
+#[test]
+fn tc_4474_exit7_then_approve_still_works() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("fake-agent.sh");
+    let config = format!(
+        r#"[routing]
+default_agent = "fake"
+
+[graph]
+allowed_runners = ["fake"]
+
+[[agents.custom]]
+name = "fake"
+command = ["sh", "{fixture}", "plan", "{{prompt}}"]
+prompt_via = "arg"
+output = "text"
+default_model = "composer-2.5"
+timeout_secs = 60
+"#,
+        fixture = fixture.display().to_string().replace('\\', "/"),
+    );
+    let prompt = "reconcile must not break approve flow";
+    let sandbox = Sandbox::new(&config);
+
+    let first = sandbox.run(&["run", prompt, "--json"]);
+    assert_eq!(first.status.code(), Some(7));
+    let first_json = stdout_json(&first);
+    let plan_hash = first_json["plan_hash"]
+        .as_str()
+        .expect("plan hash")
+        .to_string();
+    let first_run_id = first_json["run_id"].as_str().expect("run id").to_string();
+
+    let list = sandbox.run(&["runs", "list", "--json"]);
+    assert_eq!(list.status.code(), Some(0));
+    let after_manifest: Value = serde_json::from_str(
+        &fs::read_to_string(
+            sandbox
+                .repo_runs_dir()
+                .join(&first_run_id)
+                .join("manifest.json"),
+        )
+        .expect("manifest after list"),
+    )
+    .expect("parse");
+    assert_eq!(after_manifest["status"], "awaiting_approval");
+
+    let second = sandbox.run(&[
+        "run",
+        prompt,
+        "--graph",
+        "--json",
+        "--approve-plan-id",
+        &plan_hash,
+    ]);
+    assert_eq!(second.status.code(), Some(0));
+    let after_first: Value = serde_json::from_str(
+        &fs::read_to_string(
+            sandbox
+                .repo_runs_dir()
+                .join(&first_run_id)
+                .join("manifest.json"),
+        )
+        .expect("manifest after approve"),
+    )
+    .expect("parse");
+    assert_eq!(after_first["status"], "approved");
+}

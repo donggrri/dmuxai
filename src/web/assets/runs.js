@@ -93,6 +93,7 @@ var RUNS_STATUS_LABELS = {
   completed: 'Completed',
   failed: 'Failed',
   cancelled: 'Cancelled',
+  abandoned: 'Abandoned',
   approved: 'Approved',
   pending: 'Pending',
   process_exit: 'Process exit',
