@@ -433,16 +433,17 @@ pub(crate) fn origin_matches_host(origin: &str, host_header: &str) -> bool {
 ///
 /// True only when `Sec-Fetch-Site` is `same-origin` and `Origin` passes
 /// [`origin_matches_host`]. `X-Dmuxai-Client` is also sent by the dashboard
-/// page, so it is not part of this check. A non-empty requester tag (JSON
-/// body or [`REQUESTER_HEADER`]) is a bot. Anything else, including missing
-/// Fetch Metadata, is not a browser. A local process can forge these headers;
-/// this is a usability guard, and trust stays on a TTY.
+/// page, so it is not part of this check. A requester field other than JSON
+/// null or a blank string (body), or a non-empty [`REQUESTER_HEADER`], is a
+/// bot. Numbers, booleans, objects, and arrays count. Anything else,
+/// including missing Fetch Metadata, is not a browser. A local process can
+/// forge these headers; this is a usability guard, and trust stays on a TTY.
 pub(crate) fn browser_composer_prompt(
     headers: &HeaderMap,
     host_header: &str,
-    body_requester: Option<&str>,
+    body_requester: Option<&serde_json::Value>,
 ) -> bool {
-    if requester_present(body_requester)
+    if json_requester_present(body_requester)
         || requester_present(header_text(headers, REQUESTER_HEADER))
     {
         return false;
@@ -460,6 +461,17 @@ fn header_text<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
 
 fn requester_present(value: Option<&str>) -> bool {
     value.is_some_and(|value| !value.trim().is_empty())
+}
+
+/// OQ-4521 / FR-4564: body `requester` is present unless it is missing, JSON
+/// null, or an empty or whitespace-only string. The value is not a label
+/// here; only `/plugin` reads the resulting browser flag.
+fn json_requester_present(value: Option<&serde_json::Value>) -> bool {
+    match value {
+        None | Some(serde_json::Value::Null) => false,
+        Some(serde_json::Value::String(text)) => !text.trim().is_empty(),
+        Some(_) => true,
+    }
 }
 
 pub fn tokenless_get_allowed(headers: &HeaderMap) -> bool {
@@ -1219,9 +1231,37 @@ mod tests {
             HeaderValue::from_static("http://localhost:7420"),
         );
         assert!(browser_composer_prompt(&headers, host, None));
-        assert!(browser_composer_prompt(&headers, host, Some("")));
-        assert!(browser_composer_prompt(&headers, host, Some("  ")));
-        assert!(!browser_composer_prompt(&headers, host, Some("bot")));
+        assert!(browser_composer_prompt(
+            &headers,
+            host,
+            Some(&serde_json::Value::Null)
+        ));
+        assert!(browser_composer_prompt(
+            &headers,
+            host,
+            Some(&serde_json::Value::String(String::new()))
+        ));
+        assert!(browser_composer_prompt(
+            &headers,
+            host,
+            Some(&serde_json::Value::String("  ".into()))
+        ));
+        assert!(!browser_composer_prompt(
+            &headers,
+            host,
+            Some(&serde_json::Value::String("bot".into()))
+        ));
+        for value in [
+            serde_json::json!(true),
+            serde_json::json!(5),
+            serde_json::json!({}),
+            serde_json::json!([]),
+        ] {
+            assert!(
+                !browser_composer_prompt(&headers, host, Some(&value)),
+                "{value}"
+            );
+        }
         headers.insert(REQUESTER_HEADER, HeaderValue::from_static("grok"));
         assert!(!browser_composer_prompt(&headers, host, None));
         headers.remove(REQUESTER_HEADER);

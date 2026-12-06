@@ -1819,21 +1819,12 @@ struct PromptBody {
     route: Option<String>,
     #[serde(default)]
     attachments: Vec<String>,
-    /// Bot label. A non-empty string makes the prompt non-browser (OQ-4521).
-    /// Other JSON types are ignored so an unexpected value does not reject
-    /// unrelated prompt text.
+    /// Bot label for browser-composer classification only (OQ-4521). Any JSON
+    /// value other than null or a blank string clears `interactive`. The
+    /// field stays optional and is not used when parsing or dispatching the
+    /// prompt text.
     #[serde(default)]
     requester: Option<serde_json::Value>,
-}
-
-fn prompt_requester(value: Option<&serde_json::Value>) -> Option<&str> {
-    match value {
-        Some(serde_json::Value::String(text)) => {
-            let text = text.trim();
-            if text.is_empty() { None } else { Some(text) }
-        }
-        _ => None,
-    }
 }
 
 fn session_command_needs_web_write(command: &SessionCommand) -> bool {
@@ -1912,11 +1903,7 @@ async fn post_prompt(
         .unwrap_or("");
     // FR-4564: only a same-origin browser composer may run `/plugin`.
     // Other prompt text ignores this flag.
-    let interactive = browser_composer_prompt(
-        &headers,
-        host_header,
-        prompt_requester(body.requester.as_ref()),
-    );
+    let interactive = browser_composer_prompt(&headers, host_header, body.requester.as_ref());
 
     let (reply, rx) = oneshot::channel();
     if sender
@@ -5669,6 +5656,34 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::ACCEPTED);
         assert!(!seen.lock().unwrap().last().unwrap().1);
+
+        // TC-4564 / FR-4564: non-string JSON counts; null and a blank string do not.
+        for (body, interactive) in [
+            (r#"{"text":"/plugin list","requester":true}"#, false),
+            (r#"{"text":"/plugin list","requester":5}"#, false),
+            (r#"{"text":"/plugin list","requester":{}}"#, false),
+            (r#"{"text":"/plugin list","requester":[]}"#, false),
+            (r#"{"text":"/plugin list","requester":null}"#, true),
+            (r#"{"text":"/plugin list","requester":""}"#, true),
+            (r#"{"text":"/plugin list","requester":"   "}"#, true),
+        ] {
+            let resp = router
+                .clone()
+                .oneshot(tc_4564_prompt_request(&token, body, &browser))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::ACCEPTED, "{body}");
+            let got = seen
+                .lock()
+                .unwrap()
+                .last()
+                .map(|row| (row.0.clone(), row.1));
+            assert_eq!(
+                got,
+                Some(("/plugin list".to_owned(), interactive)),
+                "{body}"
+            );
+        }
 
         let mut tagged = browser.to_vec();
         tagged.push(("X-Dmuxai-Requester", "grok"));
