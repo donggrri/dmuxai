@@ -2059,6 +2059,69 @@ esac
         let _ = fs::remove_dir_all(&root);
     }
 
+    fn sigkill_pid(pid: i32) {
+        if pid <= 1 {
+            return;
+        }
+        unsafe {
+            let pgid = libc::getpgid(pid);
+            if pgid > 1 {
+                libc::kill(-pgid, libc::SIGKILL);
+            }
+            libc::kill(pid, libc::SIGKILL);
+        }
+    }
+
+    fn sigkill_pgid_file(path: &Path) {
+        let Ok(text) = fs::read_to_string(path) else {
+            return;
+        };
+        let Ok(pgid) = text.trim().parse::<i32>() else {
+            return;
+        };
+        if pgid > 1 {
+            unsafe {
+                libc::kill(-pgid, libc::SIGKILL);
+            }
+        }
+    }
+
+    struct GroupCleanup {
+        pid: Option<i32>,
+        pgid_file: PathBuf,
+    }
+
+    impl Drop for GroupCleanup {
+        fn drop(&mut self) {
+            if let Some(pid) = self.pid {
+                sigkill_pid(pid);
+            }
+            sigkill_pgid_file(&self.pgid_file);
+        }
+    }
+
+    struct RemoveDir(PathBuf);
+
+    impl Drop for RemoveDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn executable(script: &Path) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(script).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(script, perms).unwrap();
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = script;
+        }
+    }
+
     // TC-4526: dropping an inherited command kills a grandchild still in the group.
     #[tokio::test]
     async fn tc_4526_inherit_drop_kills_grandchild() {
@@ -2071,6 +2134,7 @@ esac
             &script,
             r#"#!/bin/sh
 marker="$1"
+printf '%s\n' "$$" > "${marker}.pgid"
 sh -c 'printf "%s\n" "$$" > "$1"; trap "" TERM; while true; do sleep 1; done' _ "$marker" &
 i=0
 while [ ! -s "$marker" ]; do
@@ -2084,14 +2148,9 @@ sleep 30
 "#,
         )
         .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = fs::metadata(&script).unwrap().permissions();
-            perms.set_mode(0o755);
-            fs::set_permissions(&script, perms).unwrap();
-        }
+        executable(&script);
         let marker = root.join("pid");
+        let pgid_file = marker.with_extension("pgid");
         let script_task = script.clone();
         let marker_task = marker.clone();
         let root_task = root.clone();
@@ -2114,7 +2173,17 @@ sleep 30
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        let pid = pid.expect("grandchild pid");
+        let Some(pid) = pid else {
+            sigkill_pgid_file(&pgid_file);
+            handle.abort();
+            let _ = handle.await;
+            let _ = fs::remove_dir_all(&root);
+            panic!("grandchild pid marker was not written");
+        };
+        let _cleanup = GroupCleanup {
+            pid: Some(pid),
+            pgid_file,
+        };
         handle.abort();
         let _ = handle.await;
         let mut gone = false;
@@ -2125,13 +2194,66 @@ sleep 30
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        if !gone {
-            unsafe {
-                libc::kill(pid, libc::SIGKILL);
-            }
-        }
         let _ = fs::remove_dir_all(&root);
         assert!(gone, "grandchild {pid} survived inherit drop");
+    }
+
+    // FR-4526 / TC-4526: a normal inherit exit reaps a grandchild that ignores SIGTERM.
+    #[tokio::test]
+    async fn tc_4526_inherit_normal_exit_kills_ignoring_grandchild() {
+        let root =
+            std::env::temp_dir().join(format!("dmuxai-plugin-inherit-exit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let script = root.join("exit.sh");
+        fs::write(
+            &script,
+            r#"#!/bin/sh
+marker="$1"
+printf '%s\n' "$$" > "${marker}.pgid"
+sh -c 'printf "%s\n" "$$" > "$1"; trap "" TERM; while true; do sleep 1; done' _ "$marker" &
+i=0
+while [ ! -s "$marker" ]; do
+  i=$((i + 1))
+  if [ "$i" -gt 50 ]; then
+    exit 1
+  fi
+  sleep 0.05
+done
+exit 0
+"#,
+        )
+        .unwrap();
+        executable(&script);
+        let marker = root.join("pid");
+        let pgid_file = marker.with_extension("pgid");
+        let _tree = RemoveDir(root.clone());
+        let result =
+            super::spawn::run_inherit(&script, &[marker.display().to_string()], &root, &[]).await;
+        let pid = fs::read_to_string(&marker)
+            .ok()
+            .and_then(|text| text.trim().parse::<i32>().ok());
+        // Declared after the tree so a panic still SIGKILLs before the dir is removed.
+        let _cleanup = GroupCleanup { pid, pgid_file };
+        let code = match result {
+            Ok(code) => code,
+            Err(error) => panic!("run_inherit failed: {error}"),
+        };
+        assert_eq!(code, Some(0));
+        let Some(pid) = pid else {
+            panic!("grandchild pid marker was not written");
+        };
+        let mut gone = false;
+        let polls = ((KILL_GRACE + Duration::from_secs(2)).as_millis() / 20) as usize;
+        for _ in 0..polls {
+            if unsafe { libc::kill(pid, 0) } != 0 {
+                gone = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let _ = fs::remove_dir_all(&root);
+        assert!(gone, "grandchild {pid} survived a normal inherit exit");
     }
 
     // TC-4551
