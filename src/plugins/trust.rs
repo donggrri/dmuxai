@@ -516,6 +516,11 @@ impl AgentContext {
     }
 
     pub fn block_message(self) -> Option<String> {
+        self.blocked_because("plugin trust")
+    }
+
+    /// FR-4507: `plugin trust` and `plugin install --replace` share this guard.
+    pub fn blocked_because(self, action: &str) -> Option<String> {
         let mut names = Vec::new();
         if self.run_id {
             names.push("DMUXAI_RUN_ID");
@@ -530,11 +535,28 @@ impl AgentContext {
             None
         } else {
             Some(format!(
-                "plugin trust is refused while {} is set",
+                "{action} is refused while {} is set",
                 names.join(", ")
             ))
         }
     }
+}
+
+/// Drops one plugin from the trust store and refreshes the sidecar digest.
+///
+/// Uses [`load`]. A sidecar mismatch is an empty store (FR-4507) and is not
+/// written back: saving would bless a hand-edited `trusted-plugins.json`.
+/// JSON parse errors propagate. Does not apply the agent-context guard
+/// (`untrust_plugin` does).
+pub fn remove_record(state_dir: &Path, name: &str) -> Result<(), String> {
+    let mut store = load(state_dir)?;
+    if store.digest_mismatch {
+        return Ok(());
+    }
+    if store.plugins.remove(name).is_none() {
+        return Ok(());
+    }
+    save(&store)
 }
 
 fn nonempty(value: Option<String>) -> bool {
