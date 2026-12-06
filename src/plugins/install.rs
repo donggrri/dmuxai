@@ -74,6 +74,10 @@ pub fn install_plugin(
 }
 
 pub fn remove_plugin(env: &PluginEnv, name: &str) -> Result<(), PluginError> {
+    // FR-4507: same guard as `plugin install --replace`. Exit 2.
+    if let Some(message) = env.agent.blocked_because("plugin remove") {
+        return Err(usage(message));
+    }
     if !valid_plugin_name(name) {
         return Err(usage(format!("invalid plugin name '{name}'")));
     }
@@ -185,14 +189,16 @@ fn install_tarball(
             )));
         }
     }
+    // `tar -tv` is an early fail-closed filter only. Bytes are extracted into
+    // a fresh private 0700 directory, then `copy_tree` scans that tree and is
+    // the authoritative check before anything is copied into the plugin dir.
     reject_tarball_listing(&archive)?;
     let unpack = env.state_dir.join(format!(
         "plugin-unpack-{}-{}",
         std::process::id(),
         uuid::Uuid::new_v4()
     ));
-    fs::create_dir_all(&unpack)
-        .map_err(|error| failed(format!("failed to create {}: {error}", unpack.display())))?;
+    create_fresh_private_dir(&unpack)?;
     let guard = DirGuard::new(unpack.clone());
     extract_tarball(&archive, &unpack)?;
     let content = content_root(&unpack)?;
@@ -247,7 +253,10 @@ fn stage_and_commit(
         trusted: false,
         next_step: next_step.clone(),
     };
-    if prompt.is_tty {
+    // FR-4507: an agent context never sees the trust prompt, even on a TTY.
+    // The caller prints `next_step` instead.
+    let agent_context = env.agent.run_id || env.agent.plugin_name || env.agent.agent_pty;
+    if prompt.is_tty && !agent_context {
         if let Err(error) = super::trust_plugin(env, &name, prompt) {
             return Err(PluginError {
                 code: error.code,
@@ -505,6 +514,15 @@ fn ensure_exec_inside(root: &Path, command: &[String]) -> Result<(), PluginError
 }
 
 fn copy_tree(src: &Path, dst: &Path, skip_git: bool) -> Result<(), PluginError> {
+    // Authoritative install check (FR-4508), including after tar extraction.
+    // The pre-extraction `tar -tv` listing is only an early fail-closed filter.
+    // Extraction itself stays in a fresh private 0700 directory with
+    // `--no-same-owner --no-same-permissions` (and `--delay-directory-restore`
+    // only when this tar accepts it, so busybox is not required to support
+    // that GNU flag). This walk — symlinks, hardlinks, special files,
+    // setuid/setgid on files and directories, sizes, and counts — finishes
+    // before anything is copied into the plugin directory.
+    audit_tree(src, skip_git)?;
     if dst.exists() {
         return Err(failed(format!(
             "install staging path already exists: {}",
@@ -574,6 +592,7 @@ fn copy_children(
                 failed(format!("failed to copy link {}: {error}", path.display()))
             })?;
         } else if file_type.is_dir() {
+            reject_setid(&path, &meta, "directory")?;
             fs::create_dir(&dest)
                 .map_err(|error| failed(format!("failed to create {}: {error}", dest.display())))?;
             set_mode(&dest, 0o700)?;
@@ -608,19 +627,103 @@ fn copy_children(
     Ok(())
 }
 
-fn reject_file_metadata(path: &Path, meta: &fs::Metadata) -> Result<(), PluginError> {
-    #[cfg(unix)]
+fn audit_tree(root: &Path, skip_git: bool) -> Result<(), PluginError> {
+    if let Ok(meta) = fs::symlink_metadata(root)
+        && meta.file_type().is_dir()
     {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        if meta.nlink() > 1 {
-            return Err(usage(format!("refusing hardlink {}", path.display())));
+        reject_setid(root, &meta, "directory")?;
+    }
+    let mut budget = Budget { files: 0, bytes: 0 };
+    audit_children(root, root, skip_git, &mut budget)
+}
+
+fn audit_children(
+    root: &Path,
+    dir: &Path,
+    skip_git: bool,
+    budget: &mut Budget,
+) -> Result<(), PluginError> {
+    let mut entries = fs::read_dir(dir)
+        .map_err(|error| failed(format!("failed to read {}: {error}", dir.display())))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| failed(format!("failed to read {}: {error}", dir.display())))?;
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let name = entry.file_name();
+        if skip_git && name == ".git" {
+            continue;
         }
-        if meta.permissions().mode() & 0o6000 != 0 {
+        let path = entry.path();
+        let rel = path
+            .strip_prefix(root)
+            .map_err(|_| usage(format!("path {} is outside the plugin", path.display())))?;
+        if rel
+            .components()
+            .any(|component| matches!(component, Component::ParentDir | Component::Prefix(_)))
+            || rel.is_absolute()
+        {
             return Err(usage(format!(
-                "refusing setuid/setgid file {}",
+                "path {} contains '..' or is absolute",
                 path.display()
             )));
         }
+        budget.files += 1;
+        if budget.files > trust::MAX_TREE_FILES {
+            return Err(usage(format!(
+                "plugin tree has more than {} entries",
+                trust::MAX_TREE_FILES
+            )));
+        }
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|error| failed(format!("failed to stat {}: {error}", path.display())))?;
+        let file_type = meta.file_type();
+        if file_type.is_symlink() {
+            symlink_chain(root, &path, false).map_err(usage)?;
+        } else if file_type.is_dir() {
+            reject_setid(&path, &meta, "directory")?;
+            audit_children(root, &path, skip_git, budget)?;
+        } else if file_type.is_file() {
+            reject_file_metadata(&path, &meta)?;
+            budget.bytes += meta.len();
+            if budget.bytes > trust::MAX_TREE_BYTES {
+                return Err(usage(format!(
+                    "plugin tree is larger than {} bytes",
+                    trust::MAX_TREE_BYTES
+                )));
+            }
+        } else {
+            return Err(usage(special_file_message(&path, &file_type)));
+        }
+    }
+    Ok(())
+}
+
+fn reject_setid(path: &Path, meta: &fs::Metadata, kind: &str) -> Result<(), PluginError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o6000 != 0 {
+            return Err(usage(format!(
+                "refusing setuid/setgid {kind} {}",
+                path.display()
+            )));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, meta, kind);
+    }
+    Ok(())
+}
+
+fn reject_file_metadata(path: &Path, meta: &fs::Metadata) -> Result<(), PluginError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() > 1 {
+            return Err(usage(format!("refusing hardlink {}", path.display())));
+        }
+        reject_setid(path, meta, "file")?;
     }
     #[cfg(not(unix))]
     {
@@ -711,20 +814,60 @@ fn reject_tarball_listing(archive: &Path) -> Result<(), PluginError> {
     Ok(())
 }
 
+/// Extracts only into `dest` (a fresh 0700 directory). `--delay-directory-restore`
+/// is added only when this `tar` accepts it so busybox does not need the GNU flag.
 fn extract_tarball(archive: &Path, dest: &Path) -> Result<(), PluginError> {
-    let output = run_tar(&[
+    let mut args = vec![
         "-x".to_owned(),
+        "--no-same-owner".to_owned(),
+        "--no-same-permissions".to_owned(),
+    ];
+    if tar_accepts_delay_directory_restore() {
+        args.push("--delay-directory-restore".to_owned());
+    }
+    args.extend([
         "-f".to_owned(),
         archive.display().to_string(),
         "-C".to_owned(),
         dest.display().to_string(),
-        "--no-same-owner".to_owned(),
-    ])?;
+    ]);
+    let output = run_tar(&args)?;
     if !output.status.success() {
         return Err(failed(format!(
             "tar extract failed: {}",
             output_tail(&output.stderr)
         )));
+    }
+    Ok(())
+}
+
+fn tar_accepts_delay_directory_restore() -> bool {
+    let mut cmd = Command::new("tar");
+    cmd.arg("--help")
+        .env_clear()
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null());
+    if let Some(path) = std::env::var_os("PATH") {
+        cmd.env("PATH", path);
+    }
+    let Ok(output) = cmd.output() else {
+        return false;
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    stdout.contains("--delay-directory-restore") || stderr.contains("--delay-directory-restore")
+}
+
+fn create_fresh_private_dir(path: &Path) -> Result<(), PluginError> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|error| failed(format!("failed to create {}: {error}", parent.display())))?;
+    }
+    fs::create_dir(path)
+        .map_err(|error| failed(format!("failed to create {}: {error}", path.display())))?;
+    if let Err(error) = set_mode(path, 0o700) {
+        let _ = fs::remove_dir(path);
+        return Err(error);
     }
     Ok(())
 }
@@ -776,11 +919,11 @@ fn audit_tar_listing(stdout: &str, stderr: &str) -> Result<(), String> {
                 trust::MAX_TREE_FILES
             ));
         }
+        if mode_has_setid(&member.mode) {
+            return Err(format!("tarball entry {name} has setuid/setgid bits"));
+        }
         match member.kind {
             TarKind::File => {
-                if mode_has_setid(&member.mode) {
-                    return Err(format!("tarball entry {name} has setuid/setgid bits"));
-                }
                 bytes = bytes.saturating_add(member.size);
                 if bytes > trust::MAX_TREE_BYTES {
                     return Err(format!(
@@ -834,26 +977,27 @@ enum TarKind {
     Other(char),
 }
 
+fn unrecognized_listing(line: &str) -> String {
+    format!("unrecognized tar listing line: {}", clip_line(line))
+}
+
 fn parse_tar_verbose_line(line: &str) -> Result<TarMember, String> {
     let line = line.trim_end();
-    if line.len() < 10 {
-        return Err(format!(
-            "unrecognized tar listing line: {}",
-            clip_line(line)
-        ));
-    }
-    let type_char = line.as_bytes()[0] as char;
-    let mode = line[1..10].to_owned();
-    let after_size = skip_owner_and_size(&line[10..])
-        .ok_or_else(|| format!("unrecognized tar listing line: {}", clip_line(line)))?;
-    let rest = take_date(after_size)
-        .map_err(|_| format!("unrecognized tar listing line: {}", clip_line(line)))?;
+    let Some((type_char, after_type)) = first_char_rest(line) else {
+        return Err(unrecognized_listing(line));
+    };
+    let Some((mode, after_mode)) = split_mode(after_type) else {
+        return Err(unrecognized_listing(line));
+    };
+    let Some(after_size) = skip_owner_and_size(after_mode) else {
+        return Err(unrecognized_listing(line));
+    };
+    let Ok(rest) = take_date(after_size) else {
+        return Err(unrecognized_listing(line));
+    };
     let name_field = rest.trim_start();
     if name_field.is_empty() {
-        return Err(format!(
-            "unrecognized tar listing line: {}",
-            clip_line(line)
-        ));
+        return Err(unrecognized_listing(line));
     }
     let (name, kind) = match type_char {
         '-' => (name_field.to_owned(), TarKind::File),
@@ -885,24 +1029,57 @@ fn parse_tar_verbose_line(line: &str) -> Result<TarMember, String> {
     let size = tar_size(line)?;
     Ok(TarMember {
         kind,
-        mode,
+        mode: mode.to_owned(),
         size,
         name,
     })
 }
 
+/// Nine ASCII permission characters, plus an optional GNU ACL/SELinux marker
+/// (`+` or `.`). Byte indexes are used only after a char-boundary check.
+fn split_mode(input: &str) -> Option<(&str, &str)> {
+    if input.len() < 9 || !input.is_char_boundary(9) {
+        return None;
+    }
+    let mode9 = input.get(..9)?;
+    if !mode9.is_ascii() {
+        return None;
+    }
+    let marker = input.as_bytes().get(9).copied();
+    if matches!(marker, Some(b'+' | b'.')) {
+        if !input.is_char_boundary(10) {
+            return None;
+        }
+        return Some((input.get(..10)?, input.get(10..)?));
+    }
+    Some((mode9, input.get(9..)?))
+}
+
+fn first_char_rest(line: &str) -> Option<(char, &str)> {
+    let mut chars = line.chars();
+    let ch = chars.next()?;
+    Some((ch, chars.as_str()))
+}
+
 fn tar_size(line: &str) -> Result<u64, String> {
-    let rest = line[10..].trim_start();
+    let line = line.trim_end();
+    let Some((_, after_type)) = first_char_rest(line) else {
+        return Err(unrecognized_listing(line));
+    };
+    let Some((_, after_mode)) = split_mode(after_type) else {
+        return Err(unrecognized_listing(line));
+    };
+    tar_size_after_mode(after_mode, line)
+}
+
+fn tar_size_after_mode(after_mode: &str, line: &str) -> Result<u64, String> {
+    let rest = after_mode.trim_start();
     let mut tokens = rest.split_whitespace();
     let _owner = tokens.next();
     let Some(size) = tokens.next() else {
-        return Err(format!(
-            "unrecognized tar listing line: {}",
-            clip_line(line)
-        ));
+        return Err(unrecognized_listing(line));
     };
-    size.parse::<u64>()
-        .map_err(|_| format!("unrecognized tar listing line: {}", clip_line(line)))
+    size.parse::<u64>().map_err(|_| unrecognized_listing(line))
 }
 
 fn skip_owner_and_size(input: &str) -> Option<&str> {
@@ -929,7 +1106,10 @@ fn take_token(input: &str) -> Option<(&str, &str)> {
     let end = input
         .find(|ch: char| ch.is_whitespace())
         .unwrap_or(input.len());
-    Some((&input[..end], &input[end..]))
+    if !input.is_char_boundary(end) {
+        return None;
+    }
+    Some((input.get(..end)?, input.get(end..)?))
 }
 
 fn normalize_member(name: &str) -> &str {
@@ -966,8 +1146,13 @@ fn listing_symlink_escapes(name: &str, target: &str) -> bool {
 
 fn mode_has_setid(mode: &str) -> bool {
     let bytes = mode.as_bytes();
-    bytes.len() == 9
-        && (bytes[2] == b's' || bytes[2] == b'S' || bytes[5] == b's' || bytes[5] == b'S')
+    let Some(perms) = bytes.get(..9) else {
+        return true;
+    };
+    if !perms.iter().all(u8::is_ascii) {
+        return true;
+    }
+    perms[2] == b's' || perms[2] == b'S' || perms[5] == b's' || perms[5] == b'S'
 }
 
 fn clip_line(line: &str) -> String {
@@ -1219,7 +1404,7 @@ fn install_from_git(
         .map_err(|error| failed(format!("failed to create {}: {error}", parent.display())))?;
     let dest = parent.join(format!("{}-{}", std::process::id(), uuid::Uuid::new_v4()));
     let args = git_clone_args(url, options.rev.as_deref(), &dest).map_err(usage)?;
-    let output = run_git(&args)?;
+    let output = run_git(&args, &parent)?;
     let guard = DirGuard::new(dest.clone());
     if !output.status.success() {
         return Err(failed(format!(
@@ -1227,7 +1412,7 @@ fn install_from_git(
             output_tail(&output.stderr)
         )));
     }
-    let commit = read_commit(&dest)?;
+    let commit = read_commit(&dest, &parent)?;
     let origin = git_origin(url, &commit);
     let content = content_root(&dest)?;
     let hint = wrapper_hint(&content, &dest);
@@ -1244,8 +1429,8 @@ fn install_from_git(
     Ok(report)
 }
 
-fn read_commit(dest: &Path) -> Result<String, PluginError> {
-    let output = run_git(&git_rev_parse_args(dest))?;
+fn read_commit(dest: &Path, home: &Path) -> Result<String, PluginError> {
+    let output = run_git(&git_rev_parse_args(dest), home)?;
     if !output.status.success() {
         return Err(failed(format!(
             "git rev-parse failed: {}",
@@ -1263,30 +1448,53 @@ fn read_commit(dest: &Path) -> Result<String, PluginError> {
 }
 
 fn git_rev_parse_args(dest: &Path) -> Vec<String> {
-    vec![
-        "-c".to_owned(),
-        "core.hooksPath=/dev/null".to_owned(),
+    let mut args = git_config_options();
+    args.extend([
         "-C".to_owned(),
         dest.display().to_string(),
         "rev-parse".to_owned(),
         "HEAD".to_owned(),
-    ]
+    ]);
+    args
 }
 
-fn run_git(args: &[String]) -> Result<std::process::Output, PluginError> {
+fn git_config_options() -> Vec<String> {
+    [
+        "core.hooksPath=/dev/null",
+        "protocol.allow=never",
+        "protocol.https.allow=always",
+        "protocol.ssh.allow=always",
+        "filter.lfs.smudge=",
+        "filter.lfs.process=",
+        "filter.lfs.required=false",
+        "core.fsmonitor=false",
+        "core.symlinks=true",
+    ]
+    .into_iter()
+    .flat_map(|value| [String::from("-c"), String::from(value)])
+    .collect()
+}
+
+fn run_git(args: &[String], home: &Path) -> Result<std::process::Output, PluginError> {
+    git_command(args, home)
+        .output()
+        .map_err(|error| failed(format!("git: {error}")))
+}
+
+fn git_command(args: &[String], home: &Path) -> Command {
     let mut cmd = Command::new("git");
     cmd.args(args)
         .env_clear()
         .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .env("HOME", home)
         .stdin(Stdio::null());
     if let Some(path) = std::env::var_os("PATH") {
         cmd.env("PATH", path);
     }
-    if let Some(home) = std::env::var_os("HOME") {
-        cmd.env("HOME", home);
-    }
-    cmd.output()
-        .map_err(|error| failed(format!("git: {error}")))
+    cmd
 }
 
 pub fn git_origin(url: &str, commit: &str) -> String {
@@ -1301,11 +1509,11 @@ pub fn validate_git_url(url: &str) -> Result<(), String> {
         return Err("git URL must not start with '-'".to_owned());
     }
     let lower = url.to_ascii_lowercase();
-    if lower.contains("ext::") {
-        return Err("git URL scheme ext:: is not allowed".to_owned());
+    if lower.starts_with("file:") {
+        return Err("git URL scheme file: is not allowed".to_owned());
     }
-    if lower.starts_with("file://") {
-        return Err("git URL scheme file:// is not allowed".to_owned());
+    if let Some(message) = transport_helper_error(&lower) {
+        return Err(message);
     }
     if lower.starts_with("https://") || lower.starts_with("ssh://") {
         return Ok(());
@@ -1316,19 +1524,37 @@ pub fn validate_git_url(url: &str) -> Result<(), String> {
     Err("git URL must be https://, ssh://, or scp form".to_owned())
 }
 
+/// `<transport>::` remote-helper form. `://` before `::` is an ordinary URL
+/// (for example `ssh://[::1]/repo`) and is not a helper.
+fn transport_helper_error(lower: &str) -> Option<String> {
+    let index = lower.find("::")?;
+    if lower.find("://").is_some_and(|scheme| scheme < index) {
+        return None;
+    }
+    let transport = lower.get(..index)?;
+    if transport.is_empty()
+        || !transport
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '+' || ch == '-' || ch == '.')
+    {
+        return Some("git URL transport:: helpers are not allowed".to_owned());
+    }
+    Some(format!("git URL scheme {transport}:: is not allowed"))
+}
+
 fn looks_like_git(source: &str) -> bool {
     if source.starts_with('-') {
         return true;
     }
     let lower = source.to_ascii_lowercase();
-    if lower.contains("://") || lower.contains("ext::") {
+    if lower.contains("://") || lower.contains("::") || lower.starts_with("file:") {
         return true;
     }
     is_scp_form(source)
 }
 
 fn is_scp_form(url: &str) -> bool {
-    if url.contains("://") || url.contains('\\') {
+    if url.contains("://") || url.contains('\\') || url.contains("::") {
         return false;
     }
     let Some((host, path)) = url.split_once(':') else {
@@ -1341,6 +1567,7 @@ fn is_scp_form(url: &str) -> bool {
     !host_only.is_empty()
         && !host_only.starts_with('-')
         && !host_only.contains(':')
+        && !host_only.eq_ignore_ascii_case("file")
         && host_only.chars().all(|ch| !ch.is_whitespace())
 }
 
@@ -1361,20 +1588,13 @@ pub fn git_clone_args(url: &str, rev: Option<&str>, dest: &Path) -> Result<Vec<S
     if let Some(rev) = rev {
         validate_rev(rev)?;
     }
-    let mut args = vec![
-        "-c".to_owned(),
-        "core.hooksPath=/dev/null".to_owned(),
-        "-c".to_owned(),
-        "protocol.allow=never".to_owned(),
-        "-c".to_owned(),
-        "protocol.https.allow=always".to_owned(),
-        "-c".to_owned(),
-        "protocol.ssh.allow=always".to_owned(),
+    let mut args = git_config_options();
+    args.extend([
         "clone".to_owned(),
         "--depth".to_owned(),
         "1".to_owned(),
         "--no-recurse-submodules".to_owned(),
-    ];
+    ]);
     if let Some(rev) = rev {
         args.push("--branch".to_owned());
         args.push(rev.to_owned());
@@ -1387,6 +1607,8 @@ pub fn git_clone_args(url: &str, rev: Option<&str>, dest: &Path) -> Result<Vec<S
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::*;
 
     // TC-4508
@@ -1406,6 +1628,16 @@ mod tests {
                 "protocol.https.allow=always",
                 "-c",
                 "protocol.ssh.allow=always",
+                "-c",
+                "filter.lfs.smudge=",
+                "-c",
+                "filter.lfs.process=",
+                "-c",
+                "filter.lfs.required=false",
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "core.symlinks=true",
                 "clone",
                 "--depth",
                 "1",
@@ -1421,13 +1653,61 @@ mod tests {
         let dash = plain.iter().position(|arg| arg == "--").unwrap();
         assert_eq!(plain[dash + 1], url);
         assert!(!plain.iter().any(|arg| arg == "--branch"));
+        let home = Path::new("/tmp/dmuxai-plugin-clone-parent");
+        let cmd = git_command(&args, home);
+        let env: BTreeMap<String, Option<String>> = cmd
+            .get_envs()
+            .map(|(key, value)| {
+                (
+                    key.to_string_lossy().into_owned(),
+                    value.map(|value| value.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert_eq!(
+            env.get("HOME").and_then(|value| value.as_deref()),
+            Some("/tmp/dmuxai-plugin-clone-parent")
+        );
+        assert_eq!(
+            env.get("GIT_TERMINAL_PROMPT")
+                .and_then(|value| value.as_deref()),
+            Some("0")
+        );
+        assert_eq!(
+            env.get("GIT_CONFIG_NOSYSTEM")
+                .and_then(|value| value.as_deref()),
+            Some("1")
+        );
+        assert_eq!(
+            env.get("GIT_CONFIG_GLOBAL")
+                .and_then(|value| value.as_deref()),
+            Some("/dev/null")
+        );
+        assert_eq!(
+            env.get("GIT_CONFIG_SYSTEM")
+                .and_then(|value| value.as_deref()),
+            Some("/dev/null")
+        );
         assert!(validate_git_url("ssh://git@github.com/acme/plugin.git").is_ok());
+        assert!(validate_git_url("ssh://git@[::1]/acme/plugin.git").is_ok());
         assert!(validate_git_url("git@github.com:acme/plugin.git").is_ok());
         assert!(validate_git_url("-https://example.com/plugin.git").is_err());
         assert!(validate_git_url("file:///tmp/repo.git").is_err());
+        assert!(validate_git_url("file:/etc").is_err());
+        assert!(validate_git_url("file:.").is_err());
+        assert!(validate_git_url("FILE://tmp/repo.git").is_err());
         assert!(validate_git_url("ext::sh -c true").is_err());
+        assert!(validate_git_url("hg::https://example.com/repo.git").is_err());
+        assert!(validate_git_url("git@file:repo.git").is_err());
         assert!(validate_git_url("http://example.com/a.git").is_err());
         assert!(validate_git_url("git://example.com/a.git").is_err());
+        assert!(!is_scp_form("file:/etc"));
+        assert!(!is_scp_form("file:."));
+        assert!(!is_scp_form("git@file:repo.git"));
+        assert!(!is_scp_form("git@FILE:repo.git"));
+        assert!(!is_scp_form("ext::helper"));
+        assert!(!is_scp_form("foo::bar"));
+        assert!(is_scp_form("git@github.com:acme/plugin.git"));
         assert!(git_clone_args(url, Some("--evil"), dest).is_err());
         let commit = "0123456789abcdef0123456789abcdef01234567";
         assert_eq!(git_origin(url, commit), format!("git:{url}@{commit}"));
@@ -1481,5 +1761,56 @@ mod tests {
             many.push_str(&format!("-rw-r--r-- 0/0 1 1970-01-01 09:00 f{index}\n"));
         }
         assert!(audit_tar_listing(&many, "").unwrap_err().contains("4096"));
+        let normal_dir = "\
+drwxr-xr-x 0/0 0 1970-01-01 09:00 hello
+-rw-r--r-- 0/0 2 1970-01-01 09:00 hello/plugin.toml
+";
+        assert!(audit_tar_listing(normal_dir, "").is_ok(), "{normal_dir}");
+        let sgid_dir = "drwxr-sr-x 0/0 0 1970-01-01 09:00 sub\n";
+        assert!(
+            audit_tar_listing(sgid_dir, "")
+                .unwrap_err()
+                .contains("setgid")
+        );
+        let multibyte = "-rw-r--r-- 0/0 4 1970-01-01 09:00 이름.toml";
+        let member = parse_tar_verbose_line(multibyte).expect("multibyte name");
+        assert_eq!(member.name, "이름.toml");
+        assert_eq!(member.size, 4);
+        let replacement = "-rw-r--r-- 0/0 4 1970-01-01 09:00 plugin\u{FFFD}.toml";
+        let member = parse_tar_verbose_line(replacement).expect("U+FFFD name");
+        assert_eq!(member.name, "plugin\u{FFFD}.toml");
+        let plus = "-rw-r--r--+ 0/0 4 1970-01-01 09:00 plugin.toml";
+        let member = parse_tar_verbose_line(plus).expect("acl plus");
+        assert_eq!(member.name, "plugin.toml");
+        assert_eq!(member.size, 4);
+        assert!(!mode_has_setid(&member.mode));
+        let dot = "-rw-r--r--. 0/0 4 1970-01-01 09:00 이름.toml";
+        let member = parse_tar_verbose_line(dot).expect("selinux dot");
+        assert_eq!(member.name, "이름.toml");
+        let suid_plus = "-rwsr-xr-x+ 0/0 2 1970-01-01 09:00 suid\n";
+        assert!(
+            audit_tar_listing(suid_plus, "")
+                .unwrap_err()
+                .contains("setuid")
+        );
+        let mid_char = format!("-rw-r---{}", "\u{FFFD}");
+        let parsed = std::panic::catch_unwind({
+            let mid_char = mid_char.clone();
+            move || parse_tar_verbose_line(&mid_char)
+        });
+        assert!(parsed.is_ok(), "parse panicked");
+        assert!(parsed.unwrap().is_err(), "{mid_char:?}");
+        let sized = std::panic::catch_unwind({
+            let mid_char = mid_char.clone();
+            move || tar_size(&mid_char)
+        });
+        assert!(sized.is_ok(), "tar_size panicked");
+        assert!(sized.unwrap().is_err());
+        let leading = format!("{}\n", "\u{FFFD}-rw-r--r-- 0/0 1 1970-01-01 09:00 name");
+        let parsed = std::panic::catch_unwind({
+            let leading = leading.clone();
+            move || parse_tar_verbose_line(&leading)
+        });
+        assert!(parsed.is_ok(), "leading U+FFFD panicked");
     }
 }

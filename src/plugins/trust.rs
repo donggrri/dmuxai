@@ -543,27 +543,19 @@ impl AgentContext {
 }
 
 /// Drops one plugin from the trust store and refreshes the sidecar digest.
-/// Does not apply the agent-context guard (`untrust_plugin` does).
+///
+/// Uses [`load`]. A sidecar mismatch is an empty store (FR-4507) and is not
+/// written back: saving would bless a hand-edited `trusted-plugins.json`.
+/// JSON parse errors propagate. Does not apply the agent-context guard
+/// (`untrust_plugin` does).
 pub fn remove_record(state_dir: &Path, name: &str) -> Result<(), String> {
-    let path = state_dir.join(TRUST_FILE);
-    if !path.exists() {
+    let mut store = load(state_dir)?;
+    if store.digest_mismatch {
         return Ok(());
     }
-    let bytes =
-        fs::read(&path).map_err(|error| format!("failed to read {}: {error}", path.display()))?;
-    let mut file: TrustFile = match serde_json::from_slice(&bytes) {
-        Ok(file) => file,
-        Err(_) => return Ok(()),
-    };
-    if file.plugins.remove(name).is_none() {
+    if store.plugins.remove(name).is_none() {
         return Ok(());
     }
-    let store = TrustStore {
-        path,
-        digest_path: state_dir.join(TRUST_DIGEST),
-        plugins: file.plugins,
-        digest_mismatch: false,
-    };
     save(&store)
 }
 

@@ -7,7 +7,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
-use dmuxai::plugins::{InstallOptions, TrustPrompt, install_plugin, trust_plugin};
+use dmuxai::plugins::{AgentContext, InstallOptions, TrustPrompt, install_plugin, trust_plugin};
 use serde_json::Value;
 
 struct Sandbox {
@@ -449,7 +449,14 @@ enabled = true
         stderr(&windows)
     );
 
-    for url in ["file:///tmp/repo.git", "ext::helper"] {
+    for url in [
+        "file:///tmp/repo.git",
+        "file:/etc",
+        "file:.",
+        "FILE://tmp/repo.git",
+        "ext::helper",
+        "hg::https://example.com/repo.git",
+    ] {
         let output = sandbox
             .command()
             .env("PATH", "/nonexistent-dmuxai-path")
@@ -459,7 +466,7 @@ enabled = true
             .unwrap();
         assert_code(&output, 2, url);
         let err = stderr(&output);
-        assert!(err.contains("file://") || err.contains("ext::"), "{err}");
+        assert!(err.contains("file:") || err.contains("::"), "{url}: {err}");
         assert!(!err.contains("git clone failed"), "{err}");
     }
 
@@ -531,6 +538,16 @@ fn tc_4508_install_hardening() {
             "protocol.https.allow=always".to_owned(),
             "-c".to_owned(),
             "protocol.ssh.allow=always".to_owned(),
+            "-c".to_owned(),
+            "filter.lfs.smudge=".to_owned(),
+            "-c".to_owned(),
+            "filter.lfs.process=".to_owned(),
+            "-c".to_owned(),
+            "filter.lfs.required=false".to_owned(),
+            "-c".to_owned(),
+            "core.fsmonitor=false".to_owned(),
+            "-c".to_owned(),
+            "core.symlinks=true".to_owned(),
             "clone".to_owned(),
             "--depth".to_owned(),
             "1".to_owned(),
@@ -548,7 +565,12 @@ fn tc_4508_install_hardening() {
     assert!(validate_git_url("git@github.com:acme/plugin.git").is_ok());
     assert!(validate_git_url("-https://example.com/plugin.git").is_err());
     assert!(validate_git_url("file:///tmp/repo.git").is_err());
+    assert!(validate_git_url("file:/etc").is_err());
+    assert!(validate_git_url("file:.").is_err());
+    assert!(validate_git_url("FILE://tmp/repo.git").is_err());
     assert!(validate_git_url("ext::helper").is_err());
+    assert!(validate_git_url("hg::https://example.com/repo.git").is_err());
+    assert!(validate_git_url("git@file:repo.git").is_err());
     assert!(git_clone_args(url, Some("--evil"), dest).is_err());
     let commit = "0123456789abcdef0123456789abcdef01234567";
     assert_eq!(git_origin(url, commit), format!("git:{url}@{commit}"));
@@ -613,6 +635,21 @@ fn tc_4508_install_hardening() {
     archive(&sgid, &sgid_tar);
     assert_rejected(&sandbox, &sgid_tar, "setgid");
 
+    let sgid_dir = sandbox.root.join("trees/sgiddir");
+    write_plugin(&sgid_dir, "sgiddir", "\"./bin\"");
+    fs::create_dir(sgid_dir.join("sub")).unwrap();
+    set_mode(&sgid_dir.join("sub"), 0o2755);
+    let mode = fs::metadata(sgid_dir.join("sub"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_ne!(mode & 0o2000, 0, "setgid bit did not stick: {mode:o}");
+    assert_rejected(&sandbox, &sgid_dir, "setgid");
+    assert!(!sandbox.plugins().join("sgiddir").exists());
+    let sgid_dir_tar = sandbox.root.join("sgiddir.tar");
+    archive(&sgid_dir, &sgid_dir_tar);
+    assert_rejected(&sandbox, &sgid_dir_tar, "setgid");
+
     let link = sandbox.root.join("trees/linkplug");
     fs::create_dir_all(&link).unwrap();
     std::os::unix::fs::symlink("../outside", link.join("bin")).unwrap();
@@ -632,4 +669,193 @@ fn tc_4508_install_hardening() {
     let abs_tar = sandbox.root.join("absplug.tar");
     archive(&absolute, &abs_tar);
     assert_rejected(&sandbox, &abs_tar, "exec.command");
+}
+
+fn trust_yes(sandbox: &Sandbox, name: &str) {
+    let mut read = |_prompt: &str| Ok::<_, std::io::Error>("yes\n".into());
+    let mut prompt = TrustPrompt {
+        is_tty: true,
+        read_line: &mut read,
+    };
+    trust_plugin(&sandbox.plugin_env(), name, &mut prompt).unwrap();
+}
+
+fn install_named(sandbox: &Sandbox, name: &str) -> PathBuf {
+    let src = sandbox.root.join("sources").join(name);
+    write_plugin(&src, name, "\"./bin\"");
+    let output = sandbox.run(&["plugin", "install", &src.display().to_string()]);
+    assert_code(&output, 0, name);
+    src
+}
+
+/// Trust `sneaky`, then rewrite the store so that record is present but the
+/// sidecar still matches only `alpha` (FR-4507).
+fn plant_hand_added_trust(sandbox: &Sandbox) {
+    install_named(sandbox, "alpha");
+    install_named(sandbox, "sneaky");
+    trust_yes(sandbox, "sneaky");
+    let trust_path = sandbox.state().join("trusted-plugins.json");
+    let trusted: Value = serde_json::from_str(&fs::read_to_string(&trust_path).unwrap()).unwrap();
+    let sneaky_record = trusted["plugins"]["sneaky"].clone();
+    assert!(sneaky_record.is_object(), "{trusted}");
+    fs::remove_file(&trust_path).unwrap();
+    fs::remove_file(sandbox.state().join("trusted-plugins.json.sha256")).unwrap();
+    trust_yes(sandbox, "alpha");
+    let mut store: Value = serde_json::from_str(&fs::read_to_string(&trust_path).unwrap()).unwrap();
+    store["plugins"]["sneaky"] = sneaky_record;
+    let mut bytes = serde_json::to_vec_pretty(&store).unwrap();
+    if !bytes.ends_with(b"\n") {
+        bytes.push(b'\n');
+    }
+    fs::write(&trust_path, bytes).unwrap();
+}
+
+fn assert_trust_not_blessed(sandbox: &Sandbox) {
+    let listed = sandbox.run(&["plugin", "list", "--json"]);
+    assert_code(&listed, 0, "list after tamper");
+    let json: Value = serde_json::from_str(stdout(&listed).trim()).unwrap();
+    assert_eq!(json["trust_store"], "digest mismatch", "{json}");
+    let sneaky = json["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["name"] == "sneaky")
+        .unwrap();
+    assert_eq!(sneaky["trusted"], false, "{sneaky}");
+    let path = sandbox.state().join("trusted-plugins.json");
+    let digest = sha256_file(&path);
+    let sidecar = fs::read_to_string(sandbox.state().join("trusted-plugins.json.sha256")).unwrap();
+    assert_ne!(sidecar.trim(), digest, "sidecar was rewritten");
+    let raw = fs::read_to_string(&path).unwrap();
+    assert!(raw.contains("sneaky"), "{raw}");
+}
+
+// TC-4507: a hand-added trust record must not become trusted when another
+// plugin is installed or removed.
+#[test]
+fn tc_4507_hand_added_trust_is_not_blessed() {
+    let sandbox = Sandbox::new();
+    plant_hand_added_trust(&sandbox);
+    assert_trust_not_blessed(&sandbox);
+
+    let gamma = install_named(&sandbox, "gamma");
+    let _ = gamma;
+    assert_trust_not_blessed(&sandbox);
+
+    let alpha_src = sandbox.root.join("sources/alpha");
+    let replaced = sandbox.run(&[
+        "plugin",
+        "install",
+        &alpha_src.display().to_string(),
+        "--replace",
+    ]);
+    assert_code(&replaced, 0, "replace other");
+    assert_trust_not_blessed(&sandbox);
+
+    let sandbox = Sandbox::new();
+    plant_hand_added_trust(&sandbox);
+    let removed = sandbox.run(&["plugin", "remove", "alpha"]);
+    assert_code(&removed, 0, "remove other");
+    assert!(!sandbox.plugins().join("alpha").exists());
+    assert!(sandbox.plugins().join("sneaky").is_dir());
+    assert_trust_not_blessed(&sandbox);
+}
+
+// TC-4507: agent context skips the trust prompt and refuses remove.
+#[test]
+fn tc_4507_agent_context_skips_trust_and_refuses_remove() {
+    let sandbox = Sandbox::new();
+    let cases = [
+        (
+            "runplug",
+            AgentContext {
+                run_id: true,
+                plugin_name: false,
+                agent_pty: false,
+            },
+            "DMUXAI_RUN_ID",
+        ),
+        (
+            "nameplug",
+            AgentContext {
+                run_id: false,
+                plugin_name: true,
+                agent_pty: false,
+            },
+            "DMUXAI_PLUGIN_NAME",
+        ),
+        (
+            "ptyplug",
+            AgentContext {
+                run_id: false,
+                plugin_name: false,
+                agent_pty: true,
+            },
+            "DMUXAI_AGENT_PTY",
+        ),
+    ];
+    for (name, agent, var) in cases {
+        let src = sandbox.root.join("sources").join(name);
+        write_plugin(&src, name, "\"./bin\"");
+        let mut calls = 0u32;
+        let mut read = |_prompt: &str| {
+            calls += 1;
+            Ok::<_, std::io::Error>("yes\n".into())
+        };
+        let mut prompt = TrustPrompt {
+            is_tty: true,
+            read_line: &mut read,
+        };
+        let mut env = sandbox.plugin_env();
+        env.agent = agent;
+        let report = install_plugin(
+            &env,
+            &InstallOptions {
+                source: src.display().to_string(),
+                rev: None,
+                sha256: None,
+                name: None,
+                replace: false,
+            },
+            &mut prompt,
+        )
+        .unwrap_or_else(|error| panic!("{var}: {}", error.message));
+        assert!(!report.trusted, "{var}");
+        assert_eq!(calls, 0, "{var} showed the trust prompt");
+        assert!(
+            report
+                .next_step
+                .contains(&format!("dmuxai plugin trust {name}")),
+            "{}",
+            report.next_step
+        );
+        assert!(sandbox.plugins().join(name).is_dir(), "{var}");
+
+        let removed = sandbox
+            .command()
+            .env(var, "1")
+            .args(["plugin", "remove", name])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_code(&removed, 2, var);
+        let err = stderr(&removed);
+        assert!(err.contains(var), "{err}");
+        assert!(err.contains("plugin remove"), "{err}");
+        assert!(sandbox.plugins().join(name).is_dir(), "{var}");
+    }
+
+    let plain = sandbox.root.join("sources/agentplain");
+    write_plugin(&plain, "agentplain", "\"./bin\"");
+    let output = sandbox
+        .command()
+        .env("DMUXAI_RUN_ID", "1")
+        .args(["plugin", "install", &plain.display().to_string()])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_code(&output, 0, "agent install still allowed");
+    let out = stdout(&output);
+    assert!(out.contains("dmuxai plugin trust agentplain"), "{out}");
+    assert!(!out.contains("trusted agentplain"), "{out}");
 }
