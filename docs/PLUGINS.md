@@ -92,7 +92,7 @@ Hook stdin is one JSON object per line. Readers ignore unknown fields. A secret 
 {"v":1,"seq":12,"ts":"2026-01-01T00:00:00Z","kind":"node","task":"plugin-check","node":"sample","runner":"none","model":"","from_state":"running","to_state":"completed","message":null}
 ```
 
-A masked field looks like `"api_key":"[REDACTED]"`. The core never puts prompts or file contents on this stream.
+A masked field looks like `"api_key": "[REDACTED]"`. The core never puts prompts or file contents on this stream.
 
 Exit status of a command plugin is returned to the caller. `0` is success, `2` is usage, any other non-zero is a plugin failure. A plugin failure does not change a run's status.
 

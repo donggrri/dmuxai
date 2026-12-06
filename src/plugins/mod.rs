@@ -127,6 +127,33 @@ impl PluginEnv {
             agent: AgentContext::from_process(),
         })
     }
+
+    /// `plugin new` and `plugin check` (FR-4554, FR-4556).
+    ///
+    /// Does not read the user config or `DMUXAI_CONFIG`, and does not require
+    /// `HOME` or `XDG_CONFIG_HOME`. The workspace is `DMUXAI_WORKSPACE` when
+    /// that variable is set, otherwise the current directory.
+    pub fn for_author() -> Self {
+        let plugin_root = resolve_plugin_root().unwrap_or_default();
+        let state_dir = crate::state_path::state_base().unwrap_or_default();
+        let workspace = author_workspace();
+        let dmuxai_bin = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("dmuxai"));
+        Self {
+            plugin_root,
+            state_dir,
+            user_config: PathBuf::new(),
+            workspace,
+            dmuxai_bin,
+            agent: AgentContext::from_process(),
+        }
+    }
+}
+
+fn author_workspace() -> PathBuf {
+    if let Some(path) = std::env::var_os("DMUXAI_WORKSPACE").filter(|path| !path.is_empty()) {
+        return PathBuf::from(path);
+    }
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
 /// Workspace passed to a plugin as `DMUXAI_WORKSPACE` (FR-4520).
@@ -617,11 +644,19 @@ pub fn help_section_from_process() -> Option<String> {
 }
 
 pub fn execute_cli(command: PluginCommand) -> i32 {
-    let env = match PluginEnv::from_process() {
-        Ok(env) => env,
-        Err(error) => {
-            eprintln!("error: {error}");
-            return 2;
+    let author = matches!(
+        &command,
+        PluginCommand::New { .. } | PluginCommand::Check { .. }
+    );
+    let env = if author {
+        PluginEnv::for_author()
+    } else {
+        match PluginEnv::from_process() {
+            Ok(env) => env,
+            Err(error) => {
+                eprintln!("error: {error}");
+                return 2;
+            }
         }
     };
     match execute_in(&env, command) {

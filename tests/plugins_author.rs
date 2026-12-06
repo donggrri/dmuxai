@@ -308,6 +308,97 @@ fn tc_4554_plugin_new() {
         stderr(&into_plugins)
     );
     assert!(!sandbox.plugins().join("hello").exists());
+
+    // FR-4554: a pre-existing empty directory keeps the directory, but a failed
+    // write removes the files this command created.
+    let empty_parent = sandbox.root.join("empty-parent");
+    let empty_dest = empty_parent.join("emptyplug");
+    fs::create_dir_all(&empty_dest).unwrap();
+    let failed_write = sandbox.run_with(
+        &[
+            "plugin",
+            "new",
+            "emptyplug",
+            "--kind",
+            "command",
+            "--dir",
+            empty_parent.to_str().unwrap(),
+        ],
+        &[("DMUXAI_TEST_PLUGIN_NEW_FAIL_AFTER", "plugin.toml")],
+    );
+    assert_code(&failed_write, 1, "write failure in empty dir");
+    assert!(empty_dest.is_dir(), "pre-existing directory was removed");
+    let left: Vec<_> = fs::read_dir(&empty_dest)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert!(left.is_empty(), "authored files left behind: {left:?}");
+
+    // FR-4554, FR-4556: poisoned config and no workspace, HOME, or XDG config.
+    author_cli_ignores_user_config(&sandbox);
+}
+
+fn author_cli_ignores_user_config(sandbox: &Sandbox) {
+    use std::os::unix::fs::PermissionsExt;
+    let garbage = sandbox.root.join("garbage.toml");
+    fs::write(
+        &garbage,
+        "::: not a dmuxai config :::\n[workspace]\ndir = \"/nope\"\n",
+    )
+    .unwrap();
+    let mut perms = fs::metadata(&garbage).unwrap().permissions();
+    perms.set_mode(0o000);
+    fs::set_permissions(&garbage, perms).unwrap();
+
+    let parent = sandbox.root.join("nocfg");
+    fs::create_dir_all(&parent).unwrap();
+    let created = run_without_user_config(
+        sandbox,
+        &garbage,
+        &[
+            "plugin",
+            "new",
+            "nocfgplug",
+            "--kind",
+            "command",
+            "--dir",
+            parent.to_str().unwrap(),
+        ],
+    );
+    assert_code(&created, 0, "plugin new ignores user config");
+    let dest = parent.join("nocfgplug");
+    assert!(dest.join("plugin.toml").is_file());
+    let checked = run_without_user_config(
+        sandbox,
+        &garbage,
+        &["plugin", "check", dest.to_str().unwrap()],
+    );
+    assert_code(&checked, 0, "plugin check ignores user config");
+    assert!(
+        !combined(&checked).contains("config file not found"),
+        "{}",
+        combined(&checked)
+    );
+    assert!(!combined(&created).contains("cannot locate the user config"));
+    assert!(!combined(&created).contains("cannot locate the plugin directory"));
+}
+
+fn run_without_user_config(sandbox: &Sandbox, config: &Path, args: &[&str]) -> Output {
+    let mut cmd = sandbox.command();
+    cmd.env("DMUXAI_CONFIG", config)
+        .env_remove("DMUXAI_WORKSPACE")
+        .env_remove("HOME")
+        .env_remove("USERPROFILE")
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("XDG_STATE_HOME")
+        .env_remove("DMUXAI_STATE_DIR")
+        .env_remove("DMUXAI_PLUGIN_DIR");
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("execute dmuxai")
 }
 
 // TC-4555
@@ -439,6 +530,10 @@ echo "WORK=${DMUXAI_WORKSPACE-}"
 echo "DIR=${DMUXAI_PLUGIN_DIR-}"
 [ -n "$DMUXAI_WEB_TOKEN" ] && echo LEAK_WEB
 [ -n "$GITHUB_TOKEN" ] && echo LEAK_GH
+[ -n "$GH_TOKEN" ] && echo LEAK_GH_TOKEN
+[ -n "$CI_JOB_TOKEN" ] && echo LEAK_CI_JOB
+[ -n "$DMUXAI_CONFIG" ] && echo LEAK_CONFIG
+[ -n "$DMUXAI_MCP_CONFIG" ] && echo LEAK_MCP
 [ -n "$CANARY_SECRET" ] && echo LEAK_CANARY
 [ -n "$CURSOR_API_KEY" ] && echo LEAK_CURSOR
 [ -n "$OPENAI_API_KEY" ] && echo LEAK_OPENAI
@@ -455,6 +550,10 @@ exit 0
     let extra = [
         ("DMUXAI_WEB_TOKEN", "web-token-value"),
         ("GITHUB_TOKEN", "gh-token-value"),
+        ("GH_TOKEN", "gh-token-should-not-leak"),
+        ("CI_JOB_TOKEN", "ci-job-token-should-not-leak"),
+        ("DMUXAI_CONFIG", "dmuxai-config-should-not-leak"),
+        ("DMUXAI_MCP_CONFIG", "mcp-config-should-not-leak"),
         ("CANARY_SECRET", "canary-value"),
         ("CURSOR_API_KEY", "cursor-key-value"),
         ("OPENAI_API_KEY", "openai-key-value"),
@@ -473,12 +572,20 @@ exit 0
     for leak in [
         "LEAK_WEB",
         "LEAK_GH",
+        "LEAK_GH_TOKEN",
+        "LEAK_CI_JOB",
+        "LEAK_CONFIG",
+        "LEAK_MCP",
         "LEAK_CANARY",
         "LEAK_CURSOR",
         "LEAK_OPENAI",
         "LEAK_HOME",
         "web-token-value",
         "gh-token-value",
+        "gh-token-should-not-leak",
+        "ci-job-token-should-not-leak",
+        "dmuxai-config-should-not-leak",
+        "mcp-config-should-not-leak",
         "canary-value",
         "cursor-key-value",
         "openai-key-value",
@@ -657,6 +764,185 @@ exit 1
     assert!(!masked_text.contains(CHECK_HOOK_SECRET), "{masked_text}");
     assert_eq!(fs::read(sandbox.user_config()).unwrap(), config_before);
     assert!(!sandbox.state().join("trusted-plugins.json").exists());
+
+    // FR-4556: stderr flood before the 64 KiB tail must not hide approvals.forward.
+    let hidden = sandbox.root.join("hideplug");
+    write_plugin(
+        &hidden,
+        "hideplug",
+        "\
+[exec]
+command = [\"./bin\"]
+
+[[provides]]
+kind = \"command\"
+name = \"hideplug\"
+",
+        "bin",
+        "#!/bin/sh\nprintf '%s\\n' '{\"host_api_call\":\"approvals.forward\"}' >&2\ndd if=/dev/zero bs=1024 count=80 status=none | tr '\\0' 'Y' >&2\nprintf '\\n' >&2\nif [ \"$1\" = \"--help\" ]; then echo help; exit 0; fi\necho sample-ok\nexit 0\n",
+    );
+    let hid = sandbox.run(&["plugin", "check", hidden.to_str().unwrap(), "--run"]);
+    assert_code(&hid, 1, "stderr flood hid approvals.forward");
+    assert!(
+        combined(&hid).contains("approvals.forward"),
+        "{}",
+        combined(&hid)
+    );
+
+    // FR-4556: a single line over 64 KiB fails the check.
+    let long = sandbox.root.join("longplug");
+    write_plugin(
+        &long,
+        "longplug",
+        "\
+[exec]
+command = [\"./bin\"]
+
+[[provides]]
+kind = \"command\"
+name = \"longplug\"
+",
+        "bin",
+        "#!/bin/sh\ndd if=/dev/zero bs=1024 count=65 status=none | tr '\\0' 'Z' >&2\nprintf '\\n' >&2\nif [ \"$1\" = \"--help\" ]; then echo help; exit 0; fi\necho sample-ok\nexit 0\n",
+    );
+    let long_out = sandbox.run(&["plugin", "check", long.to_str().unwrap(), "--run"]);
+    assert_code(&long_out, 1, "long stderr line");
+    let long_text = combined(&long_out);
+    assert!(
+        long_text.contains("output exceeded the cap") || long_text.contains("truncated"),
+        "{long_text}"
+    );
+
+    // FR-4556 static rejects.
+    let shell_dir = sandbox.root.join("shellplug");
+    fs::create_dir_all(&shell_dir).unwrap();
+    fs::write(
+        shell_dir.join("plugin.toml"),
+        "\
+protocol = 1
+name = \"shellplug\"
+version = \"0.1.0\"
+description = \"fixture\"
+dmuxai = \">=0.0.1, <99.0.0\"
+[exec]
+command = \"echo hi\"
+
+[[provides]]
+kind = \"command\"
+name = \"shellplug\"
+",
+    )
+    .unwrap();
+    let shell = sandbox.run(&["plugin", "check", shell_dir.to_str().unwrap()]);
+    assert_code(&shell, 1, "shell string");
+    assert!(
+        combined(&shell).contains("shell string"),
+        "{}",
+        combined(&shell)
+    );
+
+    let grant_dir = sandbox.root.join("grantplug");
+    write_plugin(
+        &grant_dir,
+        "grantplug",
+        "\
+[exec]
+command = [\"./bin\"]
+
+[[provides]]
+kind = \"command\"
+name = \"grantplug\"
+
+[permissions]
+host_api = [\"approvals.forward\"]
+",
+        "bin",
+        "#!/bin/sh\nexit 0\n",
+    );
+    let grant = sandbox.run(&["plugin", "check", grant_dir.to_str().unwrap()]);
+    assert_code(&grant, 1, "approvals.forward grant");
+    assert!(
+        combined(&grant).contains("approvals.forward"),
+        "{}",
+        combined(&grant)
+    );
+
+    let reserved_dir = sandbox.root.join("dashboard");
+    write_plugin(
+        &reserved_dir,
+        "dashboard",
+        "\
+[exec]
+command = [\"./bin\"]
+
+[[provides]]
+kind = \"command\"
+name = \"dashboard\"
+",
+        "bin",
+        "#!/bin/sh\nexit 0\n",
+    );
+    let reserved = sandbox.run(&["plugin", "check", reserved_dir.to_str().unwrap()]);
+    assert_code(&reserved, 1, "reserved name");
+    assert!(
+        combined(&reserved).contains("reserved"),
+        "{}",
+        combined(&reserved)
+    );
+
+    let missing_dir = sandbox.root.join("missplug");
+    fs::create_dir_all(&missing_dir).unwrap();
+    fs::write(
+        missing_dir.join("plugin.toml"),
+        "\
+protocol = 1
+name = \"missplug\"
+version = \"0.1.0\"
+description = \"fixture\"
+dmuxai = \">=0.0.1, <99.0.0\"
+[exec]
+command = [\"./missing-bin\"]
+
+[[provides]]
+kind = \"command\"
+name = \"missplug\"
+",
+    )
+    .unwrap();
+    let missing = sandbox.run(&["plugin", "check", missing_dir.to_str().unwrap()]);
+    assert_code(&missing, 1, "missing executable");
+    assert!(
+        combined(&missing).contains("executable"),
+        "{}",
+        combined(&missing)
+    );
+
+    let plain_dir = sandbox.root.join("plainplug");
+    write_plugin(
+        &plain_dir,
+        "plainplug",
+        "\
+[exec]
+command = [\"./bin\"]
+
+[[provides]]
+kind = \"command\"
+name = \"plainplug\"
+",
+        "bin",
+        "#!/bin/sh\nexit 0\n",
+    );
+    let mut plain_perms = fs::metadata(plain_dir.join("bin")).unwrap().permissions();
+    use std::os::unix::fs::PermissionsExt;
+    plain_perms.set_mode(0o644);
+    fs::set_permissions(plain_dir.join("bin"), plain_perms).unwrap();
+    let plain = sandbox.run(&["plugin", "check", plain_dir.to_str().unwrap()]);
+    assert_code(&plain, 1, "non-executable");
+    assert!(
+        combined(&plain).contains("executable"),
+        "{}",
+        combined(&plain)
+    );
 }
 
 // TC-4551

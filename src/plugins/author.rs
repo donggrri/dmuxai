@@ -169,10 +169,27 @@ pub fn scaffold_plugin(
         PluginError::failed(format!("failed to create {}: {error}", dest.display()))
     })?;
     let result = write_skeleton(&dest, name, kind, lang);
-    if result.is_err() && created {
-        let _ = fs::remove_dir_all(&dest);
+    if result.is_err() {
+        // A pre-existing empty directory stays; only the files this call wrote.
+        remove_authored_files(&dest);
+        if created {
+            let _ = fs::remove_dir_all(&dest);
+        }
     }
     result.map(|()| dest)
+}
+
+fn remove_authored_files(dest: &Path) {
+    for name in [
+        "plugin.toml",
+        "plugin.sh",
+        "plugin.py",
+        "README.md",
+        "tests/smoke.sh",
+    ] {
+        let _ = fs::remove_file(dest.join(name));
+    }
+    let _ = fs::remove_dir(dest.join("tests"));
 }
 
 fn write_skeleton(dest: &Path, name: &str, kind: &str, lang: &str) -> Result<(), PluginError> {
@@ -189,6 +206,16 @@ fn write_skeleton(dest: &Path, name: &str, kind: &str, lang: &str) -> Result<(),
     };
     let toml = manifest_toml(name, kind, script_name, &core_range());
     fs::write(dest.join("plugin.toml"), toml).map_err(io_error)?;
+    // Test seam: fail after a partial write into a pre-existing empty directory.
+    if std::env::var("DMUXAI_TEST_PLUGIN_NEW_FAIL_AFTER")
+        .ok()
+        .as_deref()
+        == Some("plugin.toml")
+    {
+        return Err(PluginError::failed(
+            "injected write failure after plugin.toml",
+        ));
+    }
     let script = dest.join(script_name);
     fs::write(&script, body).map_err(io_error)?;
     set_executable(&script).map_err(PluginError::failed)?;
@@ -658,15 +685,19 @@ fn push_captured(
         items.push(Item::fail(label, timeout_detail));
         return;
     }
-    if captured.stdout_truncated || captured.line_truncated {
-        items.push(Item::fail(label, "output exceeded the cap"));
-        return;
-    }
+    // Scan the retained stderr, not only a 64 KiB tail. `limits_for` keeps
+    // stderr up to the stdout cap; hitting that cap or a line over 64 KiB
+    // fails the check so a flood cannot hide `host_api_call` (FR-4556).
     if let Some(route) = forbidden_route(&captured.stdout, &captured.stderr, granted) {
         items.push(Item::fail(
             label,
             format!("forbidden Host API call: {route}"),
         ));
+        return;
+    }
+    if captured.stdout_truncated || captured.line_truncated || stderr_exceeds_cap(&captured.stderr)
+    {
+        items.push(Item::fail(label, "output exceeded the cap"));
         return;
     }
     if captured.exit_code != Some(0) {
@@ -749,8 +780,15 @@ fn hook_fixture() -> Result<Vec<u8>, String> {
 fn limits_for(timeout: Duration) -> CaptureLimits {
     CaptureLimits {
         timeout: Some(timeout),
+        // Keep stderr up to the same total cap as stdout so `host_api_call`
+        // lines before a flood are still scanned (FR-4556).
+        stderr_tail: spawn::STDOUT_CAP,
         ..CaptureLimits::default()
     }
+}
+
+fn stderr_exceeds_cap(stderr: &str) -> bool {
+    stderr.len() >= spawn::STDOUT_CAP || stderr.split('\n').any(|line| line.len() > spawn::LINE_CAP)
 }
 
 fn set_env(env: &mut Vec<(String, String)>, key: &str, value: &str) {
