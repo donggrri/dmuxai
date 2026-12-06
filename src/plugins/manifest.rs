@@ -44,6 +44,7 @@ pub fn reserved_names() -> &'static [&'static str] {
         "interview",
         "mcp",
         "mcp-memory",
+        "memory",
         "models",
         "plugin",
         "run",
