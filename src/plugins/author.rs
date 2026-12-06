@@ -685,17 +685,20 @@ fn push_captured(
         items.push(Item::fail(label, timeout_detail));
         return;
     }
-    // Scan the retained stderr, not only a 64 KiB tail. `limits_for` keeps
-    // stderr up to the stdout cap; hitting that cap or a line over 64 KiB
-    // fails the check so a flood cannot hide `host_api_call` (FR-4556).
-    if let Some(route) = forbidden_route(&captured.stdout, &captured.stderr, granted) {
+    // Scan the raw retained stderr. Masking shrinks text, so a length check on
+    // the masked tail can miss a route that the raw tail dropped (FR-4556).
+    // Printed details still use the masked strings only.
+    if let Some(route) = forbidden_route(&captured.stdout, &captured.stderr_raw, granted) {
         items.push(Item::fail(
             label,
             format!("forbidden Host API call: {route}"),
         ));
         return;
     }
-    if captured.stdout_truncated || captured.line_truncated || stderr_exceeds_cap(&captured.stderr)
+    if captured.stdout_truncated
+        || captured.line_truncated
+        || captured.stderr_truncated
+        || stderr_line_exceeds(&captured.stderr_raw)
     {
         items.push(Item::fail(label, "output exceeded the cap"));
         return;
@@ -780,15 +783,16 @@ fn hook_fixture() -> Result<Vec<u8>, String> {
 fn limits_for(timeout: Duration) -> CaptureLimits {
     CaptureLimits {
         timeout: Some(timeout),
-        // Keep stderr up to the same total cap as stdout so `host_api_call`
-        // lines before a flood are still scanned (FR-4556).
+        // Keep stderr up to the same total cap as stdout so a `host_api_call`
+        // still inside the raw tail is scanned. Overflow is `stderr_truncated`
+        // on the raw bytes, not the masked length (FR-4556).
         stderr_tail: spawn::STDOUT_CAP,
         ..CaptureLimits::default()
     }
 }
 
-fn stderr_exceeds_cap(stderr: &str) -> bool {
-    stderr.len() >= spawn::STDOUT_CAP || stderr.split('\n').any(|line| line.len() > spawn::LINE_CAP)
+fn stderr_line_exceeds(stderr: &str) -> bool {
+    stderr.split('\n').any(|line| line.len() > spawn::LINE_CAP)
 }
 
 fn set_env(env: &mut Vec<(String, String)>, key: &str, value: &str) {

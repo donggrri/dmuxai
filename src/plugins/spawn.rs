@@ -2,7 +2,7 @@
 //!
 //! SPEC-plugins FR-4513, FR-4514, FR-4519, FR-4523, FR-4526, FR-4552.
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::thread;
@@ -47,6 +47,10 @@ pub struct Captured {
     pub stderr: String,
     pub stdout_truncated: bool,
     pub line_truncated: bool,
+    /// Raw stderr exceeded the retained tail, before masking (FR-4556).
+    pub stderr_truncated: bool,
+    /// Retained stderr before masking. Display uses [`Captured::stderr`].
+    pub stderr_raw: String,
 }
 
 #[derive(Debug, Clone)]
@@ -173,6 +177,13 @@ pub fn capture(
 
 /// Like [`capture`], and writes `stdin_bytes` then closes stdin.
 ///
+/// The timeout clock starts before any stdin byte is written. Stdin is fed
+/// from the same poll loop that drains stdout and stderr, so a child that
+/// fills its output pipes without reading cannot stall the capture, and a
+/// blocked write cannot sit outside the timeout (FR-4526). Closing the pipe
+/// after the payload, or a broken pipe when the child exits without reading,
+/// is not an error. There is no writer thread left behind when this returns.
+///
 /// `plugin check --run` uses this to feed fixture hook events (FR-4556).
 pub fn capture_with_stdin(
     program: &Path,
@@ -206,29 +217,45 @@ pub fn capture_with_stdin(
         .spawn()
         .map_err(|error| format!("failed to spawn {}: {error}", program.display()))?;
     let pid = child.id();
-    if let Some(bytes) = stdin_bytes
-        && let Some(mut pipe) = child.stdin.take()
-    {
-        use std::io::Write;
-        let _ = pipe.write_all(bytes);
-    }
+    let mut stdin_pipe = child.stdin.take();
     let mut stdout = child.stdout.take();
     let mut stderr = child.stderr.take();
+    if let Some(pipe) = stdin_pipe.as_ref()
+        && !set_nonblocking(pipe)
+    {
+        drop(stdin_pipe);
+        let _ = finish_group(&mut child, pid, limits.kill_grace);
+        return Err(format!(
+            "failed to set non-blocking stdin for {}",
+            program.display()
+        ));
+    }
     if let Some(pipe) = stdout.as_ref() {
-        set_nonblocking(pipe);
+        let _ = set_nonblocking(pipe);
     }
     if let Some(pipe) = stderr.as_ref() {
-        set_nonblocking(pipe);
+        let _ = set_nonblocking(pipe);
     }
+    // Clock first, then stdin. A full stdout pipe must not block this write.
     let started = Instant::now();
+    let mut stdin_offset = 0usize;
     let mut out = Vec::new();
     let mut err = Vec::new();
     let mut stdout_truncated = false;
     let mut line_truncated = false;
+    let mut stderr_truncated = false;
     let mut line_len = 0usize;
     let mut timed_out = false;
     let mut exit_status = None;
     loop {
+        let close_stdin = match (stdin_bytes, stdin_pipe.as_mut()) {
+            (Some(bytes), Some(pipe)) => write_stdin(pipe, bytes, &mut stdin_offset),
+            _ => false,
+        };
+        if close_stdin {
+            // Drop the write end so the child sees EOF, or after a broken pipe.
+            stdin_pipe = None;
+        }
         if let Some(pipe) = stdout.as_mut() {
             read_stdout(
                 pipe,
@@ -239,8 +266,10 @@ pub fn capture_with_stdin(
                 &mut line_truncated,
             );
         }
-        if let Some(pipe) = stderr.as_mut() {
-            read_tail(pipe, &mut err, limits.stderr_tail);
+        if let Some(pipe) = stderr.as_mut()
+            && read_tail(pipe, &mut err, limits.stderr_tail)
+        {
+            stderr_truncated = true;
         }
         match child.try_wait() {
             Ok(Some(status)) => {
@@ -252,14 +281,17 @@ pub fn capture_with_stdin(
                     &mut stdout_truncated,
                     &mut line_truncated,
                 );
-                if let Some(pipe) = stderr.as_mut() {
-                    read_tail(pipe, &mut err, limits.stderr_tail);
+                if let Some(pipe) = stderr.as_mut()
+                    && read_tail(pipe, &mut err, limits.stderr_tail)
+                {
+                    stderr_truncated = true;
                 }
                 exit_status = Some(status);
                 break;
             }
             Ok(None) => {}
             Err(error) => {
+                drop(stdin_pipe);
                 let _ = finish_group(&mut child, pid, limits.kill_grace);
                 return Err(format!("failed to wait for plugin: {error}"));
             }
@@ -273,6 +305,7 @@ pub fn capture_with_stdin(
         }
         thread::sleep(Duration::from_millis(10));
     }
+    drop(stdin_pipe);
     let reaped = finish_group(&mut child, pid, limits.kill_grace);
     if exit_status.is_none() {
         exit_status = reaped;
@@ -293,7 +326,24 @@ pub fn capture_with_stdin(
         stderr: mask_text(&stderr_text),
         stdout_truncated,
         line_truncated,
+        stderr_truncated,
+        stderr_raw: stderr_text,
     })
+}
+
+/// Writes what the pipe will take. `true` means drop it: the payload is done,
+/// or the child closed stdin. A broken pipe is not a capture error.
+fn write_stdin(pipe: &mut impl Write, bytes: &[u8], offset: &mut usize) -> bool {
+    while *offset < bytes.len() {
+        match pipe.write(&bytes[*offset..]) {
+            Ok(0) => return false,
+            Ok(n) => *offset += n,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return false,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return true,
+        }
+    }
+    true
 }
 
 fn drain(
@@ -377,7 +427,9 @@ fn read_stdout(
     }
 }
 
-fn read_tail(pipe: &mut impl Read, err: &mut Vec<u8>, cap: usize) {
+/// Returns whether raw stderr grew past `cap` (bytes were dropped from the front).
+fn read_tail(pipe: &mut impl Read, err: &mut Vec<u8>, cap: usize) -> bool {
+    let mut truncated = false;
     let mut buf = [0u8; 8192];
     loop {
         match pipe.read(&mut buf) {
@@ -385,6 +437,7 @@ fn read_tail(pipe: &mut impl Read, err: &mut Vec<u8>, cap: usize) {
             Ok(count) => {
                 err.extend_from_slice(&buf[..count]);
                 if err.len() > cap {
+                    truncated = true;
                     let mut skip = err.len() - cap;
                     while skip < err.len() && err[skip] & 0b1100_0000 == 0b1000_0000 {
                         skip += 1;
@@ -397,6 +450,7 @@ fn read_tail(pipe: &mut impl Read, err: &mut Vec<u8>, cap: usize) {
             Err(_) => break,
         }
     }
+    truncated
 }
 
 /// SIGTERM the process group, wait out the grace while any member is still
@@ -509,18 +563,17 @@ pub fn signal_group(pid: u32, signal: i32) {
     }
 }
 
-fn set_nonblocking(pipe: &impl std::os::unix::io::AsRawFd) {
+fn set_nonblocking(pipe: &impl std::os::unix::io::AsRawFd) -> bool {
     #[cfg(unix)]
     unsafe {
         let fd = pipe.as_raw_fd();
         let flags = libc::fcntl(fd, libc::F_GETFL);
-        if flags >= 0 {
-            libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
-        }
+        flags >= 0 && libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) >= 0
     }
     #[cfg(not(unix))]
     {
         let _ = pipe;
+        false
     }
 }
 

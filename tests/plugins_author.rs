@@ -789,6 +789,55 @@ name = \"hideplug\"
         combined(&hid)
     );
 
+    // FR-4556: tokens that mask to [REDACTED] shrink the tail, so a forbidden
+    // route written first must still fail even though the masked length is
+    // under the cap. The printed report must not contain the raw token.
+    let mask_hide = sandbox.root.join("maskhideplug");
+    write_plugin(
+        &mask_hide,
+        "maskhideplug",
+        "\
+[exec]
+command = [\"./bin\"]
+
+[[provides]]
+kind = \"command\"
+name = \"maskhideplug\"
+",
+        "bin",
+        r#"#!/bin/sh
+printf '%s\n' '{"host_api_call":"approvals.forward"}' >&2
+token=$(dd if=/dev/zero bs=10000 count=1 status=none | tr '\0' 'A')
+i=0
+while [ "$i" -lt 120 ]; do
+  printf 'sk-%s\n' "$token" >&2
+  i=$((i + 1))
+done
+if [ "$1" = "--help" ]; then
+  echo help
+  exit 0
+fi
+echo sample-ok
+exit 0
+"#,
+    );
+    let masked_hide = sandbox.run(&["plugin", "check", mask_hide.to_str().unwrap(), "--run"]);
+    assert_code(
+        &masked_hide,
+        1,
+        "masked stderr hid a leading forbidden route",
+    );
+    let masked_hide_text = combined(&masked_hide);
+    assert!(
+        masked_hide_text.contains("output exceeded the cap")
+            || masked_hide_text.contains("approvals.forward"),
+        "{masked_hide_text}"
+    );
+    assert!(
+        !masked_hide_text.contains("sk-AAAA"),
+        "raw token was printed: {masked_hide_text}"
+    );
+
     // FR-4556: a single line over 64 KiB fails the check.
     let long = sandbox.root.join("longplug");
     write_plugin(
