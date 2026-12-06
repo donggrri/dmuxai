@@ -15,6 +15,8 @@ use crate::web::peer_connect::PeerConnectInfo;
 
 pub const CLIENT_HEADER: &str = "x-dmuxai-client";
 pub const FETCH_SITE_HEADER: &str = "sec-fetch-site";
+/// Bot label on `POST /api/prompt` (body field `requester` is the other place).
+pub(crate) const REQUESTER_HEADER: &str = "x-dmuxai-requester";
 pub const SSE_TICKET_TTL_SECS: u64 = 60;
 const MAX_SSE_TICKETS: usize = 256;
 
@@ -400,8 +402,7 @@ pub fn tokenless_write_allowed(headers: &HeaderMap, host_header: &str) -> bool {
     let client = headers.get(CLIENT_HEADER).and_then(|v| v.to_str().ok());
 
     if let Some(origin) = origin {
-        let expected = format!("http://{host_header}");
-        if origin != expected {
+        if !origin_matches_host(origin, host_header) {
             return false;
         }
         if let Some(site) = fetch_site
@@ -419,6 +420,57 @@ pub fn tokenless_write_allowed(headers: &HeaderMap, host_header: &str) -> bool {
     match fetch_site {
         None | Some("same-origin") | Some("none") => true,
         Some(_) => false,
+    }
+}
+
+/// Same `Origin` check as the auth middleware and [`tokenless_write_allowed`]:
+/// the value equals `http://{host}`. `null` never matches.
+pub(crate) fn origin_matches_host(origin: &str, host_header: &str) -> bool {
+    origin != "null" && origin == format!("http://{host_header}")
+}
+
+/// FR-4564 / OQ-4521: a browser composer on `POST /api/prompt`.
+///
+/// True only when `Sec-Fetch-Site` is `same-origin` and `Origin` passes
+/// [`origin_matches_host`]. `X-Dmuxai-Client` is also sent by the dashboard
+/// page, so it is not part of this check. A requester field other than JSON
+/// null or a blank string (body), or a non-empty [`REQUESTER_HEADER`], is a
+/// bot. Numbers, booleans, objects, and arrays count. Anything else,
+/// including missing Fetch Metadata, is not a browser. A local process can
+/// forge these headers; this is a usability guard, and trust stays on a TTY.
+pub(crate) fn browser_composer_prompt(
+    headers: &HeaderMap,
+    host_header: &str,
+    body_requester: Option<&serde_json::Value>,
+) -> bool {
+    if json_requester_present(body_requester)
+        || requester_present(header_text(headers, REQUESTER_HEADER))
+    {
+        return false;
+    }
+    if header_text(headers, FETCH_SITE_HEADER) != Some("same-origin") {
+        return false;
+    }
+    header_text(headers, axum::http::header::ORIGIN.as_str())
+        .is_some_and(|origin| origin_matches_host(origin, host_header))
+}
+
+fn header_text<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers.get(name).and_then(|value| value.to_str().ok())
+}
+
+fn requester_present(value: Option<&str>) -> bool {
+    value.is_some_and(|value| !value.trim().is_empty())
+}
+
+/// OQ-4521 / FR-4564: body `requester` is present unless it is missing, JSON
+/// null, or an empty or whitespace-only string. The value is not a label
+/// here; only `/plugin` reads the resulting browser flag.
+fn json_requester_present(value: Option<&serde_json::Value>) -> bool {
+    match value {
+        None | Some(serde_json::Value::Null) => false,
+        Some(serde_json::Value::String(text)) => !text.trim().is_empty(),
+        Some(_) => true,
     }
 }
 
@@ -1159,5 +1211,71 @@ mod tests {
             .is_ok(),
             "valid token skips peer uid check"
         );
+    }
+
+    // TC-4564 / FR-4564 / OQ-4521
+    #[test]
+    fn tc_4564_browser_composer_classification() {
+        let host = "localhost:7420";
+        let mut headers = HeaderMap::new();
+        assert!(!browser_composer_prompt(&headers, host, None));
+        headers.insert(CLIENT_HEADER, HeaderValue::from_static("1"));
+        assert!(
+            !browser_composer_prompt(&headers, host, None),
+            "X-Dmuxai-Client alone is not a browser"
+        );
+        headers.insert(FETCH_SITE_HEADER, HeaderValue::from_static("same-origin"));
+        assert!(!browser_composer_prompt(&headers, host, None));
+        headers.insert(
+            axum::http::header::ORIGIN,
+            HeaderValue::from_static("http://localhost:7420"),
+        );
+        assert!(browser_composer_prompt(&headers, host, None));
+        assert!(browser_composer_prompt(
+            &headers,
+            host,
+            Some(&serde_json::Value::Null)
+        ));
+        assert!(browser_composer_prompt(
+            &headers,
+            host,
+            Some(&serde_json::Value::String(String::new()))
+        ));
+        assert!(browser_composer_prompt(
+            &headers,
+            host,
+            Some(&serde_json::Value::String("  ".into()))
+        ));
+        assert!(!browser_composer_prompt(
+            &headers,
+            host,
+            Some(&serde_json::Value::String("bot".into()))
+        ));
+        for value in [
+            serde_json::json!(true),
+            serde_json::json!(5),
+            serde_json::json!({}),
+            serde_json::json!([]),
+        ] {
+            assert!(
+                !browser_composer_prompt(&headers, host, Some(&value)),
+                "{value}"
+            );
+        }
+        headers.insert(REQUESTER_HEADER, HeaderValue::from_static("grok"));
+        assert!(!browser_composer_prompt(&headers, host, None));
+        headers.remove(REQUESTER_HEADER);
+        headers.insert(FETCH_SITE_HEADER, HeaderValue::from_static("cross-site"));
+        assert!(!browser_composer_prompt(&headers, host, None));
+        headers.insert(FETCH_SITE_HEADER, HeaderValue::from_static("none"));
+        assert!(!browser_composer_prompt(&headers, host, None));
+        headers.insert(FETCH_SITE_HEADER, HeaderValue::from_static("same-origin"));
+        headers.insert(
+            axum::http::header::ORIGIN,
+            HeaderValue::from_static("http://evil.example"),
+        );
+        assert!(!browser_composer_prompt(&headers, host, None));
+        headers.insert(axum::http::header::ORIGIN, HeaderValue::from_static("null"));
+        assert!(!browser_composer_prompt(&headers, host, None));
     }
 }

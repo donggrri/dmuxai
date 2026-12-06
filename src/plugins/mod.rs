@@ -7,6 +7,7 @@ mod author;
 mod config;
 mod install;
 mod manifest;
+pub mod slash;
 mod spawn;
 mod trust;
 
@@ -850,6 +851,7 @@ fn execute_in(env: &PluginEnv, command: PluginCommand) -> Result<i32, PluginErro
                     sha256,
                     name,
                     replace,
+                    skip_git: false,
                 },
                 &mut prompt,
             )?;
@@ -1106,6 +1108,20 @@ pub fn set_enabled(env: &PluginEnv, name: &str, enabled: bool) -> Result<(), Plu
         return Err(PluginError::usage(format!("unknown plugin '{name}'")));
     }
     config::set_plugin_enabled(&env.user_config, name, enabled).map_err(PluginError::usage)
+}
+
+/// CLI `plugin list` text (FR-4568). Slash output matches this string.
+pub fn list_stdout(env: &PluginEnv) -> Result<String, PluginError> {
+    Ok(list_text(&discover(env)?))
+}
+
+/// CLI `plugin info` text (FR-4568). Slash output matches this string.
+pub fn info_stdout(env: &PluginEnv, name: &str) -> Result<String, PluginError> {
+    let catalog = discover(env)?;
+    let plugin = catalog
+        .by_name(name)
+        .ok_or_else(|| PluginError::usage(format!("unknown plugin '{name}'")))?;
+    Ok(info_text(plugin, &catalog))
 }
 
 pub fn trust_plugin(

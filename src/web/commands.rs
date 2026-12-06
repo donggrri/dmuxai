@@ -167,6 +167,9 @@ pub enum DashboardCommand {
         /// Queue the prompt as a follow-up when a run is active (writable
         /// dashboards only; a read-only one gets the busy refusal).
         allow_queue: bool,
+        /// Browser composer (`Sec-Fetch-Site: same-origin` and an allowed
+        /// `Origin`). Only `/plugin` consults this (OQ-4521).
+        interactive: bool,
         reply: oneshot::Sender<Result<PromptAccepted, RunTodoError>>,
     },
     Session {

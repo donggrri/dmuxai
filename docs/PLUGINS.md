@@ -10,7 +10,19 @@ Permissions are not an OS sandbox and this version has no CPU or memory limits: 
 
 Permissions are informational in this version: they are shown and pinned, not enforced; a plugin can also read core data through the dmuxai ... --json CLI, which is not limited by [permissions].
 
-The `/plugin` slash command is coming next; it will not run plugin check --run.
+The `/plugin` slash command is for an interactive composer. It does not run plugins. See [§ /plugin](#plugin).
+
+## /plugin
+
+`/plugin` creates and manages plugins from the TUI or a browser dashboard composer (`Sec-Fetch-Site: same-origin` and an `Origin` of `http://{Host}`). Any other `POST /api/prompt` (no Fetch Metadata, another site value, no or rejected Origin, or a requester tag), a follow-up queue, `dmuxai run`, `todo run`, and any process with `DMUXAI_RUN_ID`, `DMUXAI_PLUGIN_NAME`, or `DMUXAI_AGENT_PTY` set get "`/plugin` is only available in an interactive composer". `X-Dmuxai-Client` is also sent by the dashboard page, so it does not mean non-browser. A local process can forge those headers; this is a usability guard, and trust stays on a TTY.
+
+Subcommands are `new`, `edit`, `list`, `info`, `install`, `enable`, `disable`, and `check`. `--json` is refused on every subcommand. `trust`, `untrust`, `remove`, and `check --run` stay on the `dmuxai plugin` CLI. `/plugin check` does not run the plugin. `/plugin edit` does not accept `--run`.
+
+`/plugin new <name> [--kind command|hook] <description>` scaffolds into `$XDG_DATA_HOME/dmuxai/plugin-src/<name>/` (default `~/.local/share/dmuxai/plugin-src/<name>/`), makes one local git commit (no network; author and committer are set only in that repo), and runs one agent turn whose working directory is that folder. `*-fast` models are blocked for that turn even when `[models] allow_fast` is on. The source folder must not be a symlink, must stay under the plugin source root, and its `.git` must be a directory (a gitdir file is refused). Before the turn, dmuxai hashes the trust store, its sidecar digest, `plugin-origins.json`, and the user and workspace `dmuxai.toml` first, then the installed plugin directory and every other plugin source folder (each tree has its own cap; too many files fails the command). It also records `git status` in the workspace. Ignored files and `.git` internals of the workspace are not covered. A change outside the source folder fails the command and installs nothing. That check is detection, not prevention: this version does not sandbox the agent. A passing static check installs the plugin untrusted, without its `.git`, and writes `[plugins.<name>] enabled = false`. Trust it in a terminal with `dmuxai plugin trust <name>`, then `/plugin enable <name>`. A failed or cancelled turn, or a failing check, leaves the source folder and installs nothing. An existing source folder or installed plugin with that name is refused; use `/plugin edit`.
+
+`/plugin edit <name> <change>` uses the same turn on that plugin's source folder, then reinstalls with `--replace` (the installed copy still omits `.git`). The plugin becomes untrusted again. The enabled flag is kept and does nothing until a human trusts it on a TTY. A failing check leaves the previous installed version untouched. If the turn changes the installed tree, that copy is restored from a pre-turn backup before the error is returned. Only plugins that have a source folder can be edited. `/plugin install` accepts a path, a tarball, or a git URL.
+
+Created and edited plugins are never executed before that trust. `--kind service` is refused: services are not yet available to third-party plugins.
 
 ## Kinds
 

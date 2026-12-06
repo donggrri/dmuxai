@@ -25,6 +25,9 @@ pub struct InstallOptions {
     pub sha256: Option<String>,
     pub name: Option<String>,
     pub replace: bool,
+    /// Omit `.git` directories while copying. `/plugin new|edit` sets this.
+    /// Trust hashing is unchanged; a CLI path install still copies `.git`.
+    pub skip_git: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,7 +70,15 @@ pub fn install_plugin(
                 .and_then(|name| name.to_str())
                 .map(str::to_owned);
             let origin = format!("path:{}", tree.display());
-            stage_and_commit(env, &tree, &origin, hint.as_deref(), options, prompt, false)
+            stage_and_commit(
+                env,
+                &tree,
+                &origin,
+                hint.as_deref(),
+                options,
+                prompt,
+                options.skip_git,
+            )
         }
         SourceClass::Tarball(path) => install_tarball(env, &path, options, prompt),
     }
@@ -211,7 +222,7 @@ fn install_tarball(
         hint.as_deref(),
         options,
         prompt,
-        false,
+        options.skip_git,
     )?;
     drop(guard);
     Ok(report)
