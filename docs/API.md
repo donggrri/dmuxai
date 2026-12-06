@@ -786,6 +786,20 @@ access.
 Exit codes match the headless agent API: usage `2`, not found `3`, conflict `4`,
 forbidden `5`, validation `1`, internal `6`.
 
+### `dmuxai memory`: memory CLI and trusted write lane (SPEC-grokbot-panel)
+
+The same Obsidian memory as `mcp-memory`, as a plain CLI for any caller (`-C DIR`, `--json` on every verb; not configured -> exit `3`):
+
+| Command | Who | Result |
+| --- | --- | --- |
+| `memory context [--project P]` | anyone | the `<memory>` block |
+| `memory search QUERY [--limit N]` / `memory list [--target X]` | anyone | entries with their id (`e` + 8 hex) |
+| `memory pending` | anyone | queued proposals with `proposedBy` |
+| `memory propose --text T [--target X] [--requester R]` | anyone | queues a proposal for human approval (`proposedBy` = `requester:<R>` or `cli`) |
+| `memory add --text T [--target X]` / `edit --id ID --text T` / `remove --id ID` | trusted requester only | writes the entry directly, no queue |
+
+The write lane needs `--requester R` (or `DMUXAI_REQUESTER`) with `R` in the **user** config `[memory] trusted_requesters = ["grok"]` (default empty; a workspace `dmuxai.toml` value is ignored with a warning), and `DMUXAI_RUN_ID` unset, so an agent child of a dmuxai run cannot use it. Otherwise exit `5`; use `memory propose` instead. The lane never touches `human.md`, keeps the secret filter and the 200-character entry limit, and appends `{ts, requester, op, target, id}` (never the text) to `<memory root>/queue/lane-log.jsonl`. Approve and reject stay human-only (dashboard, `/memory`). Store only repo conventions, decisions with the reason, gotchas, durable repo facts and one-line handoff facts; never secrets, tokens, customer, company or personal data. The filter is a keyword check, not DLP.
+
 ### Memory MCP server
 
 `dmuxai mcp-memory` is a stdio MCP server exposing Obsidian memory tools (`memory_get_context`, `memory_search`, `memory_propose`). DmuxAI does not pass MCP servers to agents; every agent configures MCP tools directly in its own native configuration.

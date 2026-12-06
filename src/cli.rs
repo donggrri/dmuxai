@@ -112,6 +112,8 @@ pub enum AgentCommand {
     },
     /// `self-update [--check] [--version X.Y.Z] [--force] [--json]` (FR-4400).
     SelfUpdate(dmuxai::self_update::Options),
+    /// `memory` read verbs, propose, and the trusted write lane (FR-4459..FR-4463).
+    Memory(MemoryCommand),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -364,8 +366,52 @@ pub struct RunOptions {
     pub request_note: Option<String>,
 }
 
+/// `dmuxai memory` (SPEC-grokbot-panel FR-4459..FR-4463).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MemoryCommand {
+    Context {
+        project: Option<String>,
+        json: bool,
+    },
+    Search {
+        query: String,
+        limit: usize,
+        json: bool,
+    },
+    List {
+        target: Option<String>,
+        json: bool,
+    },
+    Pending {
+        json: bool,
+    },
+    Propose {
+        text: String,
+        target: Option<String>,
+        requester: Option<String>,
+        json: bool,
+    },
+    Add {
+        text: String,
+        target: Option<String>,
+        requester: Option<String>,
+        json: bool,
+    },
+    Edit {
+        id: String,
+        text: String,
+        requester: Option<String>,
+        json: bool,
+    },
+    Remove {
+        id: String,
+        requester: Option<String>,
+        json: bool,
+    },
+}
+
 /// First arguments that select an agent-facing subcommand.
-pub const SUBCOMMANDS: [&str; 16] = [
+pub const SUBCOMMANDS: [&str; 17] = [
     "run",
     "todo",
     "status",
@@ -382,6 +428,7 @@ pub const SUBCOMMANDS: [&str; 16] = [
     "spec-review",
     "interview",
     "self-update",
+    "memory",
 ];
 
 pub const BOARD_USAGE: &str = "\
@@ -1531,6 +1578,50 @@ Options:
   -h, --help               Print help information
 ";
 
+pub const MEMORY_USAGE: &str = "\
+Usage: dmuxai memory <subcommand> [options]
+
+Read shared memory, propose an entry, or write one on the trusted-requester
+lane. -C DIR selects the workspace, like other subcommands.
+
+What may be stored: repo conventions, decisions with the reason, gotchas,
+durable repo facts, one-line handoff facts.
+What must never be stored: secrets, tokens, passwords, API keys, private keys,
+customer or company data, personal data, private chat content, raw logs, long code.
+The filter is a keyword check, not DLP.
+
+Subcommands:
+  context [--project P] [--json]
+                                   Print the <memory> block for the project
+  search QUERY [--limit N] [--json]
+                                   Search entries (limit default 20, maximum 100)
+  list [--target X] [--json]       List entries as id, target, date, text
+  pending [--json]                 List proposals waiting for a person
+  propose --text T [--target X] [--requester R] [--json]
+                                   Queue one proposal (never writes an entry)
+  add --text T [--target X] [--requester R] [--json]
+  edit --id ID --text T [--requester R] [--json]
+  remove --id ID [--requester R] [--json]
+                                   Write lane. The requester (the flag, else
+                                   DMUXAI_REQUESTER) must be listed in the
+                                   user-config [memory] trusted_requesters,
+                                   and DMUXAI_RUN_ID must be unset. Otherwise
+                                   use memory propose.
+
+There is no approve or reject subcommand. A person approves proposals.
+
+Options:
+  --json                   Print machine-readable JSON on stdout
+  --project P              Project section for context
+  --limit N                Search hit limit (default 20, maximum 100)
+  --target X               human.md or projects|decisions|gotchas/<name>.md
+                           (default projects/<project>.md)
+  --text T                 Entry text (one line, at most 200 characters)
+  --id ID                  Entry id printed by memory list
+  --requester R            Requester label (env DMUXAI_REQUESTER; the flag wins)
+  -h, --help               Print help information
+";
+
 /// Subcommand-local help for agent-facing subcommands (FR-2830).
 pub fn subcommand_usage(name: &str) -> Option<&'static str> {
     match name {
@@ -1548,6 +1639,7 @@ pub fn subcommand_usage(name: &str) -> Option<&'static str> {
         "spec-review" => Some(SPEC_REVIEW_USAGE),
         "interview" => Some(INTERVIEW_USAGE),
         "self-update" => Some(SELF_UPDATE_USAGE),
+        "memory" => Some(MEMORY_USAGE),
         _ => None,
     }
 }
@@ -2771,6 +2863,7 @@ pub fn parse(args: &[String]) -> Result<AgentCommand, String> {
         "spec-review" => parse_spec_review(rest).map(AgentCommand::SpecReview),
         "interview" => parse_interview(rest).map(AgentCommand::Interview),
         "board" => parse_board(rest).map(AgentCommand::Board),
+        "memory" => parse_memory(rest).map(AgentCommand::Memory),
         "fanout" => {
             let Some(sub) = rest.first() else {
                 return Err("fanout needs clean".to_owned());
@@ -2790,6 +2883,188 @@ pub fn parse(args: &[String]) -> Result<AgentCommand, String> {
             Ok(AgentCommand::FanoutClean { run_id, all })
         }
         other => Err(format!("unknown subcommand '{other}'")),
+    }
+}
+
+fn parse_memory(args: &[String]) -> Result<MemoryCommand, String> {
+    let Some(sub) = args.first() else {
+        return Err("memory needs a subcommand".to_owned());
+    };
+    let rest = &args[1..];
+    let json_flag = FlagSpec {
+        names: &["--json"],
+        takes_value: false,
+        hidden: false,
+    };
+    let text_flag = FlagSpec {
+        names: &["--text"],
+        takes_value: true,
+        hidden: false,
+    };
+    let target_flag = FlagSpec {
+        names: &["--target"],
+        takes_value: true,
+        hidden: false,
+    };
+    let requester_flag = FlagSpec {
+        names: &["--requester"],
+        takes_value: true,
+        hidden: false,
+    };
+    let flag = |parsed: &ParsedFlags, name: &str| parsed.flags.get(name).cloned().flatten();
+    match sub.as_str() {
+        "context" => {
+            let parsed = parse_flags(
+                rest,
+                &[
+                    FlagSpec {
+                        names: &["--project"],
+                        takes_value: true,
+                        hidden: false,
+                    },
+                    json_flag,
+                ],
+                false,
+            )?;
+            Ok(MemoryCommand::Context {
+                project: flag(&parsed, "--project"),
+                json: parsed.flags.contains_key("--json"),
+            })
+        }
+        "search" => {
+            let parsed = parse_flags(
+                rest,
+                &[
+                    FlagSpec {
+                        names: &["--limit"],
+                        takes_value: true,
+                        hidden: false,
+                    },
+                    json_flag,
+                ],
+                true,
+            )?;
+            if parsed.positionals.is_empty() {
+                return Err("memory search needs a query".to_owned());
+            }
+            if parsed.positionals.len() > 1 {
+                return Err(format!("unexpected argument '{}'", parsed.positionals[1]));
+            }
+            let limit = match flag(&parsed, "--limit") {
+                Some(raw) => {
+                    let limit: usize = raw
+                        .parse()
+                        .map_err(|_| "invalid limit (integer 1-100)".to_owned())?;
+                    if !(1..=100).contains(&limit) {
+                        return Err("invalid limit (integer 1-100)".to_owned());
+                    }
+                    limit
+                }
+                None => 20,
+            };
+            Ok(MemoryCommand::Search {
+                query: parsed.positionals[0].clone(),
+                limit,
+                json: parsed.flags.contains_key("--json"),
+            })
+        }
+        "list" => {
+            let parsed = parse_flags(rest, &[target_flag, json_flag], false)?;
+            Ok(MemoryCommand::List {
+                target: flag(&parsed, "--target"),
+                json: parsed.flags.contains_key("--json"),
+            })
+        }
+        "pending" => {
+            let parsed = parse_flags(rest, &[json_flag], false)?;
+            Ok(MemoryCommand::Pending {
+                json: parsed.flags.contains_key("--json"),
+            })
+        }
+        "propose" => {
+            let parsed = parse_flags(
+                rest,
+                &[text_flag, target_flag, requester_flag, json_flag],
+                false,
+            )?;
+            let Some(text) = flag(&parsed, "--text") else {
+                return Err("memory propose needs --text".to_owned());
+            };
+            Ok(MemoryCommand::Propose {
+                text,
+                target: flag(&parsed, "--target"),
+                requester: flag(&parsed, "--requester"),
+                json: parsed.flags.contains_key("--json"),
+            })
+        }
+        "add" => {
+            let parsed = parse_flags(
+                rest,
+                &[text_flag, target_flag, requester_flag, json_flag],
+                false,
+            )?;
+            let Some(text) = flag(&parsed, "--text") else {
+                return Err("memory add needs --text".to_owned());
+            };
+            Ok(MemoryCommand::Add {
+                text,
+                target: flag(&parsed, "--target"),
+                requester: flag(&parsed, "--requester"),
+                json: parsed.flags.contains_key("--json"),
+            })
+        }
+        "edit" => {
+            let parsed = parse_flags(
+                rest,
+                &[
+                    FlagSpec {
+                        names: &["--id"],
+                        takes_value: true,
+                        hidden: false,
+                    },
+                    text_flag,
+                    requester_flag,
+                    json_flag,
+                ],
+                false,
+            )?;
+            let Some(id) = flag(&parsed, "--id") else {
+                return Err("memory edit needs --id".to_owned());
+            };
+            let Some(text) = flag(&parsed, "--text") else {
+                return Err("memory edit needs --text".to_owned());
+            };
+            Ok(MemoryCommand::Edit {
+                id,
+                text,
+                requester: flag(&parsed, "--requester"),
+                json: parsed.flags.contains_key("--json"),
+            })
+        }
+        "remove" => {
+            let parsed = parse_flags(
+                rest,
+                &[
+                    FlagSpec {
+                        names: &["--id"],
+                        takes_value: true,
+                        hidden: false,
+                    },
+                    requester_flag,
+                    json_flag,
+                ],
+                false,
+            )?;
+            let Some(id) = flag(&parsed, "--id") else {
+                return Err("memory remove needs --id".to_owned());
+            };
+            Ok(MemoryCommand::Remove {
+                id,
+                requester: flag(&parsed, "--requester"),
+                json: parsed.flags.contains_key("--json"),
+            })
+        }
+        other => Err(format!("unknown memory subcommand '{other}'")),
     }
 }
 
@@ -5494,6 +5769,333 @@ fn execute_board_with_caller(
     }
 }
 
+fn memory_is_json(command: &MemoryCommand) -> bool {
+    match command {
+        MemoryCommand::Context { json, .. }
+        | MemoryCommand::Search { json, .. }
+        | MemoryCommand::List { json, .. }
+        | MemoryCommand::Pending { json }
+        | MemoryCommand::Propose { json, .. }
+        | MemoryCommand::Add { json, .. }
+        | MemoryCommand::Edit { json, .. }
+        | MemoryCommand::Remove { json, .. } => *json,
+    }
+}
+
+fn resolve_memory_requester(flag: Option<&str>) -> Result<Option<String>, String> {
+    let (value, source) = if let Some(value) = flag {
+        (value.to_owned(), "--requester")
+    } else if let Some(value) = std::env::var(dmuxai::run_journal::REQUESTER_ENV)
+        .ok()
+        .filter(|value| !value.is_empty())
+    {
+        (value, dmuxai::run_journal::REQUESTER_ENV)
+    } else {
+        return Ok(None);
+    };
+    if !dmuxai::run_journal::valid_requester(&value) {
+        return Err(format!(
+            "invalid {source} '{value}': use 1-32 characters of a-z, 0-9, _ or -, starting with a letter or digit"
+        ));
+    }
+    if value == dmuxai::run_journal::RESERVED_REQUESTER {
+        return Err(format!("{source} 'owner' is reserved"));
+    }
+    Ok(Some(value))
+}
+
+fn ensure_memory_lane<'a>(
+    requester: &'a Option<String>,
+    trusted: &[String],
+) -> Result<&'a str, ApiError> {
+    if std::env::var("DMUXAI_RUN_ID")
+        .ok()
+        .is_some_and(|value| !value.is_empty())
+    {
+        return Err(ApiError::new(
+            exit::FORBIDDEN,
+            "memory write lane is unavailable inside a dmuxai run (DMUXAI_RUN_ID is set); use memory propose",
+        ));
+    }
+    match requester {
+        Some(name) if trusted.iter().any(|item| item == name) => Ok(name.as_str()),
+        Some(name) => Err(ApiError::new(
+            exit::FORBIDDEN,
+            format!("memory write lane refused for '{name}'; use memory propose"),
+        )),
+        None => Err(ApiError::new(
+            exit::FORBIDDEN,
+            "memory write lane needs a trusted requester; use memory propose",
+        )),
+    }
+}
+
+fn memory_failure(error: dmuxai::memory::MemoryError, json: bool) -> i32 {
+    let (code, message) = match &error {
+        dmuxai::memory::MemoryError::Rejected(reason) => (exit::USAGE, reason.to_string()),
+        dmuxai::memory::MemoryError::NotFound(id) => (exit::NOT_FOUND, format!("not found: {id}")),
+        dmuxai::memory::MemoryError::AlreadyDecided(status) => {
+            (exit::CONFLICT, format!("already {status}"))
+        }
+        dmuxai::memory::MemoryError::CorruptQueue(_) | dmuxai::memory::MemoryError::Io(_) => {
+            (exit::FAILED, error.to_string())
+        }
+    };
+    fail(ApiError::new(code, message), json)
+}
+
+fn lane_failure(error: dmuxai::memory::LaneError, json: bool) -> i32 {
+    let code = match &error {
+        dmuxai::memory::LaneError::Rejected(_) | dmuxai::memory::LaneError::HumanTarget => {
+            exit::USAGE
+        }
+        dmuxai::memory::LaneError::NotFound(_) => exit::NOT_FOUND,
+        dmuxai::memory::LaneError::Duplicate => exit::CONFLICT,
+        dmuxai::memory::LaneError::Io(_) | dmuxai::memory::LaneError::Log(_) => exit::FAILED,
+    };
+    let message = match &error {
+        dmuxai::memory::LaneError::Rejected(reason) => reason.to_string(),
+        other => other.to_string(),
+    };
+    fail(ApiError::new(code, message), json)
+}
+
+fn execute_memory(workspace: &Path, command: MemoryCommand) -> i32 {
+    let json = memory_is_json(&command);
+    let settings = DmuxSettings::load(workspace);
+    for warning in &settings.config_warnings {
+        eprintln!("warning: {warning}");
+    }
+    let Some(config) = settings.memory.as_ref() else {
+        return fail(
+            ApiError::new(
+                exit::NOT_FOUND,
+                "memory is not configured: set [memory] vault in dmuxai.toml",
+            ),
+            json,
+        );
+    };
+    let handle = dmuxai::memory::MemoryHandle::from_config(config, workspace);
+    match command {
+        MemoryCommand::Context { project, json } => {
+            let project = project.unwrap_or_else(|| handle.project.clone());
+            let context = handle.store.build_context(&project);
+            if json {
+                print_json(&json!({ "context": context, "project": project }));
+            } else {
+                println!("{context}");
+            }
+            exit::OK
+        }
+        MemoryCommand::Search { query, limit, json } => {
+            let hits = handle.store.search(&query, limit);
+            if json {
+                let rows: Vec<Value> = hits
+                    .iter()
+                    .map(|hit| {
+                        json!({
+                            "id": dmuxai::memory::entry_id(&hit.target, &hit.entry),
+                            "target": hit.target,
+                            "entry": hit.entry,
+                        })
+                    })
+                    .collect();
+                print_json(&json!({ "hits": rows }));
+            } else {
+                for hit in hits {
+                    let id = dmuxai::memory::entry_id(&hit.target, &hit.entry);
+                    println!("{id}\t{}\t{}", hit.target, hit.entry);
+                }
+            }
+            exit::OK
+        }
+        MemoryCommand::List { target, json } => {
+            if let Some(target) = target.as_deref()
+                && dmuxai::memory::Target::parse(target).is_none()
+            {
+                return fail(
+                    ApiError::new(
+                        exit::USAGE,
+                        dmuxai::memory::Rejection::InvalidTarget.to_string(),
+                    ),
+                    json,
+                );
+            }
+            match handle.store.list_entries(target.as_deref()) {
+                Ok(entries) => {
+                    if json {
+                        let rows: Vec<Value> = entries
+                            .iter()
+                            .map(|entry| {
+                                json!({
+                                    "id": entry.id,
+                                    "target": entry.target,
+                                    "date": entry.date,
+                                    "text": entry.text,
+                                })
+                            })
+                            .collect();
+                        print_json(&json!({ "entries": rows }));
+                    } else {
+                        for entry in entries {
+                            println!(
+                                "{}\t{}\t{}\t{}",
+                                entry.id, entry.target, entry.date, entry.text
+                            );
+                        }
+                    }
+                    exit::OK
+                }
+                Err(error) => memory_failure(error, json),
+            }
+        }
+        MemoryCommand::Pending { json } => match handle.store.list_pending() {
+            Ok(pending) => {
+                if json {
+                    print_json(&json!({ "pending": pending }));
+                } else {
+                    for proposal in pending {
+                        let by = proposal.proposed_by.as_deref().unwrap_or("-");
+                        println!(
+                            "{}\t{}\t{by}\t{}",
+                            proposal.id, proposal.target, proposal.text
+                        );
+                    }
+                }
+                exit::OK
+            }
+            Err(error) => memory_failure(error, json),
+        },
+        MemoryCommand::Propose {
+            text,
+            target,
+            requester,
+            json,
+        } => {
+            let requester = match resolve_memory_requester(requester.as_deref()) {
+                Ok(value) => value,
+                Err(message) => return fail(ApiError::new(exit::USAGE, message), json),
+            };
+            let proposed_by = match requester.as_deref() {
+                Some(name) => format!("requester:{name}"),
+                None => "cli".to_owned(),
+            };
+            let target = target.unwrap_or_else(|| handle.project_target());
+            let input = dmuxai::memory::ProposalInput { target, text };
+            match handle.store.propose_by(
+                &handle.project,
+                "cli",
+                &[input],
+                Some(proposed_by.as_str()),
+            ) {
+                Ok(outcome) => {
+                    if let Some(proposal) = outcome.added.first() {
+                        if json {
+                            print_json(&serde_json::to_value(proposal).unwrap_or(Value::Null));
+                        } else {
+                            println!("{}", proposal.id);
+                        }
+                        exit::OK
+                    } else if let Some((_, reason)) = outcome.rejected.first() {
+                        fail(ApiError::new(exit::USAGE, reason.clone()), json)
+                    } else {
+                        fail(ApiError::new(exit::USAGE, "rejected"), json)
+                    }
+                }
+                Err(error) => memory_failure(error, json),
+            }
+        }
+        MemoryCommand::Add {
+            text,
+            target,
+            requester,
+            json,
+        } => {
+            let requester = match resolve_memory_requester(requester.as_deref()) {
+                Ok(value) => value,
+                Err(message) => return fail(ApiError::new(exit::USAGE, message), json),
+            };
+            let name = match ensure_memory_lane(&requester, &config.trusted_requesters) {
+                Ok(name) => name.to_owned(),
+                Err(error) => return fail(error, json),
+            };
+            let target = target.unwrap_or_else(|| handle.project_target());
+            match handle.store.lane_add(&target, &text, &name) {
+                Ok(written) => {
+                    if json {
+                        print_json(&json!({
+                            "id": written.id,
+                            "target": written.target,
+                            "op": "add",
+                        }));
+                    } else {
+                        println!("{}", written.id);
+                    }
+                    exit::OK
+                }
+                Err(error) => lane_failure(error, json),
+            }
+        }
+        MemoryCommand::Edit {
+            id,
+            text,
+            requester,
+            json,
+        } => {
+            let requester = match resolve_memory_requester(requester.as_deref()) {
+                Ok(value) => value,
+                Err(message) => return fail(ApiError::new(exit::USAGE, message), json),
+            };
+            let name = match ensure_memory_lane(&requester, &config.trusted_requesters) {
+                Ok(name) => name.to_owned(),
+                Err(error) => return fail(error, json),
+            };
+            match handle.store.lane_edit(&id, &text, &name) {
+                Ok(written) => {
+                    if json {
+                        print_json(&json!({
+                            "id": written.id,
+                            "target": written.target,
+                            "op": "edit",
+                        }));
+                    } else {
+                        println!("{}", written.id);
+                    }
+                    exit::OK
+                }
+                Err(error) => lane_failure(error, json),
+            }
+        }
+        MemoryCommand::Remove {
+            id,
+            requester,
+            json,
+        } => {
+            let requester = match resolve_memory_requester(requester.as_deref()) {
+                Ok(value) => value,
+                Err(message) => return fail(ApiError::new(exit::USAGE, message), json),
+            };
+            let name = match ensure_memory_lane(&requester, &config.trusted_requesters) {
+                Ok(name) => name.to_owned(),
+                Err(error) => return fail(error, json),
+            };
+            match handle.store.lane_remove(&id, &name) {
+                Ok(written) => {
+                    if json {
+                        print_json(&json!({
+                            "id": written.id,
+                            "target": written.target,
+                            "op": "remove",
+                        }));
+                    }
+                    exit::OK
+                }
+                Err(error) => lane_failure(error, json),
+            }
+        }
+    }
+}
+
 fn fail(error: ApiError, json_out: bool) -> i32 {
     if json_out {
         print_json(&error.to_json());
@@ -5838,6 +6440,7 @@ pub async fn execute(command: AgentCommand) -> i32 {
         }
         AgentCommand::Term(command) => execute_term(&workspace_root, command),
         AgentCommand::Board(command) => execute_board(&workspace_root, command),
+        AgentCommand::Memory(command) => execute_memory(&workspace_root, command),
         AgentCommand::SpecReview(command) => execute_spec_review(command),
         AgentCommand::SelfUpdate(options) => dmuxai::self_update::run(options).await,
         AgentCommand::Interview(command) => {
