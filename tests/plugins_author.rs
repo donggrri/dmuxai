@@ -862,6 +862,67 @@ name = \"longplug\"
         "{long_text}"
     );
 
+    // FR-4556: ANSI around a host_api_call is not strict JSON on raw stderr.
+    // The masked copy strips the escapes, and that hit must fail the check.
+    let ansi = sandbox.root.join("ansiplug");
+    write_plugin(
+        &ansi,
+        "ansiplug",
+        "\
+[exec]
+command = [\"./bin\"]
+
+[[provides]]
+kind = \"command\"
+name = \"ansiplug\"
+",
+        "bin",
+        "#!/bin/sh\nprintf '\\033[31m%s\\033[0m\\n' '{\"host_api_call\":\"approvals.forward\"}' >&2\nif [ \"$1\" = \"--help\" ]; then echo help; exit 0; fi\necho sample-ok\nexit 0\n",
+    );
+    let ansi_out = sandbox.run(&["plugin", "check", ansi.to_str().unwrap(), "--run"]);
+    assert_code(&ansi_out, 1, "ansi-wrapped forbidden route");
+    let ansi_text = combined(&ansi_out);
+    assert!(
+        ansi_text.contains("forbidden Host API call: approvals.forward"),
+        "{ansi_text}"
+    );
+
+    // FR-4556: a route taken from raw stderr is masked and clipped before print.
+    let route_secret = "sk-abcdefghijklmnopqrstuvwxyzabcdefghijklmn";
+    let secret_route = sandbox.root.join("secretrouteplug");
+    write_plugin(
+        &secret_route,
+        "secretrouteplug",
+        "\
+[exec]
+command = [\"./bin\"]
+
+[[provides]]
+kind = \"command\"
+name = \"secretrouteplug\"
+",
+        "bin",
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' '{{\"host_api_call\":\"{route_secret}\"}}' >&2\nif [ \"$1\" = \"--help\" ]; then echo help; exit 0; fi\necho sample-ok\nexit 0\n"
+        ),
+    );
+    let secret_route_out =
+        sandbox.run(&["plugin", "check", secret_route.to_str().unwrap(), "--run"]);
+    assert_code(&secret_route_out, 1, "secret-like route");
+    let secret_route_text = combined(&secret_route_out);
+    assert!(
+        secret_route_text.contains("forbidden Host API call:"),
+        "{secret_route_text}"
+    );
+    assert!(
+        !secret_route_text.contains(route_secret),
+        "raw route token was printed: {secret_route_text}"
+    );
+    assert!(
+        secret_route_text.contains("[REDACTED]"),
+        "{secret_route_text}"
+    );
+
     // FR-4556 static rejects.
     let shell_dir = sandbox.root.join("shellplug");
     fs::create_dir_all(&shell_dir).unwrap();

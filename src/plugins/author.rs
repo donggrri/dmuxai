@@ -685,13 +685,20 @@ fn push_captured(
         items.push(Item::fail(label, timeout_detail));
         return;
     }
-    // Scan the raw retained stderr. Masking shrinks text, so a length check on
-    // the masked tail can miss a route that the raw tail dropped (FR-4556).
-    // Printed details still use the masked strings only.
-    if let Some(route) = forbidden_route(&captured.stdout, &captured.stderr_raw, granted) {
+    // Scan raw retained stderr and the masked copy. Masking strips ANSI and
+    // control characters, so a `host_api_call` wrapped in escapes is valid JSON
+    // only on the masked text. A hit in either fails the check (FR-4556).
+    // The route may come from raw stderr, so mask and clip it before printing.
+    if let Some(route) = forbidden_route(
+        &captured.stdout,
+        &captured.stderr_raw,
+        &captured.stderr,
+        granted,
+    ) {
+        let shown = clip_limit(&spawn::mask_text(&route), 120);
         items.push(Item::fail(
             label,
-            format!("forbidden Host API call: {route}"),
+            format!("forbidden Host API call: {shown}"),
         ));
         return;
     }
@@ -719,8 +726,13 @@ fn push_captured(
     items.push(Item::pass(label, clip(&captured.stdout)));
 }
 
-fn forbidden_route(stdout: &str, stderr: &str, granted: &[String]) -> Option<String> {
-    for text in [stdout, stderr] {
+fn forbidden_route(
+    stdout: &str,
+    stderr_raw: &str,
+    stderr_masked: &str,
+    granted: &[String],
+) -> Option<String> {
+    for text in [stdout, stderr_raw, stderr_masked] {
         for line in text.lines() {
             let Ok(value) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
                 continue;
@@ -801,10 +813,14 @@ fn set_env(env: &mut Vec<(String, String)>, key: &str, value: &str) {
 }
 
 fn clip(text: &str) -> String {
+    clip_limit(text, 400)
+}
+
+fn clip_limit(text: &str, limit: usize) -> String {
     let trimmed = text.trim();
     let mut out = String::new();
     for (index, ch) in trimmed.chars().enumerate() {
-        if index >= 400 {
+        if index >= limit {
             out.push_str("...");
             break;
         }
