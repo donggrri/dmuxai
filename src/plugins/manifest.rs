@@ -831,14 +831,18 @@ const RUNNER_CREDENTIAL_PREFIXES: &[&str] = &[
 /// `ACTIONS_*` carries GitHub Actions runtime tokens. Runner credentials
 /// (`CURSOR_*` including `CURSOR_AUTH_TOKEN`, `ANTHROPIC_*`, `OPENAI_*`,
 /// `GEMINI_*`, `GOOGLE_*`, `XAI_*`, `OPENROUTER_API_KEY`, and OpenCode auth
-/// names) are never passed. Other secret-like names stay passable after the
-/// second trust confirmation.
+/// names) are never passed. CI key material includes `*_API_KEY`,
+/// `*_API_TOKEN`, and the bare names `API_KEY` and `API_TOKEN`. Other
+/// secret-like names stay passable after the second trust confirmation.
 pub fn is_never_passed_env(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
     upper.starts_with("DMUXAI_")
         || upper.starts_with("ACTIONS_")
         || is_runner_credential_env(&upper)
-        || matches!(upper.as_str(), "GITHUB_TOKEN" | "GH_TOKEN")
+        || matches!(
+            upper.as_str(),
+            "GITHUB_TOKEN" | "GH_TOKEN" | "API_KEY" | "API_TOKEN"
+        )
         || (upper.starts_with("CI_") && upper.contains("TOKEN"))
         || upper.ends_with("_API_KEY")
         || upper.ends_with("_API_TOKEN")

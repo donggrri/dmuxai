@@ -316,6 +316,21 @@ fn drain(
     }
 }
 
+/// Drops an incomplete UTF-8 sequence at the end of `buf[start..]`.
+///
+/// A line cut on a byte cap must not keep a partial code unit: lossy decoding
+/// would turn it into U+FFFD. A complete invalid sequence is left as-is.
+fn trim_incomplete_utf8_suffix(buf: &mut Vec<u8>, start: usize) {
+    if start >= buf.len() {
+        return;
+    }
+    if let Err(error) = std::str::from_utf8(&buf[start..])
+        && error.error_len().is_none()
+    {
+        buf.truncate(start + error.valid_up_to());
+    }
+}
+
 fn read_stdout(
     pipe: &mut impl Read,
     out: &mut Vec<u8>,
@@ -340,6 +355,14 @@ fn read_stdout(
                         continue;
                     }
                     if *line_len >= limits.line_cap {
+                        // Drop a split multibyte character once, then keep
+                        // `line_len` above the cap so the rest of the line is
+                        // discarded instead of refilling those bytes.
+                        if *line_len == limits.line_cap {
+                            let start = out.len().saturating_sub(*line_len);
+                            trim_incomplete_utf8_suffix(out, start);
+                            *line_len = limits.line_cap.saturating_add(1);
+                        }
                         *line_truncated = true;
                         continue;
                     }
