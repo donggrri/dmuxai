@@ -2,7 +2,9 @@
 
 Status: in progress
 Spec: [SPEC-plugins.md](../specs/SPEC-plugins.md) (FR/TC-4500..4569; section 7 is the full phase list)
-Approved: Dongjin, t867u (implement), t869u (commit spec and plan), t870u (OQ-4519..4522 defaults)
+Approved: Dongjin, t867u (implement), t869u (commit spec and plan), t870u (OQ-4519..4522 defaults).
+Review: PM/SQA findings of 2026-12-06 are spec section 4.9 (FR-4506..4509, 4519, 4526, 4527) and the PR 2a/2a' split.
+Pending Dongjin: deferring `/plugin new`/`edit` until #355 is fixed, and dropping git URL install for v1; both are done last.
 
 This plan covers only the first plugin phases. The dashboard boundary (PR 1), the built-in
 dashboard plugin (PR 3), hooks at runtime (PR 4), the out-of-process Host API and services
@@ -13,15 +15,16 @@ changes and no dashboard (`src/web`) changes in these phases.
 
 | PR | Branch | Content | Spec rows |
 | --- | --- | --- | --- |
-| A | `feat/plugin-runtime` | this spec and plan, plugin runtime | FR-4500..4505, 4510..4514, 4517, 4520, 4523, 4524, 4548, 4550..4553, 4557, 4558, 4561 |
-| B | `feat/plugin-author-tools` (stacked on A) | author kit and the `/plugin` slash command | FR-4554..4556, 4551 (docs part), 4564..4569 |
+| A (2a) | `feat/plugin-runtime` | this spec and plan, plugin runtime without install | FR-4500..4507, 4509..4514, 4517, 4519, 4520, 4523, 4524, 4526, 4527, 4550..4553, 4557, 4558, 4561 |
+| A' (2a') | `feat/plugin-install` (stacked on A) | `plugin install` and `remove` with hardening; git URL last | FR-4548, 4508 |
+| B (2b, 2c) | `feat/plugin-author-tools` (stacked on A') | author kit and the `/plugin` slash command; `/plugin new`/`edit` last | FR-4554..4556, 4551 (docs part), 4563, 4564..4569 |
 
-PR B is opened against PR A's branch and rebased onto `main` once A is merged. Neither PR is
+Stacked PRs are opened against the previous branch and rebased onto `main` as each one merges. Neither PR is
 merged without Dongjin's explicit OK.
 
 ## Steps
 
-### PR A: plugin runtime (phase 2)
+### PR A: plugin runtime (phase 2a; step 7 install moves to PR A')
 
 1. `src/plugins/` module: manifest parser for `plugin.toml` (`protocol = 1`, name, semver
    version, `dmuxai` range, `[exec] command` argv without a shell, `[[provides]]`, optional
@@ -34,11 +37,16 @@ merged without Dongjin's explicit OK.
 4. Trust store `trusted-plugins.json` in the user state dir (0600, atomic write) pinned to
    manifest and executable SHA-256 plus permissions; trust only on a TTY by typing `yes`;
    any change makes the plugin untrusted again. Source classes builtin/official/third-party
-   and the third-party warning in the prompt, `list` and `info`. (FR-4510..4512, 4517, 4553, 4557)
+   and the third-party warning in the prompt, `list` and `info`. Tree hash over the whole plugin
+   dir and execution from a verified snapshot copy; trust refused in agent contexts
+   (`DMUXAI_RUN_ID`, `DMUXAI_PLUGIN_NAME`, `DMUXAI_AGENT_PTY`); doctor detects trust-store edits.
+   (FR-4506, 4507, 4510..4512, 4517, 4553, 4557)
 5. Spawn: cleared environment rebuilt from the allowlist plus `DMUXAI_PLUGIN_*`,
    `DMUXAI_WORKSPACE`, `DMUXAI_BIN`; never `DMUXAI_WEB_TOKEN`, config paths or keys; own process
-   group, `kill_on_drop`; stderr tail masked and capped in `<state>/plugins/<name>.log`.
-   (FR-4513, 4514, 4523, 4552)
+   group, `kill_on_drop`, SIGTERM then group kill; stdout 1 MiB and 64 KiB line caps; stderr
+   tail masked in `<state>/plugins/<name>.log`; unsupported protocol majors never run;
+   `DMUXAI_PLUGIN_DIR` only in debug/test builds; Windows drives under WSL refused.
+   (FR-4509, 4513, 4514, 4519, 4523, 4526, 4527, 4552)
 6. `command` kind: `dmuxai <word> ...` dispatches to a trusted, enabled, compatible plugin,
    built-ins always win, exit code passthrough, "Plugins:" in help. (FR-4520, 4504)
 7. CLI `dmuxai plugin list|info|install|remove|trust|untrust|enable|disable|doctor` with `--json`
