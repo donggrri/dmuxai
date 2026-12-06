@@ -9,7 +9,7 @@ Goal: let an external orchestrator (Grok Bot first) hand work to dmuxai through 
 | PR | Scope | Requirements | Status |
 | --- | --- | --- | --- |
 | 1 | `--requester` / `--request-note` on runs, manifest fields, `runs list|show`, `/api/runs` | FR-4450..FR-4452 | merged (#445) |
-| 2 | `dmuxai memory` CLI, `[memory] trusted_requesters`, trusted write lane, lane log, `proposedBy` | FR-4459..FR-4463 | this PR |
+| 2 | `dmuxai memory` CLI, `[memory] trusted_requesters`, trusted write lane, lane log, `proposedBy` | FR-4459..FR-4463 | in review |
 | 3 | `GET /api/grokbot`, Grokbot panel, `docs/GROKBOT.md`, shared state base recipe, VISION memory wording | FR-4453..FR-4458, NFR-4464, NFR-4465, FR-4469 | next |
 | 4 (Phase 2) | auto handoff proposal, Memory section in the panel, reply box | FR-4466, UX-4467, UX-4468 | later |
 
