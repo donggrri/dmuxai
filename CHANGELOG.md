@@ -8,6 +8,7 @@ All notable changes to dmuxai are listed here. Versions follow
 
 ### Added
 
+- `@run:<id>` and `@conv:<id>` cite a run or conversation from `dmuxai run`, the TUI, and `POST /api/prompt`. A unique prefix of at least 4 characters resolves; at most 3 references are injected, each clipped to 4000 characters and the block to 12000. The agent sees a masked summary; the stored turn keeps the typed text. The TUI `@` picker inserts a reference. `@<path>` is unchanged (SPEC-session-ref FR-4480..FR-4491).
 - `dmuxai run --requester NAME --request-note TEXT` (env `DMUXAI_REQUESTER` / `DMUXAI_REQUEST_NOTE`; flags win) labels a run with who asked for it and why, for external orchestrators such as Grok Bot. Both are stored in the run manifest (requester `^[a-z0-9][a-z0-9_-]{0,31}$`, `owner` refused; note at most 280 chars, one line, secret-masked), appear in the `--json` outcome, `runs list [--requester R]`, `runs show` and `GET /api/runs`, and never reach agent prompts (SPEC-grokbot-panel FR-4450..FR-4452, PR 1 of the Grokbot panel).
 
 ### Fixed

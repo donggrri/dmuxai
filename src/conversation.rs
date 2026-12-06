@@ -13,7 +13,7 @@ use std::{
 };
 
 use rusqlite::{
-    Connection, OptionalExtension, Transaction, TransactionBehavior, params, types::Type,
+    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params, types::Type,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -1206,9 +1206,47 @@ fn open_once(
     })
 }
 
+/// One read-only open attempt. No migrations and no runtime-session insert.
+fn open_read_only_once(
+    db_path: &Path,
+    workspace_root: &str,
+) -> Result<ConversationEngine, ConversationError> {
+    let connection = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    connection.busy_timeout(Duration::from_millis(50))?;
+    let _ = connection.pragma_update(None, "query_only", "ON");
+    Ok(ConversationEngine {
+        connection,
+        session_id: "read-only".to_owned(),
+        session_closed: true,
+        workspace_root: workspace_root.to_owned(),
+        active_conversation: None,
+        skip_summary_jobs: true,
+    })
+}
+
 impl ConversationEngine {
     pub fn open(db_path: &Path, workspace_root: &Path) -> Result<Self, ConversationError> {
         open_with_retry(db_path, workspace_root, OPEN_RETRY_BUDGET)
+    }
+
+    /// Read-only open for session-reference resolution (FR-4489).
+    ///
+    /// Does not create the file, run migrations, or insert a runtime session.
+    /// `session_closed` is set so dropping the engine does not write. A locked
+    /// database is retried until `budget`, then [`ConversationError::Busy`].
+    pub fn open_read_only(
+        db_path: &Path,
+        workspace_root: &Path,
+        budget: Duration,
+    ) -> Result<Self, ConversationError> {
+        if !db_path.is_file() {
+            return Err(ConversationError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "conversation database does not exist",
+            )));
+        }
+        let workspace_root = normalize_workspace(workspace_root)?;
+        with_busy_retry(budget, || open_read_only_once(db_path, &workspace_root))
     }
 
     /// See [`ConversationEngine::skip_summary_jobs`].
