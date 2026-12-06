@@ -10,7 +10,19 @@ Permissions are not an OS sandbox and this version has no CPU or memory limits: 
 
 Permissions are informational in this version: they are shown and pinned, not enforced; a plugin can also read core data through the dmuxai ... --json CLI, which is not limited by [permissions].
 
-The `/plugin` slash command is coming next; it will not run plugin check --run.
+The `/plugin` slash command is for an interactive composer. It does not run plugins. See [§ /plugin](#plugin).
+
+## /plugin
+
+`/plugin` creates and manages plugins from the TUI or the browser dashboard composer. `dmuxai run`, `todo run`, and any process with `DMUXAI_RUN_ID` or `DMUXAI_PLUGIN_NAME` set get "`/plugin` is only available in an interactive composer".
+
+Subcommands are `new`, `edit`, `list`, `info`, `install`, `enable`, `disable`, and `check`. There is no `--json`. `trust`, `untrust`, `remove`, and `check --run` stay on the `dmuxai plugin` CLI. `/plugin check` does not run the plugin.
+
+`/plugin new <name> [--kind command|hook] <description>` scaffolds into `$XDG_DATA_HOME/dmuxai/plugin-src/<name>/` (default `~/.local/share/dmuxai/plugin-src/<name>/`), makes one local git commit (no network; author and committer are set only in that repo), and runs one agent turn whose working directory is that folder. Before the turn, dmuxai records hashes of the installed plugin directory, every other plugin source folder, the user and workspace `dmuxai.toml`, the trust store, and `git status` in the workspace. A change outside the source folder fails the command and installs nothing. That check is detection, not prevention: this version does not sandbox the agent. A passing static check installs the plugin untrusted and writes `[plugins.<name>] enabled = false`. Trust it in a terminal with `dmuxai plugin trust <name>`, then `/plugin enable <name>`. A failed or cancelled turn, or a failing check, leaves the source folder and installs nothing. An existing source folder or installed plugin with that name is refused; use `/plugin edit`.
+
+`/plugin edit <name> <change>` uses the same turn on that plugin's source folder, then reinstalls with `--replace`. The plugin becomes untrusted again. The enabled flag is kept and does nothing until a human trusts it on a TTY. A failing check leaves the previous installed version untouched. Only plugins that have a source folder can be edited.
+
+Created and edited plugins are never executed before that trust. `--kind service` is refused: services are not yet available to third-party plugins.
 
 ## Kinds
 

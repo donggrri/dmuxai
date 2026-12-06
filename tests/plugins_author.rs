@@ -430,8 +430,9 @@ fn tc_4555_examples_run() {
     assert!(doc.contains("/mnt/"));
     assert!(doc.contains(".dmuxai/web.json"));
     assert!(doc.contains("pins the commit"));
-    assert_eq!(doc.matches("`/plugin`").count(), 1, "{doc}");
-    assert!(doc.contains("coming next"));
+    assert!(doc.contains("## /plugin"), "{doc}");
+    assert!(doc.contains("does not run the plugin"), "{doc}");
+    assert!(doc.contains("detection, not prevention"), "{doc}");
 
     let root = repo("examples/plugins");
     let mut dirs: Vec<PathBuf> = fs::read_dir(&root)

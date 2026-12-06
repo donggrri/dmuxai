@@ -162,6 +162,7 @@ enum SlashAction {
     Memory,
     Skills,
     Interview,
+    Plugin,
     Direct,
     Plan,
 }
@@ -187,7 +188,7 @@ struct SlashCommand {
     action: SlashAction,
 }
 
-const SLASH_COMMANDS: [SlashCommand; 18] = [
+const SLASH_COMMANDS: [SlashCommand; 19] = [
     SlashCommand {
         name: "/agent",
         description: "Switch the active agent",
@@ -277,6 +278,11 @@ const SLASH_COMMANDS: [SlashCommand; 18] = [
         name: "/interview",
         description: "Grill interview: show|accept|done|confirm|cancel|continue",
         action: SlashAction::Interview,
+    },
+    SlashCommand {
+        name: "/plugin",
+        description: "Create and manage plugins",
+        action: SlashAction::Plugin,
     },
 ];
 
@@ -860,6 +866,33 @@ struct PendingSummary {
 }
 
 impl InternalTurn for PendingSummary {
+    fn agent(&self) -> Agent {
+        self.agent
+    }
+
+    fn conversation_id(&self) -> &str {
+        self.conversation_id.as_str()
+    }
+
+    fn turn_id(&self) -> &str {
+        self.turn_id.as_str()
+    }
+}
+
+/// FR-4565 / FR-4566: in-flight `/plugin new` or `/plugin edit` turn.
+struct PendingPluginAuthor {
+    turn: dmuxai::plugins::slash::AuthorTurn,
+    conversation_id: StoredConversationId,
+    turn_id: TurnId,
+    agent: Agent,
+    run_id: String,
+    origin: String,
+    started_ms: u64,
+    runner: String,
+    model: Option<String>,
+}
+
+impl InternalTurn for PendingPluginAuthor {
     fn agent(&self) -> Agent {
         self.agent
     }
@@ -1740,6 +1773,8 @@ pub struct App {
     /// Turn ids in conversation order (updated on restore and turn start).
     conversation_turn_ids: HashMap<StoredConversationId, Vec<StoredTurnId>>,
     pending_summary: Option<PendingSummary>,
+    /// FR-4565: one `/plugin new` or `/plugin edit` authoring turn.
+    pending_plugin_author: Option<PendingPluginAuthor>,
     pending_triage: Option<PendingTriage>,
     pending_plan: Option<PendingPlan>,
     /// SPEC-stage-skills FR-1509: per-task overrides keyed by run id.
@@ -1842,6 +1877,8 @@ pub struct App {
     headless_no_spec_review: bool,
     /// True while `run_headless` drives a run.
     headless_run: bool,
+    /// True only around `submit_prompt` from `submit_dashboard_prompt`.
+    submitting_dashboard_prompt: bool,
     /// FR-3890 (#323): whether the active headless run was explicitly approved
     /// (`--approve-plan` or `--approve-plan-id`).
     headless_approved: bool,
@@ -2609,6 +2646,7 @@ impl App {
             retained_offscreen_activity: HashMap::new(),
             conversation_turn_ids: HashMap::new(),
             pending_summary: None,
+            pending_plugin_author: None,
             pending_triage: None,
             pending_plan: None,
             skill_overrides: HashMap::new(),
@@ -2690,6 +2728,7 @@ impl App {
             graph_node_spec_snapshot: HashMap::new(),
             headless_no_spec_review: false,
             headless_run: false,
+            submitting_dashboard_prompt: false,
             headless_approved: false,
             spec_review_gate: None,
             spec_review_panel: None,
@@ -3384,7 +3423,9 @@ impl App {
         self.allow_multi_runner_graph = false;
         self.set_turn_runner_pin_from_agent(target_agent);
         let tui_draft = mem::replace(&mut self.input, text);
+        self.submitting_dashboard_prompt = true;
         self.submit_prompt();
+        self.submitting_dashboard_prompt = false;
         self.input = tui_draft;
 
         let (prompt_id, message_id) = if display_is_slash {
@@ -3426,6 +3467,13 @@ impl App {
         }
         if self
             .pending_summary
+            .as_ref()
+            .is_some_and(|pending| pending.conversation_id.as_str() == conversation_id)
+        {
+            return true;
+        }
+        if self
+            .pending_plugin_author
             .as_ref()
             .is_some_and(|pending| pending.conversation_id.as_str() == conversation_id)
         {
@@ -5092,6 +5140,9 @@ impl App {
         if self.output_belongs_to_summary(&output) {
             return self.apply_summary_output(output);
         }
+        if self.output_belongs_to_plugin_author(&output) {
+            return self.apply_plugin_author_output(output);
+        }
         if self.output_belongs_to_triage(&output) {
             return self.apply_triage_output(output);
         }
@@ -6027,7 +6078,8 @@ impl App {
     }
 
     fn prepare_outbound(&self, mut request: AgentRequest) -> AgentRequest {
-        if request.turn_id.as_str().starts_with("summary-") {
+        let turn_id = request.turn_id.as_str();
+        if turn_id.starts_with("summary-") || turn_id.starts_with("plugin-") {
             return request;
         }
         if let Some(injection) = &self.session_injection {
@@ -6234,6 +6286,7 @@ impl App {
             SlashAction::Memory => self.memory_command(""),
             SlashAction::Skills => self.skills_command(""),
             SlashAction::Interview => self.interview_command(""),
+            SlashAction::Plugin => self.plugin_command(""),
             SlashAction::Direct => self.push_system("Usage: /direct <prompt>"),
             SlashAction::Plan => self.push_system("Usage: /plan <prompt>"),
         }
@@ -6900,6 +6953,10 @@ impl App {
                 }
                 "/interview" => {
                     self.interview_command(rest);
+                    return;
+                }
+                "/plugin" => {
+                    self.plugin_command(rest);
                     return;
                 }
                 "/plan" | "/direct" if self.grill.is_some() => {
@@ -16748,6 +16805,303 @@ impl App {
         }
     }
 
+    /// FR-4564: `/plugin` in an interactive composer. Headless runs, agent
+    /// runs, and plugin processes are refused before any subcommand.
+    fn plugin_command(&mut self, rest: &str) {
+        if self.headless_run || plugin_process_blocked() {
+            self.push_system(dmuxai::plugins::slash::PLUGIN_INTERACTIVE_ONLY);
+            return;
+        }
+        let rest = rest.trim();
+        if rest.is_empty() {
+            self.push_system(dmuxai::plugins::slash::PLUGIN_SLASH_USAGE);
+            return;
+        }
+        let mut parts = rest.split_whitespace();
+        let Some(command) = parts.next() else {
+            self.push_system(dmuxai::plugins::slash::PLUGIN_SLASH_USAGE);
+            return;
+        };
+        let args = rest[command.len()..].trim();
+        match command {
+            "list" | "info" | "install" | "enable" | "disable" | "check" => {
+                self.plugin_slash_simple(command, args);
+            }
+            "new" => self.plugin_slash_new(args),
+            "edit" => self.plugin_slash_edit(args),
+            "trust" | "untrust" => {
+                self.push_system(dmuxai::plugins::slash::trust_refused());
+            }
+            "remove" => self.push_system(dmuxai::plugins::slash::remove_refused()),
+            _ => self.push_system(dmuxai::plugins::slash::PLUGIN_SLASH_USAGE),
+        }
+    }
+
+    fn plugin_slash_simple(&mut self, command: &str, args: &str) {
+        let env = match self.plugin_env_for_slash() {
+            Ok(env) => env,
+            Err(error) => {
+                self.push_system(error);
+                return;
+            }
+        };
+        let message = match command {
+            "list" => {
+                if !args.is_empty() {
+                    dmuxai::plugins::slash::PLUGIN_SLASH_USAGE.to_owned()
+                } else {
+                    dmuxai::plugins::slash::list_message(&env)
+                }
+            }
+            "info" => dmuxai::plugins::slash::info_message(&env, args),
+            "install" => dmuxai::plugins::slash::install_message(&env, args),
+            "enable" => dmuxai::plugins::slash::enable_message(&env, args),
+            "disable" => dmuxai::plugins::slash::disable_message(&env, args),
+            "check" => dmuxai::plugins::slash::check_message(&env, args),
+            _ => dmuxai::plugins::slash::PLUGIN_SLASH_USAGE.to_owned(),
+        };
+        self.push_system(message);
+    }
+
+    fn plugin_env_for_slash(&self) -> Result<dmuxai::plugins::PluginEnv, String> {
+        let mut env = dmuxai::plugins::PluginEnv::from_process()?;
+        env.workspace = self.workspace_root.clone();
+        Ok(env)
+    }
+
+    /// FR-4565: scaffold, then one agent turn. A refused model does not scaffold.
+    fn plugin_slash_new(&mut self, args: &str) {
+        if !self.plugin_author_ready() {
+            return;
+        }
+        let env = match self.plugin_env_for_slash() {
+            Ok(env) => env,
+            Err(error) => {
+                self.push_system(error);
+                return;
+            }
+        };
+        match dmuxai::plugins::slash::prepare_new(&env, args) {
+            Ok(turn) => self.start_plugin_author_turn(turn),
+            Err(error) => self.push_system(error),
+        }
+    }
+
+    /// FR-4569: one agent turn on an existing source folder.
+    fn plugin_slash_edit(&mut self, args: &str) {
+        if !self.plugin_author_ready() {
+            return;
+        }
+        let env = match self.plugin_env_for_slash() {
+            Ok(env) => env,
+            Err(error) => {
+                self.push_system(error);
+                return;
+            }
+        };
+        match dmuxai::plugins::slash::prepare_edit(&env, args) {
+            Ok(turn) => self.start_plugin_author_turn(turn),
+            Err(error) => self.push_system(error),
+        }
+    }
+
+    fn plugin_author_ready(&mut self) -> bool {
+        if self.pending_plugin_author.is_some() {
+            self.push_system("A plugin authoring turn is already running.");
+            return false;
+        }
+        let agent = self.adapters[self.selected].agent();
+        if self.busy_agents.contains(&agent) {
+            self.push_system("The selected runner is busy.");
+            return false;
+        }
+        if let Some(model) = self
+            .model_catalogs
+            .get(&agent)
+            .and_then(|catalog| catalog.selected.clone())
+        {
+            let runner = runner_name(agent);
+            if let Err(error) = dmuxai::model_policy::validate_model_for_runner(runner, &model) {
+                self.push_system(error);
+                return false;
+            }
+        }
+        true
+    }
+
+    fn start_plugin_author_turn(&mut self, turn: dmuxai::plugins::slash::AuthorTurn) {
+        let agent = self.adapters[self.selected].agent();
+        let Some(slot) = adapter_slot(agent).filter(|slot| *slot < self.adapters.len()) else {
+            let _ = dmuxai::plugins::slash::commit_source(turn.source_dir(), &turn.commit_label());
+            self.push_system(format!(
+                "Runner '{}' is no longer configured; nothing was installed.",
+                self.agent_runner_name(agent)
+            ));
+            return;
+        };
+        let turn_id = TurnId::new(format!("plugin-{}", self.next_internal_turn_id));
+        self.next_internal_turn_id += 1;
+        let request = AgentRequest {
+            conversation_id: ConversationId::new(self.conversation_id.as_str()),
+            turn_id: turn_id.clone(),
+            prompt: turn.prompt().to_owned(),
+            resume_session: None,
+            image_paths: vec![],
+            policy: TurnPolicy::Agent,
+            require_file_edits: false,
+            system_prompt: None,
+            working_directory: Some(turn.source_dir().to_path_buf()),
+        };
+        match self.adapters[slot].send(self.prepare_outbound(request)) {
+            Ok(()) => {
+                let started_ms = unix_ms_now();
+                self.busy_agents.insert(agent);
+                self.run_states.insert(
+                    agent,
+                    RunState::Running {
+                        started_at: Instant::now(),
+                        started_at_ms: started_ms,
+                        node: None,
+                    },
+                );
+                let origin = if self.submitting_dashboard_prompt {
+                    "web_dashboard"
+                } else {
+                    "tui"
+                };
+                let pending = PendingPluginAuthor {
+                    turn,
+                    conversation_id: self.conversation_id.clone(),
+                    turn_id,
+                    agent,
+                    run_id: dmuxai::run_journal::generate_run_id(),
+                    origin: origin.to_owned(),
+                    started_ms,
+                    runner: runner_name(agent).to_owned(),
+                    model: self
+                        .model_catalogs
+                        .get(&agent)
+                        .and_then(|catalog| catalog.selected.clone()),
+                };
+                self.push_system(format!("Authoring plugin {}...", pending.turn.name()));
+                if pending.turn.masked_secret() {
+                    self.push_system(
+                        "A secret in the description was masked before the agent saw it.",
+                    );
+                }
+                self.save_plugin_journal(&pending, "active", None);
+                self.pending_plugin_author = Some(pending);
+            }
+            Err(error) => {
+                let _ =
+                    dmuxai::plugins::slash::commit_source(turn.source_dir(), &turn.commit_label());
+                let detail = dmuxai::run_journal::mask_sensitive_tokens(&error.to_string());
+                self.push_system(format!(
+                    "Could not start plugin authoring: {detail}\nNothing was installed."
+                ));
+            }
+        }
+    }
+
+    fn output_belongs_to_plugin_author(&self, output: &AgentOutput) -> bool {
+        internal_turn::output_belongs(self.pending_plugin_author.as_ref(), output)
+    }
+
+    fn apply_plugin_author_output(&mut self, output: AgentOutput) -> bool {
+        self.observe_activity(output.agent, &output.event, Instant::now());
+        match output.event {
+            AgentEvent::Completed => self.finish_plugin_author(Ok(())),
+            AgentEvent::Cancelled => self.finish_plugin_author(Err("cancelled".to_owned())),
+            AgentEvent::Error(error) => {
+                let detail = dmuxai::run_journal::mask_sensitive_tokens(&error.to_string());
+                self.finish_plugin_author(Err(detail));
+            }
+            _ => {}
+        }
+        true
+    }
+
+    fn finish_plugin_author(&mut self, outcome: Result<(), String>) {
+        let Some(pending) = self.pending_plugin_author.take() else {
+            return;
+        };
+        self.busy_agents.remove(&pending.agent);
+        self.activities.remove(&pending.agent);
+        let cancelled = matches!(outcome.as_ref(), Err(error) if error == "cancelled");
+        self.end_run_state(pending.agent, outcome.is_ok(), cancelled);
+        let env = match self.plugin_env_for_slash() {
+            Ok(env) => env,
+            Err(error) => {
+                self.push_system(error);
+                self.save_plugin_journal(
+                    &pending,
+                    "failed",
+                    Some("plugin environment unavailable".to_owned()),
+                );
+                return;
+            }
+        };
+        let finished = dmuxai::plugins::slash::finish_author(&env, &pending.turn, outcome);
+        self.push_system(finished.message);
+        self.save_plugin_journal(&pending, &finished.status, finished.error_summary);
+    }
+
+    fn save_plugin_journal(
+        &mut self,
+        pending: &PendingPluginAuthor,
+        status: &str,
+        error_summary: Option<String>,
+    ) {
+        let root = match dmuxai::run_journal::repo_runs_dir(&self.workspace_root) {
+            Ok(root) => root,
+            Err(error) => {
+                self.push_system(format!("Could not record the plugin turn: {error}"));
+                return;
+            }
+        };
+        let now = unix_ms_now();
+        let completed_at_ms = if status == "active" { None } else { Some(now) };
+        let duration_ms = completed_at_ms.map(|end| end.saturating_sub(pending.started_ms));
+        let manifest = dmuxai::run_journal::RunManifest {
+            schema_version: 1,
+            run_id: pending.run_id.clone(),
+            origin: pending.origin.clone(),
+            status: status.to_owned(),
+            created_at_ms: pending.started_ms,
+            completed_at_ms,
+            duration_ms,
+            requested_runner: Some(pending.runner.clone()),
+            resolved_runner: Some(pending.runner.clone()),
+            requested_model: pending.model.clone(),
+            resolved_model: pending.model.clone(),
+            dmuxai_version: None,
+            build_commit: None,
+            pid: None,
+            pid_start_time: None,
+            dmuxai_exit_code: None,
+            child_exit_code: None,
+            child_signal: None,
+            error_kind: None,
+            error_summary,
+            links: dmuxai::run_journal::RunLinks {
+                conversation_id: Some(pending.conversation_id.as_str().to_owned()),
+                turn_id: Some(pending.turn_id.as_str().to_owned()),
+                graph_id: None,
+                node_id: None,
+                attempt_index: None,
+            },
+            diagnostics: dmuxai::run_journal::RunDiagnosticsRef::default(),
+            end_summary: None,
+            workspace_root: Some(self.workspace_root.display().to_string()),
+            diff: None,
+            requester: Some("slash:/plugin".to_owned()),
+            request_note: None,
+        };
+        if let Err(error) = dmuxai::run_journal::JournalStore::new(root).save(&manifest) {
+            self.push_system(format!("Could not record the plugin turn: {error}"));
+        }
+    }
+
     /// FR-726: `/memory`, `/memory approve <id>`, `/memory reject <id>`.
     fn memory_command(&mut self, args: &str) {
         let Some(memory) = self.memory.clone() else {
@@ -19640,6 +19994,12 @@ impl App {
         } else {
             format!("{}\n\n{body_trimmed}", todo.title)
         };
+        if let InputKind::Slash { cmd: "/plugin", .. } = input_command::classify(prompt.trim()) {
+            self.push_system(dmuxai::plugins::slash::PLUGIN_INTERACTIVE_ONLY);
+            return Err(RunTodoError::Invalid(
+                dmuxai::plugins::slash::PLUGIN_INTERACTIVE_ONLY.to_owned(),
+            ));
+        }
 
         match mode {
             RunMode::Agent { agent } => self.run_todo_agent(&store, todo_id, &agent, prompt),
@@ -21255,6 +21615,14 @@ impl App {
             .with_selected(Some(preview.cursor.min(matches.len().saturating_sub(1))));
         frame.render_stateful_widget(list, area, &mut state);
     }
+}
+
+fn plugin_process_blocked() -> bool {
+    env_var_nonempty("DMUXAI_RUN_ID") || env_var_nonempty("DMUXAI_PLUGIN_NAME")
+}
+
+fn env_var_nonempty(key: &str) -> bool {
+    std::env::var_os(key).is_some_and(|value| !value.is_empty())
 }
 
 fn unix_ms_now() -> u64 {
@@ -35145,6 +35513,12 @@ out3
             .map(|command| command.name)
             .chain(["/graph"])
         {
+            // FR-4564: `/plugin` is listed from the session snapshot. The
+            // palette already submits unknown commands; a data-parity control
+            // is dashboard work and this change does not touch src/web.
+            if name == "/plugin" {
+                continue;
+            }
             let control = dmuxai::web::parity::control_for(name)
                 .unwrap_or_else(|| panic!("{name} has no dashboard mapping in src/web/parity.rs"));
             assert!(
@@ -46858,6 +47232,721 @@ out3
         assert!(app.session_picker.is_none());
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert!(app.slash_preview.is_none());
+    }
+
+    struct PluginSlashEnv {
+        root: std::path::PathBuf,
+        saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl PluginSlashEnv {
+        fn new() -> Self {
+            let lock = dmuxai::state_path::test_env_lock();
+            let root = std::env::temp_dir().join(format!(
+                "dmuxai-plugin-slash-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos()
+            ));
+            let _ = std::fs::remove_dir_all(&root);
+            for dir in [
+                "home",
+                "config/dmuxai",
+                "state",
+                "data",
+                "plugins",
+                "ws",
+                "githome",
+            ] {
+                std::fs::create_dir_all(root.join(dir)).unwrap();
+            }
+            let keys = [
+                "HOME",
+                "XDG_CONFIG_HOME",
+                "XDG_STATE_HOME",
+                "XDG_DATA_HOME",
+                "DMUXAI_STATE_DIR",
+                "DMUXAI_PLUGIN_DIR",
+                "DMUXAI_DATA_DIR",
+                "DMUXAI_CONFIG",
+                "DMUXAI_WORKSPACE",
+                "DMUXAI_RUN_ID",
+                "DMUXAI_PLUGIN_NAME",
+                "DMUXAI_AGENT_PTY",
+                "DMUXAI_WEB_TOKEN",
+            ];
+            let saved = keys
+                .into_iter()
+                .map(|key| (key, std::env::var_os(key)))
+                .collect();
+            // SAFETY: this guard holds `test_env_lock` until drop, which restores
+            // the previous values before the lock is released.
+            unsafe {
+                std::env::set_var("HOME", root.join("home"));
+                std::env::set_var("XDG_CONFIG_HOME", root.join("config"));
+                std::env::set_var("XDG_STATE_HOME", root.join("state"));
+                std::env::set_var("XDG_DATA_HOME", root.join("data"));
+                std::env::set_var("DMUXAI_STATE_DIR", root.join("state"));
+                std::env::set_var("DMUXAI_PLUGIN_DIR", root.join("plugins"));
+                std::env::set_var("DMUXAI_WORKSPACE", root.join("ws"));
+                for key in [
+                    "DMUXAI_DATA_DIR",
+                    "DMUXAI_CONFIG",
+                    "DMUXAI_RUN_ID",
+                    "DMUXAI_PLUGIN_NAME",
+                    "DMUXAI_AGENT_PTY",
+                    "DMUXAI_WEB_TOKEN",
+                ] {
+                    std::env::remove_var(key);
+                }
+            }
+            let env = Self {
+                root,
+                saved,
+                _lock: lock,
+            };
+            env.git(&env.workspace(), &["init"]);
+            env
+        }
+
+        fn workspace(&self) -> std::path::PathBuf {
+            self.root.join("ws")
+        }
+
+        fn plugins(&self) -> std::path::PathBuf {
+            self.root.join("plugins")
+        }
+
+        fn state(&self) -> std::path::PathBuf {
+            self.root.join("state")
+        }
+
+        fn config_file(&self) -> std::path::PathBuf {
+            self.root.join("config/dmuxai/dmuxai.toml")
+        }
+
+        fn data(&self) -> std::path::PathBuf {
+            self.root.join("data")
+        }
+
+        fn penv(&self) -> dmuxai::plugins::PluginEnv {
+            dmuxai::plugins::PluginEnv {
+                plugin_root: self.plugins(),
+                state_dir: self.state(),
+                user_config: self.config_file(),
+                workspace: self.workspace(),
+                dmuxai_bin: std::env::current_exe()
+                    .unwrap_or_else(|_| std::path::PathBuf::from("dmuxai")),
+                agent: dmuxai::plugins::AgentContext::from_process(),
+            }
+        }
+
+        fn git(&self, dir: &std::path::Path, args: &[&str]) -> String {
+            let mut cmd = std::process::Command::new("git");
+            cmd.arg("-C").arg(dir).args(args);
+            cmd.env_clear()
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("HOME", self.root.join("githome"))
+                .env("PATH", std::env::var_os("PATH").unwrap_or_default());
+            let output = cmd
+                .output()
+                .unwrap_or_else(|error| panic!("git {args:?}: {error}"));
+            if !output.status.success() {
+                panic!(
+                    "git {args:?} failed: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            String::from_utf8_lossy(&output.stdout).into_owned()
+        }
+    }
+
+    impl Drop for PluginSlashEnv {
+        fn drop(&mut self) {
+            for (key, value) in &self.saved {
+                unsafe {
+                    match value {
+                        Some(value) => std::env::set_var(key, value),
+                        None => std::env::remove_var(key),
+                    }
+                }
+            }
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn plugin_app(env: &PluginSlashEnv) -> (App, SentRequests) {
+        let engine =
+            ConversationEngine::open(std::path::Path::new(":memory:"), &env.workspace()).unwrap();
+        let (app, sent, _events) = test_app_with_engine_and_event_sender(engine, env.workspace());
+        (app, sent)
+    }
+
+    fn slash(app: &mut App, text: &str) {
+        app.input = text.to_owned();
+        app.submit_prompt();
+    }
+
+    fn system_text(app: &App) -> String {
+        app.messages
+            .iter()
+            .filter(|message| matches!(message.role, Role::System))
+            .map(|message| message.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn finish_plugin(
+        app: &mut App,
+        sent: &SentRequests,
+        event: AgentEvent,
+        mutate: impl FnOnce(&std::path::Path),
+    ) -> AgentRequest {
+        let (agent, request) = sent.lock().unwrap().last().cloned().expect("plugin turn");
+        let cwd = request.working_directory.clone().expect("source cwd");
+        mutate(&cwd);
+        assert!(app.apply_agent_output(AgentOutput {
+            agent,
+            conversation_id: Some(request.conversation_id.clone()),
+            turn_id: Some(request.turn_id.clone()),
+            event,
+        }));
+        request
+    }
+
+    fn chmod_exec(path: &std::path::Path) {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(path, perms).unwrap();
+    }
+
+    fn write_inside_hook(dir: &std::path::Path) {
+        let script = dir.join("plugin.sh");
+        let mut text = std::fs::read_to_string(&script).unwrap();
+        text.push_str("\n# authored\n");
+        std::fs::write(&script, text).unwrap();
+        chmod_exec(&script);
+    }
+
+    // TC-4564
+    #[test]
+    fn tc_4564_plugin_slash_registered() {
+        assert!(SLASH_COMMANDS.iter().any(|command| {
+            command.name == "/plugin" && command.description == "Create and manage plugins"
+        }));
+        let env = PluginSlashEnv::new();
+        let (mut app, sent) = plugin_app(&env);
+        let view = app.session_view();
+        assert!(
+            view.commands
+                .iter()
+                .any(|command| command.name == "/plugin")
+        );
+
+        slash(&mut app, "/plugin");
+        assert!(
+            last_system(&app).contains("Usage: /plugin"),
+            "{}",
+            last_system(&app)
+        );
+
+        app.submit_dashboard_prompt(
+            "/plugin".to_owned(),
+            None,
+            None,
+            None,
+            Vec::new(),
+            false,
+            None,
+        )
+        .unwrap();
+        assert!(system_text(&app).contains("Usage: /plugin"));
+
+        let before = app.messages.len();
+        slash(&mut app, "//plugin list");
+        let added = app.messages[before..]
+            .iter()
+            .filter(|message| matches!(message.role, Role::System))
+            .map(|message| message.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!added.contains("Usage: /plugin"), "{added}");
+        assert!(
+            !added.contains(dmuxai::plugins::slash::PLUGIN_INTERACTIVE_ONLY),
+            "{added}"
+        );
+        let requests = sent.lock().unwrap();
+        assert!(
+            requests
+                .iter()
+                .any(|(_, request)| request.prompt.contains("/plugin")),
+            "{added}"
+        );
+        drop(requests);
+        assert!(
+            !env.data().join("dmuxai/plugin-src").exists()
+                || env
+                    .data()
+                    .join("dmuxai/plugin-src")
+                    .read_dir()
+                    .unwrap()
+                    .next()
+                    .is_none()
+        );
+
+        app.headless_run = true;
+        app.headless_submit_prompt(&HeadlessRequest {
+            prompt: "/plugin list".to_owned(),
+            agent: None,
+            mode: None,
+            graph: false,
+            approve_plan: false,
+            approve_plan_id: None,
+            allow_sensitive: false,
+            todo_id: None,
+            model: None,
+            no_spec_first: true,
+            no_spec_review: true,
+            plan_only: false,
+            no_grill: true,
+            interview_id: None,
+        })
+        .unwrap();
+        assert!(last_system(&app).contains(dmuxai::plugins::slash::PLUGIN_INTERACTIVE_ONLY));
+        app.headless_run = false;
+
+        unsafe { std::env::set_var("DMUXAI_RUN_ID", "abc123") };
+        slash(&mut app, "/plugin list");
+        assert!(last_system(&app).contains(dmuxai::plugins::slash::PLUGIN_INTERACTIVE_ONLY));
+        unsafe { std::env::remove_var("DMUXAI_RUN_ID") };
+
+        unsafe { std::env::set_var("DMUXAI_PLUGIN_NAME", "other") };
+        slash(&mut app, "/plugin");
+        assert!(last_system(&app).contains(dmuxai::plugins::slash::PLUGIN_INTERACTIVE_ONLY));
+        unsafe { std::env::remove_var("DMUXAI_PLUGIN_NAME") };
+    }
+
+    // TC-4565
+    #[test]
+    fn tc_4565_plugin_new_flow() {
+        let env = PluginSlashEnv::new();
+        let (mut app, sent) = plugin_app(&env);
+        let mut catalog = codex_catalog();
+        catalog.selected = Some("composer-2.5-fast".to_owned());
+        app.model_catalogs.insert(Agent::Codex, catalog);
+        slash(&mut app, "/plugin new fastone --kind command say hello");
+        assert!(last_system(&app).contains("fast"), "{}", last_system(&app));
+        assert!(sent.lock().unwrap().is_empty());
+        assert!(!env.data().join("dmuxai/plugin-src/fastone").exists());
+        app.model_catalogs.remove(&Agent::Codex);
+
+        slash(&mut app, "/plugin new svc --kind service a service");
+        assert!(
+            last_system(&app).contains(dmuxai::plugins::SERVICES_NOT_AVAILABLE),
+            "{}",
+            last_system(&app)
+        );
+        assert!(sent.lock().unwrap().is_empty());
+        assert!(!env.data().join("dmuxai/plugin-src/svc").exists());
+
+        slash(&mut app, "/plugin new goodhook --kind hook write a hook");
+        let request = finish_plugin(&mut app, &sent, AgentEvent::Completed, write_inside_hook);
+        assert_eq!(request.policy, TurnPolicy::Agent);
+        assert!(request.turn_id.as_str().starts_with("plugin-"));
+        let cwd = request.working_directory.clone().unwrap();
+        assert_eq!(cwd, env.data().join("dmuxai/plugin-src/goodhook"));
+        assert!(cwd.join("plugin.toml").is_file());
+        assert_eq!(env.git(&cwd, &["rev-list", "--count", "HEAD"]).trim(), "1");
+        assert_eq!(
+            env.git(&cwd, &["log", "-1", "--format=%an"]).trim(),
+            "dmuxai"
+        );
+        let installed = env.plugins().join("goodhook");
+        assert!(installed.is_dir(), "{}", system_text(&app));
+        let catalog = dmuxai::plugins::discover(&env.penv()).unwrap();
+        let plugin = catalog
+            .plugins
+            .iter()
+            .find(|plugin| plugin.name == "goodhook")
+            .unwrap();
+        assert!(!plugin.trusted);
+        assert!(!plugin.enabled);
+        let config: toml::Value =
+            toml::from_str(&std::fs::read_to_string(env.config_file()).unwrap()).unwrap();
+        assert_eq!(
+            config["plugins"]["goodhook"]["enabled"].as_bool(),
+            Some(false)
+        );
+        let card = system_text(&app);
+        assert!(
+            card.contains(dmuxai::plugins::THIRD_PARTY_WARNING),
+            "{card}"
+        );
+        assert!(card.contains("dmuxai plugin trust goodhook"), "{card}");
+        assert!(card.contains("/plugin enable goodhook"), "{card}");
+        assert_eq!(sent.lock().unwrap().len(), 1);
+
+        slash(&mut app, "/plugin new badturn --kind hook fail this");
+        finish_plugin(
+            &mut app,
+            &sent,
+            AgentEvent::Error(AgentError::provider("boom")),
+            |_| {},
+        );
+        assert!(env.data().join("dmuxai/plugin-src/badturn").is_dir());
+        assert!(!env.plugins().join("badturn").exists());
+        assert!(system_text(&app).contains("Nothing was installed."));
+
+        slash(
+            &mut app,
+            "/plugin new badcheck --kind hook break the manifest",
+        );
+        finish_plugin(&mut app, &sent, AgentEvent::Completed, |dir| {
+            let path = dir.join("plugin.toml");
+            let text = std::fs::read_to_string(&path)
+                .unwrap()
+                .replace("command = [\"./plugin.sh\"]", "command = \"echo hi\"");
+            std::fs::write(&path, text).unwrap();
+        });
+        assert!(env.data().join("dmuxai/plugin-src/badcheck").is_dir());
+        assert!(!env.plugins().join("badcheck").exists());
+        assert!(system_text(&app).contains("static check failed"));
+        assert!(system_text(&app).contains("nothing was installed"));
+
+        let before = sent.lock().unwrap().len();
+        slash(&mut app, "/plugin new goodhook --kind hook again");
+        assert_eq!(sent.lock().unwrap().len(), before);
+        assert!(last_system(&app).contains("edit"), "{}", last_system(&app));
+    }
+
+    // TC-4566
+    #[test]
+    fn tc_4566_plugin_turn_confinement() {
+        let env = PluginSlashEnv::new();
+        let (mut app, sent) = plugin_app(&env);
+        let secret = "sk-abcdefghijklmnopqrstuvwxyz";
+        let web = "ZZWEBTOKEN_SENTINEL_4566";
+        let config_secret = "ZZCONFIG_SENTINEL_4566";
+        let other_body = "ZZOTHER_SENTINEL_4566";
+        let repo_body = "ZZREPO_SENTINEL_4566";
+        unsafe { std::env::set_var("DMUXAI_WEB_TOKEN", web) };
+        std::fs::write(env.config_file(), format!("note = \"{config_secret}\"\n")).unwrap();
+        let other_src = env.data().join("dmuxai/plugin-src/other-src");
+        std::fs::create_dir_all(&other_src).unwrap();
+        std::fs::write(other_src.join("keep.txt"), other_body).unwrap();
+        let other_inst = env.plugins().join("other-inst");
+        std::fs::create_dir_all(&other_inst).unwrap();
+        std::fs::write(other_inst.join("keep.txt"), "installed").unwrap();
+        std::fs::write(env.workspace().join("repo-secret.txt"), repo_body).unwrap();
+
+        slash(
+            &mut app,
+            &format!("/plugin new confined --kind command use {secret} in the plugin"),
+        );
+        let prompt = sent.lock().unwrap().last().unwrap().1.prompt.clone();
+        assert!(prompt.contains("[REDACTED]"), "{prompt}");
+        assert!(!prompt.contains(secret), "{prompt}");
+        assert!(prompt.contains("masked"), "{prompt}");
+        assert!(!prompt.contains(web), "{prompt}");
+        assert!(!prompt.contains(config_secret), "{prompt}");
+        assert!(!prompt.contains(other_body), "{prompt}");
+        assert!(!prompt.contains(repo_body), "{prompt}");
+        let request = finish_plugin(&mut app, &sent, AgentEvent::Completed, |_| {
+            std::fs::write(other_src.join("keep.txt"), "changed-outside").unwrap();
+            std::fs::write(other_inst.join("keep.txt"), "changed-installed").unwrap();
+            std::fs::write(
+                env.config_file(),
+                format!("note = \"{config_secret}\"\n# touched\n"),
+            )
+            .unwrap();
+            std::fs::write(env.workspace().join("sneak.txt"), "sneak").unwrap();
+        });
+        assert_eq!(
+            request.working_directory.as_deref(),
+            Some(env.data().join("dmuxai/plugin-src/confined").as_path())
+        );
+        assert_eq!(request.policy, TurnPolicy::Agent);
+        let systems = system_text(&app);
+        assert!(systems.contains("detection, not prevention"), "{systems}");
+        assert!(systems.contains("other-src"), "{systems}");
+        assert!(systems.contains("other-inst"), "{systems}");
+        assert!(
+            systems.contains(&env.config_file().display().to_string()),
+            "{systems}"
+        );
+        assert!(systems.contains("sneak.txt"), "{systems}");
+        assert!(systems.contains("Nothing was installed."), "{systems}");
+        assert!(!systems.contains(secret), "{systems}");
+        assert!(!env.plugins().join("confined").exists());
+        assert_eq!(sent.lock().unwrap().len(), 1);
+
+        let mut manifests = Vec::new();
+        collect_manifests(&env.data(), &mut manifests);
+        assert!(
+            manifests
+                .iter()
+                .any(|text| text.contains("\"requester\": \"slash:/plugin\"")
+                    && text.contains("\"origin\": \"tui\"")),
+            "{manifests:?}"
+        );
+        assert!(manifests.iter().all(|text| !text.contains(secret)));
+        unsafe { std::env::remove_var("DMUXAI_WEB_TOKEN") };
+    }
+
+    // TC-4567
+    #[test]
+    fn tc_4567_agent_plugin_never_runs_untrusted() {
+        use dmuxai::web::commands::{PlanDecisionAction, SessionCommand};
+        let env = PluginSlashEnv::new();
+        let (mut app, sent) = plugin_app(&env);
+        let marker = env.root.join("ran-marker");
+        slash(
+            &mut app,
+            "/plugin new markerhook --kind hook write a marker",
+        );
+        finish_plugin(&mut app, &sent, AgentEvent::Completed, |dir| {
+            let script = dir.join("plugin.sh");
+            std::fs::write(
+                &script,
+                format!(
+                    "#!/bin/sh\nprintf 'ran\\n' > {}\nexit 0\n",
+                    marker.display()
+                ),
+            )
+            .unwrap();
+            chmod_exec(&script);
+        });
+        assert!(!marker.exists(), "{}", system_text(&app));
+        let penv = env.penv();
+        dmuxai::plugins::set_enabled(&penv, "markerhook", true).unwrap();
+        let command = dmuxai::plugins::prepare_command(&penv, "markerhook").unwrap_err();
+        assert!(
+            command.message.contains("not trusted"),
+            "{}",
+            command.message
+        );
+        let kind = dmuxai::plugins::launch_kind(&penv, "markerhook", "hook").unwrap_err();
+        assert!(kind.message.contains("not trusted"), "{}", kind.message);
+        slash(&mut app, "/plugin check markerhook");
+        assert!(!last_system(&app).contains(dmuxai::plugins::CHECK_RUN_RIGHTS_LINE));
+        assert!(!marker.exists());
+        slash(&mut app, "/plugin check markerhook --run");
+        assert!(last_system(&app).contains("does not run plugins"));
+        assert!(!marker.exists());
+        slash(&mut app, "/plugin trust markerhook");
+        assert!(last_system(&app).contains("not available in chat"));
+        let _ = app.handle_session_command(SessionCommand::PlanDecision {
+            plan_id: "no-such-plan".to_owned(),
+            revision: 0,
+            decision: PlanDecisionAction::Approve,
+            feedback: None,
+        });
+        let trust =
+            std::fs::read_to_string(env.state().join("trusted-plugins.json")).unwrap_or_default();
+        assert!(!trust.contains("markerhook"), "{trust}");
+        assert!(!marker.exists());
+    }
+
+    // TC-4568
+    #[test]
+    fn tc_4568_plugin_slash_mapping() {
+        let env = PluginSlashEnv::new();
+        let (mut app, _sent) = plugin_app(&env);
+        let penv = env.penv();
+        slash(&mut app, "/plugin list");
+        assert_eq!(
+            last_system(&app),
+            dmuxai::plugins::list_stdout(&penv).unwrap()
+        );
+
+        let parent = env.root.join("fixture");
+        std::fs::create_dir_all(&parent).unwrap();
+        let src =
+            dmuxai::plugins::scaffold_plugin(&penv.plugin_root, &parent, "hello", "command", "sh")
+                .unwrap();
+        let marker = env.root.join("hello-marker");
+        std::fs::write(
+            src.join("plugin.sh"),
+            format!(
+                "#!/bin/sh\nprintf 'ran\\n' > {}\nexit 0\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        chmod_exec(&src.join("plugin.sh"));
+        env.git(&src, &["init"]);
+        env.git(&src, &["config", "--local", "user.name", "dmuxai"]);
+        env.git(
+            &src,
+            &["config", "--local", "user.email", "dmuxai@localhost"],
+        );
+        env.git(&src, &["add", "-A"]);
+        env.git(&src, &["commit", "-m", "fixture"]);
+
+        slash(&mut app, &format!("/plugin install {}", src.display()));
+        let installed_msg = last_system(&app);
+        assert!(
+            installed_msg
+                .trim_end()
+                .ends_with("dmuxai plugin trust hello"),
+            "{installed_msg}"
+        );
+        assert!(installed_msg.contains("installed hello"), "{installed_msg}");
+        assert!(!marker.exists(), "{installed_msg}");
+
+        slash(&mut app, "/plugin list");
+        assert_eq!(
+            last_system(&app),
+            dmuxai::plugins::list_stdout(&env.penv()).unwrap()
+        );
+        slash(&mut app, "/plugin info hello");
+        assert_eq!(
+            last_system(&app),
+            dmuxai::plugins::info_stdout(&env.penv(), "hello").unwrap()
+        );
+        slash(&mut app, "/plugin enable hello");
+        let enabled = last_system(&app);
+        assert!(enabled.contains("enabled hello"), "{enabled}");
+        assert!(enabled.contains("will not run until trusted"), "{enabled}");
+        slash(&mut app, "/plugin disable hello");
+        assert_eq!(last_system(&app), "disabled hello\n");
+
+        let report = dmuxai::plugins::check_path(
+            &env.plugins().join("hello"),
+            false,
+            &env.penv().dmuxai_bin,
+        )
+        .unwrap();
+        slash(&mut app, "/plugin check hello");
+        assert_eq!(last_system(&app), report.text);
+        assert!(!last_system(&app).contains(dmuxai::plugins::CHECK_RUN_RIGHTS_LINE));
+        assert!(!marker.exists());
+        slash(&mut app, "/plugin check hello --run");
+        assert!(last_system(&app).contains("does not run plugins"));
+        assert!(!marker.exists());
+    }
+
+    // TC-4569
+    #[test]
+    fn tc_4569_plugin_edit_resets_trust() {
+        let env = PluginSlashEnv::new();
+        let (mut app, sent) = plugin_app(&env);
+
+        slash(&mut app, "/plugin edit dashboard change the dashboard");
+        assert!(
+            last_system(&app).contains("reserved"),
+            "{}",
+            last_system(&app)
+        );
+        slash(&mut app, "/plugin edit run change run");
+        assert!(
+            last_system(&app).contains("reserved"),
+            "{}",
+            last_system(&app)
+        );
+        assert!(sent.lock().unwrap().is_empty());
+
+        let loose = env.root.join("loose");
+        std::fs::create_dir_all(&loose).unwrap();
+        let nosource =
+            dmuxai::plugins::scaffold_plugin(&env.plugins(), &loose, "nosource", "command", "sh")
+                .unwrap();
+        slash(&mut app, &format!("/plugin install {}", nosource.display()));
+        slash(&mut app, "/plugin edit nosource change it");
+        assert!(
+            last_system(&app).contains("source folder"),
+            "{}",
+            last_system(&app)
+        );
+
+        slash(
+            &mut app,
+            "/plugin new keepme --kind hook keep the old build",
+        );
+        finish_plugin(&mut app, &sent, AgentEvent::Completed, write_inside_hook);
+        let mut read = |_: &str| Ok("yes".to_owned());
+        let mut prompt = dmuxai::plugins::TrustPrompt {
+            is_tty: true,
+            read_line: &mut read,
+        };
+        dmuxai::plugins::trust_plugin(&env.penv(), "keepme", &mut prompt).unwrap();
+        let installed_toml = std::fs::read(env.plugins().join("keepme/plugin.toml")).unwrap();
+        slash(&mut app, "/plugin edit keepme break the command");
+        finish_plugin(&mut app, &sent, AgentEvent::Completed, |dir| {
+            let path = dir.join("plugin.toml");
+            let text = std::fs::read_to_string(&path)
+                .unwrap()
+                .replace("command = [\"./plugin.sh\"]", "command = \"echo hi\"");
+            std::fs::write(&path, text).unwrap();
+        });
+        assert_eq!(
+            std::fs::read(env.plugins().join("keepme/plugin.toml")).unwrap(),
+            installed_toml
+        );
+        assert!(system_text(&app).contains("left untouched"));
+        let catalog = dmuxai::plugins::discover(&env.penv()).unwrap();
+        assert!(
+            catalog
+                .plugins
+                .iter()
+                .any(|plugin| plugin.name == "keepme" && plugin.trusted)
+        );
+
+        slash(&mut app, "/plugin new editedhook --kind hook note the hook");
+        finish_plugin(&mut app, &sent, AgentEvent::Completed, write_inside_hook);
+        let mut read = |_: &str| Ok("yes".to_owned());
+        let mut prompt = dmuxai::plugins::TrustPrompt {
+            is_tty: true,
+            read_line: &mut read,
+        };
+        dmuxai::plugins::trust_plugin(&env.penv(), "editedhook", &mut prompt).unwrap();
+        dmuxai::plugins::set_enabled(&env.penv(), "editedhook", true).unwrap();
+        slash(&mut app, "/plugin edit editedhook request state.read");
+        finish_plugin(&mut app, &sent, AgentEvent::Completed, |dir| {
+            let path = dir.join("plugin.toml");
+            let mut text = std::fs::read_to_string(&path).unwrap();
+            text.push_str("\n[permissions]\nhost_api = [\"state.read\"]\n");
+            std::fs::write(&path, text).unwrap();
+        });
+        let systems = system_text(&app);
+        assert!(systems.contains("host_api: +state.read"), "{systems}");
+        let catalog = dmuxai::plugins::discover(&env.penv()).unwrap();
+        let plugin = catalog
+            .plugins
+            .iter()
+            .find(|plugin| plugin.name == "editedhook")
+            .unwrap();
+        assert!(!plugin.trusted, "{systems}");
+        assert!(plugin.enabled, "{systems}");
+        let config: toml::Value =
+            toml::from_str(&std::fs::read_to_string(env.config_file()).unwrap()).unwrap();
+        assert_eq!(
+            config["plugins"]["editedhook"]["enabled"].as_bool(),
+            Some(true)
+        );
+    }
+
+    fn collect_manifests(dir: &std::path::Path, out: &mut Vec<String>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                collect_manifests(&path, out);
+            } else if path.file_name().and_then(|name| name.to_str()) == Some("manifest.json")
+                && let Ok(text) = std::fs::read_to_string(&path)
+            {
+                out.push(text);
+            }
+        }
     }
 }
 
