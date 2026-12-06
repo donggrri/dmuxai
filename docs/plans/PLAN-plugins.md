@@ -4,7 +4,7 @@ Status: in progress
 Spec: [SPEC-plugins.md](../specs/SPEC-plugins.md) (FR/TC-4500..4569; section 7 is the full phase list)
 Approved: Dongjin, t867u (implement), t869u (commit spec and plan), t870u (OQ-4519..4522 defaults).
 Review: PM/SQA findings of 2026-12-06 are spec section 4.9 (FR-4506..4509, 4519, 4526, 4527) and the PR 2a/2a' split.
-Pending Dongjin: deferring `/plugin new`/`edit` until #355 is fixed, and dropping git URL install for v1; both are done last.
+Dongjin (t872): git URL install stays in v1 (hardened, done last in A'); `/plugin new`/`edit` are implemented last in their own PR (C).
 
 This plan covers only the first plugin phases. The dashboard boundary (PR 1), the built-in
 dashboard plugin (PR 3), hooks at runtime (PR 4), the out-of-process Host API and services
@@ -17,7 +17,8 @@ changes and no dashboard (`src/web`) changes in these phases.
 | --- | --- | --- | --- |
 | A (2a) | `feat/plugin-runtime` | this spec and plan, plugin runtime without install | FR-4500..4507, 4509..4514, 4517, 4519, 4520, 4523, 4524, 4526, 4527, 4550..4553, 4557, 4558, 4561 |
 | A' (2a') | `feat/plugin-install` (stacked on A) | `plugin install` and `remove` with hardening; git URL last | FR-4548, 4508 |
-| B (2b, 2c) | `feat/plugin-author-tools` (stacked on A') | author kit and the `/plugin` slash command; `/plugin new`/`edit` last | FR-4554..4556, 4551 (docs part), 4563, 4564..4569 |
+| B (2b) | `feat/plugin-author-tools` (stacked on A') | author kit | FR-4554..4556, 4551 (docs part), 4563 |
+| C (2c) | `feat/plugin-slash` (stacked on B) | the `/plugin` slash command; `new`/`edit` last | FR-4564..4569 |
 
 Stacked PRs are opened against the previous branch and rebased onto `main` as each one merges. Neither PR is
 merged without Dongjin's explicit OK.
@@ -57,7 +58,7 @@ merged without Dongjin's explicit OK.
 9. Fake plugin fixtures under `tests/fixtures/plugins/` and `tests/plugins_*.rs` with the named
    TCs, temp dirs only. README and CHANGELOG. (FR-4561)
 
-### PR B: author kit (phase 2b) and `/plugin` (phase 2c)
+### PR B: author kit (phase 2b), step 4 is PR C (phase 2c)
 
 1. `dmuxai plugin new <name> --kind command|hook|service [--lang sh|python] [--dir DIR]`;
    the service skeleton is refused until PR 5 with the FR-4554 message. (FR-4554)
