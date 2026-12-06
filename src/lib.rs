@@ -32,6 +32,7 @@ pub mod runner_status;
 pub mod runs_view;
 pub mod runtime_env;
 pub mod self_update;
+pub mod session_ref;
 pub mod settings;
 pub mod skills;
 pub mod stage_skills;

@@ -320,12 +320,15 @@ dmuxai status --json                                  # agents (with last_output
 dmuxai runners --json                                 # registered runners, admission, installation and model policy
 dmuxai models [--agent ID] [--json]                   # available models and runner model policy
 dmuxai run "summarize this repo" --agent agy --json   # one-shot; add --progress for live progress, --graph for the planner
+dmuxai run "continue @run:12b3" --agent cursor --json # cite a run or conversation (@conv:<id>); @<path> is unchanged
 dmuxai todo add "Write docs" --body "API.md first"
 dmuxai events --follow --json                         # tail .dmuxai/events.jsonl (agent, activity, node, graph, todo)
 dmuxai runs list --status failed --json               # recorded runs (same fields as GET /api/runs)
 dmuxai runs show <run_id> --json                      # manifest, graph view, approval hint, progress tail, diff
 dmuxai runs show <run_id> --patch                     # masked unified diff only (when captured)
 ```
+
+`@run:<id>` and `@conv:<id>` cite an earlier run or conversation. The id may be exact or a unique prefix of at least 4 characters. A prompt accepts at most 3 references; each summary is clipped to 4000 characters and the injected block to 12000. The block is untrusted history, secret-masked, and is not stored on the turn. `@<path>` file tokens are unchanged.
 
 MCP over stdio exposes the same operations as tools; most clients take a
 command/args pair:

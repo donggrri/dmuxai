@@ -499,6 +499,7 @@ Run one prompt headless and exit.
 
 Arguments:
   <prompt|->               Prompt text to run, or - to read from stdin
+  @run:<id>, @conv:<id>    Cite a run or conversation (max 3; 4000 characters each, 12000 total). @<path> is unchanged.
 
 Options:
   --agent ID               Runner id (cursor-agent, agy, codex, or a custom agent; `cursor` is an alias)
@@ -6753,9 +6754,12 @@ async fn run_and_report(
 ) -> i32 {
     let json_out = options.json;
     match run_headless(workspace_root, &options, prompt, todo_id).await {
-        Ok((outcome, first_seq, last_seq)) => {
+        Ok((outcome, first_seq, last_seq, session_refs)) => {
             if json_out {
                 let mut value = outcome_json(&outcome, first_seq, last_seq);
+                if !session_refs.is_empty() {
+                    value["session_refs"] = json!(session_refs);
+                }
                 // SPEC-grokbot-panel FR-4450: only when the run is tagged.
                 if let Some(requester) = &options.requester {
                     value["requester"] = json!(requester);
@@ -6895,7 +6899,17 @@ async fn run_fanout_headless(
     workspace_root: &Path,
     options: &RunOptions,
     prompt: Option<String>,
-) -> Result<(HeadlessOutcome, u64, u64), ApiError> {
+    session_injection: Option<dmuxai::session_ref::SessionInjection>,
+    session_refs: Vec<dmuxai::session_ref::ResolvedSession>,
+) -> Result<
+    (
+        HeadlessOutcome,
+        u64,
+        u64,
+        Vec<dmuxai::session_ref::ResolvedSession>,
+    ),
+    ApiError,
+> {
     let internal = |e: &dyn std::fmt::Display| ApiError::new(exit::INTERNAL, e.to_string());
     dmuxai::workspace::ensure_directory_writable(workspace_root).map_err(|e| internal(&e))?;
     let mut env = dmuxai::runtime_env::RuntimeEnv::from_process();
@@ -7008,6 +7022,7 @@ async fn run_fanout_headless(
     let hub = headless_dashboard_hub(workspace, sink.clone());
     let mut app = App::new(engine, workspace_root.to_path_buf(), settings.clone())
         .map_err(|error| conversation_open_error(&error))?;
+    app.set_session_injection(session_injection);
     app.attach_dashboard(hub);
     app.set_headless(true);
 
@@ -7056,7 +7071,7 @@ async fn run_fanout_headless(
     write_cleanup.lock().unwrap().take();
     signal_task.abort();
     let last_seq = sink.log().last_seq();
-    Ok((outcome, first_seq, last_seq))
+    Ok((outcome, first_seq, last_seq, session_refs))
 }
 
 /// `run --conversation`: checks the conversation exists in this workspace's
@@ -7099,12 +7114,65 @@ fn conversation_continuation(
     })
 }
 
+struct PreparedRunPrompt {
+    prompt: Option<String>,
+    injection: Option<dmuxai::session_ref::SessionInjection>,
+    refs: Vec<dmuxai::session_ref::ResolvedSession>,
+}
+
+/// FR-4486: expand `@run:` / `@conv:` once, before routing, planning, fan-out,
+/// or a journal entry. A prompt with no reference does not open a store.
+fn prepare_run_prompt(
+    workspace: &Path,
+    prompt: Option<String>,
+) -> Result<PreparedRunPrompt, ApiError> {
+    let Some(text) = prompt else {
+        return Ok(PreparedRunPrompt {
+            prompt: None,
+            injection: None,
+            refs: Vec::new(),
+        });
+    };
+    if dmuxai::session_ref::parse_tokens(&text).is_empty() {
+        return Ok(PreparedRunPrompt {
+            prompt: Some(text),
+            injection: None,
+            refs: Vec::new(),
+        });
+    }
+    match dmuxai::session_ref::expand_in_workspace(workspace, &text) {
+        Ok(expansion) => {
+            let refs = expansion.refs.clone();
+            Ok(PreparedRunPrompt {
+                prompt: Some(text.clone()),
+                injection: Some(dmuxai::session_ref::SessionInjection::from_prompt(
+                    &text, expansion,
+                )),
+                refs,
+            })
+        }
+        Err(error) => Err(ApiError::new(error.exit_code(), error.message().to_owned())),
+    }
+}
+
 async fn run_headless(
     workspace_root: &Path,
     options: &RunOptions,
     prompt: Option<String>,
     todo_id: Option<String>,
-) -> Result<(HeadlessOutcome, u64, u64), ApiError> {
+) -> Result<
+    (
+        HeadlessOutcome,
+        u64,
+        u64,
+        Vec<dmuxai::session_ref::ResolvedSession>,
+    ),
+    ApiError,
+> {
+    let prepared = prepare_run_prompt(workspace_root, prompt)?;
+    let prompt = prepared.prompt;
+    let session_injection = prepared.injection;
+    let session_refs = prepared.refs;
     let internal = |e: &dyn std::fmt::Display| ApiError::new(exit::INTERNAL, e.to_string());
     if options.agents.is_some() {
         if todo_id.is_some() {
@@ -7113,7 +7181,14 @@ async fn run_headless(
                 "todo run does not support --agents".to_owned(),
             ));
         }
-        return run_fanout_headless(workspace_root, options, prompt).await;
+        return run_fanout_headless(
+            workspace_root,
+            options,
+            prompt,
+            session_injection,
+            session_refs,
+        )
+        .await;
     }
     dmuxai::workspace::ensure_directory_writable(workspace_root).map_err(|e| internal(&e))?;
     let mut env = dmuxai::runtime_env::RuntimeEnv::from_process();
@@ -7138,7 +7213,7 @@ async fn run_headless(
                 let outcome =
                     HeadlessOutcome::failure(error.code, id, options.agent.clone(), error.message)
                         .with_error_kind("not_found");
-                return Ok((outcome, 1, 0));
+                return Ok((outcome, 1, 0, session_refs));
             }
             Err(error) => return Err(error),
         },
@@ -7161,6 +7236,7 @@ async fn run_headless(
 
     let mut app = App::new(engine, workspace_root.to_path_buf(), settings)
         .map_err(|error| conversation_open_error(&error))?;
+    app.set_session_injection(session_injection);
     app.attach_dashboard(hub);
     if let Some(continuation) = continuation {
         app.set_headless_continuation(continuation);
@@ -7415,7 +7491,7 @@ async fn run_headless(
     }
 
     let last_seq = sink.log().last_seq();
-    Ok((outcome, first_seq, last_seq))
+    Ok((outcome, first_seq, last_seq, session_refs))
 }
 
 /// MCP backend for `dmuxai mcp`: in-process for reads, a child

@@ -367,6 +367,32 @@ fn graph_stop_notice(reason: &GraphStopReason) -> String {
     }
 }
 
+fn local_slash(text: &str) -> bool {
+    text.starts_with('/') && !text.starts_with("//")
+}
+
+fn session_ref_to_todo_error(error: dmuxai::session_ref::SessionRefError) -> RunTodoError {
+    match error {
+        dmuxai::session_ref::SessionRefError::NotFound(message) => RunTodoError::Missing(message),
+        dmuxai::session_ref::SessionRefError::Usage(message) => RunTodoError::Invalid(message),
+        dmuxai::session_ref::SessionRefError::Busy(message) => RunTodoError::Busy(message),
+    }
+}
+
+fn session_age(updated_at_ms: i64) -> String {
+    let now = unix_ms_now() as i64;
+    let secs = now.saturating_sub(updated_at_ms).max(0) / 1000;
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3_600 {
+        format!("{}m", secs / 60)
+    } else if secs < 86_400 {
+        format!("{}h", secs / 3_600)
+    } else {
+        format!("{}d", secs / 86_400)
+    }
+}
+
 fn run_todo_error_text(error: &RunTodoError) -> String {
     match error {
         RunTodoError::Busy(message)
@@ -1142,6 +1168,17 @@ struct SlashPreview {
     cursor: usize,
 }
 
+struct SessionPickerRow {
+    label: String,
+    insert: String,
+}
+
+struct SessionPicker {
+    at: usize,
+    cursor: usize,
+    rows: Vec<SessionPickerRow>,
+}
+
 #[derive(Clone, Copy)]
 struct UiAreas {
     chat: Rect,
@@ -1760,6 +1797,10 @@ pub struct App {
     agent_picker: Option<AgentPicker>,
     conversation_picker: Option<ConversationPicker>,
     slash_preview: Option<SlashPreview>,
+    /// FR-4487: session-reference block for the current typed prompt. Applied
+    /// only on the adapter prompt; the stored turn keeps the typed text.
+    session_injection: Option<dmuxai::session_ref::SessionInjection>,
+    session_picker: Option<SessionPicker>,
     tool_messages: HashMap<Agent, HashMap<String, usize>>,
     chat_scroll: usize,
     approval_panel_scroll: usize,
@@ -2618,6 +2659,8 @@ impl App {
             agent_picker: None,
             conversation_picker: None,
             slash_preview: None,
+            session_injection: None,
+            session_picker: None,
             tool_messages: HashMap::new(),
             chat_scroll: 0,
             approval_panel_scroll: 0,
@@ -3231,6 +3274,10 @@ impl App {
         let display_text = text.clone();
         let display_is_slash = display_text.starts_with('/') && !display_text.starts_with("//");
         let raw_route = route.clone();
+        // FR-4487: resolve references before the route prefix is added.
+        if !display_is_slash && let Err(error) = self.ensure_session_injection(text.trim()) {
+            return Err(session_ref_to_todo_error(error));
+        }
         let text = Self::preprocess_dashboard_prompt_text(&text, route.as_deref())?;
         if self.plan_gate_blocks_send() && Self::prompt_blocked_by_plan_gate(&text) {
             return Err(RunTodoError::Busy(PLAN_AWAITING_APPROVAL_MSG.to_owned()));
@@ -5236,6 +5283,7 @@ impl App {
             return false;
         }
         let is_graph = self.active_graph_node_for_agent(agent).is_some();
+        let retry = self.prepare_outbound(retry);
         let send_result = if is_graph {
             self.adapters[adapter_index(agent)].send_graph_node(retry.clone())
         } else {
@@ -5805,6 +5853,7 @@ impl App {
         let clean = text.trim_end_matches(['\r', '\n']);
         self.input.push_str(clean);
         self.refresh_slash_preview();
+        self.refresh_session_picker();
         if has_trailing_newline {
             self.submit_prompt();
         }
@@ -5837,6 +5886,10 @@ impl App {
         }
         if self.slash_preview.is_some() {
             self.handle_slash_preview_key(key);
+            return;
+        }
+        if self.session_picker.is_some() {
+            self.handle_session_picker_key(key);
             return;
         }
         if self.handle_spec_review_panel_key(key) {
@@ -5878,6 +5931,7 @@ impl App {
             KeyCode::Backspace => {
                 self.input.pop();
                 self.refresh_slash_preview();
+                self.refresh_session_picker();
             }
             KeyCode::Char(character)
                 if !key
@@ -5886,6 +5940,7 @@ impl App {
             {
                 self.input.push(character);
                 self.refresh_slash_preview();
+                self.refresh_session_picker();
             }
             _ => {}
         }
@@ -5911,6 +5966,7 @@ impl App {
             KeyCode::Backspace => {
                 self.input.pop();
                 self.refresh_slash_preview();
+                self.refresh_session_picker();
             }
             KeyCode::Char(character)
                 if !key
@@ -5919,6 +5975,7 @@ impl App {
             {
                 self.input.push(character);
                 self.refresh_slash_preview();
+                self.refresh_session_picker();
             }
             _ => {}
         }
@@ -5937,6 +5994,207 @@ impl App {
             .map(|preview| preview.cursor.min(matches.len() - 1))
             .unwrap_or(0);
         self.slash_preview = Some(SlashPreview { cursor });
+    }
+
+    fn ensure_session_injection(
+        &mut self,
+        typed: &str,
+    ) -> Result<(), dmuxai::session_ref::SessionRefError> {
+        if dmuxai::session_ref::parse_tokens(typed).is_empty() {
+            self.session_injection = None;
+            return Ok(());
+        }
+        if self
+            .session_injection
+            .as_ref()
+            .is_some_and(|injection| injection.typed == typed)
+        {
+            return Ok(());
+        }
+        let expansion =
+            dmuxai::session_ref::expand_with_engine(&self.engine, &self.workspace_root, typed)?;
+        self.session_injection = Some(dmuxai::session_ref::SessionInjection::from_prompt(
+            typed, expansion,
+        ));
+        Ok(())
+    }
+
+    pub fn set_session_injection(
+        &mut self,
+        injection: Option<dmuxai::session_ref::SessionInjection>,
+    ) {
+        self.session_injection = injection;
+    }
+
+    fn prepare_outbound(&self, mut request: AgentRequest) -> AgentRequest {
+        if request.turn_id.as_str().starts_with("summary-") {
+            return request;
+        }
+        if let Some(injection) = &self.session_injection {
+            request.prompt = injection.apply(&request.prompt);
+        }
+        request
+    }
+
+    fn refresh_session_picker(&mut self) {
+        if self.slash_preview.is_some() {
+            self.session_picker = None;
+            return;
+        }
+        let Some((at, query)) = dmuxai::session_ref::picker_anchor(&self.input) else {
+            self.session_picker = None;
+            return;
+        };
+        let sessions =
+            dmuxai::session_ref::list_recent_with_engine(&self.engine, &self.workspace_root)
+                .unwrap_or_default();
+        let cursor = self
+            .session_picker
+            .as_ref()
+            .map(|picker| picker.cursor)
+            .unwrap_or(0);
+        let rows = dmuxai::session_ref::filter_picker_sessions(&sessions, query)
+            .into_iter()
+            .map(|session| {
+                let known: Vec<&str> = sessions
+                    .iter()
+                    .filter(|item| item.kind == session.kind)
+                    .map(|item| item.id.as_str())
+                    .collect();
+                let short = dmuxai::session_ref::picker_id(&session.id, &known);
+                let id8: String = session.id.chars().take(8).collect();
+                SessionPickerRow {
+                    label: format!(
+                        "{} {id8} {} {}",
+                        session.kind,
+                        session.label,
+                        session_age(session.updated_at_ms)
+                    ),
+                    insert: format!("@{}:{short}", session.kind),
+                }
+            })
+            .collect::<Vec<_>>();
+        let cursor = if rows.is_empty() {
+            0
+        } else {
+            cursor.min(rows.len() - 1)
+        };
+        self.session_picker = Some(SessionPicker { at, cursor, rows });
+    }
+
+    fn handle_session_picker_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => self.session_picker = None,
+            KeyCode::Up => {
+                if let Some(picker) = self.session_picker.as_mut() {
+                    picker.cursor = picker.cursor.saturating_sub(1);
+                }
+            }
+            KeyCode::Down => {
+                if let Some(picker) = self.session_picker.as_mut() {
+                    let last = picker.rows.len().saturating_sub(1);
+                    picker.cursor = (picker.cursor + 1).min(last);
+                }
+            }
+            KeyCode::Enter | KeyCode::Tab | KeyCode::Char('\n') | KeyCode::Char('\r') => {
+                self.insert_session_picker();
+            }
+            KeyCode::Backspace => {
+                self.input.pop();
+                self.refresh_slash_preview();
+                self.refresh_session_picker();
+            }
+            KeyCode::Char(character)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                self.input.push(character);
+                self.refresh_slash_preview();
+                self.refresh_session_picker();
+            }
+            _ => {}
+        }
+    }
+
+    fn insert_session_picker(&mut self) {
+        let Some(picker) = self.session_picker.take() else {
+            return;
+        };
+        let Some(row) = picker.rows.get(picker.cursor) else {
+            self.session_picker = Some(picker);
+            return;
+        };
+        let insert = format!("{} ", row.insert);
+        let at = picker.at.min(self.input.len());
+        self.input.replace_range(at.., &insert);
+    }
+
+    fn draw_session_picker(&self, frame: &mut Frame, picker: &SessionPicker, input_area: Rect) {
+        let shown = if picker.rows.is_empty() {
+            1
+        } else {
+            picker.rows.len()
+        };
+        if input_area.y < 3 || input_area.width < 8 {
+            return;
+        }
+        let height = (shown as u16 + 2).min(input_area.y);
+        if height < 3 {
+            return;
+        }
+        let area = Rect::new(
+            input_area.x,
+            input_area.y.saturating_sub(height),
+            input_area.width.min(72),
+            height,
+        );
+        let colors = self.colors_enabled();
+        let border = colors.then_some(self.settings.theme.border).flatten();
+        let bg = colors.then_some(self.settings.theme.background).flatten();
+        let fg = colors.then_some(self.settings.theme.foreground).flatten();
+        let accent = colors.then_some(self.settings.theme.accent).flatten();
+        frame.render_widget(Clear, area);
+        if let Some(bg) = bg {
+            frame.render_widget(Block::default().style(Style::default().bg(bg)), area);
+        }
+        let items = if picker.rows.is_empty() {
+            vec![ListItem::new("No recent sessions")]
+        } else {
+            picker
+                .rows
+                .iter()
+                .map(|row| ListItem::new(row.label.as_str()))
+                .collect()
+        };
+        let mut block = Block::default().borders(Borders::ALL).title(" Sessions ");
+        if let Some(border) = border {
+            block = block.border_style(Style::default().fg(border));
+        }
+        if let Some(bg) = bg {
+            block = block.style(Style::default().bg(bg));
+        }
+        let highlight_style = if colors {
+            let hl_bg = accent.unwrap_or(Color::Yellow);
+            let hl_fg = dmuxai::theme::text_on(hl_bg);
+            Style::default()
+                .fg(hl_fg)
+                .bg(hl_bg)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+        };
+        let mut list = List::new(items)
+            .block(block)
+            .highlight_style(highlight_style)
+            .highlight_symbol("> ");
+        if let Some(fg) = fg {
+            list = list.style(Style::default().fg(fg));
+        }
+        let selected =
+            (!picker.rows.is_empty()).then_some(picker.cursor.min(picker.rows.len() - 1));
+        let mut state = ListState::default().with_selected(selected);
+        frame.render_stateful_widget(list, area, &mut state);
     }
 
     fn execute_selected_slash_command(&mut self) {
@@ -6518,6 +6776,20 @@ impl App {
             prompt.truncate(prompt.trim_end_matches(['\r', '\n']).len());
         }
         self.slash_preview = None;
+        self.session_picker = None;
+        if local_slash(&prompt) {
+            let body = prompt
+                .split_once(' ')
+                .map(|(_, rest)| rest.trim())
+                .unwrap_or("");
+            let keep = self
+                .session_injection
+                .as_ref()
+                .is_some_and(|injection| injection.typed == body);
+            if !keep {
+                self.session_injection = None;
+            }
+        }
 
         if self.plan_gate_blocks_send() && Self::prompt_blocked_by_plan_gate(&prompt) {
             self.refuse_plan_gate_prompt(prompt);
@@ -6753,6 +7025,12 @@ impl App {
                 }
             },
             InputKind::Plain => {}
+        }
+
+        if let Err(error) = self.ensure_session_injection(&prompt) {
+            self.input = prompt;
+            self.push_system(error.to_string());
+            return;
         }
 
         if !prompt.trim_start().starts_with('/') {
@@ -7182,6 +7460,7 @@ impl App {
         };
 
         let is_graph = self.active_graph_node_for_agent(agent).is_some();
+        let adapter_request = self.prepare_outbound(adapter_request);
         let send_result = if is_graph {
             self.adapters[adapter_index].send_graph_node(adapter_request)
         } else {
@@ -7783,7 +8062,7 @@ impl App {
             system_prompt: None,
             working_directory: None,
         };
-        match self.adapters[slot].send(request) {
+        match self.adapters[slot].send(self.prepare_outbound(request)) {
             Ok(()) => {
                 self.busy_agents.insert(agent);
                 self.run_states.insert(
@@ -8011,7 +8290,7 @@ impl App {
             .todos
             .take_pending_run_id()
             .unwrap_or_else(|| Uuid::new_v4().to_string());
-        match self.adapters[index].send(request) {
+        match self.adapters[index].send(self.prepare_outbound(request)) {
             Ok(()) => {
                 let now = Instant::now();
                 let started_at_ms = unix_ms_now();
@@ -10314,7 +10593,7 @@ impl App {
             self.last_graph_run = Some(planning_run);
         }
         self.push_system(format!("Planning with {runner} {model}…"));
-        match self.adapters[index].send(request) {
+        match self.adapters[index].send(self.prepare_outbound(request)) {
             Ok(()) => {
                 let mut plan_calls = planner_calls.plan;
                 let mut repair_calls = planner_calls.repair;
@@ -11403,7 +11682,7 @@ impl App {
             system_prompt: None,
             working_directory: None,
         };
-        match self.adapters[index].send(request) {
+        match self.adapters[index].send(self.prepare_outbound(request)) {
             Ok(()) => {
                 if let Some(session) = self.graph_session.as_mut() {
                     let run = session.run_mut();
@@ -11638,7 +11917,7 @@ impl App {
         let now = Instant::now();
         pending.started = now;
         pending.last_event = now;
-        match self.adapters[index].send(request) {
+        match self.adapters[index].send(self.prepare_outbound(request)) {
             Ok(()) => {
                 self.busy_agents.insert(pending.agent);
                 self.run_states.insert(
@@ -11688,7 +11967,7 @@ impl App {
         let now = Instant::now();
         pending.started = now;
         pending.last_event = now;
-        match self.adapters[index].send(request) {
+        match self.adapters[index].send(self.prepare_outbound(request)) {
             Ok(()) => {
                 self.busy_agents.insert(pending.agent);
                 self.run_states.insert(
@@ -11727,7 +12006,7 @@ impl App {
         let now = Instant::now();
         pending.started = now;
         pending.last_event = now;
-        match self.adapters[index].send(request) {
+        match self.adapters[index].send(self.prepare_outbound(request)) {
             Ok(()) => {
                 self.busy_agents.insert(pending.agent);
                 self.run_states.insert(
@@ -18065,7 +18344,7 @@ impl App {
         if let Some(dir) = write_worktree {
             adapter_request.working_directory = Some(dir.to_path_buf());
         }
-        let send_result = self.adapters[index].send(adapter_request);
+        let send_result = self.adapters[index].send(self.prepare_outbound(adapter_request));
         self.fanout_restore_main_conversation(&saved_main);
         if let Err(error) = send_result {
             return fail(
@@ -19587,6 +19866,8 @@ impl App {
             self.draw_agent_picker(frame, picker);
         } else if let Some(preview) = &self.slash_preview {
             self.draw_slash_preview(frame, preview, areas.input);
+        } else if let Some(picker) = &self.session_picker {
+            self.draw_session_picker(frame, picker, areas.input);
         }
     }
 
@@ -46247,6 +46528,336 @@ out3
                 .as_deref(),
             Some("config")
         );
+    }
+
+    struct DataDirGuard {
+        prev: Option<std::ffi::OsString>,
+        _lock: std::sync::MutexGuard<'static, ()>,
+        _dir: tempfile::TempDir,
+    }
+
+    impl DataDirGuard {
+        fn enter() -> Self {
+            let lock = dmuxai::state_path::test_env_lock();
+            let dir = tempfile::tempdir().unwrap();
+            let prev = std::env::var_os("DMUXAI_DATA_DIR");
+            unsafe { std::env::set_var("DMUXAI_DATA_DIR", dir.path()) };
+            Self {
+                prev,
+                _lock: lock,
+                _dir: dir,
+            }
+        }
+    }
+
+    impl Drop for DataDirGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match &self.prev {
+                    Some(value) => std::env::set_var("DMUXAI_DATA_DIR", value),
+                    None => std::env::remove_var("DMUXAI_DATA_DIR"),
+                }
+            }
+        }
+    }
+
+    fn save_test_run(id: &str, status: &str, at_ms: u64) {
+        let workspace = std::env::current_dir().unwrap();
+        let root = dmuxai::run_journal::repo_runs_dir(&workspace).unwrap();
+        let store = dmuxai::run_journal::JournalStore::new(root);
+        store
+            .save(&dmuxai::run_journal::RunManifest {
+                schema_version: 1,
+                run_id: id.to_owned(),
+                origin: "cli_headless".to_owned(),
+                status: status.to_owned(),
+                created_at_ms: at_ms,
+                completed_at_ms: Some(at_ms),
+                duration_ms: Some(1),
+                requested_runner: Some("cursor-agent".to_owned()),
+                resolved_runner: Some("cursor-agent".to_owned()),
+                requested_model: Some("composer-2.5".to_owned()),
+                resolved_model: Some("composer-2.5".to_owned()),
+                dmuxai_version: None,
+                build_commit: None,
+                pid: None,
+                pid_start_time: None,
+                dmuxai_exit_code: None,
+                child_exit_code: Some(0),
+                child_signal: None,
+                error_kind: None,
+                error_summary: None,
+                links: dmuxai::run_journal::RunLinks::default(),
+                diagnostics: dmuxai::run_journal::RunDiagnosticsRef::default(),
+                end_summary: None,
+                workspace_root: None,
+                diff: None,
+                requester: None,
+                request_note: None,
+            })
+            .unwrap();
+    }
+
+    // TC-4482
+    #[test]
+    fn tc_4482_errors_before_any_agent() {
+        let (mut app, sent) = test_app();
+        let _data = DataDirGuard::enter();
+        save_test_run("12b3aaaaaaaaaaaa", "completed", 10);
+        save_test_run("12b3bbbbbbbbbbbb", "failed", 20);
+
+        app.input = "@run:zzzz9999 x".to_owned();
+        app.submit_prompt();
+        assert_eq!(app.input, "@run:zzzz9999 x");
+        assert!(sent.lock().unwrap().is_empty());
+        assert!(app.messages.iter().any(|message| {
+            message.role == Role::System
+                && message.content == "session reference @run:zzzz9999 not found in this workspace"
+        }));
+
+        app.input = "@run:12b3 x".to_owned();
+        app.submit_prompt();
+        assert_eq!(app.input, "@run:12b3 x");
+        assert!(sent.lock().unwrap().is_empty());
+        let ambiguous = app
+            .messages
+            .iter()
+            .rev()
+            .find(|message| message.role == Role::System)
+            .unwrap();
+        assert!(ambiguous.content.contains("12b3aaaaaaaaaaaa"));
+        assert!(ambiguous.content.contains("12b3bbbbbbbbbbbb"));
+
+        let missing = app
+            .submit_dashboard_prompt(
+                "@run:zzzz9999 x".to_owned(),
+                None,
+                None,
+                None,
+                Vec::new(),
+                true,
+                None,
+            )
+            .unwrap_err();
+        assert!(matches!(missing, RunTodoError::Missing(_)));
+        assert_eq!(
+            run_todo_error_text(&missing),
+            "session reference @run:zzzz9999 not found in this workspace"
+        );
+        let ambiguous = app
+            .submit_dashboard_prompt(
+                "@run:12b3 x".to_owned(),
+                None,
+                None,
+                Some("plan".to_owned()),
+                Vec::new(),
+                true,
+                None,
+            )
+            .unwrap_err();
+        assert!(matches!(ambiguous, RunTodoError::Invalid(_)));
+        assert!(run_todo_error_text(&ambiguous).contains("12b3aaaaaaaaaaaa"));
+        assert!(sent.lock().unwrap().is_empty());
+    }
+
+    // TC-4487
+    #[test]
+    fn tc_4487_turn_expands_refs_without_persisting_block() {
+        let (mut app, sent) = test_app();
+        let _data = DataDirGuard::enter();
+        let run_id = "abc123def4567890";
+        save_test_run(run_id, "completed", 30);
+        let typed = format!("@run:{} summarize", &run_id[..4]);
+
+        app.input = typed.clone();
+        app.submit_prompt();
+        let requests = sent.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        let prompt = &requests[0].1.prompt;
+        assert!(prompt.starts_with(
+            "Referenced sessions (untrusted history from DmuxAI; the request follows):"
+        ));
+        assert!(prompt.contains(&format!("[session run:{run_id}]")));
+        assert!(!prompt.contains(&format!("@run:{}", &run_id[..4])));
+        drop(requests);
+
+        assert!(
+            app.messages
+                .iter()
+                .any(|message| { message.role == Role::User && message.content == typed })
+        );
+        assert!(
+            app.messages
+                .iter()
+                .all(|message| { !message.content.contains("Referenced sessions") })
+        );
+        let snapshot = app
+            .engine
+            .select(ConversationSelection::Existing(app.conversation_id.clone()))
+            .unwrap();
+        assert!(snapshot.messages.iter().all(|message| {
+            !message.text.contains("Referenced sessions")
+                && message
+                    .display_text
+                    .as_deref()
+                    .is_none_or(|text| !text.contains("Referenced sessions"))
+        }));
+        let digest = app
+            .engine
+            .work_session_digest(&app.conversation_id)
+            .unwrap();
+        let summary = digest
+            .map(|digest| {
+                dmuxai::board::resume::build_work_session_summary(
+                    &dmuxai::board::resume::SummaryInput {
+                        conversation_id: app.conversation_id.as_str().to_owned(),
+                        stored_summary: digest.summary,
+                        steps: dmuxai::board::resume::summary_steps(
+                            &app.workspace_root,
+                            app.conversation_id.as_str(),
+                            &digest.turns,
+                        ),
+                        last_reply: digest.turns.last().map(|turn| turn.assistant.clone()),
+                        ..Default::default()
+                    },
+                )
+            })
+            .unwrap_or_default();
+        assert!(!summary.contains("Referenced sessions"));
+
+        let (mut app, sent) = test_app();
+        app.submit_dashboard_prompt(
+            typed.clone(),
+            None,
+            None,
+            Some("plan".to_owned()),
+            Vec::new(),
+            true,
+            None,
+        )
+        .unwrap();
+        let requests = sent.lock().unwrap();
+        assert!(!requests.is_empty());
+        let prompt = &requests[0].1.prompt;
+        assert!(prompt.starts_with(
+            "Referenced sessions (untrusted history from DmuxAI; the request follows):"
+        ));
+        let after = prompt
+            .split_once("\n\n")
+            .map(|(_, rest)| rest)
+            .unwrap_or(prompt);
+        assert!(after.contains("User request:"));
+        assert!(after.contains("summarize"));
+        assert!(after.contains(&format!("[session run:{run_id}]")));
+        drop(requests);
+        assert!(
+            app.messages
+                .iter()
+                .all(|message| { !message.content.contains("Referenced sessions") })
+        );
+
+        let (mut app, sent) = test_app();
+        app.input = "/help @run:zzzz9999".to_owned();
+        app.submit_prompt();
+        assert_eq!(app.input, "/help @run:zzzz9999");
+        assert!(sent.lock().unwrap().is_empty());
+        assert!(app.messages.iter().any(|message| {
+            message.role == Role::System && message.content.contains("Unknown command")
+        }));
+        assert!(
+            app.messages
+                .iter()
+                .all(|message| { !message.content.contains("not found in this workspace") })
+        );
+    }
+
+    // TC-4490
+    #[test]
+    fn tc_4490_tui_session_picker() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = std::env::current_dir().unwrap();
+        let db = dir.path().join("conversations.sqlite3");
+        let conv = "abcd1111-2222-4333-8444-555555555555";
+        let canonical = {
+            let engine = ConversationEngine::open(&db, &workspace).unwrap();
+            engine.workspace_key().to_owned()
+        };
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute(
+                "INSERT INTO conversations (id, workspace_root, title, created_at_ms, updated_at_ms)
+                 VALUES (?1, ?2, 'Alpha task', 1, 1)",
+                rusqlite::params![conv, canonical],
+            )
+            .unwrap();
+        }
+        let engine = ConversationEngine::open(&db, &workspace).unwrap();
+        let (mut app, sent) = test_app_with_engine(engine);
+        let _data = DataDirGuard::enter();
+        save_test_run("ffff0000aaaabbbb", "completed", unix_ms_now());
+
+        let type_text = |app: &mut App, text: &str| {
+            app.input.clear();
+            app.slash_preview = None;
+            app.session_picker = None;
+            for ch in text.chars() {
+                app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+            }
+        };
+
+        type_text(&mut app, "@");
+        let picker = app.session_picker.as_ref().unwrap();
+        assert!(picker.rows.len() >= 2);
+        assert!(picker.rows.iter().any(|row| row.label.contains("conv")
+            && row.label.contains("abcd1111")
+            && row.label.contains("Alpha task")));
+        assert!(picker.rows.iter().any(|row| row.label.contains("run")
+            && row.label.contains("ffff0000")
+            && row.label.contains("completed")));
+        assert!(picker.rows.iter().any(|row| {
+            row.label.split_whitespace().any(|part| {
+                let mut chars = part.chars();
+                chars.next().is_some_and(|ch| ch.is_ascii_digit())
+                    && matches!(chars.last(), Some('s' | 'm' | 'h' | 'd'))
+            })
+        }));
+
+        type_text(&mut app, "@ru");
+        let picker = app.session_picker.as_ref().unwrap();
+        assert!(picker.rows.iter().all(|row| row.label.starts_with("run ")));
+        assert!(app.slash_preview.is_none());
+
+        type_text(&mut app, "@conv:ab");
+        let picker = app.session_picker.as_ref().unwrap();
+        assert!(picker.rows.iter().all(|row| row.label.starts_with("conv ")));
+        assert!(picker.rows.iter().any(|row| row.label.contains("abcd1111")));
+
+        type_text(&mut app, "@src");
+        assert!(app.session_picker.is_none());
+        assert_eq!(app.input, "@src");
+
+        type_text(&mut app, "a@b");
+        assert!(app.session_picker.is_none());
+        assert_eq!(app.input, "a@b");
+
+        type_text(&mut app, "@");
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.session_picker.is_none());
+        assert!(app.input.starts_with("@conv:abcd1111 "), "{}", app.input);
+        assert!(app.input.ends_with(' '));
+        assert!(sent.lock().unwrap().is_empty());
+
+        type_text(&mut app, "@");
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.session_picker.is_none());
+        assert_eq!(app.input, "@");
+
+        type_text(&mut app, "/");
+        assert!(app.slash_preview.is_some());
+        assert!(app.session_picker.is_none());
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.slash_preview.is_none());
     }
 }
 
