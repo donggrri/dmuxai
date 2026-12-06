@@ -562,7 +562,7 @@ fn tc_4519_env_never_leaks() {
         &sandbox,
         "behave",
         "behave",
-        "[permissions]\nenv = [\"DMUXAI_PLUGIN_NAME\", \"DMUXAI_PLUGIN_DIR\", \"ACTIONS_RUNTIME_TOKEN\"]\n",
+        "[permissions]\nenv = [\"DMUXAI_PLUGIN_NAME\", \"DMUXAI_PLUGIN_DIR\", \"ACTIONS_RUNTIME_TOKEN\", \"CURSOR_AUTH_TOKEN\", \"OPENROUTER_API_KEY\"]\n",
     );
     trust(&sandbox, "behave");
     let config_file = sandbox.root.join("present.toml");
@@ -571,8 +571,10 @@ fn tc_4519_env_never_leaks() {
         .command()
         .env("DMUXAI_WEB_TOKEN", "web-token-value")
         .env("CURSOR_API_KEY", "cursor-key-value")
+        .env("CURSOR_AUTH_TOKEN", "cursor-auth-token-value")
         .env("GITHUB_TOKEN", "gh-token-value")
         .env("OPENAI_API_KEY", "openai-key-value")
+        .env("OPENROUTER_API_KEY", "openrouter-key-value")
         .env("DMUXAI_CONFIG", &config_file)
         .env("DMUXAI_MCP_CONFIG", "/tmp/mcp-should-not-pass")
         .env("GH_TOKEN", "gh-token-value")
@@ -592,8 +594,10 @@ fn tc_4519_env_never_leaks() {
     assert!(text.contains("path=set"), "{text}");
     assert!(!text.contains("web-token-value"), "{text}");
     assert!(!text.contains("cursor-key-value"), "{text}");
+    assert!(!text.contains("cursor-auth-token-value"), "{text}");
     assert!(!text.contains("gh-token-value"), "{text}");
     assert!(!text.contains("openai-key-value"), "{text}");
+    assert!(!text.contains("openrouter-key-value"), "{text}");
     assert!(!text.contains("evil-name"), "{text}");
     assert!(!text.contains("actions-runtime-secret"), "{text}");
     assert!(!text.contains("actions-id-secret"), "{text}");

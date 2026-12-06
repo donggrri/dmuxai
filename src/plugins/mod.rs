@@ -1714,8 +1714,16 @@ name = "hello"
             ("HOME".to_owned(), "/home/u".to_owned()),
             ("DMUXAI_WEB_TOKEN".to_owned(), "secret-token".to_owned()),
             ("CURSOR_API_KEY".to_owned(), "cursor-secret".to_owned()),
+            (
+                "CURSOR_AUTH_TOKEN".to_owned(),
+                "cursor-auth-secret".to_owned(),
+            ),
             ("GITHUB_TOKEN".to_owned(), "gh-secret".to_owned()),
             ("OPENAI_API_KEY".to_owned(), "openai-secret".to_owned()),
+            (
+                "OPENROUTER_API_KEY".to_owned(),
+                "openrouter-secret".to_owned(),
+            ),
             ("CUSTOM_FLAG".to_owned(), "1".to_owned()),
             ("MY_SECRET".to_owned(), "hidden".to_owned()),
             ("DMUXAI_PLUGIN_NAME".to_owned(), "evil-name".to_owned()),
@@ -1742,6 +1750,8 @@ name = "hello"
                 "CUSTOM_FLAG".to_owned(),
                 "MY_SECRET".to_owned(),
                 "OPENAI_API_KEY".to_owned(),
+                "CURSOR_AUTH_TOKEN".to_owned(),
+                "OPENROUTER_API_KEY".to_owned(),
                 "DMUXAI_PLUGIN_NAME".to_owned(),
                 "DMUXAI_PLUGIN_DIR".to_owned(),
                 "ACTIONS_RUNTIME_TOKEN".to_owned(),
@@ -1765,8 +1775,10 @@ name = "hello"
         assert!(keys.contains(&"MY_SECRET"));
         assert!(!keys.contains(&"DMUXAI_WEB_TOKEN"));
         assert!(!keys.contains(&"CURSOR_API_KEY"));
+        assert!(!keys.contains(&"CURSOR_AUTH_TOKEN"));
         assert!(!keys.contains(&"GITHUB_TOKEN"));
         assert!(!keys.contains(&"OPENAI_API_KEY"));
+        assert!(!keys.contains(&"OPENROUTER_API_KEY"));
         assert!(!keys.contains(&"ACTIONS_RUNTIME_TOKEN"));
         assert!(!keys.contains(&"ACTIONS_ID_TOKEN_REQUEST_TOKEN"));
         assert!(!child.iter().any(|(_, item)| item.contains("actions-")));
@@ -1774,6 +1786,11 @@ name = "hello"
         assert!(is_secret_env_name("MY_SECRET"));
         assert!(!is_never_passed_env("MY_SECRET"));
         assert!(is_never_passed_env("OPENAI_API_KEY"));
+        assert!(is_never_passed_env("CURSOR_AUTH_TOKEN"));
+        assert!(is_never_passed_env("OPENROUTER_API_KEY"));
+        assert!(is_never_passed_env("ANTHROPIC_AUTH_TOKEN"));
+        assert!(is_never_passed_env("OPENCODE_AUTH_TOKEN"));
+        assert!(!is_never_passed_env("OPENCODE_CONFIG"));
         assert!(is_never_passed_env("CI_JOB_TOKEN"));
         assert!(is_never_passed_env("DMUXAI_PLUGIN_NAME"));
         assert!(is_never_passed_env("DMUXAI_WEB_TOKEN"));
