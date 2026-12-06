@@ -53,11 +53,13 @@ pub fn load(state_dir: &Path) -> Result<TrustStore, String> {
     let path = state_dir.join(TRUST_FILE);
     let digest_path = state_dir.join(TRUST_DIGEST);
     if !path.exists() {
+        // A leftover sidecar with no store means the pair was edited (FR-4507).
+        let digest_mismatch = digest_path.is_file();
         return Ok(TrustStore {
             path,
             digest_path,
             plugins: BTreeMap::new(),
-            digest_mismatch: false,
+            digest_mismatch,
         });
     }
     let bytes =
@@ -363,6 +365,72 @@ fn copy_children(root: &Path, dst_root: &Path, dir: &Path) -> Result<(), String>
         } else {
             return Err(format!("unsupported file type at {}", path.display()));
         }
+    }
+    Ok(())
+}
+
+/// Makes a copied snapshot read-only. Directories are `0o500`. Files with an
+/// execute bit become `0o500`; other files become `0o400`. Symlinks are left
+/// unchanged. Hash the tree before sealing: file modes are part of the hash.
+pub fn seal_snapshot(root: &Path) -> Result<(), String> {
+    seal_entry(root)
+}
+
+fn seal_entry(path: &Path) -> Result<(), String> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|error| format!("failed to stat {}: {error}", path.display()))?;
+    if meta.file_type().is_symlink() {
+        return Ok(());
+    }
+    if meta.is_dir() {
+        let mut entries = fs::read_dir(path)
+            .map_err(|error| format!("failed to read {}: {error}", path.display()))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| format!("failed to read {}: {error}", path.display()))?;
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            seal_entry(&entry.path())?;
+        }
+        set_mode(path, 0o500)?;
+    } else if meta.is_file() {
+        let mode = {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                meta.permissions().mode()
+            }
+            #[cfg(not(unix))]
+            {
+                0o644
+            }
+        };
+        let sealed = if mode & 0o111 != 0 { 0o500 } else { 0o400 };
+        set_mode(path, sealed)?;
+    }
+    Ok(())
+}
+
+/// Restores directory write permission so the snapshot can be removed.
+pub fn unseal_snapshot(root: &Path) -> Result<(), String> {
+    if !root.exists() {
+        return Ok(());
+    }
+    unseal_dirs(root)
+}
+
+fn unseal_dirs(path: &Path) -> Result<(), String> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|error| format!("failed to stat {}: {error}", path.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Ok(());
+    }
+    set_mode(path, 0o700)?;
+    let entries = fs::read_dir(path)
+        .map_err(|error| format!("failed to read {}: {error}", path.display()))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| format!("failed to read {}: {error}", path.display()))?;
+    for entry in entries {
+        unseal_dirs(&entry.path())?;
     }
     Ok(())
 }

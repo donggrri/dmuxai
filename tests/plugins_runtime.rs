@@ -322,6 +322,23 @@ fn tc_4504_command_conflicts() {
         "{text}"
     );
     assert!(text.contains("conflict"), "{text}");
+    let invalid = sandbox.run(&["plugin", "untrust", "Bad"]);
+    assert_eq!(invalid.status.code(), Some(2), "{}", stderr(&invalid));
+    assert!(stderr(&invalid).contains("invalid"), "{}", stderr(&invalid));
+    let reserved = sandbox.run(&["plugin", "untrust", "dashboard"]);
+    assert_eq!(reserved.status.code(), Some(2), "{}", stderr(&reserved));
+    assert!(
+        stderr(&reserved).contains("reserved"),
+        "{}",
+        stderr(&reserved)
+    );
+    let forgotten = sandbox.run(&["plugin", "untrust", "alpha"]);
+    assert_code(&forgotten, 0, "untrust valid name");
+    assert!(
+        stdout(&forgotten).contains("untrusted alpha"),
+        "{}",
+        stdout(&forgotten)
+    );
     let status = sandbox.run(&["status", "--json"]);
     assert_code(&status, 0, "built-in status wins");
     assert!(
@@ -541,7 +558,12 @@ fn tc_4517_sandbox_disclosure() {
 #[test]
 fn tc_4519_env_never_leaks() {
     let sandbox = Sandbox::new();
-    copy_fixture(&sandbox, "behave", "behave", "");
+    copy_fixture(
+        &sandbox,
+        "behave",
+        "behave",
+        "[permissions]\nenv = [\"DMUXAI_PLUGIN_NAME\", \"DMUXAI_PLUGIN_DIR\", \"ACTIONS_RUNTIME_TOKEN\"]\n",
+    );
     trust(&sandbox, "behave");
     let config_file = sandbox.root.join("present.toml");
     fs::write(&config_file, "# present\n").unwrap();
@@ -555,6 +577,9 @@ fn tc_4519_env_never_leaks() {
         .env("DMUXAI_MCP_CONFIG", "/tmp/mcp-should-not-pass")
         .env("GH_TOKEN", "gh-token-value")
         .env("CI_JOB_TOKEN", "ci-token-value")
+        .env("DMUXAI_PLUGIN_NAME", "evil-name")
+        .env("ACTIONS_RUNTIME_TOKEN", "actions-runtime-secret")
+        .env("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "actions-id-secret")
         .args(["behave", "env"])
         .stdin(Stdio::null())
         .output()
@@ -569,6 +594,13 @@ fn tc_4519_env_never_leaks() {
     assert!(!text.contains("cursor-key-value"), "{text}");
     assert!(!text.contains("gh-token-value"), "{text}");
     assert!(!text.contains("openai-key-value"), "{text}");
+    assert!(!text.contains("evil-name"), "{text}");
+    assert!(!text.contains("actions-runtime-secret"), "{text}");
+    assert!(!text.contains("actions-id-secret"), "{text}");
+    assert!(
+        text.contains("dir=") && text.contains("snapshots"),
+        "{text}"
+    );
 }
 
 // TC-4520
@@ -737,6 +769,17 @@ fn tc_4524_doctor() {
     );
     assert_eq!(body["plugins"][0]["trusted"], false);
     assert!(sandbox.root.join("state/trusted-plugins.json").is_file());
+    fs::remove_file(sandbox.root.join("state/trusted-plugins.json")).unwrap();
+    let missing = sandbox.run(&["plugin", "doctor", "--json"]);
+    assert_eq!(missing.status.code(), Some(1), "{}", stdout(&missing));
+    assert!(
+        json_stdout(&missing)["trust_store"]
+            .as_str()
+            .unwrap()
+            .contains("mismatch"),
+        "{}",
+        stdout(&missing)
+    );
 }
 
 // TC-4527

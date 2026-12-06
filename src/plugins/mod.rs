@@ -9,7 +9,7 @@ mod trust;
 
 use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
-use std::io::{IsTerminal, Write};
+use std::io::{IsTerminal, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
 use manifest::{
@@ -540,12 +540,16 @@ fn assign_conflicts(plugins: &mut [PluginView]) {
 }
 
 fn read_limited(path: &Path, max: u64) -> Result<Vec<u8>, String> {
-    let meta = fs::metadata(path)
+    let file = fs::File::open(path)
         .map_err(|error| format!("failed to read {}: {error}", path.display()))?;
-    if meta.len() > max {
+    let mut buf = Vec::new();
+    file.take(max.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|error| format!("failed to read {}: {error}", path.display()))?;
+    if buf.len() as u64 > max {
         return Err(format!("{} is larger than {max} bytes", path.display()));
     }
-    fs::read(path).map_err(|error| format!("failed to read {}: {error}", path.display()))
+    Ok(buf)
 }
 
 pub fn help_section(env: &PluginEnv) -> Option<String> {
@@ -1004,10 +1008,21 @@ pub fn trust_plugin(
     Ok(())
 }
 
+fn validate_cli_name(name: &str) -> Result<(), PluginError> {
+    if !valid_plugin_name(name) {
+        return Err(PluginError::usage(format!("invalid plugin name '{name}'")));
+    }
+    if is_reserved_name(name) {
+        return Err(PluginError::usage(format!("name '{name}' is reserved")));
+    }
+    Ok(())
+}
+
 pub fn untrust_plugin(env: &PluginEnv, name: &str) -> Result<(), PluginError> {
     if let Some(message) = env.agent.block_message() {
         return Err(PluginError::usage(message));
     }
+    validate_cli_name(name)?;
     let mut store = trust::load(&env.state_dir).map_err(PluginError::io)?;
     if store.digest_mismatch {
         store.plugins.clear();
@@ -1025,12 +1040,33 @@ pub struct PreparedRun {
     pub env_vars: Vec<(String, String)>,
     pub name: String,
     pub state_dir: PathBuf,
+    exec_sha256: String,
+    owns_snapshot: bool,
 }
 
 impl Drop for PreparedRun {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.snapshot);
+        if self.owns_snapshot {
+            discard_snapshot(&self.snapshot);
+        }
     }
+}
+
+/// Removes only a snapshot directory this process created under `snapshots/`.
+fn discard_snapshot(path: &Path) {
+    let owned = path
+        .parent()
+        .and_then(|parent| parent.file_name())
+        .is_some_and(|name| name == "snapshots")
+        && path
+            .file_name()
+            .is_some_and(|name| name != "snapshots" && !name.is_empty())
+        && path.is_dir();
+    if !owned {
+        return;
+    }
+    let _ = trust::unseal_snapshot(path);
+    let _ = fs::remove_dir_all(path);
 }
 
 pub fn prepare_command(env: &PluginEnv, name: &str) -> Result<PreparedRun, PluginError> {
@@ -1046,46 +1082,82 @@ pub fn prepare_command(env: &PluginEnv, name: &str) -> Result<PreparedRun, Plugi
         .state_dir
         .join("plugins")
         .join("snapshots")
-        .join(name)
-        .join(format!(
-            "{}-{}-{}",
-            &plugin.tree_sha256[..16.min(plugin.tree_sha256.len())],
-            std::process::id(),
-            trust::now_secs()
-        ));
-    trust::copy_tree(&plugin.dir, &snapshot).map_err(PluginError::failed)?;
-    let copied = trust::tree_sha256(&snapshot).map_err(PluginError::failed)?;
-    if copied != plugin.tree_sha256 {
-        let _ = fs::remove_dir_all(&snapshot);
+        .join(uuid::Uuid::new_v4().to_string());
+    let built = (|| {
+        trust::copy_tree(&plugin.dir, &snapshot).map_err(PluginError::failed)?;
+        let copied = trust::tree_sha256(&snapshot).map_err(PluginError::failed)?;
+        if copied != plugin.tree_sha256 {
+            return Err(PluginError::usage(format!(
+                "plugin '{name}' snapshot does not match the trusted tree; run `dmuxai plugin trust {name}`"
+            )));
+        }
+        let program_arg =
+            exec_arg_for_snapshot(&plugin.dir, &plugin.command[0]).map_err(PluginError::usage)?;
+        let program = resolve_exec(&snapshot, &program_arg).map_err(PluginError::usage)?;
+        let exec_sha = trust::sha256_file(&program).map_err(PluginError::failed)?;
+        if exec_sha != plugin.exec_sha256 {
+            return Err(PluginError::usage(format!(
+                "plugin '{name}' executable changed; run `dmuxai plugin trust {name}`"
+            )));
+        }
+        trust::seal_snapshot(&snapshot).map_err(PluginError::failed)?;
+        let ids = spawn::PluginIds {
+            protocol: "1".to_owned(),
+            name: plugin.name.clone(),
+            dir: snapshot.display().to_string(),
+            workspace: env.workspace.display().to_string(),
+            bin: env.dmuxai_bin.display().to_string(),
+        };
+        let env_vars = spawn::plugin_child_env(&spawn::parent_env(), &plugin.permissions.env, &ids);
+        let prefix = plugin.command.iter().skip(1).cloned().collect();
+        Ok(PreparedRun {
+            snapshot: snapshot.clone(),
+            program,
+            prefix,
+            env_vars,
+            name: plugin.name.clone(),
+            state_dir: env.state_dir.clone(),
+            exec_sha256: exec_sha,
+            owns_snapshot: true,
+        })
+    })();
+    if built.is_err() {
+        discard_snapshot(&snapshot);
+    }
+    built
+}
+
+/// An absolute `exec.command[0]` inside the live plugin tree is rewritten so
+/// the snapshot copy runs, not the live file.
+fn exec_arg_for_snapshot(live_root: &Path, program: &str) -> Result<String, String> {
+    let path = Path::new(program);
+    if !path.is_absolute() {
+        return Ok(program.to_owned());
+    }
+    let live = live_root
+        .canonicalize()
+        .map_err(|error| format!("failed to resolve {}: {error}", live_root.display()))?;
+    let canon = path
+        .canonicalize()
+        .map_err(|_| format!("missing executable {}", path.display()))?;
+    if let Ok(rel) = canon.strip_prefix(&live) {
+        if rel.as_os_str().is_empty() {
+            return Err("executable is outside the plugin directory".to_owned());
+        }
+        return Ok(rel.to_string_lossy().replace('\\', "/"));
+    }
+    Ok(program.to_owned())
+}
+
+fn ensure_exec_matches(prepared: &PreparedRun) -> Result<(), PluginError> {
+    let exec_sha = trust::sha256_file(&prepared.program).map_err(PluginError::failed)?;
+    if exec_sha != prepared.exec_sha256 {
         return Err(PluginError::usage(format!(
-            "plugin '{name}' snapshot does not match the trusted tree; run `dmuxai plugin trust {name}`"
+            "plugin '{}' executable changed; run `dmuxai plugin trust {}`",
+            prepared.name, prepared.name
         )));
     }
-    let program = resolve_exec(&snapshot, &plugin.command[0]).map_err(PluginError::usage)?;
-    let exec_sha = trust::sha256_file(&program).map_err(PluginError::failed)?;
-    if exec_sha != plugin.exec_sha256 {
-        let _ = fs::remove_dir_all(&snapshot);
-        return Err(PluginError::usage(format!(
-            "plugin '{name}' executable changed; run `dmuxai plugin trust {name}`"
-        )));
-    }
-    let ids = spawn::PluginIds {
-        protocol: "1".to_owned(),
-        name: plugin.name.clone(),
-        dir: snapshot.display().to_string(),
-        workspace: env.workspace.display().to_string(),
-        bin: env.dmuxai_bin.display().to_string(),
-    };
-    let env_vars = spawn::plugin_child_env(&spawn::parent_env(), &plugin.permissions.env, &ids);
-    let prefix = plugin.command.iter().skip(1).cloned().collect();
-    Ok(PreparedRun {
-        snapshot,
-        program,
-        prefix,
-        env_vars,
-        name: plugin.name.clone(),
-        state_dir: env.state_dir.clone(),
-    })
+    Ok(())
 }
 
 fn ensure_runnable(plugin: &PluginView) -> Result<(), PluginError> {
@@ -1131,6 +1203,7 @@ pub fn exec_captured(
     args: &[String],
     limits: &CaptureLimits,
 ) -> Result<Captured, PluginError> {
+    ensure_exec_matches(prepared)?;
     let mut argv = prepared.prefix.clone();
     argv.extend(args.iter().cloned());
     let captured = capture(
@@ -1146,9 +1219,7 @@ pub fn exec_captured(
             "exit {:?} timed_out={}\n{}",
             captured.exit_code, captured.timed_out, captured.stderr
         );
-        if note.len() > STDERR_TAIL {
-            note.truncate(STDERR_TAIL);
-        }
+        spawn::truncate_on_char_boundary(&mut note, STDERR_TAIL);
         append_log(&prepared.state_dir, &prepared.name, &note);
     }
     Ok(captured)
@@ -1163,6 +1234,7 @@ pub async fn dispatch(env: &PluginEnv, word: &str, args: &[String]) -> Result<i3
     };
     if let Some(plugin) = catalog.claimed(word) {
         let prepared = prepare_command(env, &plugin.name)?;
+        ensure_exec_matches(&prepared)?;
         let mut argv = prepared.prefix.clone();
         argv.extend(args.iter().cloned());
         let code = spawn::run_inherit(
@@ -1226,6 +1298,8 @@ pub fn launch_kind(env: &PluginEnv, name: &str, kind: &str) -> Result<(), Plugin
     )))
 }
 
+const PLUGIN_LOG_CAP: u64 = 256 * 1024;
+
 fn append_log(state: &Path, name: &str, text: &str) {
     let dir = state.join("plugins");
     if trust::ensure_private_dir(&dir).is_err() {
@@ -1239,14 +1313,54 @@ fn append_log(state: &Path, name: &str, text: &str) {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let Ok(mut file) = options.open(path) else {
+    let Ok(mut file) = options.open(&path) else {
         return;
     };
     let _ = writeln!(file, "{}", spawn::mask_text(text));
+    drop(file);
+    trim_log(&path, PLUGIN_LOG_CAP);
+}
+
+fn trim_log(path: &Path, cap: u64) {
+    let Ok(meta) = fs::metadata(path) else {
+        return;
+    };
+    if meta.len() <= cap {
+        return;
+    }
+    let Ok(mut input) = fs::File::open(path) else {
+        return;
+    };
+    if input
+        .seek(std::io::SeekFrom::Start(meta.len() - cap))
+        .is_err()
+    {
+        return;
+    }
+    let mut buf = Vec::new();
+    if input.read_to_end(&mut buf).is_err() {
+        return;
+    }
+    drop(input);
+    let mut skip = 0usize;
+    while skip < buf.len() && skip < 3 && buf[skip] & 0b1100_0000 == 0b1000_0000 {
+        skip += 1;
+    }
+    let mut options = OpenOptions::new();
+    options.write(true).truncate(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    if let Ok(mut out) = options.open(path) {
+        let _ = out.write_all(&buf[skip..]);
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::thread;
     use std::time::Duration;
 
     use super::*;
@@ -1369,7 +1483,18 @@ name = "hello"
             read_line: &mut read,
         };
         trust_plugin(&env, "hello", &mut prompt).unwrap();
-        let prepared = prepare_command(&env, "hello").unwrap();
+        let mut prepared = prepare_command(&env, "hello").unwrap();
+        let snap_name = prepared
+            .snapshot
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            uuid::Uuid::parse_str(&snap_name).is_ok(),
+            "snapshot name is a uuid: {snap_name}"
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -1378,7 +1503,29 @@ name = "hello"
                 .permissions()
                 .mode()
                 & 0o777;
-            assert_eq!(mode, 0o700, "snapshot dir is private");
+            assert_eq!(mode, 0o500, "snapshot dir is read-only");
+            let parent_mode = fs::metadata(prepared.snapshot.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(parent_mode, 0o700, "snapshots parent stays private");
+            let bin_mode = fs::metadata(&prepared.program)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(bin_mode, 0o500, "executable keeps the exec bit");
+            let payload_mode = fs::metadata(prepared.snapshot.join("payload.txt"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(payload_mode, 0o400, "data file is read-only");
+            assert!(
+                fs::write(prepared.snapshot.join("payload.txt"), "nope\n").is_err(),
+                "sealed snapshot must reject writes"
+            );
         }
         fs::write(dir.join("payload.txt"), "changed\n").unwrap();
         let again = discover(&env).unwrap();
@@ -1407,7 +1554,72 @@ name = "hello"
             captured.stdout
         );
         assert!(prepared.snapshot.exists());
+        let again_run = prepare_command(&env, "hello");
+        assert!(
+            again_run.is_err(),
+            "live tree no longer matches the trust record"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&prepared.program).unwrap().permissions();
+            perms.set_mode(0o700);
+            fs::set_permissions(&prepared.program, perms.clone()).unwrap();
+            fs::write(&prepared.program, "#!/bin/sh\nprintf 'tampered\\n'\n").unwrap();
+            perms.set_mode(0o500);
+            fs::set_permissions(&prepared.program, perms).unwrap();
+            let err = exec_captured(&prepared, &[], &limits).unwrap_err();
+            assert!(
+                err.message.contains("executable changed"),
+                "{}",
+                err.message
+            );
+        }
+        let kept = root
+            .join("state")
+            .join("plugins")
+            .join("snapshots")
+            .join("keep-me");
+        fs::create_dir_all(&kept).unwrap();
+        let snapshot_path = prepared.snapshot.clone();
+        prepared.owns_snapshot = false;
         drop(prepared);
+        assert!(
+            snapshot_path.exists(),
+            "drop removes a snapshot only when this run created it"
+        );
+        let _ = super::trust::unseal_snapshot(&snapshot_path);
+        let _ = fs::remove_dir_all(&snapshot_path);
+        assert!(kept.exists(), "drop must not remove a sibling directory");
+
+        let abs = env.plugin_root.join("absplug");
+        write_plugin(&abs, "absplug", "");
+        let bin = abs.join("bin").canonicalize().unwrap();
+        let toml = fs::read_to_string(abs.join("plugin.toml")).unwrap();
+        fs::write(
+            abs.join("plugin.toml"),
+            toml.replace("./bin", &bin.display().to_string()),
+        )
+        .unwrap();
+        let mut read = yes_prompt(&["yes\n"]);
+        let mut prompt = TrustPrompt {
+            is_tty: true,
+            read_line: &mut read,
+        };
+        trust_plugin(&env, "absplug", &mut prompt).unwrap();
+        let absolute = prepare_command(&env, "absplug").unwrap();
+        assert!(
+            absolute.program.starts_with(&absolute.snapshot),
+            "absolute exec rewritten into the snapshot: {}",
+            absolute.program.display()
+        );
+        assert_ne!(absolute.program, bin);
+        let ran = exec_captured(&absolute, &[], &limits).unwrap();
+        assert!(ran.stdout.contains("ok"), "{}", ran.stdout);
+        let abs_path = absolute.snapshot.clone();
+        drop(absolute);
+        assert!(!abs_path.exists(), "drop removes the snapshot it created");
+        let _ = fs::remove_dir_all(&kept);
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -1506,6 +1718,16 @@ name = "hello"
             ("OPENAI_API_KEY".to_owned(), "openai-secret".to_owned()),
             ("CUSTOM_FLAG".to_owned(), "1".to_owned()),
             ("MY_SECRET".to_owned(), "hidden".to_owned()),
+            ("DMUXAI_PLUGIN_NAME".to_owned(), "evil-name".to_owned()),
+            ("DMUXAI_PLUGIN_DIR".to_owned(), "/evil".to_owned()),
+            (
+                "ACTIONS_RUNTIME_TOKEN".to_owned(),
+                "actions-runtime-secret".to_owned(),
+            ),
+            (
+                "ACTIONS_ID_TOKEN_REQUEST_TOKEN".to_owned(),
+                "actions-id-secret".to_owned(),
+            ),
         ];
         let ids = super::spawn::PluginIds {
             protocol: "1".to_owned(),
@@ -1520,24 +1742,43 @@ name = "hello"
                 "CUSTOM_FLAG".to_owned(),
                 "MY_SECRET".to_owned(),
                 "OPENAI_API_KEY".to_owned(),
+                "DMUXAI_PLUGIN_NAME".to_owned(),
+                "DMUXAI_PLUGIN_DIR".to_owned(),
+                "ACTIONS_RUNTIME_TOKEN".to_owned(),
             ],
             &ids,
         );
+        let value = |key: &str| {
+            child
+                .iter()
+                .find(|(name, _)| name == key)
+                .map(|(_, item)| item.as_str())
+        };
         let keys: Vec<_> = child.iter().map(|(key, _)| key.as_str()).collect();
         assert!(keys.contains(&"PATH"));
-        assert!(keys.contains(&"DMUXAI_PLUGIN_NAME"));
-        assert!(keys.contains(&"DMUXAI_PLUGIN_DIR"));
-        assert!(keys.contains(&"DMUXAI_WORKSPACE"));
-        assert!(keys.contains(&"DMUXAI_BIN"));
+        assert_eq!(value("DMUXAI_PLUGIN_NAME"), Some("hello"));
+        assert_eq!(value("DMUXAI_PLUGIN_DIR"), Some("/snap"));
+        assert_eq!(value("DMUXAI_WORKSPACE"), Some("/ws"));
+        assert_eq!(value("DMUXAI_BIN"), Some("/bin/dmuxai"));
+        assert_eq!(value("DMUXAI_PLUGIN_PROTOCOL"), Some("1"));
         assert!(keys.contains(&"CUSTOM_FLAG"));
         assert!(keys.contains(&"MY_SECRET"));
         assert!(!keys.contains(&"DMUXAI_WEB_TOKEN"));
         assert!(!keys.contains(&"CURSOR_API_KEY"));
         assert!(!keys.contains(&"GITHUB_TOKEN"));
         assert!(!keys.contains(&"OPENAI_API_KEY"));
+        assert!(!keys.contains(&"ACTIONS_RUNTIME_TOKEN"));
+        assert!(!keys.contains(&"ACTIONS_ID_TOKEN_REQUEST_TOKEN"));
+        assert!(!child.iter().any(|(_, item)| item.contains("actions-")));
+        assert!(!child.iter().any(|(_, item)| item.contains("evil")));
         assert!(is_secret_env_name("MY_SECRET"));
+        assert!(!is_never_passed_env("MY_SECRET"));
         assert!(is_never_passed_env("OPENAI_API_KEY"));
         assert!(is_never_passed_env("CI_JOB_TOKEN"));
+        assert!(is_never_passed_env("DMUXAI_PLUGIN_NAME"));
+        assert!(is_never_passed_env("DMUXAI_WEB_TOKEN"));
+        assert!(is_never_passed_env("ACTIONS_RUNTIME_TOKEN"));
+        assert!(is_never_passed_env("ACTIONS_ID_TOKEN_REQUEST_TOKEN"));
 
         let root =
             std::env::temp_dir().join(format!("dmuxai-plugin-secret-{}", std::process::id()));
@@ -1578,6 +1819,38 @@ name = "hello"
             "{masked}"
         );
         assert!(masked.contains("[REDACTED]") || masked.contains("REDACTED"));
+        let pad = "a".repeat(super::spawn::HOOK_PAYLOAD_CAP - 1);
+        let multibyte = format!("{pad}한tail");
+        let cut = super::spawn::mask_outbound(&multibyte);
+        assert!(cut.ends_with(TRUNCATED), "{cut}");
+        let body = cut.strip_suffix(TRUNCATED).unwrap();
+        assert_eq!(body, pad);
+        assert!(body.is_char_boundary(body.len()));
+        let mut note = format!("{pad}한");
+        super::spawn::truncate_on_char_boundary(&mut note, super::spawn::HOOK_PAYLOAD_CAP);
+        assert_eq!(note, pad);
+        assert!(std::str::from_utf8(note.as_bytes()).is_ok());
+
+        let root = std::env::temp_dir().join(format!("dmuxai-plugin-log-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let env = temp_env(&root);
+        super::append_log(&env.state_dir, "hello", &"한".repeat(90_000));
+        let log = fs::read(env.state_dir.join("plugins").join("hello.log")).unwrap();
+        assert!(log.len() <= 256 * 1024, "{}", log.len());
+        let text = std::str::from_utf8(&log).unwrap();
+        assert!(text.ends_with('\n'), "{text:?}");
+        assert!(text.contains('한'));
+        let exact = root.join("exact.txt");
+        fs::write(&exact, "hello").unwrap();
+        assert_eq!(super::read_limited(&exact, 5).unwrap(), b"hello");
+        let err = super::read_limited(&exact, 4).unwrap_err();
+        assert!(err.contains("larger than 4"), "{err}");
+        let state = env.state_dir.clone();
+        fs::write(state.join("trusted-plugins.json.sha256"), "abc\n").unwrap();
+        let store = super::trust::load(&state).unwrap();
+        assert!(store.digest_mismatch);
+        assert!(store.plugins.is_empty());
+        let _ = fs::remove_dir_all(&root);
     }
 
     // TC-4526
@@ -1606,6 +1879,20 @@ ignore)
   trap 'printf "term\n" >> "$marker"' TERM
   printf 'started\n' >> "$marker"
   while true; do sleep 1; done
+  ;;
+orphan)
+  marker="$2"
+  sh -c 'printf "%s\n" "$$" > "$1"; trap "" TERM; while true; do sleep 1; done' _ "$marker" &
+  i=0
+  while [ ! -s "$marker" ]; do
+    i=$((i + 1))
+    if [ "$i" -gt 50 ]; then
+      echo "no grandchild" >&2
+      exit 1
+    fi
+    sleep 0.05
+  done
+  exit 0
   ;;
 esac
 "#,
@@ -1649,7 +1936,113 @@ esac
         assert!(hung.timed_out);
         let text = fs::read_to_string(&marker).unwrap_or_default();
         assert!(text.contains("term"), "{text}");
+        let grand = root.join("grandpid");
+        let orphan_limits = CaptureLimits {
+            timeout: Some(Duration::from_secs(3)),
+            kill_grace: Duration::from_millis(300),
+            ..limits
+        };
+        let orphan = capture(
+            &script,
+            &["orphan".to_owned(), grand.display().to_string()],
+            &root,
+            &[],
+            &orphan_limits,
+        )
+        .unwrap();
+        assert!(!orphan.timed_out, "{orphan:?}");
+        assert_eq!(orphan.exit_code, Some(0), "{orphan:?}");
+        let pid: i32 = fs::read_to_string(&grand).unwrap().trim().parse().unwrap();
+        let mut gone = false;
+        for _ in 0..50 {
+            if unsafe { libc::kill(pid, 0) } != 0 {
+                gone = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        if !gone {
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+            }
+        }
+        assert!(gone, "grandchild {pid} outlived the captured parent");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    // TC-4526: dropping an inherited command kills a grandchild still in the group.
+    #[tokio::test]
+    async fn tc_4526_inherit_drop_kills_grandchild() {
+        let root =
+            std::env::temp_dir().join(format!("dmuxai-plugin-inherit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let script = root.join("stay.sh");
+        fs::write(
+            &script,
+            r#"#!/bin/sh
+marker="$1"
+sh -c 'printf "%s\n" "$$" > "$1"; trap "" TERM; while true; do sleep 1; done' _ "$marker" &
+i=0
+while [ ! -s "$marker" ]; do
+  i=$((i + 1))
+  if [ "$i" -gt 50 ]; then
+    exit 1
+  fi
+  sleep 0.05
+done
+sleep 30
+"#,
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&script).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&script, perms).unwrap();
+        }
+        let marker = root.join("pid");
+        let script_task = script.clone();
+        let marker_task = marker.clone();
+        let root_task = root.clone();
+        let handle = tokio::spawn(async move {
+            super::spawn::run_inherit(
+                &script_task,
+                &[marker_task.display().to_string()],
+                &root_task,
+                &[],
+            )
+            .await
+        });
+        let mut pid = None;
+        for _ in 0..50 {
+            if let Ok(text) = fs::read_to_string(&marker)
+                && let Ok(parsed) = text.trim().parse::<i32>()
+            {
+                pid = Some(parsed);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let pid = pid.expect("grandchild pid");
+        handle.abort();
+        let _ = handle.await;
+        let mut gone = false;
+        for _ in 0..50 {
+            if unsafe { libc::kill(pid, 0) } != 0 {
+                gone = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        if !gone {
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+            }
+        }
+        let _ = fs::remove_dir_all(&root);
+        assert!(gone, "grandchild {pid} survived inherit drop");
     }
 
     // TC-4551

@@ -745,17 +745,19 @@ pub fn is_secret_env_name(name: &str) -> bool {
 }
 
 /// Names the core never passes, even when listed (FR-4513, FR-4519).
+///
+/// Every `DMUXAI_*` name is reserved for the core (including the plugin ids).
+/// `ACTIONS_*` carries GitHub Actions runtime tokens. Other secret-like names
+/// stay passable after the second trust confirmation.
 pub fn is_never_passed_env(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
-    matches!(
-        upper.as_str(),
-        "DMUXAI_WEB_TOKEN"
-            | "DMUXAI_CONFIG"
-            | "DMUXAI_MCP_CONFIG"
-            | "CURSOR_API_KEY"
-            | "GITHUB_TOKEN"
-            | "GH_TOKEN"
-    ) || (upper.starts_with("CI_") && upper.contains("TOKEN"))
+    upper.starts_with("DMUXAI_")
+        || upper.starts_with("ACTIONS_")
+        || matches!(
+            upper.as_str(),
+            "CURSOR_API_KEY" | "GITHUB_TOKEN" | "GH_TOKEN"
+        )
+        || (upper.starts_with("CI_") && upper.contains("TOKEN"))
         || upper.ends_with("_API_KEY")
         || upper.ends_with("_API_TOKEN")
 }
