@@ -156,6 +156,16 @@ A `command` plugin is invoked with `--help` and then with the argument `sample`.
 
 Publish a git repository that already contains `plugin.toml` and the executable. This version has no build step and no plugin registry. Installing from git (`dmuxai plugin install <git-url>`, added in a parallel branch) pins the commit. A later trust of a different commit is a new approval. Do not put secrets, tokens, or private data in the repository.
 
+## Known limitations
+
+These are known gaps in plugin protocol 1. Each one fails safe or is disclosed elsewhere.
+
+- **No sandbox.** A trusted plugin runs as your user. dmuxai re-hashes the sealed snapshot right before spawn, but another process running as the same user can still change the snapshot between that check and the spawn. Only trust plugins you would run yourself.
+- **Line cap and invalid UTF-8.** Output lines are cut at 64 KiB on a UTF-8 character boundary. If a line already contains invalid UTF-8 before the cut, the cut is not trimmed; the output is still valid UTF-8 because invalid bytes are shown as U+FFFD.
+- **One truncation marker.** When stdout or a line is cut, one `[truncated]` marker is added at the end of the output, not one per cut line.
+- **Absolute symlinks at install.** `plugin install` refuses absolute symlinks while copying. The second escape check on the staged tree before it is swapped in only catches links that leave the tree, not absolute links that stay inside it. That case cannot reach the staged tree today because the copy already refuses it.
+- **Service plugins are experimental.** `--kind service` is refused until the service runtime lands (see #454).
+
 ## Write your first plugin
 
 Create a command plugin in the current directory (not in the installed plugin directory):

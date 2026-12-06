@@ -577,6 +577,26 @@ fn set_nonblocking(pipe: &impl std::os::unix::io::AsRawFd) -> bool {
     }
 }
 
+/// SIGTERM a live process group, poll until it is gone or `grace` elapses, then
+/// SIGKILL anything left. Returns as soon as the group is empty (FR-4526).
+/// The direct child must already have been reaped: a zombie leader still counts
+/// as a group member.
+#[cfg(unix)]
+async fn reap_lingering_group(pid: u32, grace: Duration) {
+    if !group_alive(pid) {
+        return;
+    }
+    signal_group(pid, SIGTERM);
+    let started = Instant::now();
+    while group_alive(pid) && started.elapsed() < grace {
+        let slice = Duration::from_millis(20).min(grace.saturating_sub(started.elapsed()));
+        tokio::time::sleep(slice).await;
+    }
+    if group_alive(pid) {
+        signal_group(pid, SIGKILL);
+    }
+}
+
 /// Foreground plugin command: inherit stdio, own process group, forward SIGINT.
 pub async fn run_inherit(
     program: &Path,
@@ -611,10 +631,14 @@ pub async fn run_inherit(
             .map_err(|error| format!("failed to watch SIGINT: {error}"))?;
         tokio::select! {
             status = child.wait() => {
-                guard.disarm();
-                return status
+                let code = status
                     .map(|status| status.code())
-                    .map_err(|error| format!("failed to wait for plugin: {error}"));
+                    .map_err(|error| format!("failed to wait for plugin: {error}"))?;
+                // The child can exit 0 while a grandchild ignores SIGTERM.
+                // Stay armed until that reap finishes so abort still SIGKILLs.
+                reap_lingering_group(pid, KILL_GRACE).await;
+                guard.disarm();
+                return Ok(code);
             }
             _ = sigint.recv() => {
                 signal_group(pid, SIGTERM);
@@ -628,16 +652,8 @@ pub async fn run_inherit(
                 child.wait().await
             }
         };
-        // The direct child can exit while a grandchild ignores SIGTERM.
-        if group_alive(pid) {
-            let left = KILL_GRACE.saturating_sub(started.elapsed());
-            if !left.is_zero() {
-                tokio::time::sleep(left).await;
-            }
-            if group_alive(pid) {
-                signal_group(pid, SIGKILL);
-            }
-        }
+        // Same orphan reap as a normal exit, limited to the grace still left.
+        reap_lingering_group(pid, KILL_GRACE.saturating_sub(started.elapsed())).await;
         guard.disarm();
         status
             .map(|status| status.code())
