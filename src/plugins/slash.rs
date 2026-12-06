@@ -17,7 +17,8 @@ use super::{
     PluginEnv, check_path, discover, info_stdout, install_plugin, list_stdout, set_enabled,
 };
 
-/// FR-4564 / OQ-4521.
+/// FR-4564 / OQ-4521. Headless runs, non-browser dashboard prompts, and
+/// follow-up or to-do paths. Headers can be forged locally; trust stays on a TTY.
 pub const PLUGIN_INTERACTIVE_ONLY: &str = "`/plugin` is only available in an interactive composer";
 
 pub const PLUGIN_SLASH_USAGE: &str = "\

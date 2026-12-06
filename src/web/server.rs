@@ -24,7 +24,10 @@ use crate::mcp::registry::{ImportError, McpRegistry};
 use crate::memory::{MemoryError, MemoryHandle, Proposal, SaveOutcome};
 use crate::todo::{NewTodo, TodoError, TodoPatch, TodoSource, TodoStatus};
 use crate::web::DEFAULT_PORT;
-use crate::web::access::{WebAccess, check_guarded_request, host_allowed, is_guarded_path};
+use crate::web::access::{
+    WebAccess, browser_composer_prompt, check_guarded_request, host_allowed, is_guarded_path,
+    origin_matches_host,
+};
 use crate::web::auth::{BindCheck, check_bind, dashboard_url};
 use crate::web::commands::{DashboardCommand, RunMode, RunTodoError, SessionCommand};
 use crate::web::directory::{WorkspaceDirectory, WorkspaceEntry};
@@ -1816,6 +1819,21 @@ struct PromptBody {
     route: Option<String>,
     #[serde(default)]
     attachments: Vec<String>,
+    /// Bot label. A non-empty string makes the prompt non-browser (OQ-4521).
+    /// Other JSON types are ignored so an unexpected value does not reject
+    /// unrelated prompt text.
+    #[serde(default)]
+    requester: Option<serde_json::Value>,
+}
+
+fn prompt_requester(value: Option<&serde_json::Value>) -> Option<&str> {
+    match value {
+        Some(serde_json::Value::String(text)) => {
+            let text = text.trim();
+            if text.is_empty() { None } else { Some(text) }
+        }
+        _ => None,
+    }
 }
 
 fn session_command_needs_web_write(command: &SessionCommand) -> bool {
@@ -1831,7 +1849,11 @@ fn session_command_needs_web_write(command: &SessionCommand) -> bool {
     )
 }
 
-async fn post_prompt(Ws(ws): Ws, ApiJson(body): ApiJson<PromptBody>) -> Response {
+async fn post_prompt(
+    Ws(ws): Ws,
+    headers: HeaderMap,
+    ApiJson(body): ApiJson<PromptBody>,
+) -> Response {
     let slash_wins = body.text.starts_with('/') && !body.text.starts_with("//");
     if !slash_wins
         && let Some(route) = body
@@ -1884,6 +1906,18 @@ async fn post_prompt(Ws(ws): Ws, ApiJson(body): ApiJson<PromptBody>) -> Response
         return error_json(StatusCode::CONFLICT, "requires dmuxai --web");
     };
 
+    let host_header = headers
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("");
+    // FR-4564: only a same-origin browser composer may run `/plugin`.
+    // Other prompt text ignores this flag.
+    let interactive = browser_composer_prompt(
+        &headers,
+        host_header,
+        prompt_requester(body.requester.as_ref()),
+    );
+
     let (reply, rx) = oneshot::channel();
     if sender
         .send(DashboardCommand::SubmitPrompt {
@@ -1893,6 +1927,7 @@ async fn post_prompt(Ws(ws): Ws, ApiJson(body): ApiJson<PromptBody>) -> Response
             route: body.route,
             images: resolved_images,
             allow_queue: ws.services.web_attached,
+            interactive,
             reply,
         })
         .await
@@ -2162,8 +2197,7 @@ async fn security_and_auth_middleware(
             Ok(s) => s,
             Err(_) => return StatusCode::FORBIDDEN.into_response(),
         };
-        let expected_origin = format!("http://{host_header}");
-        if origin_str != expected_origin {
+        if !origin_matches_host(origin_str, host_header.as_str()) {
             return StatusCode::FORBIDDEN.into_response();
         }
     }
@@ -5522,6 +5556,172 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
         assert!(read_body(resp).await.contains("invalid route"));
+    }
+
+    fn tc_4564_prompt_request(
+        token: &str,
+        body: &str,
+        extra: &[(&str, &str)],
+    ) -> axum::http::Request<axum::body::Body> {
+        let mut builder = axum::http::Request::builder()
+            .method("POST")
+            .uri("/api/prompt")
+            .header("Host", "localhost:7420")
+            .header("Authorization", format!("Bearer {token}"))
+            .header("Content-Type", "application/json")
+            .header("X-Dmuxai-Client", "1");
+        for (name, value) in extra {
+            builder = builder.header(*name, *value);
+        }
+        builder
+            .body(axum::body::Body::from(body.to_owned()))
+            .unwrap()
+    }
+
+    // TC-4564 / FR-4564 / OQ-4521: header classification on POST /api/prompt.
+    // The interactive-only message is asserted in the app test
+    // `tc_4564_non_browser_plugin_refused`; this test checks the flag that
+    // causes it, using the in-process router (no browser).
+    #[tokio::test]
+    async fn tc_4564_prompt_browser_composer() {
+        let token = "tc4564-token".to_string();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_task = Arc::clone(&seen);
+        let (tx, mut rx) = mpsc::channel(8);
+        tokio::spawn(async move {
+            while let Some(command) = rx.recv().await {
+                if let DashboardCommand::SubmitPrompt {
+                    text,
+                    interactive,
+                    reply,
+                    ..
+                } = command
+                {
+                    seen_task.lock().unwrap().push((text, interactive));
+                    let _ = reply.send(Ok(PromptAccepted {
+                        conversation_id: "c".to_owned(),
+                        agent: "codex".to_owned(),
+                        prompt_id: None,
+                        message_id: None,
+                        queued: false,
+                    }));
+                }
+            }
+        });
+        let router = build_router_with(
+            test_hub(),
+            token.clone(),
+            allowed_localhost(),
+            DashboardServices {
+                commands: Some(tx),
+                web_attached: true,
+                ..DashboardServices::default()
+            },
+        );
+        let browser = [
+            ("Origin", "http://localhost:7420"),
+            ("Sec-Fetch-Site", "same-origin"),
+        ];
+
+        let resp = router
+            .clone()
+            .oneshot(tc_4564_prompt_request(
+                &token,
+                r#"{"text":"/plugin list"}"#,
+                &[],
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+        assert_eq!(
+            seen.lock().unwrap().as_slice(),
+            [("/plugin list".to_owned(), false)]
+        );
+
+        let resp = router
+            .clone()
+            .oneshot(tc_4564_prompt_request(&token, r#"{"text":"hello"}"#, &[]))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+        assert!(!seen.lock().unwrap().last().unwrap().1);
+
+        let resp = router
+            .clone()
+            .oneshot(tc_4564_prompt_request(
+                &token,
+                r#"{"text":"/plugin list"}"#,
+                &browser,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+        assert!(seen.lock().unwrap().last().unwrap().1);
+
+        let resp = router
+            .clone()
+            .oneshot(tc_4564_prompt_request(
+                &token,
+                r#"{"text":"/plugin list","requester":"bot"}"#,
+                &browser,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+        assert!(!seen.lock().unwrap().last().unwrap().1);
+
+        let mut tagged = browser.to_vec();
+        tagged.push(("X-Dmuxai-Requester", "grok"));
+        let resp = router
+            .clone()
+            .oneshot(tc_4564_prompt_request(
+                &token,
+                r#"{"text":"/plugin list"}"#,
+                &tagged,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+        assert!(!seen.lock().unwrap().last().unwrap().1);
+
+        let cross = [
+            ("Origin", "http://localhost:7420"),
+            ("Sec-Fetch-Site", "cross-site"),
+        ];
+        let resp = router
+            .clone()
+            .oneshot(tc_4564_prompt_request(
+                &token,
+                r#"{"text":"/plugin trust x"}"#,
+                &cross,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+        assert_eq!(
+            seen.lock()
+                .unwrap()
+                .last()
+                .map(|row| (row.0.as_str(), row.1)),
+            Some(("/plugin trust x", false))
+        );
+
+        let resp = router
+            .oneshot(tc_4564_prompt_request(
+                &token,
+                r#"{"text":"/plugin trust x"}"#,
+                &browser,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+        assert_eq!(
+            seen.lock()
+                .unwrap()
+                .last()
+                .map(|row| (row.0.as_str(), row.1)),
+            Some(("/plugin trust x", true))
+        );
     }
 
     type CapturedPromptRoutes = Arc<std::sync::Mutex<Vec<(String, Option<String>)>>>;

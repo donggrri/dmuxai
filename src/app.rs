@@ -360,6 +360,9 @@ struct QueuedFollowup {
     mode: Option<String>,
     route: Option<String>,
     images: Vec<PathBuf>,
+    /// Browser composer that queued this follow-up (OQ-4521). A flushed
+    /// `/plugin` is still refused: the queue is not the composer.
+    interactive: bool,
 }
 
 /// Cap on queued follow-ups.
@@ -375,6 +378,14 @@ fn graph_stop_notice(reason: &GraphStopReason) -> String {
 
 fn local_slash(text: &str) -> bool {
     text.starts_with('/') && !text.starts_with("//")
+}
+
+/// `/plugin` after the same classifier as `submit_text` (`//plugin` stays literal).
+fn is_plugin_slash(text: &str) -> bool {
+    matches!(
+        input_command::classify(text.trim()),
+        InputKind::Slash { cmd: "/plugin", .. }
+    )
 }
 
 fn session_ref_to_todo_error(error: dmuxai::session_ref::SessionRefError) -> RunTodoError {
@@ -1879,6 +1890,9 @@ pub struct App {
     headless_run: bool,
     /// True only around `submit_prompt` from `submit_dashboard_prompt`.
     submitting_dashboard_prompt: bool,
+    /// FR-4564: browser composer for that dashboard submit. Read only while
+    /// `submitting_dashboard_prompt` is true. The TUI does not set it.
+    dashboard_prompt_interactive: bool,
     /// FR-3890 (#323): whether the active headless run was explicitly approved
     /// (`--approve-plan` or `--approve-plan-id`).
     headless_approved: bool,
@@ -2729,6 +2743,7 @@ impl App {
             headless_no_spec_review: false,
             headless_run: false,
             submitting_dashboard_prompt: false,
+            dashboard_prompt_interactive: false,
             headless_approved: false,
             spec_review_gate: None,
             spec_review_panel: None,
@@ -3197,6 +3212,7 @@ impl App {
                         route,
                         images,
                         allow_queue,
+                        interactive,
                         reply,
                     } => {
                         let result = self.submit_dashboard_prompt(
@@ -3207,6 +3223,7 @@ impl App {
                             images,
                             allow_queue,
                             None,
+                            interactive,
                         );
                         let _ = reply.send(result);
                         changed = true;
@@ -3282,12 +3299,13 @@ impl App {
         route: Option<String>,
         images: Vec<std::path::PathBuf>,
     ) -> Result<PromptAccepted, RunTodoError> {
-        self.submit_dashboard_prompt(text, agent, mode, route, images, true, None)
+        self.submit_dashboard_prompt(text, agent, mode, route, images, true, None, true)
     }
 
     /// `allow_queue`: a follow-up sent while a run is active is queued
     /// instead of refused (writable dashboards only). `queued_id`: the prompt
-    /// id of a queued follow-up that is starting now.
+    /// id of a queued follow-up that is starting now. `interactive`: the
+    /// browser composer (OQ-4521); only `/plugin` reads it.
     #[allow(clippy::too_many_arguments)]
     fn submit_dashboard_prompt(
         &mut self,
@@ -3298,6 +3316,7 @@ impl App {
         images: Vec<std::path::PathBuf>,
         allow_queue: bool,
         queued_id: Option<u64>,
+        interactive: bool,
     ) -> Result<PromptAccepted, RunTodoError> {
         if self.switch_pending.is_some() {
             return Err(RunTodoError::Busy(
@@ -3373,7 +3392,15 @@ impl App {
                     missing.display()
                 )));
             }
-            return self.queue_followup(display_text, agent, mode, raw_route, images, runner_id);
+            return self.queue_followup(
+                display_text,
+                agent,
+                mode,
+                raw_route,
+                images,
+                runner_id,
+                interactive,
+            );
         }
 
         // Slash commands (except the `//` escape) are allowed while the agent
@@ -3422,10 +3449,15 @@ impl App {
         let messages_before = self.messages.len();
         self.allow_multi_runner_graph = false;
         self.set_turn_runner_pin_from_agent(target_agent);
+        // A follow-up that starts later is not the composer, even when the
+        // queued text was edited into `/plugin`.
+        self.dashboard_prompt_interactive =
+            interactive && !(queued_id.is_some() && is_plugin_slash(&text));
         let tui_draft = mem::replace(&mut self.input, text);
         self.submitting_dashboard_prompt = true;
         self.submit_prompt();
         self.submitting_dashboard_prompt = false;
+        self.dashboard_prompt_interactive = false;
         self.input = tui_draft;
 
         let (prompt_id, message_id) = if display_is_slash {
@@ -3534,6 +3566,7 @@ impl App {
                 .any(|item| item.conversation_id == self.conversation_id.as_str())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn queue_followup(
         &mut self,
         text: String,
@@ -3542,6 +3575,7 @@ impl App {
         route: Option<String>,
         images: Vec<std::path::PathBuf>,
         runner_id: &str,
+        interactive: bool,
     ) -> Result<PromptAccepted, RunTodoError> {
         if self.followup_queue.len() >= FOLLOWUP_QUEUE_MAX {
             return Err(RunTodoError::Busy(format!(
@@ -3559,6 +3593,7 @@ impl App {
             mode,
             route,
             images,
+            interactive,
         });
         self.dirty = true;
         Ok(PromptAccepted {
@@ -3601,6 +3636,7 @@ impl App {
             item.images,
             false,
             Some(item.id),
+            item.interactive,
         ) {
             self.push_system(format!(
                 "Queued follow-up could not start: {}",
@@ -3625,6 +3661,12 @@ impl App {
                 let text = text.trim().to_owned();
                 if text.is_empty() {
                     return Err(RunTodoError::Invalid("text is required".to_owned()));
+                }
+                // The queue is not the browser composer (OQ-4521).
+                if is_plugin_slash(&text) {
+                    return Err(RunTodoError::Invalid(
+                        dmuxai::plugins::slash::PLUGIN_INTERACTIVE_ONLY.to_owned(),
+                    ));
                 }
                 if text.starts_with('/') && !text.starts_with("//") {
                     return Err(RunTodoError::Invalid(
@@ -16805,10 +16847,11 @@ impl App {
         }
     }
 
-    /// FR-4564: `/plugin` in an interactive composer. Headless runs, agent
-    /// runs, and plugin processes are refused before any subcommand.
+    /// FR-4564: `/plugin` in an interactive composer (the TUI, or a browser
+    /// `POST /api/prompt`). Headless runs, agent and plugin processes, and
+    /// every other dashboard entry are refused before any subcommand.
     fn plugin_command(&mut self, rest: &str) {
-        if self.headless_run || plugin_process_blocked() {
+        if !self.plugin_composer_allowed() {
             self.push_system(dmuxai::plugins::slash::PLUGIN_INTERACTIVE_ONLY);
             return;
         }
@@ -16839,6 +16882,15 @@ impl App {
             "remove" => self.push_system(dmuxai::plugins::slash::remove_refused()),
             _ => self.push_system(dmuxai::plugins::slash::PLUGIN_SLASH_USAGE),
         }
+    }
+
+    /// TUI and palette submits are interactive. A dashboard submit is
+    /// interactive only when the request was the browser composer.
+    fn plugin_composer_allowed(&self) -> bool {
+        if self.headless_run || plugin_process_blocked() {
+            return false;
+        }
+        !self.submitting_dashboard_prompt || self.dashboard_prompt_interactive
     }
 
     fn plugin_slash_simple(&mut self, command: &str, args: &str) {
@@ -20002,7 +20054,7 @@ impl App {
         } else {
             format!("{}\n\n{body_trimmed}", todo.title)
         };
-        if let InputKind::Slash { cmd: "/plugin", .. } = input_command::classify(prompt.trim()) {
+        if is_plugin_slash(&prompt) {
             self.push_system(dmuxai::plugins::slash::PLUGIN_INTERACTIVE_ONLY);
             return Err(RunTodoError::Invalid(
                 dmuxai::plugins::slash::PLUGIN_INTERACTIVE_ONLY.to_owned(),
@@ -34503,6 +34555,7 @@ out3
             route: None,
             images: Vec::new(),
             allow_queue: true,
+            interactive: true,
             reply,
         })
         .await
@@ -34555,6 +34608,7 @@ out3
             route: None,
             images: vec![path.clone()],
             allow_queue: true,
+            interactive: true,
             reply,
         })
         .await
@@ -34672,6 +34726,7 @@ out3
             route: None,
             images: vec![missing],
             allow_queue: true,
+            interactive: true,
             reply,
         })
         .await
@@ -35048,6 +35103,7 @@ out3
             route: None,
             images: Vec::new(),
             allow_queue: true,
+            interactive: true,
             reply,
         })
         .await
@@ -35489,6 +35545,7 @@ out3
                 route: None,
                 images: Vec::new(),
                 allow_queue: true,
+                interactive: true,
                 reply,
             })
             .await
@@ -35511,6 +35568,7 @@ out3
                 route: None,
                 images: Vec::new(),
                 allow_queue,
+                interactive: true,
                 reply,
             })
             .await
@@ -35536,9 +35594,9 @@ out3
             .map(|command| command.name)
             .chain(["/graph"])
         {
-            // FR-4564: `/plugin` is listed from the session snapshot. The
-            // palette already submits unknown commands; a data-parity control
-            // is dashboard work and this change does not touch src/web.
+            // The dashboard has no dedicated `/plugin` control by design.
+            // Non-browser `/plugin` prompts are refused in
+            // `tc_4564_non_browser_plugin_refused`.
             if name == "/plugin" {
                 continue;
             }
@@ -41858,6 +41916,7 @@ out3
             Vec::new(),
             false,
             None,
+            true,
         );
         assert!(matches!(refused, Err(RunTodoError::Busy(_))), "{refused:?}");
         assert!(queued_lines(&mut h.app).is_empty());
@@ -42840,6 +42899,7 @@ out3
             Vec::new(),
             true,
             None,
+            true,
         );
         assert!(
             matches!(refused, Err(RunTodoError::Busy(message)) if message.contains("another conversation"))
@@ -47034,6 +47094,7 @@ out3
                 Vec::new(),
                 true,
                 None,
+                true,
             )
             .unwrap_err();
         assert!(matches!(missing, RunTodoError::Missing(_)));
@@ -47050,6 +47111,7 @@ out3
                 Vec::new(),
                 true,
                 None,
+                true,
             )
             .unwrap_err();
         assert!(matches!(ambiguous, RunTodoError::Invalid(_)));
@@ -47131,6 +47193,7 @@ out3
             Vec::new(),
             true,
             None,
+            true,
         )
         .unwrap();
         let requests = sent.lock().unwrap();
@@ -47497,6 +47560,7 @@ out3
             Vec::new(),
             false,
             None,
+            true,
         )
         .unwrap();
         assert!(system_text(&app).contains("Usage: /plugin"));
@@ -47590,6 +47654,263 @@ out3
                 .starts_with("Write or update this dmuxai plugin")
         }));
         unsafe { std::env::remove_var("DMUXAI_AGENT_PTY") };
+    }
+
+    async fn tc_4564_post_prompt(
+        app: &mut App,
+        router: axum::Router,
+        token: &str,
+        body: &str,
+        browser: bool,
+    ) -> axum::http::StatusCode {
+        use tower::ServiceExt;
+
+        let mut builder = axum::http::Request::builder()
+            .method("POST")
+            .uri("/api/prompt")
+            .header("Host", "localhost:7420")
+            .header("Authorization", format!("Bearer {token}"))
+            .header("Content-Type", "application/json")
+            .header("X-Dmuxai-Client", "1");
+        if browser {
+            builder = builder
+                .header("Origin", "http://localhost:7420")
+                .header("Sec-Fetch-Site", "same-origin");
+        }
+        let request = builder
+            .body(axum::body::Body::from(body.to_owned()))
+            .unwrap();
+        let pending = tokio::spawn(async move { router.oneshot(request).await.unwrap() });
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !pending.is_finished() && std::time::Instant::now() < deadline {
+            app.drain_dashboard_commands();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        app.drain_dashboard_commands();
+        tokio::time::timeout(Duration::from_secs(1), pending)
+            .await
+            .expect("prompt timed out")
+            .expect("prompt task")
+            .status()
+    }
+
+    fn plugin_files_unchanged(env: &PluginSlashEnv, config_before: &Option<Vec<u8>>) {
+        let src = env.data().join("dmuxai/plugin-src");
+        assert!(
+            !src.exists() || src.read_dir().unwrap().next().is_none(),
+            "plugin source was written"
+        );
+        assert_eq!(std::fs::read(env.config_file()).ok(), *config_before);
+        assert!(
+            !env.state().join("trusted-plugins.json").exists(),
+            "trust store was written"
+        );
+    }
+
+    // TC-4564 / FR-4564 / OQ-4521: non-browser POST /api/prompt, queue, and todo.
+    #[tokio::test]
+    async fn tc_4564_non_browser_plugin_refused() {
+        let env = PluginSlashEnv::new();
+        let (mut app, sent) = plugin_app(&env);
+        let (tx, rx) = mpsc::channel(4);
+        app.dashboard_commands = Some(rx);
+        let token = "tc4564-token";
+        let router = dmuxai::web::build_router_with(
+            dmuxai::web::DashboardHub::new(
+                dmuxai::web::SnapshotSource::Tui,
+                env.workspace().display().to_string(),
+            ),
+            token.to_owned(),
+            Some(vec!["localhost:7420".to_owned()]),
+            dmuxai::web::DashboardServices {
+                commands: Some(tx),
+                web_attached: true,
+                ..dmuxai::web::DashboardServices::default()
+            },
+        );
+        let config_before = std::fs::read(env.config_file()).ok();
+        let only = dmuxai::plugins::slash::PLUGIN_INTERACTIVE_ONLY;
+
+        let status = tc_4564_post_prompt(
+            &mut app,
+            router.clone(),
+            token,
+            r#"{"text":"/plugin list"}"#,
+            false,
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::ACCEPTED);
+        assert!(last_system(&app).contains(only), "{}", last_system(&app));
+        assert!(sent.lock().unwrap().is_empty());
+        plugin_files_unchanged(&env, &config_before);
+
+        let status = tc_4564_post_prompt(
+            &mut app,
+            router.clone(),
+            token,
+            r#"{"text":"/plugin list"}"#,
+            true,
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::ACCEPTED);
+        assert!(
+            last_system(&app).contains("no plugins"),
+            "{}",
+            last_system(&app)
+        );
+        assert!(!last_system(&app).contains(only), "{}", last_system(&app));
+        assert!(sent.lock().unwrap().is_empty());
+        plugin_files_unchanged(&env, &config_before);
+
+        let status = tc_4564_post_prompt(
+            &mut app,
+            router.clone(),
+            token,
+            r#"{"text":"/plugin trust x"}"#,
+            false,
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::ACCEPTED);
+        assert!(last_system(&app).contains(only), "{}", last_system(&app));
+        plugin_files_unchanged(&env, &config_before);
+
+        let status = tc_4564_post_prompt(
+            &mut app,
+            router,
+            token,
+            r#"{"text":"/plugin trust x"}"#,
+            true,
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::ACCEPTED);
+        assert!(
+            last_system(&app).contains("not available in chat"),
+            "{}",
+            last_system(&app)
+        );
+        assert!(!last_system(&app).contains(only), "{}", last_system(&app));
+        plugin_files_unchanged(&env, &config_before);
+        assert!(sent.lock().unwrap().is_empty());
+
+        for (text, needle) in [
+            ("/plugin untrust x", "not available in chat"),
+            ("/plugin remove x", "CLI-only"),
+            ("/plugin check x --run", "does not run plugins"),
+        ] {
+            app.submit_dashboard_prompt(
+                text.to_owned(),
+                None,
+                None,
+                None,
+                Vec::new(),
+                false,
+                None,
+                true,
+            )
+            .unwrap();
+            assert!(
+                last_system(&app).contains(needle),
+                "{text}: {}",
+                last_system(&app)
+            );
+            app.submit_dashboard_prompt(
+                text.to_owned(),
+                None,
+                None,
+                None,
+                Vec::new(),
+                false,
+                None,
+                false,
+            )
+            .unwrap();
+            assert!(
+                last_system(&app).contains(only),
+                "{text}: {}",
+                last_system(&app)
+            );
+        }
+        plugin_files_unchanged(&env, &config_before);
+        assert!(sent.lock().unwrap().is_empty());
+
+        app.followup_queue.push_back(QueuedFollowup {
+            id: 7,
+            conversation_id: app.conversation_id.as_str().to_owned(),
+            text: "later".to_owned(),
+            agent: None,
+            mode: None,
+            route: None,
+            images: Vec::new(),
+            interactive: true,
+        });
+        let edited = app
+            .edit_queued_followup(7, Some("/plugin list".to_owned()))
+            .unwrap_err();
+        assert!(run_todo_error_text(&edited).contains(only));
+        assert_eq!(app.followup_queue[0].text, "later");
+        app.edit_queued_followup(7, Some("//plugin list".to_owned()))
+            .unwrap();
+        assert_eq!(app.followup_queue[0].text, "//plugin list");
+        app.followup_queue[0].text = "/plugin new sneaky --kind command hi".to_owned();
+        app.followup_queue[0].interactive = true;
+        let sent_before = sent.lock().unwrap().len();
+        assert!(app.flush_followup_queue());
+        assert!(last_system(&app).contains(only), "{}", last_system(&app));
+        assert_eq!(sent.lock().unwrap().len(), sent_before);
+        assert!(!env.data().join("dmuxai/plugin-src/sneaky").exists());
+
+        let store = Arc::new(TodoStore::open(&env.root.join("todos.db")).unwrap());
+        app.attach_todo_store(store.clone());
+        let todo = store
+            .create(dmuxai::todo::NewTodo {
+                title: "/plugin list".to_owned(),
+                body: String::new(),
+                source: dmuxai::todo::TodoSource::Manual,
+                source_ref: None,
+            })
+            .unwrap();
+        for mode in [
+            RunMode::Agent {
+                agent: "codex".to_owned(),
+            },
+            RunMode::Graph,
+        ] {
+            let err = app.run_todo(&todo.id, mode).unwrap_err();
+            assert!(
+                matches!(&err, RunTodoError::Invalid(message) if message.contains(only)),
+                "{err:?}"
+            );
+        }
+        assert_eq!(store.get(&todo.id).unwrap().status, TodoStatus::Open);
+        assert_eq!(sent.lock().unwrap().len(), sent_before);
+        plugin_files_unchanged(&env, &config_before);
+
+        let before = app.messages.len();
+        app.submit_dashboard_prompt(
+            "//plugin list".to_owned(),
+            None,
+            None,
+            None,
+            Vec::new(),
+            false,
+            None,
+            false,
+        )
+        .unwrap();
+        let added = app.messages[before..]
+            .iter()
+            .filter(|message| matches!(message.role, Role::System))
+            .map(|message| message.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!added.contains(only), "{added}");
+        assert!(
+            sent.lock()
+                .unwrap()
+                .iter()
+                .any(|(_, request)| request.prompt.contains("/plugin")),
+            "{added}"
+        );
     }
 
     // TC-4565

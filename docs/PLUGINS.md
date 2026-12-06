@@ -14,7 +14,7 @@ The `/plugin` slash command is for an interactive composer. It does not run plug
 
 ## /plugin
 
-`/plugin` creates and manages plugins from the TUI or the browser dashboard composer. `dmuxai run`, `todo run`, and any process with `DMUXAI_RUN_ID`, `DMUXAI_PLUGIN_NAME`, or `DMUXAI_AGENT_PTY` set get "`/plugin` is only available in an interactive composer".
+`/plugin` creates and manages plugins from the TUI or a browser dashboard composer (`Sec-Fetch-Site: same-origin` and an `Origin` of `http://{Host}`). Any other `POST /api/prompt` (no Fetch Metadata, another site value, no or rejected Origin, or a requester tag), a follow-up queue, `dmuxai run`, `todo run`, and any process with `DMUXAI_RUN_ID`, `DMUXAI_PLUGIN_NAME`, or `DMUXAI_AGENT_PTY` set get "`/plugin` is only available in an interactive composer". `X-Dmuxai-Client` is also sent by the dashboard page, so it does not mean non-browser. A local process can forge those headers; this is a usability guard, and trust stays on a TTY.
 
 Subcommands are `new`, `edit`, `list`, `info`, `install`, `enable`, `disable`, and `check`. `--json` is refused on every subcommand. `trust`, `untrust`, `remove`, and `check --run` stay on the `dmuxai plugin` CLI. `/plugin check` does not run the plugin. `/plugin edit` does not accept `--run`.
 
