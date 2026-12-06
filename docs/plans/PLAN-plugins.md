@@ -74,6 +74,18 @@ merged without Dongjin's explicit OK.
    before/after hash checks; installed untrusted and disabled; interactive composer only.
    (FR-4564..4569)
 
+## Next phase (planned, not in these PRs)
+
+Dongjin (t874u): the Grokbot panel is the official `grokbot` service plugin, not core
+(SPEC-grokbot-panel section 6.1, FR-4495..4499, PR #457). After PR C:
+
+- PR 2d: read-only Host API subset (`runs.read`, `board.read`, `memory.pending.read`, GET/HEAD
+  only), per-launch scoped capability token, plugin-server key, minimal service launcher with
+  restart/backoff and failure isolation; pulls SPEC-plugins FR-4515, 4516, 4522, 4533, 4535
+  forward from PR 5. Fail closed on authentication (#355).
+- PR 2e: panel slot (ids 4590..4599: `[[panels]]`, sandboxed iframe, ticketed GET-only proxy,
+  navigate-only messages), then the `grokbot` plugin itself.
+
 ## Test plan
 
 - Unit and integration tests named `tc_45xx_*` with a `// TC-45xx` comment, one per TC row of
