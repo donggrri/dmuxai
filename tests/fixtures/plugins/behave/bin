@@ -1,0 +1,75 @@
+#!/bin/sh
+# Fake plugin. Modes: crash, hang, flood, longline, secret, ignore-term, env,
+# path, sigint, cat, exitcode, touch. Default prints its arguments.
+mode="${1:-ok}"
+case "$mode" in
+  crash)
+    exit 9
+    ;;
+  hang)
+    sleep 300
+    ;;
+  flood)
+    dd if=/dev/zero bs=1024 count=1100 2>/dev/null | tr '\0' 'A'
+    ;;
+  longline)
+    dd if=/dev/zero bs=1024 count=80 2>/dev/null | tr '\0' 'B'
+    printf '\n'
+    ;;
+  secret)
+    printf '%s\n' 'sk-abcdefghijklmnopqrstuvwxyz API_KEY=supersecretvalue'
+    ;;
+  ignore-term)
+    marker="$2"
+    trap 'printf %s\\n term >> "$marker"' TERM
+    printf '%s\n' started >> "$marker"
+    while true; do
+      sleep 1
+    done
+    ;;
+  env)
+    for name in DMUXAI_WEB_TOKEN CURSOR_API_KEY GITHUB_TOKEN OPENAI_API_KEY DMUXAI_CONFIG DMUXAI_MCP_CONFIG GH_TOKEN CI_JOB_TOKEN; do
+      if printenv "$name" >/dev/null 2>&1; then
+        printf 'LEAK %s\n' "$name"
+      fi
+    done
+    printf 'plugin=%s\n' "${DMUXAI_PLUGIN_NAME-}"
+    printf 'protocol=%s\n' "${DMUXAI_PLUGIN_PROTOCOL-}"
+    printf 'workspace=%s\n' "${DMUXAI_WORKSPACE-}"
+    printf 'bin=%s\n' "${DMUXAI_BIN-}"
+    printf 'dir=%s\n' "${DMUXAI_PLUGIN_DIR-}"
+    if printenv PATH >/dev/null 2>&1; then
+      printf 'path=set\n'
+    fi
+    if printenv HOME >/dev/null 2>&1; then
+      printf 'home=set\n'
+    fi
+    ;;
+  path)
+    printf '%s\n' "${DMUXAI_PLUGIN_DIR-}"
+    if [ -n "${DMUXAI_PLUGIN_DIR-}" ] && [ -f "$DMUXAI_PLUGIN_DIR/payload.txt" ]; then
+      cat "$DMUXAI_PLUGIN_DIR/payload.txt"
+    fi
+    ;;
+  sigint)
+    printf '%s %s\n' "$$" "$(awk '{print $5}' /proc/$$/stat)" > "$2"
+    trap 'printf %s\\n sigint; exit 0' INT
+    sleep 30
+    ;;
+  cat)
+    cat
+    ;;
+  exitcode)
+    exit "$2"
+    ;;
+  touch)
+    : > "$2"
+    ;;
+  *)
+    printf 'ok'
+    for arg in "$@"; do
+      printf ' %s' "$arg"
+    done
+    printf '\n'
+    ;;
+esac

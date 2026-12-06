@@ -205,12 +205,26 @@ pub const RESERVED_REQUESTER: &str = "owner";
 /// FR-4451: `^[a-z0-9][a-z0-9_-]{0,31}$`. `owner` matches the pattern; callers
 /// that store a requester also refuse it.
 pub fn valid_requester(name: &str) -> bool {
+    if let Some(plugin) = name.strip_prefix("plugin:") {
+        return valid_plugin_requester(plugin);
+    }
     let bytes = name.as_bytes();
     (1..=32).contains(&bytes.len())
         && matches!(bytes[0], b'a'..=b'z' | b'0'..=b'9')
         && bytes[1..]
             .iter()
             .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'))
+}
+
+/// `plugin:<name>` where name matches the plugin directory rule (FR-4558).
+/// Duplicated here so the journal does not depend on the plugin module.
+fn valid_plugin_requester(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    (1..=32).contains(&bytes.len())
+        && bytes[0].is_ascii_lowercase()
+        && bytes[1..]
+            .iter()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-')
 }
 
 /// Validated requester tag of a run (FR-4450, FR-4451).
@@ -248,7 +262,13 @@ pub fn resolve_request_tag(
     let env_value = |key: &str| env(key).filter(|value| !value.is_empty());
     let requester = match flag_requester {
         Some(value) => Some((value.to_owned(), "--requester")),
-        None => env_value(REQUESTER_ENV).map(|value| (value, REQUESTER_ENV)),
+        None => {
+            if let Some(plugin) = env_value("DMUXAI_PLUGIN_NAME") {
+                Some((format!("plugin:{plugin}"), "DMUXAI_PLUGIN_NAME"))
+            } else {
+                env_value(REQUESTER_ENV).map(|value| (value, REQUESTER_ENV))
+            }
+        }
     };
     let note = match flag_note {
         Some(value) => Some((value.to_owned(), "--request-note")),

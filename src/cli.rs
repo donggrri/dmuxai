@@ -114,6 +114,8 @@ pub enum AgentCommand {
     SelfUpdate(dmuxai::self_update::Options),
     /// `memory` read verbs, propose, and the trusted write lane (FR-4459..FR-4463).
     Memory(MemoryCommand),
+    /// `plugin list|info|trust|untrust|enable|disable|doctor` (SPEC-plugins PR 2a).
+    Plugin(dmuxai::plugins::PluginCommand),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -411,7 +413,7 @@ pub enum MemoryCommand {
 }
 
 /// First arguments that select an agent-facing subcommand.
-pub const SUBCOMMANDS: [&str; 17] = [
+pub const SUBCOMMANDS: [&str; 18] = [
     "run",
     "todo",
     "status",
@@ -429,6 +431,7 @@ pub const SUBCOMMANDS: [&str; 17] = [
     "interview",
     "self-update",
     "memory",
+    "plugin",
 ];
 
 pub const BOARD_USAGE: &str = "\
@@ -1241,6 +1244,13 @@ fn print_interview(
 fn execute_interview_offline(command: &InterviewCommand) -> Option<i32> {
     use dmuxai::graph::interview::{InterviewStore, valid_interview_id};
     let json_out = command.json();
+    if matches!(
+        command,
+        InterviewCommand::Answer { .. } | InterviewCommand::Confirm { .. }
+    ) && let Some(code) = refuse_plugin_approval(json_out)
+    {
+        return Some(code);
+    }
     let id = command.id().to_owned();
     // The id is validated before any filesystem access (FR-3911).
     if !valid_interview_id(&id) {
@@ -1449,6 +1459,11 @@ fn execute_spec_review(command: SpecReviewCommand) -> i32 {
         | SpecReviewCommand::Show { json, .. }
         | SpecReviewCommand::Decide { json, .. } => *json,
     };
+    if matches!(command, SpecReviewCommand::Decide { .. })
+        && let Some(code) = refuse_plugin_approval(json_out)
+    {
+        return code;
+    }
     // The id is validated before any filesystem access (FR-3709).
     if let SpecReviewCommand::Show { id, .. } | SpecReviewCommand::Decide { id, .. } = &command
         && !valid_review_id(id)
@@ -1640,6 +1655,7 @@ pub fn subcommand_usage(name: &str) -> Option<&'static str> {
         "interview" => Some(INTERVIEW_USAGE),
         "self-update" => Some(SELF_UPDATE_USAGE),
         "memory" => Some(MEMORY_USAGE),
+        "plugin" => Some(dmuxai::plugins::PLUGIN_USAGE),
         _ => None,
     }
 }
@@ -2882,6 +2898,7 @@ pub fn parse(args: &[String]) -> Result<AgentCommand, String> {
             }
             Ok(AgentCommand::FanoutClean { run_id, all })
         }
+        "plugin" => parse_plugin(rest).map(AgentCommand::Plugin),
         other => Err(format!("unknown subcommand '{other}'")),
     }
 }
@@ -3065,6 +3082,76 @@ fn parse_memory(args: &[String]) -> Result<MemoryCommand, String> {
             })
         }
         other => Err(format!("unknown memory subcommand '{other}'")),
+    }
+}
+
+fn parse_plugin(args: &[String]) -> Result<dmuxai::plugins::PluginCommand, String> {
+    use dmuxai::plugins::PluginCommand;
+    const JSON_FLAG: &[FlagSpec] = &[FlagSpec {
+        names: &["--json"],
+        takes_value: false,
+        hidden: false,
+    }];
+    let Some(sub) = args.first() else {
+        return Err(
+            "plugin needs list, info, trust, untrust, enable, disable, or doctor".to_owned(),
+        );
+    };
+    let rest = &args[1..];
+    let one_name = |parsed: &ParsedFlags, name: &str| -> Result<String, String> {
+        let Some(plugin) = parsed.positionals.first().cloned() else {
+            return Err(format!("plugin {name} needs a plugin name"));
+        };
+        if parsed.positionals.len() != 1 {
+            return Err(format!("plugin {name} takes one plugin name"));
+        }
+        Ok(plugin)
+    };
+    match sub.as_str() {
+        "list" => {
+            let parsed = parse_flags(rest, JSON_FLAG, false)?;
+            Ok(PluginCommand::List {
+                json: parsed.flags.contains_key("--json"),
+            })
+        }
+        "info" => {
+            let parsed = parse_flags(rest, JSON_FLAG, true)?;
+            Ok(PluginCommand::Info {
+                name: one_name(&parsed, "info")?,
+                json: parsed.flags.contains_key("--json"),
+            })
+        }
+        "trust" => {
+            let parsed = parse_flags(rest, &[], true)?;
+            Ok(PluginCommand::Trust {
+                name: one_name(&parsed, "trust")?,
+            })
+        }
+        "untrust" => {
+            let parsed = parse_flags(rest, &[], true)?;
+            Ok(PluginCommand::Untrust {
+                name: one_name(&parsed, "untrust")?,
+            })
+        }
+        "enable" => {
+            let parsed = parse_flags(rest, &[], true)?;
+            Ok(PluginCommand::Enable {
+                name: one_name(&parsed, "enable")?,
+            })
+        }
+        "disable" => {
+            let parsed = parse_flags(rest, &[], true)?;
+            Ok(PluginCommand::Disable {
+                name: one_name(&parsed, "disable")?,
+            })
+        }
+        "doctor" => {
+            let parsed = parse_flags(rest, JSON_FLAG, false)?;
+            Ok(PluginCommand::Doctor {
+                json: parsed.flags.contains_key("--json"),
+            })
+        }
+        other => Err(format!("unknown plugin subcommand '{other}'")),
     }
 }
 
@@ -5046,6 +5133,11 @@ fn execute_board_with_caller(
     use dmuxai::board::{RulesStore, compile_rules_from_set_text, edit_plan_from_json_keep_cap};
 
     let json_out = command.json;
+    if matches!(command.op, BoardOp::Decide { .. } | BoardOp::Check { .. })
+        && let Some(code) = refuse_plugin_approval(json_out)
+    {
+        return code;
+    }
     let state_root = match dmuxai::state_path::state_base() {
         Ok(path) => path,
         Err(error) => {
@@ -6109,6 +6201,22 @@ fn env_var(key: &str) -> Option<String> {
     std::env::var(key).ok()
 }
 
+/// FR-4558: approval commands that already refuse `DMUXAI_RUN_ID` also refuse
+/// `DMUXAI_PLUGIN_NAME`, with exit 2.
+fn refuse_plugin_approval(json_out: bool) -> Option<i32> {
+    let Ok(name) = std::env::var("DMUXAI_PLUGIN_NAME") else {
+        return None;
+    };
+    if name.trim().is_empty() {
+        return None;
+    }
+    let message = format!(
+        "approval is refused while DMUXAI_PLUGIN_NAME is set ({}); ask a human",
+        name.trim()
+    );
+    Some(fail(ApiError::new(exit::USAGE, message), json_out))
+}
+
 /// FR-4450, FR-4451: replaces the raw `--requester` / `--request-note` values
 /// with the validated tag (env fallback included). A bad tag prints the
 /// message on stderr (and the error object with `--json`) and is exit 2.
@@ -6149,17 +6257,28 @@ pub async fn execute(command: AgentCommand) -> i32 {
         },
         // SPEC-grokbot-panel FR-4451: before any run starts or file is written.
         AgentCommand::Run(mut options) => {
+            if options.approve_plan
+                && let Some(code) = refuse_plugin_approval(options.json)
+            {
+                return code;
+            }
             if let Err(code) = apply_request_tag(&mut options, &env_var) {
                 return code;
             }
             AgentCommand::Run(options)
         }
         AgentCommand::TodoRun { id, mut run } => {
+            if run.approve_plan
+                && let Some(code) = refuse_plugin_approval(run.json)
+            {
+                return code;
+            }
             if let Err(code) = apply_request_tag(&mut run, &env_var) {
                 return code;
             }
             AgentCommand::TodoRun { id, run }
         }
+        AgentCommand::Plugin(command) => return dmuxai::plugins::execute_cli(command),
         other => other,
     };
     let workspace_root = match dmuxai::workspace::resolve_workspace_root() {
@@ -6446,6 +6565,7 @@ pub async fn execute(command: AgentCommand) -> i32 {
         AgentCommand::Interview(command) => {
             execute_interview_continue(&workspace_root, command).await
         }
+        AgentCommand::Plugin(_) => exit::INTERNAL,
         AgentCommand::FanoutClean { run_id, all } => {
             match dmuxai::fanout_worktree::fanout_clean(&workspace_root, run_id.as_deref(), all) {
                 Ok(()) => exit::OK,
@@ -6499,6 +6619,17 @@ fn execute_term(workspace_root: &Path, command: TermCommand) -> i32 {
     }
 
     if let TermOp::Approve { .. } = &op {
+        if std::env::var("DMUXAI_PLUGIN_NAME")
+            .ok()
+            .is_some_and(|name| !name.trim().is_empty())
+        {
+            return term_fail(
+                TermError::usage(
+                    "approval is refused while DMUXAI_PLUGIN_NAME is set; ask a human",
+                ),
+                json,
+            );
+        }
         let run_id = std::env::var(dmuxai::term::policy::RUN_ID_ENV).unwrap_or_default();
         if !run_id.trim().is_empty() {
             return term_fail(

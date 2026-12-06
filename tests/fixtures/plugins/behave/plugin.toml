@@ -1,0 +1,12 @@
+protocol = 1
+name = "behave"
+version = "0.1.0"
+description = "Fake plugin for runtime tests"
+dmuxai = ">=0.0.1, <99.0.0"
+
+[exec]
+command = ["./bin"]
+
+[[provides]]
+kind = "command"
+name = "behave"

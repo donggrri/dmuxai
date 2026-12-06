@@ -805,6 +805,26 @@ prewarm = true              # set to false to disable pre-start
 prewarm_idle_secs = 300     # idle timeout in seconds before unprompted warm processes are reaped
 ```
 
+## Plugins
+
+Third-party plugins live in `$XDG_CONFIG_HOME/dmuxai/plugins/<name>/` (or `~/.config/dmuxai/plugins/<name>/`). Each directory has a `plugin.toml` with `protocol = 1`. This version does not install or remove plugins; copy a directory there yourself.
+
+```text
+dmuxai plugin list
+dmuxai plugin info <name>
+dmuxai plugin trust <name>
+dmuxai plugin untrust <name>
+dmuxai plugin enable <name>
+dmuxai plugin disable <name>
+dmuxai plugin doctor
+```
+
+`plugin trust` asks you to type `yes` on a terminal. A pipe, a flag, or an environment variable cannot approve. Trust is refused while `DMUXAI_RUN_ID`, `DMUXAI_PLUGIN_NAME`, or `DMUXAI_AGENT_PTY` is set. A trusted plugin runs from a private snapshot of its directory. Its environment is cleared and rebuilt; dashboard tokens, `DMUXAI_CONFIG`, and runner API keys are not passed through.
+
+`list`, `info`, and `doctor` accept `--json`. `dmuxai <command>` runs a trusted, enabled plugin command and returns its exit code. `dmuxai help` lists those commands under `Plugins:` when any plugin is installed.
+
+Third-party plugin: it runs with your user rights. dmuxai does not sandbox plugins in this version. Permissions are not an OS sandbox and this version has no CPU or memory limits: a trusted plugin runs with your privileges and can read your files.
+
 ## Agent graph orchestration (default)
 
 Graph engineering is always on. See [docs/specs/SPEC-plan-gate.md](docs/specs/SPEC-plan-gate.md)
