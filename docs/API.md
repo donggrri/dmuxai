@@ -28,17 +28,17 @@ The following flags can be used before or after subcommands, or with the interac
 
 | Command | Flags | stdout |
 | --- | --- | --- |
-| `dmuxai run <prompt\|->` | `--agent ID` (Cursor keyword: `cursor-agent`; `cursor` alias), `--conversation ID` (needs `--agent`; not with `--graph`/`--plan-only`), `--agents RUNNERS`, `--write`, `--keep-worktrees`, `--judge RUNNER`, `--min-ok N`, `--model M`, `--approve-plan`, `--no-spec-first`, `--no-spec-review`, `--approve-plan-id HASH` (requires `--graph`), `--allow-sensitive`, `--graph` (use the graph planner), `--plan-only` (requires `--graph`), `--no-grill` (skip the grill interview), `--interview ID` (continue grill interview `ID`; requires `--graph`), `--progress` (stream one JSON line per agent activity to stderr), `--json`, `--trust-workspace-config` | Final agent text, or one JSON object with `--json` |
+| `dmuxai run <prompt\|->` | `--agent ID` (Cursor keyword: `cursor-agent`; `cursor` alias), `--conversation ID` (needs `--agent`; not with `--graph`/`--plan-only`), `--agents RUNNERS`, `--write`, `--keep-worktrees`, `--judge RUNNER`, `--min-ok N`, `--model M`, `--approve-plan`, `--no-spec-first`, `--no-spec-review`, `--approve-plan-id HASH` (requires `--graph`), `--allow-sensitive`, `--graph` (use the graph planner), `--plan-only` (requires `--graph`), `--no-grill` (skip the grill interview), `--interview ID` (continue grill interview `ID`; requires `--graph`), `--progress` (stream one JSON line per agent activity to stderr), `--requester NAME`, `--request-note TEXT` (needs a requester; env `DMUXAI_REQUESTER` / `DMUXAI_REQUEST_NOTE`, flags win), `--json`, `--trust-workspace-config` | Final agent text, or one JSON object with `--json` |
 | `dmuxai todo add <title>` | `--body TEXT`, `--json` | The created to-do (TSV or JSON) |
 | `dmuxai todo list` | `--status open\|running\|done`, `--json` | To-dos (TSV lines or a JSON array) |
-| `dmuxai todo run <id>` | `--agent ID \| --graph`, `--model M`, `--progress`, `--json`, `--trust-workspace-config` | Same as `run`; the to-do is marked running then done/open |
+| `dmuxai todo run <id>` | `--agent ID` (not with `--graph`), `--model M`, `--approve-plan`, `--no-spec-first`, `--no-spec-review`, `--approve-plan-id HASH` (requires `--graph`), `--allow-sensitive`, `--graph`, `--progress`, `--requester NAME`, `--request-note TEXT`, `--json`, `--trust-workspace-config` | Same as `run`; the to-do is marked running then done/open |
 | `dmuxai trust` | `[--status]`, `[--json]`, `[--revoke]`, `[--yes]` | Trust management for workspace `dmuxai.toml` |
 | `dmuxai status` | `--json` | Workspace status (JSON if `--json`) |
 | `dmuxai runners` | `[--json]` | Registered runners, admission, installation and model policy |
 | `dmuxai models` | `[--agent ID]`, `[--json]` | Available models and runner policy |
 | `dmuxai events` | `--since N`, `--limit N`, `--follow`/`-f`, `--json` | Events (see §4); `--json` prints one object per line |
 | `dmuxai runs` | `--limit N` (default 20), `--failed`, `--json` | Recorded run manifests, newest first (TSV lines or a JSON array) |
-| `dmuxai runs list` | `--status S` (repeatable), `--limit N` (default 50, max 200), `--json` | Runs with the `GET /api/runs` fields (status, runner/model, `elapsed_ms`, exit code, `error_kind`, `graph_id`, `stale`, `stalled`): one line per run, or `{runs}` with `--json` |
+| `dmuxai runs list` | `--status S` (repeatable; includes `abandoned`), `--requester R`, `--limit N` (default 50, max 200), `--json` | Runs with the `GET /api/runs` fields (status, runner/model, requester, `elapsed_ms`, exit code, `error_kind`, `graph_id`, `stale`, `stalled`): one line per run, or `{runs}` with `--json` |
 | `dmuxai runs show <run_id>` | `--progress N` (default 50, max 200), `--json`, `--patch` | Manifest, graph view, `approval {plan_hash, hint}` when awaiting approval, last N progress lines, and a `Changes:` diffstat block; `--json` prints the `GET /api/runs/{id}` object with the manifest fields also at top level; `--patch` prints only the masked unified diff (stdout empty when none; incompatible with `--json`, exit 2) |
 | `dmuxai interview show <id>` | `--json` | The grill interview's status, round, questions with recommended answers, decisions and the CLI hint (read-only) |
 | `dmuxai interview answer <id>` | `--text T\|-` or `--accept-recommended` (owner on a TTY); or `--relayed --source-ref REF --round N --text T\|-` (manager bot relay; `N` is the `round` of the `interview_requested` the human was shown), `--json` | Owner: the updated interview. Relay: the next round is asked right away (same output as `interview continue`) |
@@ -53,7 +53,8 @@ Canonical interview `next` values (emitted in `GET /api/interviews`, `GET /api/i
 
 Notes:
 
-- Run status `abandoned` (terminal, `error_kind: "abandoned"`): a `running`/`active` run whose process is gone (PID and process start time, Linux; manifest field `pid_start_time`), or an `awaiting_approval` run that a newer request in the same workspace and conversation replaced or whose pending plan is invalid. `runs list`, `runs show`, `/api/runs` and `dmuxai serve` start set it; a live run is never changed, and an `awaiting_approval` run is not abandoned just because its process ended (exit 7, then `--approve-plan-id`). Older dmuxai binaries cannot load an `abandoned` manifest (`invalid run status`): they skip it in lists and `prune` keeps it.
+- Run status `abandoned` (terminal, `error_kind: "abandoned"`): a `running`/`active` run whose process is gone (PID and process start time, Linux; manifest field `pid_start_time`), or an `awaiting_approval` run that a newer request in the same workspace and conversation replaced or whose pending plan is invalid. `runs list`, `runs show`, `/api/runs` and `dmuxai serve` start set it; a live run is never changed, and an `awaiting_approval` run is not abandoned just because its process ended (exit 7, then `--approve-plan-id`). Older dmuxai binaries cannot load an `abandoned` manifest (`invalid run status`): they skip it in lists and `prune` keeps it. Manifests without `pid_start_time` are abandoned only when the PID is gone and the last progress is over an hour old. Non-Linux builds do not mark runs abandoned.
+- `--requester NAME` and `--request-note TEXT` on `run` and `todo run` (env `DMUXAI_REQUESTER` / `DMUXAI_REQUEST_NOTE`; the flag wins) store a label and a one-line note on the manifest. The name matches `^[a-z0-9][a-z0-9_-]{0,31}$` and must not be `owner`. The note is at most 280 characters, newlines become spaces, and secrets are masked. A note without a requester is exit 2. The `--json` outcome, `runs list`, `runs show`, and `GET /api/runs` include the fields when set. They are not copied into the agent prompt.
 - `run` accepts either `--agent` or `--graph`, not both. `--graph` selects the
   graph planner, conflicts with `--agent`, `--agents`, `--model`, and
   `--conversation`, and is required for `--plan-only` and `--approve-plan-id`.
@@ -502,6 +503,9 @@ curl -s -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
 ```
 
 ## 3. MCP server
+
+New MCP work is on hold. This section describes the server that already
+ships. See [CORE.md](CORE.md).
 
 `dmuxai mcp` speaks MCP over stdio: newline-delimited JSON-RPC 2.0 on
 stdin/stdout. Only protocol messages are written to stdout; diagnostics go to
