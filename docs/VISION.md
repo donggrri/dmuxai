@@ -1,5 +1,7 @@
 # dmuxai 비전 — 개인용 에이전트 관제탑
 
+Feature classes (core, plugins, hold, deprecation): [CORE.md](CORE.md).
+
 ## 목표
 
 여러 코딩 에이전트를 **한곳에 모으고, 맥락과 실행 이력을 이어 주는 Rust 기반 코디네이터**를 만든다. Claude Code, Codex, Cursor CLI, Gemini/Antigravity, opencode, Grok 같은 기존 CLI를 새 하네스로 대체하지 않고 그대로 헤드리스로 사용한다. CLI·대시보드에서 직접 작업을 맡기거나, 다른 에이전트가 MCP로 위임할 수 있다.

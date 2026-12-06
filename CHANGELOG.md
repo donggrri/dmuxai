@@ -6,6 +6,10 @@ All notable changes to dmuxai are listed here. Versions follow
 
 ## Unreleased
 
+### Docs
+
+- [docs/CORE.md](docs/CORE.md) classifies shipped and planned behavior (core, built-in dashboard plugin, plugin candidate, planned plugin, on hold, deprecated). README and [docs/API.md](docs/API.md) now describe `--requester` / `--request-note` and how run status `abandoned` appears in `runs`, `runs list`, and `runs show`.
+
 ### Added
 
 - `/plugin` slash command (SPEC-plugins PR 2c, FR-4564..FR-4569): `new`, `edit`, `list`, `info`, `install`, `enable`, `disable`, and `check` from an interactive composer. `new` and `edit` run one agent turn in `$XDG_DATA_HOME/dmuxai/plugin-src/<name>/`, commit locally, and install the plugin untrusted with `enabled = false` until `dmuxai plugin trust` on a terminal. Chat does not trust, remove, or `check --run`.
