@@ -118,6 +118,7 @@ Usage:
   dmuxai runs [--limit N] [--failed] [--json]
   dmuxai runs list [--status S]... [--requester R] [--limit N] [--json]
   dmuxai runs show <id> [--progress N] [--json]
+  dmuxai memory context|search|list|pending|propose|add|edit|remove [--json]
   dmuxai events [--since N] [--limit N] [--follow] [--json]
   dmuxai term open NAME [--serial DEV --baud N --parity P --data B --stop S --flow F --usbipd-busid ID --wait-for REGEX --timeout DUR --kind shell|cmd|serial --cwd DIR --env K=V] [--]
   dmuxai term send NAME <text|text --keys KEYS> | term read NAME [--since N] [--tail N] [--raw]
@@ -158,6 +159,7 @@ Options:
   runners          List registered runners, admission, installation and model policy
   models           List available models and runner model policy
   runs             List or inspect recorded execution runs
+  memory           Read, propose, or (for a trusted requester) write shared memory
   fanout           Clean leftover write fan-out git worktrees
   events           Print state-change events from .dmuxai/events.jsonl
   term             Manage persistent named terminal sessions
@@ -621,6 +623,7 @@ fn run_mcp_memory(options: MemoryOptions) -> Result<(), Box<dyn Error>> {
                 dir,
                 project: options.project.clone(),
                 inject: true,
+                trusted_requesters: Vec::new(),
             })
         }
         None => {

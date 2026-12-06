@@ -630,6 +630,8 @@ struct MemoryToml {
     dir: Option<String>,
     project: Option<String>,
     inject: Option<bool>,
+    /// FR-4461: user config only. A workspace value is dropped before merge.
+    trusted_requesters: Option<Vec<String>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -926,6 +928,15 @@ impl DmuxSettings {
                     if parsed.board.take().is_some() {
                         settings.config_warnings.push(
                             "[board] in workspace dmuxai.toml is ignored (user config only)"
+                                .to_owned(),
+                        );
+                    }
+                    // FR-4461: the write-lane allowlist is user config only.
+                    if let Some(memory) = parsed.memory.as_mut()
+                        && memory.trusted_requesters.take().is_some()
+                    {
+                        settings.config_warnings.push(
+                            "[memory] trusted_requesters in workspace dmuxai.toml is ignored (user config only)"
                                 .to_owned(),
                         );
                     }
@@ -1334,9 +1345,28 @@ impl DmuxSettings {
         });
     }
 
+    /// FR-4461: keep requester labels, drop anything else with a warning.
+    fn normalize_trusted_requesters(&mut self, list: Option<Vec<String>>) -> Vec<String> {
+        let mut trusted = Vec::new();
+        for label in list.unwrap_or_default() {
+            let trimmed = label.trim();
+            let valid = crate::run_journal::valid_requester(trimmed)
+                && trimmed != crate::run_journal::RESERVED_REQUESTER;
+            if !valid {
+                self.config_warnings.push(format!(
+                    "[memory] trusted_requesters entry \"{trimmed}\" ignored: not a valid requester label"
+                ));
+            } else if !trusted.iter().any(|existing| existing == trimmed) {
+                trusted.push(trimmed.to_owned());
+            }
+        }
+        trusted
+    }
+
     /// FR-720: turn the merged `[memory]` keys into a [`MemoryConfig`].
     fn resolve_memory(&mut self, workspace: &Path, env: &RuntimeEnv) {
-        let raw = std::mem::take(&mut self.memory_raw);
+        let mut raw = std::mem::take(&mut self.memory_raw);
+        let trusted_requesters = self.normalize_trusted_requesters(raw.trusted_requesters.take());
         let Some(vault) = raw
             .vault
             .as_deref()
@@ -1405,6 +1435,7 @@ impl DmuxSettings {
             dir,
             project,
             inject: raw.inject.unwrap_or(true),
+            trusted_requesters,
         });
     }
 
@@ -1441,6 +1472,9 @@ impl DmuxSettings {
             }
             if memory.inject.is_some() {
                 self.memory_raw.inject = memory.inject;
+            }
+            if memory.trusted_requesters.is_some() {
+                self.memory_raw.trusted_requesters = memory.trusted_requesters;
             }
         }
         if let Some(agents) = parsed.agents {
@@ -4547,6 +4581,64 @@ mod memory_settings_tests {
                 .iter()
                 .any(|w| w.contains("[memory] project"))
         );
+    }
+
+    // TC-4461 / FR-4461: trusted_requesters comes from the user config only.
+    #[test]
+    fn tc_4461_trusted_requesters_user_only() {
+        let ws = tempfile::tempdir().unwrap();
+        let vault = tempfile::tempdir().unwrap();
+        let v = vault.path().display().to_string().replace('\\', "/");
+        let absent = load(
+            Some(&format!("[memory]\nvault = \"{v}\"\n")),
+            None,
+            ws.path(),
+        );
+        let memory = absent.memory.expect("enabled");
+        assert!(memory.trusted_requesters.is_empty());
+        assert!(
+            absent
+                .config_warnings
+                .iter()
+                .all(|warning| !warning.contains("trusted_requesters")),
+            "{:?}",
+            absent.config_warnings
+        );
+
+        let ws = tempfile::tempdir().unwrap();
+        let loaded = load(
+            Some(&format!(
+                "[memory]\nvault = \"{v}\"\ntrusted_requesters = [\"grok\", \"Bad\", \"owner\", \"ci\"]\n"
+            )),
+            Some("[memory]\ntrusted_requesters = [\"evil\"]\n"),
+            ws.path(),
+        );
+        let memory = loaded.memory.expect("enabled");
+        assert_eq!(
+            memory.trusted_requesters,
+            vec!["grok".to_owned(), "ci".to_owned()]
+        );
+        assert!(
+            loaded.config_warnings.iter().any(|warning| {
+                warning
+                    == "[memory] trusted_requesters in workspace dmuxai.toml is ignored (user config only)"
+            }),
+            "{:?}",
+            loaded.config_warnings
+        );
+        assert!(
+            loaded
+                .config_warnings
+                .iter()
+                .any(|warning| warning.contains("\"Bad\""))
+        );
+        assert!(
+            loaded
+                .config_warnings
+                .iter()
+                .any(|warning| warning.contains("\"owner\""))
+        );
+        assert!(!memory.trusted_requesters.iter().any(|name| name == "evil"));
     }
 
     // TC-720 (FR-720): a relative vault resolves against the workspace.

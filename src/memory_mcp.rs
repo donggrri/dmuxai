@@ -409,6 +409,7 @@ mod tests {
                 dir: crate::memory::DEFAULT_DIR.to_owned(),
                 project: Some("demo".to_owned()),
                 inject: true,
+                trusted_requesters: Vec::new(),
             },
             Path::new("/workspace"),
         )

@@ -11,6 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 /// Whole `<memory>` body budget in chars (FR-721).
 pub const CONTEXT_BUDGET: usize = 3000;
@@ -73,6 +74,8 @@ pub struct MemoryConfig {
     pub project: Option<String>,
     /// `[memory] inject` (default true).
     pub inject: bool,
+    /// User-config `[memory] trusted_requesters` (FR-4461). Empty disables the write lane.
+    pub trusted_requesters: Vec<String>,
 }
 
 /// True if `name` matches `[a-z0-9][a-z0-9_-]{0,47}` (target and project names).
@@ -258,6 +261,9 @@ pub struct Proposal {
     pub created_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decided_at: Option<String>,
+    /// FR-4459: `requester:<R>` or `cli` for `dmuxai memory propose`. Absent on older queue files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposed_by: Option<String>,
 }
 
 /// One item in a proposal batch.
@@ -289,6 +295,61 @@ pub struct SearchHit {
     pub target: String,
     /// The full entry line.
     pub entry: String,
+}
+
+/// One entry as printed by `memory list` (FR-4459, FR-4460).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedEntry {
+    pub id: String,
+    pub target: String,
+    pub date: String,
+    /// Entry text without the `<!-- src: -->` comment.
+    pub text: String,
+    /// Full stored line, without a trailing newline.
+    pub line: String,
+}
+
+/// A successful write-lane change (FR-4460).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaneWrite {
+    pub id: String,
+    pub target: String,
+}
+
+/// Why a write-lane change was refused or could not be recorded (FR-4460).
+#[derive(Debug)]
+pub enum LaneError {
+    Rejected(Rejection),
+    NotFound(String),
+    Duplicate,
+    /// `human.md` is never written by the lane.
+    HumanTarget,
+    Io(std::io::Error),
+    /// The entry file was left unchanged because the lane log could not be appended.
+    Log(std::io::Error),
+}
+
+impl std::fmt::Display for LaneError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LaneError::Rejected(reason) => write!(f, "rejected: {reason}"),
+            LaneError::NotFound(id) => write!(f, "not found: {id}"),
+            LaneError::Duplicate => write!(f, "duplicate entry"),
+            LaneError::HumanTarget => {
+                write!(f, "human.md cannot be changed by the memory write lane")
+            }
+            LaneError::Io(error) => write!(f, "i/o error: {error}"),
+            LaneError::Log(_) => write!(f, "could not append the memory lane log"),
+        }
+    }
+}
+
+impl std::error::Error for LaneError {}
+
+impl From<std::io::Error> for LaneError {
+    fn from(error: std::io::Error) -> Self {
+        LaneError::Io(error)
+    }
 }
 
 /// Validate entry text (FR-723). Returns the trimmed text.
@@ -494,6 +555,253 @@ fn load_queue(path: &Path) -> Result<Vec<Proposal>, MemoryError> {
         .map_err(|e| MemoryError::CorruptQueue(e.to_string()))
 }
 
+/// FR-4460: `e` + the first 8 hex chars of sha256(`<target>\n<entry line>`).
+/// `line` is the stored entry without a trailing newline.
+pub fn entry_id(target: &str, line: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(target.as_bytes());
+    hasher.update(b"\n");
+    hasher.update(line.as_bytes());
+    let digest = hasher.finalize();
+    let hex: String = digest[..4]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!("e{hex}")
+}
+
+/// Drop a trailing ` <!-- src: ... -->` so the source tag never enters `<memory>` (FR-4463).
+fn strip_src_comment(line: &str) -> String {
+    if let Some(index) = line.rfind(" <!-- src:") {
+        let comment = &line[index..];
+        if comment.ends_with(" -->") {
+            return line[..index].to_string();
+        }
+    }
+    line.to_string()
+}
+
+fn context_lines(path: &Path) -> Vec<String> {
+    read_entry_lines(path)
+        .into_iter()
+        .map(|line| strip_src_comment(&line))
+        .collect()
+}
+
+fn context_dir_lines(dir: &Path) -> Vec<String> {
+    read_dir_entries(dir)
+        .into_iter()
+        .map(|line| strip_src_comment(&line))
+        .collect()
+}
+
+fn entry_contains_text(line: &str, text: &str) -> bool {
+    let line = line.strip_suffix('\r').unwrap_or(line);
+    line.contains(&format!("] {text} ")) || line.ends_with(&format!("] {text}"))
+}
+
+fn parse_entry_fields(line: &str) -> Option<(String, String)> {
+    let rest = line.strip_prefix("- [")?;
+    let (date, body) = rest.split_once("] ")?;
+    if date.len() != 10 {
+        return None;
+    }
+    Some((date.to_owned(), strip_src_comment(body)))
+}
+
+fn read_lines_owned(content: &str) -> Vec<String> {
+    let mut lines: Vec<String> = content
+        .split('\n')
+        .map(|line| line.strip_suffix('\r').unwrap_or(line).to_string())
+        .collect();
+    if (content.ends_with('\n') || content.ends_with("\r\n"))
+        && lines.last().is_some_and(|line| line.is_empty())
+    {
+        lines.pop();
+    }
+    lines
+}
+
+fn join_lines(lines: &[String]) -> String {
+    if lines.is_empty() {
+        return String::new();
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+    out
+}
+
+/// Markdown files in list/search order: `human.md`, then each kind sorted by name.
+fn memory_files(root: &Path) -> Vec<(String, PathBuf)> {
+    let mut files = Vec::new();
+    let human = root.join("human.md");
+    if human.is_file() {
+        files.push(("human.md".to_string(), human));
+    }
+    for kind in ["projects", "decisions", "gotchas"] {
+        let dir = root.join(kind);
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut sub_files = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file()
+                && path.extension().and_then(|ext| ext.to_str()) == Some("md")
+                && let Some(file_name) = path.file_name().and_then(|name| name.to_str())
+            {
+                sub_files.push((file_name.to_string(), path));
+            }
+        }
+        sub_files.sort_by(|left, right| left.0.cmp(&right.0));
+        for (file_name, path) in sub_files {
+            files.push((format!("{kind}/{file_name}"), path));
+        }
+    }
+    files
+}
+
+fn strip_placeholders(existing: &str) -> String {
+    let mut result = existing.to_string();
+    for placeholder in ["(아직 기록 없음)", "(no entries yet)"] {
+        if !result.contains(placeholder) {
+            continue;
+        }
+        let filtered: Vec<&str> = result
+            .lines()
+            .filter(|line| line.trim() != placeholder)
+            .collect();
+        let mut updated = filtered.join("\n");
+        if result.ends_with('\n') && !updated.is_empty() {
+            updated.push('\n');
+        }
+        result = updated;
+    }
+    result
+}
+
+fn frontmatter_for(target: &Target) -> String {
+    let (kind, name) = match target.kind {
+        TargetKind::Human => ("human", "human"),
+        TargetKind::Projects => ("projects", target.name.as_str()),
+        TargetKind::Decisions => ("decisions", target.name.as_str()),
+        TargetKind::Gotchas => ("gotchas", target.name.as_str()),
+    };
+    format!("---\ntype: {kind}\nname: {name}\n---\n\n# {name}\n\n")
+}
+
+fn trailing_src_comment(line: &str) -> Option<String> {
+    let index = line.rfind(" <!-- src:")?;
+    let comment = &line[index..];
+    if comment.ends_with(" -->") {
+        Some(comment.to_owned())
+    } else {
+        None
+    }
+}
+
+fn lane_log_line(requester: &str, op: &str, target: &str, id: &str) -> String {
+    format!(
+        "{{\"ts\":{},\"requester\":{},\"op\":{},\"target\":{},\"id\":{}}}\n",
+        serde_json::to_string(&iso_timestamp_utc()).unwrap_or_else(|_| "\"\"".to_owned()),
+        serde_json::to_string(requester).unwrap_or_else(|_| "\"\"".to_owned()),
+        serde_json::to_string(op).unwrap_or_else(|_| "\"\"".to_owned()),
+        serde_json::to_string(target).unwrap_or_else(|_| "\"\"".to_owned()),
+        serde_json::to_string(id).unwrap_or_else(|_| "\"\"".to_owned()),
+    )
+}
+
+fn append_lane_log(root: &Path, line: &str) -> std::io::Result<()> {
+    let queue = root.join("queue");
+    std::fs::create_dir_all(&queue)?;
+    let path = queue.join("lane-log.jsonl");
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)?;
+    std::io::Write::write_all(&mut file, line.as_bytes())?;
+    Ok(())
+}
+
+/// Write `content` to a temp file, append the lane log, then rename.
+/// A log failure deletes the temp file and leaves `dest` unchanged (FR-4460).
+fn commit_lane_file(
+    root: &Path,
+    dest: &Path,
+    content: &str,
+    log_line: &str,
+) -> Result<(), LaneError> {
+    let parent = dest.parent().unwrap_or(root);
+    std::fs::create_dir_all(parent)?;
+    let temp = parent.join(format!(".lane-{}.tmp", uuid::Uuid::new_v4()));
+    if let Err(error) = std::fs::write(&temp, content) {
+        return Err(LaneError::Io(error));
+    }
+    if let Err(error) = append_lane_log(root, log_line) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(LaneError::Log(error));
+    }
+    if let Err(error) = std::fs::rename(&temp, dest) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(LaneError::Io(error));
+    }
+    Ok(())
+}
+
+fn update_index(root: &Path, target: &Target) -> std::io::Result<()> {
+    if target.kind == TargetKind::Human {
+        return Ok(());
+    }
+    let index_path = root.join("index.md");
+    let Ok(index_content) = std::fs::read_to_string(&index_path) else {
+        return Ok(());
+    };
+    let kind = match target.kind {
+        TargetKind::Human => "human",
+        TargetKind::Projects => "projects",
+        TargetKind::Decisions => "decisions",
+        TargetKind::Gotchas => "gotchas",
+    };
+    let link = format!("[[{kind}/{}]]", target.name);
+    if index_content.contains(&link) {
+        return Ok(());
+    }
+    let mut updated = index_content;
+    if !updated.ends_with('\n') && !updated.is_empty() {
+        updated.push('\n');
+    }
+    updated.push_str(&format!("- {link}\n"));
+    std::fs::write(index_path, updated)?;
+    Ok(())
+}
+
+struct LocatedEntry {
+    rel: String,
+    path: PathBuf,
+    index: usize,
+    line: String,
+    lines: Vec<String>,
+}
+
+fn locate_entry(root: &Path, id: &str) -> Result<LocatedEntry, LaneError> {
+    for (rel, path) in memory_files(root) {
+        let content = std::fs::read_to_string(&path)?;
+        let lines = read_lines_owned(&content);
+        for (index, line) in lines.iter().enumerate() {
+            if ENTRY_RE.is_match(line) && entry_id(&rel, line) == id {
+                return Ok(LocatedEntry {
+                    rel,
+                    path,
+                    index,
+                    line: line.clone(),
+                    lines,
+                });
+            }
+        }
+    }
+    Err(LaneError::NotFound(id.to_string()))
+}
+
 fn save_queue(path: &Path, queue: &[Proposal]) -> Result<(), MemoryError> {
     let parent = path.parent().unwrap_or(path);
     std::fs::create_dir_all(parent)?;
@@ -537,7 +845,7 @@ impl MemoryStore {
 
         // 1. ## User
         let human_path = self.root.join("human.md");
-        let human_entries = read_entry_lines(&human_path);
+        let human_entries = context_lines(&human_path);
         let human_slice = if human_entries.len() > 20 {
             &human_entries[human_entries.len() - 20..]
         } else {
@@ -553,7 +861,7 @@ impl MemoryStore {
         // 2. ## Project (<project>)
         if NAME_RE.is_match(project) {
             let project_path = self.root.join("projects").join(format!("{project}.md"));
-            let project_entries = read_entry_lines(&project_path);
+            let project_entries = context_lines(&project_path);
             if !project_entries.is_empty() {
                 sections.push((
                     format!("## Project ({project})"),
@@ -564,7 +872,7 @@ impl MemoryStore {
 
         // 3. ## Decisions
         let decisions_dir = self.root.join("decisions");
-        let decisions_entries = read_dir_entries(&decisions_dir);
+        let decisions_entries = context_dir_lines(&decisions_dir);
         if !decisions_entries.is_empty() {
             sections.push((
                 "## Decisions".to_string(),
@@ -574,7 +882,7 @@ impl MemoryStore {
 
         // 4. ## Gotchas
         let gotchas_dir = self.root.join("gotchas");
-        let gotchas_entries = read_dir_entries(&gotchas_dir);
+        let gotchas_entries = context_dir_lines(&gotchas_dir);
         if !gotchas_entries.is_empty() {
             sections.push((
                 "## Gotchas".to_string(),
@@ -675,10 +983,9 @@ impl MemoryStore {
             std::fs::write(&file_path, &existing)?;
         }
 
-        let already_there = existing.lines().any(|line| {
-            let l = line.strip_suffix('\r').unwrap_or(line);
-            l.contains(&format!("] {valid_text} ")) || l.ends_with(&format!("] {valid_text}"))
-        });
+        let already_there = existing
+            .lines()
+            .any(|line| entry_contains_text(line, &valid_text));
 
         if already_there {
             return Ok(SaveOutcome::AlreadySaved { target: target_rel });
@@ -702,6 +1009,17 @@ impl MemoryStore {
         short_repo: &str,
         slug: &str,
         items: &[ProposalInput],
+    ) -> Result<ProposeOutcome, MemoryError> {
+        self.propose_by(short_repo, slug, items, None)
+    }
+
+    /// FR-725 / FR-4459: queue proposals, recording `proposed_by` when the caller has one.
+    pub fn propose_by(
+        &self,
+        short_repo: &str,
+        slug: &str,
+        items: &[ProposalInput],
+        proposed_by: Option<&str>,
     ) -> Result<ProposeOutcome, MemoryError> {
         validate_proposal_source(short_repo, slug).map_err(MemoryError::Rejected)?;
         let _guard = QUEUE_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
@@ -742,6 +1060,10 @@ impl MemoryStore {
                 status: "pending".to_string(),
                 created_at: iso_timestamp_utc(),
                 decided_at: None,
+                proposed_by: proposed_by
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_owned),
             };
             queue.push(proposal.clone());
             added.push(proposal);
@@ -827,36 +1149,7 @@ impl MemoryStore {
         }
         let terms: Vec<String> = query.split_whitespace().map(|s| s.to_lowercase()).collect();
         let limit = limit.clamp(1, 100);
-
-        let mut files: Vec<(String, PathBuf)> = Vec::new();
-
-        // 1. human.md
-        let human_path = self.root.join("human.md");
-        if human_path.is_file() {
-            files.push(("human.md".to_string(), human_path));
-        }
-
-        // 2. projects/*.md, decisions/*.md, gotchas/*.md
-        for kind in ["projects", "decisions", "gotchas"] {
-            let dir = self.root.join(kind);
-            let Ok(entries) = std::fs::read_dir(&dir) else {
-                continue;
-            };
-            let mut sub_files = Vec::new();
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_file()
-                    && path.extension().and_then(|s| s.to_str()) == Some("md")
-                    && let Some(file_name) = path.file_name().and_then(|s| s.to_str())
-                {
-                    sub_files.push((file_name.to_string(), path));
-                }
-            }
-            sub_files.sort_by(|a, b| a.0.cmp(&b.0));
-            for (file_name, path) in sub_files {
-                files.push((format!("{kind}/{file_name}"), path));
-            }
-        }
+        let files = memory_files(&self.root);
 
         let mut hits = Vec::new();
         for (rel_target, path) in files {
@@ -876,6 +1169,141 @@ impl MemoryStore {
         }
 
         hits
+    }
+
+    /// FR-4459: entry lines in list order. `target` limits the scan to one file.
+    pub fn list_entries(&self, target: Option<&str>) -> Result<Vec<ListedEntry>, MemoryError> {
+        let mut listed = Vec::new();
+        for (rel, path) in memory_files(&self.root) {
+            if target.is_some_and(|only| only != rel) {
+                continue;
+            }
+            let content = std::fs::read_to_string(&path)?;
+            for line in read_lines_owned(&content) {
+                if !ENTRY_RE.is_match(&line) {
+                    continue;
+                }
+                let Some((date, text)) = parse_entry_fields(&line) else {
+                    continue;
+                };
+                listed.push(ListedEntry {
+                    id: entry_id(&rel, &line),
+                    target: rel.clone(),
+                    date,
+                    text,
+                    line,
+                });
+            }
+        }
+        Ok(listed)
+    }
+
+    /// `<root>/queue/lane-log.jsonl` (FR-4460).
+    pub fn lane_log_path(&self) -> PathBuf {
+        self.root.join("queue").join("lane-log.jsonl")
+    }
+
+    /// FR-4460: append an entry directly. `src` is `requester:<requester>`.
+    pub fn lane_add(
+        &self,
+        target: &str,
+        text: &str,
+        requester: &str,
+    ) -> Result<LaneWrite, LaneError> {
+        let parsed = Target::parse(target).ok_or(LaneError::Rejected(Rejection::InvalidTarget))?;
+        if parsed.kind == TargetKind::Human {
+            return Err(LaneError::HumanTarget);
+        }
+        let valid_text = validate_text(text).map_err(LaneError::Rejected)?;
+        let _guard = FILE_MUTEX.lock().unwrap_or_else(|error| error.into_inner());
+        let rel = parsed.as_rel();
+        let path = self.root.join(&rel);
+        let existed = path.is_file();
+        let mut content = if existed {
+            strip_placeholders(&std::fs::read_to_string(&path)?)
+        } else {
+            frontmatter_for(&parsed)
+        };
+        if content
+            .lines()
+            .any(|line| entry_contains_text(line, &valid_text))
+        {
+            return Err(LaneError::Duplicate);
+        }
+        if !content.ends_with('\n') && !content.is_empty() {
+            content.push('\n');
+        }
+        let line = format!(
+            "- [{}] {valid_text} <!-- src: requester:{requester} -->",
+            today_utc()
+        );
+        content.push_str(&line);
+        content.push('\n');
+        let id = entry_id(&rel, &line);
+        commit_lane_file(
+            &self.root,
+            &path,
+            &content,
+            &lane_log_line(requester, "add", &rel, &id),
+        )?;
+        if !existed {
+            update_index(&self.root, &parsed)?;
+        }
+        Ok(LaneWrite { id, target: rel })
+    }
+
+    /// FR-4460: replace one entry in place. The existing `<!-- src: -->` comment is kept.
+    pub fn lane_edit(&self, id: &str, text: &str, requester: &str) -> Result<LaneWrite, LaneError> {
+        let valid_text = validate_text(text).map_err(LaneError::Rejected)?;
+        let _guard = FILE_MUTEX.lock().unwrap_or_else(|error| error.into_inner());
+        let found = locate_entry(&self.root, id)?;
+        if found.rel == "human.md" {
+            return Err(LaneError::HumanTarget);
+        }
+        if found
+            .lines
+            .iter()
+            .enumerate()
+            .any(|(index, line)| index != found.index && entry_contains_text(line, &valid_text))
+        {
+            return Err(LaneError::Duplicate);
+        }
+        let comment = trailing_src_comment(&found.line)
+            .unwrap_or_else(|| format!(" <!-- src: requester:{requester} -->"));
+        let new_line = format!("- [{}] {valid_text}{comment}", today_utc());
+        let mut lines = found.lines;
+        lines[found.index] = new_line.clone();
+        let new_id = entry_id(&found.rel, &new_line);
+        commit_lane_file(
+            &self.root,
+            &found.path,
+            &join_lines(&lines),
+            &lane_log_line(requester, "edit", &found.rel, &new_id),
+        )?;
+        Ok(LaneWrite {
+            id: new_id,
+            target: found.rel,
+        })
+    }
+
+    /// FR-4460: delete one entry line.
+    pub fn lane_remove(&self, id: &str, requester: &str) -> Result<LaneWrite, LaneError> {
+        let _guard = FILE_MUTEX.lock().unwrap_or_else(|error| error.into_inner());
+        let mut found = locate_entry(&self.root, id)?;
+        if found.rel == "human.md" {
+            return Err(LaneError::HumanTarget);
+        }
+        found.lines.remove(found.index);
+        commit_lane_file(
+            &self.root,
+            &found.path,
+            &join_lines(&found.lines),
+            &lane_log_line(requester, "remove", &found.rel, id),
+        )?;
+        Ok(LaneWrite {
+            id: id.to_owned(),
+            target: found.rel,
+        })
     }
 }
 
@@ -1665,5 +2093,143 @@ mod tests {
         let iso = iso_timestamp_utc();
         let iso_re = Regex::new(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$").unwrap();
         assert!(iso_re.is_match(&iso));
+    }
+
+    // TC-4462 / FR-4462: lane add/edit and propose keep the existing text filter.
+    #[test]
+    fn tc_4462_lane_validation() {
+        let dir = tempdir().unwrap();
+        let store = MemoryStore::new(dir.path());
+        let secrets = [
+            "my password is secret",
+            "check passwd entry",
+            "비밀번호 변경",
+            "a secret note",
+            "pass the token here",
+            "the api key is missing",
+            "api_key = abc",
+            "bearer eyJhbGciOi",
+            "sk-1234567890abcdef",
+            "ghp_1234567890abcdef",
+            "-----BEGIN PRIVATE KEY-----",
+        ];
+        for text in secrets {
+            let err = store
+                .lane_add("projects/demo.md", text, "grok")
+                .expect_err(text);
+            assert!(
+                err.to_string().contains("looks like a secret"),
+                "{text}: {err}"
+            );
+            let outcome = store
+                .propose_by(
+                    "demo",
+                    "cli",
+                    &[ProposalInput {
+                        target: "projects/demo.md".to_owned(),
+                        text: text.to_owned(),
+                    }],
+                    Some("cli"),
+                )
+                .unwrap();
+            assert!(outcome.added.is_empty(), "{text}");
+            assert!(
+                outcome.rejected[0].1.contains("looks like a secret"),
+                "{text}: {}",
+                outcome.rejected[0].1
+            );
+        }
+        let long = "a".repeat(201);
+        let err = store
+            .lane_add("projects/demo.md", &long, "grok")
+            .expect_err("too long");
+        assert!(err.to_string().contains("too long"));
+        let err = store
+            .lane_add("projects/demo.md", "one\ntwo", "grok")
+            .expect_err("multi-line");
+        assert!(err.to_string().contains("multi-line"));
+        assert!(!dir.path().join("projects").exists());
+        assert!(!store.lane_log_path().exists());
+        assert!(!store.queue_file().exists());
+
+        let added = store
+            .lane_add("projects/demo.md", "keep this note", "grok")
+            .unwrap();
+        let before = std::fs::read(dir.path().join("projects/demo.md")).unwrap();
+        let log_before = std::fs::read(store.lane_log_path()).unwrap();
+        let too_long = "b".repeat(201);
+        let mut rejected = secrets.to_vec();
+        rejected.push(too_long.as_str());
+        rejected.push("two\nlines");
+        for text in rejected {
+            let err = store.lane_edit(&added.id, text, "grok").expect_err(text);
+            assert!(
+                err.to_string().contains("secret")
+                    || err.to_string().contains("too long")
+                    || err.to_string().contains("multi-line"),
+                "{text}: {err}"
+            );
+        }
+        assert_eq!(
+            std::fs::read(dir.path().join("projects/demo.md")).unwrap(),
+            before
+        );
+        assert_eq!(std::fs::read(store.lane_log_path()).unwrap(), log_before);
+
+        let legacy = r#"[{"id":"old","shortRepo":"demo","slug":"cli","target":"projects/demo.md","text":"legacy","status":"pending","createdAt":"2026-01-01T00:00:00.000Z"}]"#;
+        std::fs::create_dir_all(dir.path().join("queue")).unwrap();
+        // The lane log is a file; write the legacy queue beside it.
+        std::fs::write(store.queue_file(), legacy).unwrap();
+        let pending = store.list_pending().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert!(pending[0].proposed_by.is_none());
+        let raw = serde_json::to_string(&pending[0]).unwrap();
+        assert!(!raw.contains("proposedBy"));
+    }
+
+    // TC-4463 / FR-4463: a lane write shows up in the next context block, without the requester.
+    #[test]
+    fn tc_4463_lane_write_in_context() {
+        let dir = tempdir().unwrap();
+        let store = MemoryStore::new(dir.path());
+        let added = store
+            .lane_add("projects/demo.md", "prefer small diffs", "grok")
+            .unwrap();
+        let raw = std::fs::read_to_string(dir.path().join("projects/demo.md")).unwrap();
+        assert!(raw.contains("<!-- src: requester:grok -->"));
+        let mut hasher = Sha256::new();
+        let line = raw.lines().find(|line| line.starts_with("- [")).unwrap();
+        hasher.update(b"projects/demo.md\n");
+        hasher.update(line.as_bytes());
+        let digest = hasher.finalize();
+        let hex: String = digest[..4]
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        assert_eq!(added.id, format!("e{hex}"));
+
+        let ctx = store.build_context("demo");
+        assert!(ctx.contains("prefer small diffs"), "{ctx}");
+        assert!(!ctx.contains("grok"), "{ctx}");
+        assert!(!ctx.contains("requester"), "{ctx}");
+
+        let edited = store
+            .lane_edit(&added.id, "prefer tiny diffs", "grok")
+            .unwrap();
+        assert_ne!(edited.id, added.id);
+        let ctx = store.build_context("demo");
+        assert!(ctx.contains("prefer tiny diffs"), "{ctx}");
+        assert!(!ctx.contains("prefer small diffs"), "{ctx}");
+        assert!(!ctx.contains("grok"), "{ctx}");
+
+        store.lane_remove(&edited.id, "grok").unwrap();
+        assert_eq!(store.build_context("demo"), "");
+        let log = std::fs::read_to_string(store.lane_log_path()).unwrap();
+        assert!(!log.contains("prefer tiny diffs"));
+        assert!(!log.contains("prefer small diffs"));
+        assert!(log.contains("\"op\":\"add\""));
+        assert!(log.contains("\"op\":\"edit\""));
+        assert!(log.contains("\"op\":\"remove\""));
+        assert!(log.contains("\"requester\":\"grok\""));
     }
 }
