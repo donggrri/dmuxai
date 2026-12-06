@@ -1592,7 +1592,7 @@ fn trim_log(path: &Path, cap: u64) {
 #[cfg(test)]
 mod tests {
     use std::thread;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use super::*;
 
@@ -2274,6 +2274,113 @@ esac
             }
         }
         assert!(gone, "grandchild {pid} outlived the captured parent");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // FR-4526: a child that ignores stdin while filling stdout must not deadlock
+    // the capture, and a sleeper that never reads stdin is cut by the timeout.
+    #[test]
+    fn tc_4526_stdin_write_does_not_deadlock() {
+        let root = std::env::temp_dir().join(format!("dmuxai-plugin-stdin-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let script = root.join("stdin.sh");
+        fs::write(
+            &script,
+            r#"#!/bin/sh
+mode="$1"
+case "$mode" in
+flood)
+  dd if=/dev/zero bs=1024 count=256 status=none | tr '\0' 'Q'
+  ;;
+sleep)
+  printf '%s\n' "$$" > "$2"
+  exec sleep 30
+  ;;
+esac
+"#,
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&script).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&script, perms).unwrap();
+        }
+        let payload = vec![b'Z'; 256 * 1024];
+        assert!(payload.len() > 128 * 1024);
+        let limits = CaptureLimits {
+            stdout_cap: STDOUT_CAP,
+            line_cap: LINE_CAP,
+            stderr_tail: 4096,
+            timeout: Some(Duration::from_secs(3)),
+            kill_grace: Duration::from_millis(200),
+        };
+        let started = Instant::now();
+        let flood = super::spawn::capture_with_stdin(
+            &script,
+            &["flood".to_owned()],
+            &root,
+            &[],
+            &limits,
+            Some(&payload),
+        )
+        .unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "stdin flood hung: {:?}",
+            started.elapsed()
+        );
+        assert!(!flood.timed_out, "{flood:?}");
+        assert_eq!(flood.exit_code, Some(0), "{flood:?}");
+        assert!(
+            flood.line_truncated || flood.stdout_truncated,
+            "output was not capped: {}",
+            flood.stdout.len()
+        );
+        assert!(flood.stdout.contains('Q'), "{}", flood.stdout.len());
+        assert!(flood.stdout.contains(TRUNCATED), "{}", flood.stdout.len());
+        assert!(
+            flood.stdout.len() <= STDOUT_CAP + TRUNCATED.len() + 2,
+            "{}",
+            flood.stdout.len()
+        );
+
+        let marker = root.join("sleep-pid");
+        let sleep_limits = CaptureLimits {
+            timeout: Some(Duration::from_millis(1500)),
+            ..limits
+        };
+        let slept = super::spawn::capture_with_stdin(
+            &script,
+            &["sleep".to_owned(), marker.display().to_string()],
+            &root,
+            &[],
+            &sleep_limits,
+            Some(&payload),
+        )
+        .unwrap();
+        assert!(slept.timed_out, "{slept:?}");
+        let pid: i32 = fs::read_to_string(&marker)
+            .unwrap_or_default()
+            .trim()
+            .parse()
+            .expect("sleeper pid");
+        let mut gone = false;
+        for _ in 0..50 {
+            if unsafe { libc::kill(pid, 0) } != 0 {
+                gone = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        if !gone {
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+            }
+        }
+        assert!(gone, "sleeper {pid} outlived the timeout");
         let _ = fs::remove_dir_all(&root);
     }
 

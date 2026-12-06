@@ -243,6 +243,13 @@ fn stage_and_commit(
             "plugin '{name}' is already installed; pass --replace"
         )));
     }
+    // FR-4508: the source scan can accept an absolute link that points inside
+    // the source. Re-check against the staged root and drop the staging dir
+    // before it is swapped in.
+    if let Err(error) = reject_staging_escapes(&staging) {
+        let _ = remove_plugin_path(&staging);
+        return Err(error);
+    }
     let backup = swap_in(&env.plugin_root, &name, &staging)?;
     publish(env, &name, origin, &dest, backup)?;
     drop(guard);
@@ -588,6 +595,9 @@ fn copy_children(
             let target = fs::read_link(&path).map_err(|error| {
                 failed(format!("failed to read link {}: {error}", path.display()))
             })?;
+            // Absolute targets are not copied. A target inside the source still
+            // points outside the installed plugin tree (FR-4508, FR-4548).
+            ensure_relative_link(root, &path, &target).map_err(usage)?;
             std::os::unix::fs::symlink(&target, &dest).map_err(|error| {
                 failed(format!("failed to copy link {}: {error}", path.display()))
             })?;
@@ -783,19 +793,56 @@ fn symlink_chain(root: &Path, start: &Path, require_target: bool) -> Result<(), 
         }
         let target = fs::read_link(&current)
             .map_err(|error| format!("cannot read symlink {}: {error}", current.display()))?;
-        if trust::symlink_escapes(root, &current, &target) {
-            return Err(format!(
-                "symlink {} resolves outside the plugin tree",
-                current.display()
-            ));
-        }
-        current = if target.is_absolute() {
-            target
-        } else {
-            current.parent().unwrap_or(root).join(target)
-        };
+        ensure_relative_link(root, &current, &target)?;
+        current = current.parent().unwrap_or(root).join(target);
     }
     Err("symlink chain is too long".to_owned())
+}
+
+/// Absolute link text is refused even when the target sits inside `root`.
+/// The installed copy would keep that path and leave the plugin tree
+/// (FR-4508, FR-4548). Relative in-tree links are allowed.
+fn ensure_relative_link(root: &Path, link: &Path, target: &Path) -> Result<(), String> {
+    if target.is_absolute() || trust::symlink_escapes(root, link, target) {
+        return Err(format!(
+            "symlink {} resolves outside the plugin tree",
+            link.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Escape check with `root` as the staged plugin directory (FR-4508).
+fn reject_staging_escapes(root: &Path) -> Result<(), PluginError> {
+    reject_staging_escapes_in(root, root)
+}
+
+fn reject_staging_escapes_in(root: &Path, dir: &Path) -> Result<(), PluginError> {
+    let mut entries = fs::read_dir(dir)
+        .map_err(|error| failed(format!("failed to read {}: {error}", dir.display())))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| failed(format!("failed to read {}: {error}", dir.display())))?;
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|error| failed(format!("failed to stat {}: {error}", path.display())))?;
+        let file_type = meta.file_type();
+        if file_type.is_symlink() {
+            let target = fs::read_link(&path).map_err(|error| {
+                failed(format!("failed to read link {}: {error}", path.display()))
+            })?;
+            if trust::symlink_escapes(root, &path, &target) {
+                return Err(usage(format!(
+                    "symlink {} resolves outside the plugin tree",
+                    path.display()
+                )));
+            }
+        } else if file_type.is_dir() {
+            reject_staging_escapes_in(root, &path)?;
+        }
+    }
+    Ok(())
 }
 
 fn reject_tarball_listing(archive: &Path) -> Result<(), PluginError> {

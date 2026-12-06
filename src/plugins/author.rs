@@ -685,17 +685,27 @@ fn push_captured(
         items.push(Item::fail(label, timeout_detail));
         return;
     }
-    // Scan the retained stderr, not only a 64 KiB tail. `limits_for` keeps
-    // stderr up to the stdout cap; hitting that cap or a line over 64 KiB
-    // fails the check so a flood cannot hide `host_api_call` (FR-4556).
-    if let Some(route) = forbidden_route(&captured.stdout, &captured.stderr, granted) {
+    // Scan raw retained stderr and the masked copy. Masking strips ANSI and
+    // control characters, so a `host_api_call` wrapped in escapes is valid JSON
+    // only on the masked text. A hit in either fails the check (FR-4556).
+    // The route may come from raw stderr, so mask and clip it before printing.
+    if let Some(route) = forbidden_route(
+        &captured.stdout,
+        &captured.stderr_raw,
+        &captured.stderr,
+        granted,
+    ) {
+        let shown = clip_limit(&spawn::mask_text(&route), 120);
         items.push(Item::fail(
             label,
-            format!("forbidden Host API call: {route}"),
+            format!("forbidden Host API call: {shown}"),
         ));
         return;
     }
-    if captured.stdout_truncated || captured.line_truncated || stderr_exceeds_cap(&captured.stderr)
+    if captured.stdout_truncated
+        || captured.line_truncated
+        || captured.stderr_truncated
+        || stderr_line_exceeds(&captured.stderr_raw)
     {
         items.push(Item::fail(label, "output exceeded the cap"));
         return;
@@ -716,8 +726,13 @@ fn push_captured(
     items.push(Item::pass(label, clip(&captured.stdout)));
 }
 
-fn forbidden_route(stdout: &str, stderr: &str, granted: &[String]) -> Option<String> {
-    for text in [stdout, stderr] {
+fn forbidden_route(
+    stdout: &str,
+    stderr_raw: &str,
+    stderr_masked: &str,
+    granted: &[String],
+) -> Option<String> {
+    for text in [stdout, stderr_raw, stderr_masked] {
         for line in text.lines() {
             let Ok(value) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
                 continue;
@@ -780,15 +795,16 @@ fn hook_fixture() -> Result<Vec<u8>, String> {
 fn limits_for(timeout: Duration) -> CaptureLimits {
     CaptureLimits {
         timeout: Some(timeout),
-        // Keep stderr up to the same total cap as stdout so `host_api_call`
-        // lines before a flood are still scanned (FR-4556).
+        // Keep stderr up to the same total cap as stdout so a `host_api_call`
+        // still inside the raw tail is scanned. Overflow is `stderr_truncated`
+        // on the raw bytes, not the masked length (FR-4556).
         stderr_tail: spawn::STDOUT_CAP,
         ..CaptureLimits::default()
     }
 }
 
-fn stderr_exceeds_cap(stderr: &str) -> bool {
-    stderr.len() >= spawn::STDOUT_CAP || stderr.split('\n').any(|line| line.len() > spawn::LINE_CAP)
+fn stderr_line_exceeds(stderr: &str) -> bool {
+    stderr.split('\n').any(|line| line.len() > spawn::LINE_CAP)
 }
 
 fn set_env(env: &mut Vec<(String, String)>, key: &str, value: &str) {
@@ -797,10 +813,14 @@ fn set_env(env: &mut Vec<(String, String)>, key: &str, value: &str) {
 }
 
 fn clip(text: &str) -> String {
+    clip_limit(text, 400)
+}
+
+fn clip_limit(text: &str, limit: usize) -> String {
     let trimmed = text.trim();
     let mut out = String::new();
     for (index, ch) in trimmed.chars().enumerate() {
-        if index >= 400 {
+        if index >= limit {
             out.push_str("...");
             break;
         }
