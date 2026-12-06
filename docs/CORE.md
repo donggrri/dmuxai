@@ -18,7 +18,8 @@ tree yet).
 The web dashboard (`src/web`, its routes and panels) is a **built-in plugin**:
 still compiled in, and on by default. It is planned to move later to its own
 repository, `dmuxai-dashboard`. The Grokbot panel is a separate planned
-plugin, not part of that split, and it is not in this tree.
+plugin, not part of that split, and it is not in this tree
+([GROKBOT.md](GROKBOT.md), [SPEC-grokbot-panel](specs/SPEC-grokbot-panel.md)).
 
 The terminal UI is deprecated. [VISION.md](VISION.md) says to move its
 behavior to the dashboard and the CLI, then remove the TUI in a later change.
@@ -95,7 +96,8 @@ Global flags `--config` and `-C` / `--workspace-dir` apply to these commands
 | `skills` and `[stages.*]` / `[skills.sources]` | plugin candidate | Optional skill packs on graph stages. A headless `run` works with no skill source. | FR-1515 |
 | `self-update` | plugin candidate | Replaces the binary. Not required to run, approve, or record a turn. | FR-4400 |
 
-`dmuxai memory` is not a subcommand yet. Do not document it as usable.
+`dmuxai memory` is shipped: see the Memory table below and the README
+"Memory CLI" section.
 
 ### Runners
 
@@ -123,7 +125,7 @@ Global flags `--config` and `-C` / `--workspace-dir` apply to these commands
 | Feature | Class | Reason | FR refs |
 | --- | --- | --- | --- |
 | Obsidian vault inject, `/remember`, proposal queue | plugin candidate | Optional notes prepended to prompts. A run works with no vault. Agents propose; a human approves. | FR-720, FR-722, FR-725, FR-726 |
-| `dmuxai memory` with a trusted-requester write lane | core (coming) | Decided as core. Not merged and not usable. The shipped path remains propose-then-approve. | SPEC-grokbot-panel reserves ids; no requirement rows yet |
+| `dmuxai memory context\|search\|list\|pending\|propose` and the write lane `add\|edit\|remove --requester R` (`[memory] trusted_requesters`, user config only) | core | Headless access to shared memory for an upper agent. Writes are refused inside agent runs; approve and reject stay human-only. The Obsidian vault injection and `/remember` rows above stay plugin candidates; this CLI is the stable surface. | FR-4459..FR-4463 |
 | `@run:<id>` / `@conv:<id>` bounded masked summary | core | Core for `dmuxai run`, the TUI `@` picker, and `POST /api/prompt`. Shipped. A dashboard picker, when it exists, belongs to the dashboard plugin. | FR-4480..FR-4491 |
 
 ### Workflow and specs
@@ -152,7 +154,7 @@ approvals, conversations). Moving the UI does not move that state out of core.
 | Image upload (`/api/attachments`) | built-in plugin (dashboard) | Browser path for the same attachment dir headless runs already accept. | FR-1890, FR-1892 |
 | Light/dark/system theme and accent | plugin candidate | Presentation only. A plugin can theme a client without living in core. | FR-603 |
 | Jira ticket sidebar, to-do links, and issue import | plugin candidate | Third-party tracker on top of to-dos. Import today goes through the MCP client, which is on hold for new work. | FR-563, FR-2400 |
-| Grokbot panel (`GET /api/grokbot` and its nav) | planned plugin | Not routed in `src/web`. Not usable. | SPEC-grokbot-panel phase 3; requirement rows not in the spec yet |
+| Grokbot panel (`GET /api/grokbot` and its nav) | planned plugin | Not routed in `src/web`. Not usable. Planned as the official `grokbot` plugin on a read-only Host API; see [GROKBOT.md](GROKBOT.md) and [SPEC-grokbot-panel](specs/SPEC-grokbot-panel.md). | SPEC-grokbot-panel (plugin phase) |
 
 ### TUI
 
@@ -210,7 +212,8 @@ binary and is marked `plugin candidate` above.
 2. Later it moves to its own repository, `dmuxai-dashboard`.
 3. The Grokbot panel is not part of the dashboard core and is not a reason to
    grow this crate. It is a planned plugin (`GET /api/grokbot` is not
-   implemented). The requester tag it would display is already core.
+   implemented). The requester tag and the memory CLI it would use are already
+   core.
 
 ## 6. How to keep this file
 

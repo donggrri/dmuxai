@@ -34,9 +34,12 @@ its own repository later. Customization is meant to grow through plugins, not
 by growing core. Plugin design is in progress and is not shipped.
 
 `@run:` / `@conv:` session references are core and shipped (see
-[usage](#calling-dmuxai-from-an-agent)). Not usable yet: a `dmuxai memory`
-subcommand (core, coming). See [docs/CORE.md](docs/CORE.md),
-[docs/VISION.md](docs/VISION.md), and [MISSION.md](MISSION.md).
+[usage](#calling-dmuxai-from-an-agent)), and so is the `dmuxai memory` CLI with
+its trusted-requester write lane ([usage](#memory-cli)). The Grokbot panel is
+a planned plugin, not core ([docs/GROKBOT.md](docs/GROKBOT.md),
+[SPEC-grokbot-panel](docs/specs/SPEC-grokbot-panel.md)). See
+[docs/CORE.md](docs/CORE.md), [docs/VISION.md](docs/VISION.md), and
+[MISSION.md](MISSION.md).
 
 ## What it looks like
 
@@ -328,6 +331,37 @@ and it is only re-sent on a resumed session when it changed.
   `--vault PATH --dir DIR --project NAME`.
 
 Details: [SPEC-obsidian-memory](docs/specs/SPEC-obsidian-memory.md).
+
+### Memory CLI
+
+`dmuxai memory` reads and writes the same memory from a script or an upper
+agent (`-C DIR`, `--json` on every verb; memory not configured exits `3`):
+
+```bash
+dmuxai memory context [--project P]                  # the <memory> block
+dmuxai memory search "query" [--limit N]             # entries with ids
+dmuxai memory list [--target X]
+dmuxai memory pending                                # queued proposals (with proposedBy)
+dmuxai memory propose --text "..." [--target X]      # queue a proposal for a human
+dmuxai memory add --text "..." --requester grok      # trusted requesters only: direct write
+dmuxai memory edit --id e1a2b3c4 --text "..." --requester grok
+dmuxai memory remove --id e1a2b3c4 --requester grok
+```
+
+`add`, `edit` and `remove` need `--requester R` (or `DMUXAI_REQUESTER`) with
+`R` listed in the **user** config:
+
+```toml
+# ~/.config/dmuxai/dmuxai.toml (a workspace dmuxai.toml value is ignored)
+[memory]
+trusted_requesters = ["grok"]   # default: empty
+```
+
+They also refuse (exit `5`) inside a dmuxai agent run (`DMUXAI_RUN_ID` set).
+Everyone else uses `memory propose`; approving or rejecting stays with the
+human (dashboard or `/memory`). Lane writes never touch `human.md` and are
+logged without the text to `queue/lane-log.jsonl`. Full reference:
+[docs/API.md](docs/API.md#dmuxai-memory-memory-cli-and-trusted-write-lane-spec-grokbot-panel).
 
 ## Calling dmuxai from an agent
 
