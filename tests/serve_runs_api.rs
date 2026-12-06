@@ -641,3 +641,100 @@ fn tc_2816_approved_run_has_no_hint() {
         "stream run event must carry the approved status: {text}"
     );
 }
+
+const TC_4452_SECRET: &str = "sk-1234567890abcdefghij";
+
+// TC-4452 / FR-4452: `GET /api/runs[?requester=R]` and `GET /api/runs/{id}`
+// carry the masked requester fields; the filter is exact; unknown -> empty;
+// malformed -> 400.
+#[test]
+fn tc_4452_api_runs_requester() {
+    let fixture = ServeFixture::new();
+    let runs = fixture.runs_dir();
+    let grok = "4452000000000001";
+    let ci = "4452000000000002";
+    let plain = "4452000000000003";
+    let mut m1 = base_manifest(grok, 3_000, "completed");
+    m1["requester"] = json!("grok");
+    m1["request_note"] = json!(format!("fix #123 with {TC_4452_SECRET}"));
+    write_manifest(&runs.join(grok), &m1);
+    let mut m2 = base_manifest(ci, 2_000, "completed");
+    m2["requester"] = json!("ci");
+    m2["request_note"] = json!("nightly");
+    write_manifest(&runs.join(ci), &m2);
+    write_manifest(&runs.join(plain), &base_manifest(plain, 1_000, "completed"));
+
+    let (status, body) = http_get(&fixture.authority, "/api/runs", Some(&fixture.token));
+    assert_eq!(status, 200);
+    let json = json_body(&body);
+    let rows = json["runs"].as_array().expect("runs array");
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0]["requester"], "grok");
+    let note = rows[0]["request_note"].as_str().expect("note");
+    assert!(note.contains("[REDACTED]"), "{note}");
+    assert_eq!(rows[1]["requester"], "ci");
+    assert_eq!(rows[1]["request_note"], "nightly");
+    assert!(rows[2].get("requester").is_none(), "{}", rows[2]);
+    assert!(rows[2].get("request_note").is_none(), "{}", rows[2]);
+    assert!(!body.contains(TC_4452_SECRET));
+
+    let (status, body) = http_get(
+        &fixture.authority,
+        "/api/runs?requester=grok",
+        Some(&fixture.token),
+    );
+    assert_eq!(status, 200);
+    let json = json_body(&body);
+    let ids: Vec<&str> = json["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["run_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, [grok]);
+
+    for unknown in ["nobody", "gro"] {
+        let (status, body) = http_get(
+            &fixture.authority,
+            &format!("/api/runs?requester={unknown}"),
+            Some(&fixture.token),
+        );
+        assert_eq!(status, 200, "{unknown}");
+        assert_eq!(json_body(&body)["runs"], json!([]), "{unknown}");
+    }
+    for bad in ["Grok", "bad%21", "-x"] {
+        let (status, _) = http_get(
+            &fixture.authority,
+            &format!("/api/runs?requester={bad}"),
+            Some(&fixture.token),
+        );
+        assert_eq!(status, 400, "{bad}");
+    }
+
+    let (status, body) = http_get(
+        &fixture.authority,
+        &format!("/api/runs/{grok}"),
+        Some(&fixture.token),
+    );
+    assert_eq!(status, 200);
+    let detail = json_body(&body);
+    for value in [&detail["run"], &detail["manifest"]] {
+        assert_eq!(value["requester"], "grok", "{value}");
+        let note = value["request_note"].as_str().expect("note");
+        assert!(note.starts_with("fix #123 with "), "{note}");
+        assert!(note.contains("[REDACTED]"), "{note}");
+    }
+    assert!(!body.contains(TC_4452_SECRET));
+
+    let (status, body) = http_get(
+        &fixture.authority,
+        &format!("/api/runs/{plain}"),
+        Some(&fixture.token),
+    );
+    assert_eq!(status, 200);
+    let detail = json_body(&body);
+    for value in [&detail["run"], &detail["manifest"]] {
+        assert!(value.get("requester").is_none(), "{value}");
+        assert!(value.get("request_note").is_none(), "{value}");
+    }
+}

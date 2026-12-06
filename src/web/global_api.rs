@@ -20,7 +20,8 @@ use crate::run_journal::{JournalStore, data_base, is_symlink, mask_json_value, v
 use crate::state_path::{WorkspaceMetadata, repo_key_for_canonical, state_base};
 use crate::web::runs_api::{
     RunsListQuery, detail_response, is_run_active, list_manifests, list_response,
-    open_regular_nofollow, parse_runs_limit, redact_token_in_value, stream_response,
+    open_regular_nofollow, parse_requester_filter, parse_runs_limit, redact_token_in_value,
+    stream_response,
 };
 use crate::web::server::{AppState, error_json, json_ok};
 
@@ -439,10 +440,18 @@ pub(crate) async fn list_runs(
     let Some(limit) = parse_runs_limit(params.limit.as_deref()) else {
         return error_json(StatusCode::BAD_REQUEST, "invalid limit");
     };
+    let Ok(requester) = parse_requester_filter(params.requester.as_deref()) else {
+        return error_json(StatusCode::BAD_REQUEST, "invalid requester");
+    };
     let Some(runs_dir) = loc.runs_dir else {
         return json_ok(StatusCode::OK, &serde_json::json!({ "runs": [] }));
     };
-    list_response(&JournalStore::new(runs_dir), limit, state.token())
+    list_response(
+        &JournalStore::new(runs_dir),
+        limit,
+        requester.as_deref(),
+        state.token(),
+    )
 }
 
 pub(crate) async fn run_detail(
@@ -590,6 +599,8 @@ mod tests {
             end_summary: None,
             workspace_root: Some(ws_spoof.to_string_lossy().into_owned()),
             diff: None,
+            requester: None,
+            request_note: None,
         };
         store.save_relaxed(&spoof_manifest).unwrap();
         let real_loc = lookup_repo_key(&real_key).unwrap();
