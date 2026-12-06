@@ -671,6 +671,38 @@ fn tc_4508_install_hardening() {
     assert_rejected(&sandbox, &abs_tar, "exec.command");
 }
 
+// FR-4508, FR-4548: an absolute symlink whose target lies inside the source
+// still points outside the installed plugin tree. A relative in-tree link is copied.
+#[test]
+fn tc_4508_absolute_symlink_inside_source_is_refused() {
+    let sandbox = Sandbox::new();
+
+    let absolute_src = sandbox.root.join("trees/abslink");
+    write_plugin(&absolute_src, "abslink", "\"./bin\"");
+    let other = absolute_src.join("other.txt");
+    fs::write(&other, "kept\n").unwrap();
+    let target = fs::canonicalize(&other).unwrap();
+    assert!(target.is_absolute());
+    assert!(target.starts_with(fs::canonicalize(&absolute_src).unwrap()));
+    std::os::unix::fs::symlink(&target, absolute_src.join("data.txt")).unwrap();
+    assert_rejected(&sandbox, &absolute_src, "outside the plugin tree");
+    assert!(!sandbox.plugins().join("abslink").exists());
+    no_staging(&sandbox);
+
+    let relative_src = sandbox.root.join("trees/rellink");
+    write_plugin(&relative_src, "rellink", "\"./bin\"");
+    fs::write(relative_src.join("notes.txt"), "note\n").unwrap();
+    std::os::unix::fs::symlink("notes.txt", relative_src.join("data.txt")).unwrap();
+    let installed = sandbox.run(&["plugin", "install", &relative_src.display().to_string()]);
+    assert_code(&installed, 0, "relative symlink");
+    let link = sandbox.plugins().join("rellink/data.txt");
+    let linked = fs::read_link(&link).unwrap();
+    assert_eq!(linked, Path::new("notes.txt"));
+    assert!(!linked.is_absolute());
+    assert_eq!(fs::read_to_string(&link).unwrap(), "note\n");
+    no_staging(&sandbox);
+}
+
 fn trust_yes(sandbox: &Sandbox, name: &str) {
     let mut read = |_prompt: &str| Ok::<_, std::io::Error>("yes\n".into());
     let mut prompt = TrustPrompt {
