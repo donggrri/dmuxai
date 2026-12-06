@@ -6,6 +6,10 @@ All notable changes to dmuxai are listed here. Versions follow
 
 ## Unreleased
 
+### Docs
+
+- [docs/CORE.md](docs/CORE.md) classifies shipped and planned behavior (core, built-in dashboard plugin, plugin candidate, planned plugin, on hold, deprecated). README and [docs/API.md](docs/API.md) now describe `--requester` / `--request-note` and how run status `abandoned` appears in `runs`, `runs list`, and `runs show`.
+
 ### Added
 
 - `@run:<id>` and `@conv:<id>` cite a run or conversation from `dmuxai run`, the TUI, and `POST /api/prompt`. A unique prefix of at least 4 characters resolves; at most 3 references are injected, each clipped to 4000 characters and the block to 12000. The agent sees a masked summary; the stored turn keeps the typed text. The TUI `@` picker inserts a reference. `@<path>` is unchanged (SPEC-session-ref FR-4480..FR-4491).
