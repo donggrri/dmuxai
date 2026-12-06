@@ -807,11 +807,13 @@ prewarm_idle_secs = 300     # idle timeout in seconds before unprompted warm pro
 
 ## Plugins
 
-Third-party plugins live in `$XDG_CONFIG_HOME/dmuxai/plugins/<name>/` (or `~/.config/dmuxai/plugins/<name>/`). Each directory has a `plugin.toml` with `protocol = 1`. This version does not install or remove plugins; copy a directory there yourself.
+Third-party plugins live in `$XDG_CONFIG_HOME/dmuxai/plugins/<name>/` (or `~/.config/dmuxai/plugins/<name>/`). Each directory has a `plugin.toml` with `protocol = 1`.
 
 Author guide: [docs/PLUGINS.md](docs/PLUGINS.md).
 
 ```text
+dmuxai plugin install <path|tarball|git-url> [--rev REV] [--sha256 HEX] [--name NAME] [--replace]
+dmuxai plugin remove <name>
 dmuxai plugin list
 dmuxai plugin info <name>
 dmuxai plugin trust <name>
@@ -822,6 +824,8 @@ dmuxai plugin doctor
 dmuxai plugin new <name> --kind command|hook [--lang sh|python] [--dir DIR]
 dmuxai plugin check <path> [--run] [--json]
 ```
+
+`plugin install` copies a directory, a `.tar` / `.tar.gz` / `.tgz` archive, or an `https://` or `ssh://` (or scp-form) git URL into that directory. The copy is checked before it is kept: `..` and absolute archive paths, symlinks that leave the tree, hardlinks, device/FIFO/socket files, setuid/setgid files, and an `exec.command[0]` that resolves outside the tree are rejected, as is a tree over 64 MiB or 4096 files. `--sha256` checks a tarball. A git URL is cloned with `--depth 1`, no submodules, `core.hooksPath=/dev/null`, and `protocol.allow` limited to https and ssh; `file://`, `ext::`, and a URL that starts with `-` are rejected. The plugin is installed untrusted. On a terminal, install continues into `plugin trust`; otherwise it prints `dmuxai plugin trust <name>`. Installing over an existing name needs `--replace` (the new tree is untrusted again). `--replace` is refused while `DMUXAI_RUN_ID`, `DMUXAI_PLUGIN_NAME`, or `DMUXAI_AGENT_PTY` is set. A source on a WSL Windows drive (`/mnt/<letter>/`) is refused. `plugin remove` deletes the directory, its trust record, and its `[plugins.<name>]` table.
 
 `plugin new` writes a skeleton outside the installed plugin directory. `plugin check --run` executes a temporary copy and does not trust or install the plugin. Service plugins are not available yet.
 

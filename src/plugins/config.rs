@@ -106,6 +106,67 @@ pub fn enabled_from_file(path: &Path) -> BTreeMap<String, bool> {
     }
 }
 
+/// Removes `[plugins.<name>]`, keeping every other line and comment.
+pub fn remove_plugin_in_text(text: &str, name: &str) -> Result<String, String> {
+    if !valid_plugin_name(name) {
+        return Err(format!("invalid plugin name '{name}'"));
+    }
+    if text.trim().is_empty() {
+        return Ok(String::new());
+    }
+    let header = format!("[plugins.{name}]");
+    let lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    let mut kept = Vec::new();
+    let mut index = 0;
+    let mut removed = false;
+    while index < lines.len() {
+        if strip_code(&lines[index]) == header {
+            removed = true;
+            if kept.last().is_some_and(|line: &String| line.is_empty()) {
+                kept.pop();
+            }
+            index += 1;
+            while index < lines.len() {
+                let code = strip_code(&lines[index]);
+                if code.starts_with('[') && code.ends_with(']') {
+                    break;
+                }
+                index += 1;
+            }
+            continue;
+        }
+        kept.push(lines[index].clone());
+        index += 1;
+    }
+    if !removed {
+        return Ok(text.to_owned());
+    }
+    let mut out = kept.join("\n");
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    if out.trim().is_empty() {
+        return Ok(String::new());
+    }
+    toml::from_str::<toml::Value>(&out)
+        .map_err(|error| format!("edited user config is not valid TOML: {error}"))?;
+    Ok(out)
+}
+
+pub fn remove_plugin_table(path: &Path, name: &str) -> Result<(), String> {
+    let existing = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(format!("failed to read {}: {error}", path.display())),
+    };
+    let updated = remove_plugin_in_text(&existing, name)?;
+    if updated == existing {
+        return Ok(());
+    }
+    atomic_write(path, &updated)
+        .map_err(|error| format!("failed to write {}: {error}", path.display()))
+}
+
 pub fn set_plugin_enabled(path: &Path, name: &str, enabled: bool) -> Result<(), String> {
     let existing = match fs::read_to_string(path) {
         Ok(text) => text,

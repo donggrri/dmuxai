@@ -68,6 +68,9 @@ pub fn baseline_env_name(name: &str) -> bool {
 }
 
 /// Clears the parent environment and rebuilds the plugin allowlist.
+///
+/// Approved names cannot override the core ids. Those are applied last, and
+/// every `DMUXAI_*` name is skipped even when the manifest lists it.
 pub fn plugin_child_env(
     parent: &[(String, String)],
     approved: &[String],
@@ -79,19 +82,22 @@ pub fn plugin_child_env(
             out.push((key.clone(), value.clone()));
         }
     }
-    push_unique(&mut out, "DMUXAI_PLUGIN_PROTOCOL", &ids.protocol);
-    push_unique(&mut out, "DMUXAI_PLUGIN_NAME", &ids.name);
-    push_unique(&mut out, "DMUXAI_PLUGIN_DIR", &ids.dir);
-    push_unique(&mut out, "DMUXAI_WORKSPACE", &ids.workspace);
-    push_unique(&mut out, "DMUXAI_BIN", &ids.bin);
     for name in approved {
-        if is_never_passed_env(name) || baseline_env_name(name) {
+        if is_never_passed_env(name)
+            || baseline_env_name(name)
+            || name.to_ascii_uppercase().starts_with("DMUXAI_")
+        {
             continue;
         }
         if let Some((_, value)) = parent.iter().find(|(key, _)| key == name) {
             push_unique(&mut out, name, value);
         }
     }
+    push_unique(&mut out, "DMUXAI_PLUGIN_PROTOCOL", &ids.protocol);
+    push_unique(&mut out, "DMUXAI_PLUGIN_NAME", &ids.name);
+    push_unique(&mut out, "DMUXAI_PLUGIN_DIR", &ids.dir);
+    push_unique(&mut out, "DMUXAI_WORKSPACE", &ids.workspace);
+    push_unique(&mut out, "DMUXAI_BIN", &ids.bin);
     out
 }
 
@@ -126,8 +132,28 @@ pub fn mask_outbound(text: &str) -> String {
     if masked.len() <= HOOK_PAYLOAD_CAP {
         masked
     } else {
-        format!("{}{TRUNCATED}", &masked[..HOOK_PAYLOAD_CAP])
+        format!("{}{TRUNCATED}", cut_str_prefix(&masked, HOOK_PAYLOAD_CAP))
     }
+}
+
+/// Keeps a prefix of at most `cap` bytes, ending on a UTF-8 character boundary.
+pub(super) fn cut_str_prefix(text: &str, cap: usize) -> &str {
+    if text.len() <= cap {
+        return text;
+    }
+    let mut end = cap;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+pub(super) fn truncate_on_char_boundary(text: &mut String, cap: usize) {
+    if text.len() <= cap {
+        return;
+    }
+    let end = cut_str_prefix(text, cap).len();
+    text.truncate(end);
 }
 
 pub fn parent_env() -> Vec<(String, String)> {
@@ -179,6 +205,7 @@ pub fn capture_with_stdin(
     let mut child = command
         .spawn()
         .map_err(|error| format!("failed to spawn {}: {error}", program.display()))?;
+    let pid = child.id();
     if let Some(bytes) = stdin_bytes
         && let Some(mut pipe) = child.stdin.take()
     {
@@ -200,7 +227,8 @@ pub fn capture_with_stdin(
     let mut line_truncated = false;
     let mut line_len = 0usize;
     let mut timed_out = false;
-    let status = loop {
+    let mut exit_status = None;
+    loop {
         if let Some(pipe) = stdout.as_mut() {
             read_stdout(
                 pipe,
@@ -214,35 +242,43 @@ pub fn capture_with_stdin(
         if let Some(pipe) = stderr.as_mut() {
             read_tail(pipe, &mut err, limits.stderr_tail);
         }
-        if let Some(status) = child
-            .try_wait()
-            .map_err(|error| format!("failed to wait for plugin: {error}"))?
-        {
-            drain(
-                &mut stdout,
-                &mut out,
-                &mut line_len,
-                limits,
-                &mut stdout_truncated,
-                &mut line_truncated,
-            );
-            if let Some(pipe) = stderr.as_mut() {
-                read_tail(pipe, &mut err, limits.stderr_tail);
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                drain(
+                    &mut stdout,
+                    &mut out,
+                    &mut line_len,
+                    limits,
+                    &mut stdout_truncated,
+                    &mut line_truncated,
+                );
+                if let Some(pipe) = stderr.as_mut() {
+                    read_tail(pipe, &mut err, limits.stderr_tail);
+                }
+                exit_status = Some(status);
+                break;
             }
-            break Some(status);
+            Ok(None) => {}
+            Err(error) => {
+                let _ = finish_group(&mut child, pid, limits.kill_grace);
+                return Err(format!("failed to wait for plugin: {error}"));
+            }
         }
         if limits
             .timeout
             .is_some_and(|timeout| started.elapsed() >= timeout)
         {
             timed_out = true;
-            stop_group(&mut child, limits.kill_grace);
-            break child
-                .try_wait()
-                .map_err(|error| format!("failed to wait for plugin: {error}"))?;
+            break;
         }
         thread::sleep(Duration::from_millis(10));
-    };
+    }
+    let reaped = finish_group(&mut child, pid, limits.kill_grace);
+    if exit_status.is_none() {
+        exit_status = reaped;
+    }
+    align_utf8_edges(&mut out);
+    align_utf8_edges(&mut err);
     if stdout_truncated || line_truncated {
         out.extend_from_slice(b"\n");
         out.extend_from_slice(TRUNCATED.as_bytes());
@@ -251,7 +287,7 @@ pub fn capture_with_stdin(
     let stdout_text = String::from_utf8_lossy(&out).into_owned();
     let stderr_text = String::from_utf8_lossy(&err).into_owned();
     Ok(Captured {
-        exit_code: status.and_then(|status| status.code()),
+        exit_code: exit_status.and_then(|status| status.code()),
         timed_out,
         stdout: mask_text(&stdout_text),
         stderr: mask_text(&stderr_text),
@@ -326,7 +362,10 @@ fn read_tail(pipe: &mut impl Read, err: &mut Vec<u8>, cap: usize) {
             Ok(count) => {
                 err.extend_from_slice(&buf[..count]);
                 if err.len() > cap {
-                    let skip = err.len() - cap;
+                    let mut skip = err.len() - cap;
+                    while skip < err.len() && err[skip] & 0b1100_0000 == 0b1000_0000 {
+                        skip += 1;
+                    }
                     err.drain(..skip);
                 }
             }
@@ -337,18 +376,91 @@ fn read_tail(pipe: &mut impl Read, err: &mut Vec<u8>, cap: usize) {
     }
 }
 
-fn stop_group(child: &mut Child, grace: Duration) {
-    let pid = child.id();
+/// SIGTERM the process group, wait out the grace while any member is still
+/// alive, then SIGKILL the group. Reaping the direct child does not finish
+/// the grace: a grandchild in the same group must not be left behind.
+fn finish_group(child: &mut Child, pid: u32, grace: Duration) -> Option<std::process::ExitStatus> {
     signal_group(pid, SIGTERM);
     let started = Instant::now();
-    while started.elapsed() < grace {
-        if child.try_wait().ok().flatten().is_some() {
-            return;
+    let mut status = None;
+    loop {
+        if status.is_none() {
+            match child.try_wait() {
+                Ok(Some(exit)) => status = Some(exit),
+                Ok(None) => {}
+                Err(_) => {}
+            }
+        }
+        if status.is_some() && !group_alive(pid) {
+            break;
+        }
+        if started.elapsed() >= grace {
+            break;
         }
         thread::sleep(Duration::from_millis(20));
     }
-    signal_group(pid, SIGKILL);
-    let _ = child.wait();
+    if group_alive(pid) {
+        signal_group(pid, SIGKILL);
+    }
+    if status.is_none() {
+        status = child.wait().ok();
+    }
+    status
+}
+
+fn group_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(unix)]
+    unsafe {
+        if libc::kill(-(pid as i32), 0) == 0 {
+            return true;
+        }
+        std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+/// Drops a leading or trailing partial UTF-8 sequence left by a byte cap.
+fn align_utf8_edges(buf: &mut Vec<u8>) {
+    let mut skip = 0usize;
+    while skip < buf.len() && skip < 3 && buf[skip] & 0b1100_0000 == 0b1000_0000 {
+        skip += 1;
+    }
+    if skip > 0 {
+        buf.drain(..skip);
+    }
+    if let Err(error) = std::str::from_utf8(buf)
+        && error.error_len().is_none()
+    {
+        buf.truncate(error.valid_up_to());
+    }
+}
+
+struct GroupGuard {
+    pid: u32,
+}
+
+impl GroupGuard {
+    fn arm(pid: u32) -> Self {
+        Self { pid }
+    }
+
+    fn disarm(&mut self) {
+        self.pid = 0;
+    }
+}
+
+impl Drop for GroupGuard {
+    fn drop(&mut self) {
+        if self.pid != 0 && group_alive(self.pid) {
+            signal_group(self.pid, SIGKILL);
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -416,12 +528,14 @@ pub async fn run_inherit(
         .spawn()
         .map_err(|error| format!("failed to spawn {}: {error}", program.display()))?;
     let pid = child.id().unwrap_or(0);
+    let mut guard = GroupGuard::arm(pid);
     #[cfg(unix)]
     {
         let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
             .map_err(|error| format!("failed to watch SIGINT: {error}"))?;
         tokio::select! {
             status = child.wait() => {
+                guard.disarm();
                 return status
                     .map(|status| status.code())
                     .map_err(|error| format!("failed to wait for plugin: {error}"));
@@ -430,24 +544,32 @@ pub async fn run_inherit(
                 signal_group(pid, SIGTERM);
             }
         }
-        tokio::select! {
-            status = child.wait() => {
-                status
-                    .map(|status| status.code())
-                    .map_err(|error| format!("failed to wait for plugin: {error}"))
-            }
+        let started = Instant::now();
+        let status = tokio::select! {
+            status = child.wait() => status,
             _ = tokio::time::sleep(KILL_GRACE) => {
                 signal_group(pid, SIGKILL);
-                child
-                    .wait()
-                    .await
-                    .map(|status| status.code())
-                    .map_err(|error| format!("failed to wait for plugin: {error}"))
+                child.wait().await
+            }
+        };
+        // The direct child can exit while a grandchild ignores SIGTERM.
+        if group_alive(pid) {
+            let left = KILL_GRACE.saturating_sub(started.elapsed());
+            if !left.is_zero() {
+                tokio::time::sleep(left).await;
+            }
+            if group_alive(pid) {
+                signal_group(pid, SIGKILL);
             }
         }
+        guard.disarm();
+        status
+            .map(|status| status.code())
+            .map_err(|error| format!("failed to wait for plugin: {error}"))
     }
     #[cfg(not(unix))]
     {
+        guard.disarm();
         let _ = pid;
         child
             .wait()
