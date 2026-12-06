@@ -114,7 +114,7 @@ pub enum AgentCommand {
     SelfUpdate(dmuxai::self_update::Options),
     /// `memory` read verbs, propose, and the trusted write lane (FR-4459..FR-4463).
     Memory(MemoryCommand),
-    /// `plugin list|info|trust|untrust|enable|disable|doctor` (SPEC-plugins PR 2a).
+    /// `plugin list|info|install|remove|trust|untrust|enable|disable|doctor` (SPEC-plugins PR 2a').
     Plugin(dmuxai::plugins::PluginCommand),
 }
 
@@ -3094,7 +3094,8 @@ fn parse_plugin(args: &[String]) -> Result<dmuxai::plugins::PluginCommand, Strin
     }];
     let Some(sub) = args.first() else {
         return Err(
-            "plugin needs list, info, trust, untrust, enable, disable, or doctor".to_owned(),
+            "plugin needs list, info, install, remove, trust, untrust, enable, disable, or doctor"
+                .to_owned(),
         );
     };
     let rest = &args[1..];
@@ -3149,6 +3150,51 @@ fn parse_plugin(args: &[String]) -> Result<dmuxai::plugins::PluginCommand, Strin
             let parsed = parse_flags(rest, JSON_FLAG, false)?;
             Ok(PluginCommand::Doctor {
                 json: parsed.flags.contains_key("--json"),
+            })
+        }
+        "install" => {
+            const FLAGS: &[FlagSpec] = &[
+                FlagSpec {
+                    names: &["--rev"],
+                    takes_value: true,
+                    hidden: false,
+                },
+                FlagSpec {
+                    names: &["--sha256"],
+                    takes_value: true,
+                    hidden: false,
+                },
+                FlagSpec {
+                    names: &["--name"],
+                    takes_value: true,
+                    hidden: false,
+                },
+                FlagSpec {
+                    names: &["--replace"],
+                    takes_value: false,
+                    hidden: false,
+                },
+            ];
+            let parsed = parse_flags(rest, FLAGS, true)?;
+            let Some(source) = parsed.positionals.first().cloned() else {
+                return Err("plugin install needs a path, tarball, or git URL".to_owned());
+            };
+            if parsed.positionals.len() != 1 {
+                return Err("plugin install takes one path, tarball, or git URL".to_owned());
+            }
+            let value = |name: &str| parsed.flags.get(name).cloned().flatten();
+            Ok(PluginCommand::Install {
+                source,
+                rev: value("--rev"),
+                sha256: value("--sha256"),
+                name: value("--name"),
+                replace: parsed.flags.contains_key("--replace"),
+            })
+        }
+        "remove" => {
+            let parsed = parse_flags(rest, &[], true)?;
+            Ok(PluginCommand::Remove {
+                name: one_name(&parsed, "remove")?,
             })
         }
         other => Err(format!("unknown plugin subcommand '{other}'")),

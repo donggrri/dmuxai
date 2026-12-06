@@ -448,6 +448,11 @@ impl AgentContext {
     }
 
     pub fn block_message(self) -> Option<String> {
+        self.blocked_because("plugin trust")
+    }
+
+    /// FR-4507: `plugin trust` and `plugin install --replace` share this guard.
+    pub fn blocked_because(self, action: &str) -> Option<String> {
         let mut names = Vec::new();
         if self.run_id {
             names.push("DMUXAI_RUN_ID");
@@ -462,11 +467,36 @@ impl AgentContext {
             None
         } else {
             Some(format!(
-                "plugin trust is refused while {} is set",
+                "{action} is refused while {} is set",
                 names.join(", ")
             ))
         }
     }
+}
+
+/// Drops one plugin from the trust store and refreshes the sidecar digest.
+/// Does not apply the agent-context guard (`untrust_plugin` does).
+pub fn remove_record(state_dir: &Path, name: &str) -> Result<(), String> {
+    let path = state_dir.join(TRUST_FILE);
+    if !path.exists() {
+        return Ok(());
+    }
+    let bytes =
+        fs::read(&path).map_err(|error| format!("failed to read {}: {error}", path.display()))?;
+    let mut file: TrustFile = match serde_json::from_slice(&bytes) {
+        Ok(file) => file,
+        Err(_) => return Ok(()),
+    };
+    if file.plugins.remove(name).is_none() {
+        return Ok(());
+    }
+    let store = TrustStore {
+        path,
+        digest_path: state_dir.join(TRUST_DIGEST),
+        plugins: file.plugins,
+        digest_mismatch: false,
+    };
+    save(&store)
 }
 
 fn nonempty(value: Option<String>) -> bool {

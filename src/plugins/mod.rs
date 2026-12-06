@@ -3,15 +3,20 @@
 //! SPEC-plugins PR 2a. Hook and service kinds are parsed and listed only.
 
 mod config;
+mod install;
 mod manifest;
 mod spawn;
 mod trust;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
+pub use install::{
+    InstallOptions, InstallReport, git_clone_args, git_origin, install_plugin, remove_plugin,
+    validate_git_url,
+};
 use manifest::{
     HOST_API_V1, NO_SANDBOX_LINE, THIRD_PARTY_WARNING, WINDOWS_DRIVE_MESSAGE, is_reserved_name,
     path_on_windows_drive, permission_diff, protocol_supported, valid_plugin_name,
@@ -28,13 +33,17 @@ pub use spawn::{
 pub use trust::{AgentContext, TrustPrompt, TrustRecord};
 
 pub const PLUGIN_USAGE: &str = "\
-Usage: dmuxai plugin list|info|trust|untrust|enable|disable|doctor
+Usage: dmuxai plugin list|info|install|remove|trust|untrust|enable|disable|doctor
 
-Manage third-party plugins. Place a plugin directory under the user plugin
-directory by hand. install and remove are not part of this version.
+Manage third-party plugins. install copies a directory, a .tar/.tar.gz/.tgz
+archive, or an https:// or ssh:// git URL into the user plugin directory.
+The plugin is installed untrusted.
 
   list [--json]             List discovered plugins
   info <name> [--json]      Show one plugin
+  install <path|tarball|git-url> [--rev REV] [--sha256 HEX] [--name NAME] [--replace]
+                            Copy a plugin in and show the trust step
+  remove <name>             Delete a plugin, its trust record, and its config
   trust <name>              Trust a plugin (a terminal must type yes)
   untrust <name>            Forget a trust record
   enable <name>             Enable a plugin in the user config
@@ -191,13 +200,38 @@ pub fn path_is_windows_drive(path: &Path) -> bool {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PluginCommand {
-    List { json: bool },
-    Info { name: String, json: bool },
-    Trust { name: String },
-    Untrust { name: String },
-    Enable { name: String },
-    Disable { name: String },
-    Doctor { json: bool },
+    List {
+        json: bool,
+    },
+    Info {
+        name: String,
+        json: bool,
+    },
+    Trust {
+        name: String,
+    },
+    Untrust {
+        name: String,
+    },
+    Enable {
+        name: String,
+    },
+    Disable {
+        name: String,
+    },
+    Doctor {
+        json: bool,
+    },
+    Install {
+        source: String,
+        rev: Option<String>,
+        sha256: Option<String>,
+        name: Option<String>,
+        replace: bool,
+    },
+    Remove {
+        name: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -291,9 +325,16 @@ pub fn discover(env: &PluginEnv) -> Result<Catalog, PluginError> {
         scan_warning = format!("plugin scan stopped after {MAX_PLUGINS} directories");
         entries.truncate(MAX_PLUGINS);
     }
+    let origins = install::recorded_origins(&env.state_dir);
     let mut plugins = Vec::new();
     for entry in entries {
-        plugins.push(inspect_entry(&entry.path(), env, &store, &enabled));
+        plugins.push(inspect_entry(
+            &entry.path(),
+            env,
+            &store,
+            &enabled,
+            &origins,
+        ));
     }
     assign_conflicts(&mut plugins);
     Ok(Catalog {
@@ -307,7 +348,8 @@ fn inspect_entry(
     path: &Path,
     env: &PluginEnv,
     store: &trust::TrustStore,
-    enabled: &std::collections::BTreeMap<String, bool>,
+    enabled: &BTreeMap<String, bool>,
+    origins: &BTreeMap<String, String>,
 ) -> PluginView {
     let dir_name = path
         .file_name()
@@ -328,7 +370,10 @@ fn inspect_entry(
         trusted: false,
         trust_note: String::new(),
         source: SourceClass::ThirdParty.as_str().to_owned(),
-        origin: "path".to_owned(),
+        origin: origins
+            .get(&dir_name)
+            .cloned()
+            .unwrap_or_else(|| "path".to_owned()),
         permissions: Permissions::default(),
         manifest_sha256: String::new(),
         exec_sha256: String::new(),
@@ -448,7 +493,8 @@ fn inspect_entry(
         let same = record.manifest_sha256 == view.manifest_sha256
             && record.exec_sha256 == view.exec_sha256
             && record.tree_sha256 == view.tree_sha256
-            && record.permissions == view.permissions;
+            && record.permissions == view.permissions
+            && record.origin == view.origin;
         view.trusted = same;
         if !same {
             view.trust_note = untrust_note(record, &view);
@@ -470,6 +516,9 @@ fn untrust_note(record: &TrustRecord, view: &PluginView) -> String {
     }
     if record.permissions != view.permissions {
         parts.push(permission_diff(&record.permissions, &view.permissions));
+    }
+    if record.origin != view.origin {
+        parts.push("origin changed".to_owned());
     }
     parts.join("; ")
 }
@@ -675,6 +724,52 @@ fn execute_in(env: &PluginEnv, command: PluginCommand) -> Result<i32, PluginErro
             }
             if report.ok { Ok(0) } else { Ok(1) }
         }
+        PluginCommand::Install {
+            source,
+            rev,
+            sha256,
+            name,
+            replace,
+        } => {
+            let mut line = String::new();
+            let mut read = |prompt: &str| {
+                eprint!("{prompt}");
+                let _ = std::io::stderr().flush();
+                line.clear();
+                std::io::stdin().read_line(&mut line)?;
+                Ok(line.clone())
+            };
+            let is_tty = std::io::stdin().is_terminal()
+                && std::io::stdout().is_terminal()
+                && std::io::stderr().is_terminal();
+            let mut prompt = TrustPrompt {
+                is_tty,
+                read_line: &mut read,
+            };
+            let report = install_plugin(
+                env,
+                &InstallOptions {
+                    source,
+                    rev,
+                    sha256,
+                    name,
+                    replace,
+                },
+                &mut prompt,
+            )?;
+            println!("installed {}", report.name);
+            if report.trusted {
+                println!("trusted {}", report.name);
+            } else {
+                println!("{}", report.next_step);
+            }
+            Ok(0)
+        }
+        PluginCommand::Remove { name } => {
+            remove_plugin(env, &name)?;
+            println!("removed {name}");
+            Ok(0)
+        }
     }
 }
 
@@ -768,6 +863,9 @@ fn list_text(catalog: &Catalog) -> String {
             },
             plugin.compat
         ));
+        if !plugin.origin.is_empty() {
+            out.push_str(&format!("  origin: {}\n", plugin.origin));
+        }
         if !plugin.reason.is_empty() {
             out.push_str(&format!("  {}\n", plugin.reason));
         }
@@ -939,8 +1037,9 @@ pub fn trust_plugin(
         }
     });
     let mut text = format!(
-        "Trust plugin {name} ({})?\norigin: path\npath: {}\nexecutable sha256: {}\nkinds: {}\npermissions: {}\n",
+        "Trust plugin {name} ({})?\norigin: {}\npath: {}\nexecutable sha256: {}\nkinds: {}\npermissions: {}\n",
         plugin.source,
+        plugin.origin,
         plugin.dir.display(),
         plugin.exec_sha256,
         plugin.kinds.join(", "),
@@ -997,7 +1096,7 @@ pub fn trust_plugin(
             tree_sha256: plugin.tree_sha256.clone(),
             permissions: plugin.permissions.clone(),
             trusted_at: trust::now_secs(),
-            origin: "path".to_owned(),
+            origin: plugin.origin.clone(),
         },
     );
     trust::save(&store).map_err(PluginError::io)?;

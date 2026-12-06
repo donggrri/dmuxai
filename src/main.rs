@@ -132,7 +132,7 @@ Usage:
   dmuxai mcp
   dmuxai init [--workspace] [--force]
   dmuxai self-update [--check] [--version X.Y.Z] [--force] [--json]
-  dmuxai plugin list|info|trust|untrust|enable|disable|doctor
+  dmuxai plugin list|info|install|remove|trust|untrust|enable|disable|doctor
 
 Options:
   -h, --help             Print this help message and exit
