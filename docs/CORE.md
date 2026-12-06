@@ -95,8 +95,7 @@ Global flags `--config` and `-C` / `--workspace-dir` apply to these commands
 | `skills` and `[stages.*]` / `[skills.sources]` | plugin candidate | Optional skill packs on graph stages. A headless `run` works with no skill source. | FR-1515 |
 | `self-update` | plugin candidate | Replaces the binary. Not required to run, approve, or record a turn. | FR-4400 |
 
-`dmuxai memory` is not a subcommand. `@run:<id>` and `@conv:<id>` are not
-parsed. Do not document either as usable.
+`dmuxai memory` is not a subcommand yet. Do not document it as usable.
 
 ### Runners
 
@@ -125,7 +124,7 @@ parsed. Do not document either as usable.
 | --- | --- | --- | --- |
 | Obsidian vault inject, `/remember`, proposal queue | plugin candidate | Optional notes prepended to prompts. A run works with no vault. Agents propose; a human approves. | FR-720, FR-722, FR-725, FR-726 |
 | `dmuxai memory` with a trusted-requester write lane | core (coming) | Decided as core. Not merged and not usable. The shipped path remains propose-then-approve. | SPEC-grokbot-panel reserves ids; no requirement rows yet |
-| `@run:<id>` / `@conv:<id>` bounded masked summary | core (coming) | Decided as core for the CLI and the TUI picker. Not implemented. The dashboard picker, when it exists, belongs to the dashboard plugin. | — |
+| `@run:<id>` / `@conv:<id>` bounded masked summary | core | Core for `dmuxai run`, the TUI `@` picker, and `POST /api/prompt`. Shipped. A dashboard picker, when it exists, belongs to the dashboard plugin. | FR-4480..FR-4491 |
 
 ### Workflow and specs
 

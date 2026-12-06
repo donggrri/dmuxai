@@ -33,8 +33,9 @@ built-in plugin: still compiled in and on by default, and planned to move to
 its own repository later. Customization is meant to grow through plugins, not
 by growing core. Plugin design is in progress and is not shipped.
 
-Not usable yet: a `dmuxai memory` subcommand and `@run:` / `@conv:` references
-(core, coming). See [docs/CORE.md](docs/CORE.md),
+`@run:` / `@conv:` session references are core and shipped (see
+[usage](#calling-dmuxai-from-an-agent)). Not usable yet: a `dmuxai memory`
+subcommand (core, coming). See [docs/CORE.md](docs/CORE.md),
 [docs/VISION.md](docs/VISION.md), and [MISSION.md](MISSION.md).
 
 ## What it looks like
