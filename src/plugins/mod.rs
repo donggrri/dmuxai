@@ -1041,6 +1041,10 @@ pub struct PreparedRun {
     pub name: String,
     pub state_dir: PathBuf,
     exec_sha256: String,
+    /// Sealed-snapshot tree hash. Sealing rewrites file modes, which
+    /// `tree_sha256` includes, so this is taken after the pre-seal digest
+    /// matched the trust record and is compared again immediately before spawn.
+    tree_sha256: String,
     owns_snapshot: bool,
 }
 
@@ -1101,6 +1105,7 @@ pub fn prepare_command(env: &PluginEnv, name: &str) -> Result<PreparedRun, Plugi
             )));
         }
         trust::seal_snapshot(&snapshot).map_err(PluginError::failed)?;
+        let tree_sha256 = trust::tree_sha256(&snapshot).map_err(PluginError::failed)?;
         let ids = spawn::PluginIds {
             protocol: "1".to_owned(),
             name: plugin.name.clone(),
@@ -1118,6 +1123,7 @@ pub fn prepare_command(env: &PluginEnv, name: &str) -> Result<PreparedRun, Plugi
             name: plugin.name.clone(),
             state_dir: env.state_dir.clone(),
             exec_sha256: exec_sha,
+            tree_sha256,
             owns_snapshot: true,
         })
     })();
@@ -1154,6 +1160,13 @@ fn ensure_exec_matches(prepared: &PreparedRun) -> Result<(), PluginError> {
     if exec_sha != prepared.exec_sha256 {
         return Err(PluginError::usage(format!(
             "plugin '{}' executable changed; run `dmuxai plugin trust {}`",
+            prepared.name, prepared.name
+        )));
+    }
+    let tree_sha = trust::tree_sha256(&prepared.snapshot).map_err(PluginError::failed)?;
+    if tree_sha != prepared.tree_sha256 {
+        return Err(PluginError::usage(format!(
+            "plugin '{}' snapshot does not match the trusted tree; run `dmuxai plugin trust {}`",
             prepared.name, prepared.name
         )));
     }
@@ -1562,6 +1575,23 @@ name = "hello"
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
+            let payload = prepared.snapshot.join("payload.txt");
+            let mut payload_perms = fs::metadata(&payload).unwrap().permissions();
+            payload_perms.set_mode(payload_perms.mode() | 0o200);
+            fs::set_permissions(&payload, payload_perms).unwrap();
+            fs::write(&payload, "tampered\n").unwrap();
+            let err = exec_captured(&prepared, &[], &limits).unwrap_err();
+            assert!(
+                err.message
+                    .contains("snapshot does not match the trusted tree"),
+                "{}",
+                err.message
+            );
+            fs::write(&payload, "original\n").unwrap();
+            let mut restored = fs::metadata(&payload).unwrap().permissions();
+            restored.set_mode(0o400);
+            fs::set_permissions(&payload, restored).unwrap();
+
             let mut perms = fs::metadata(&prepared.program).unwrap().permissions();
             perms.set_mode(0o700);
             fs::set_permissions(&prepared.program, perms.clone()).unwrap();
@@ -1726,6 +1756,8 @@ name = "hello"
             ),
             ("CUSTOM_FLAG".to_owned(), "1".to_owned()),
             ("MY_SECRET".to_owned(), "hidden".to_owned()),
+            ("API_KEY".to_owned(), "bare-api-key".to_owned()),
+            ("API_TOKEN".to_owned(), "bare-api-token".to_owned()),
             ("DMUXAI_PLUGIN_NAME".to_owned(), "evil-name".to_owned()),
             ("DMUXAI_PLUGIN_DIR".to_owned(), "/evil".to_owned()),
             (
@@ -1755,6 +1787,8 @@ name = "hello"
                 "DMUXAI_PLUGIN_NAME".to_owned(),
                 "DMUXAI_PLUGIN_DIR".to_owned(),
                 "ACTIONS_RUNTIME_TOKEN".to_owned(),
+                "API_KEY".to_owned(),
+                "API_TOKEN".to_owned(),
             ],
             &ids,
         );
@@ -1781,6 +1815,9 @@ name = "hello"
         assert!(!keys.contains(&"OPENROUTER_API_KEY"));
         assert!(!keys.contains(&"ACTIONS_RUNTIME_TOKEN"));
         assert!(!keys.contains(&"ACTIONS_ID_TOKEN_REQUEST_TOKEN"));
+        assert!(!keys.contains(&"API_KEY"));
+        assert!(!keys.contains(&"API_TOKEN"));
+        assert!(!child.iter().any(|(_, item)| item.contains("bare-api-")));
         assert!(!child.iter().any(|(_, item)| item.contains("actions-")));
         assert!(!child.iter().any(|(_, item)| item.contains("evil")));
         assert!(is_secret_env_name("MY_SECRET"));
@@ -1796,6 +1833,11 @@ name = "hello"
         assert!(is_never_passed_env("DMUXAI_WEB_TOKEN"));
         assert!(is_never_passed_env("ACTIONS_RUNTIME_TOKEN"));
         assert!(is_never_passed_env("ACTIONS_ID_TOKEN_REQUEST_TOKEN"));
+        assert!(is_never_passed_env("API_KEY"));
+        assert!(is_never_passed_env("API_TOKEN"));
+        assert!(is_never_passed_env("api_key"));
+        assert!(is_never_passed_env("api_token"));
+        assert!(!is_never_passed_env("API_KEYS"));
 
         let root =
             std::env::temp_dir().join(format!("dmuxai-plugin-secret-{}", std::process::id()));
@@ -1897,6 +1939,9 @@ ignore)
   printf 'started\n' >> "$marker"
   while true; do sleep 1; done
   ;;
+wide)
+  cat "$2"
+  ;;
 orphan)
   marker="$2"
   sh -c 'printf "%s\n" "$$" > "$1"; trap "" TERM; while true; do sleep 1; done' _ "$marker" &
@@ -1941,6 +1986,33 @@ esac
         let long = capture(&script, &["long".to_owned()], &root, &[], &limits).unwrap();
         assert!(long.line_truncated, "{}", long.stdout.len());
         assert!(long.stdout.contains(TRUNCATED));
+        let wide_path = root.join("wide.txt");
+        let mut wide_bytes = "가".repeat((LINE_CAP / 3) + 8).into_bytes();
+        wide_bytes.extend_from_slice(b"\nafter\n");
+        fs::write(&wide_path, wide_bytes).unwrap();
+        let wide = capture(
+            &script,
+            &["wide".to_owned(), wide_path.display().to_string()],
+            &root,
+            &[],
+            &limits,
+        )
+        .unwrap();
+        assert!(wide.line_truncated, "{}", wide.stdout.len());
+        assert!(wide.stdout.contains(TRUNCATED), "{}", wide.stdout);
+        assert!(wide.stdout.contains("after"), "{}", wide.stdout);
+        assert!(
+            !wide.stdout.contains('\u{FFFD}'),
+            "line cap split a multibyte character: {}",
+            wide.stdout
+        );
+        let kept: String = wide.stdout.chars().take_while(|ch| *ch == '가').collect();
+        assert_eq!(
+            kept.len(),
+            LINE_CAP - (LINE_CAP % "가".len()),
+            "{}",
+            kept.len()
+        );
         let marker = root.join("marker");
         let hung = capture(
             &script,
