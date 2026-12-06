@@ -562,7 +562,7 @@ fn tc_4519_env_never_leaks() {
         &sandbox,
         "behave",
         "behave",
-        "[permissions]\nenv = [\"DMUXAI_PLUGIN_NAME\", \"DMUXAI_PLUGIN_DIR\", \"ACTIONS_RUNTIME_TOKEN\", \"CURSOR_AUTH_TOKEN\", \"OPENROUTER_API_KEY\"]\n",
+        "[permissions]\nenv = [\"DMUXAI_PLUGIN_NAME\", \"DMUXAI_PLUGIN_DIR\", \"ACTIONS_RUNTIME_TOKEN\", \"CURSOR_AUTH_TOKEN\", \"OPENROUTER_API_KEY\", \"API_KEY\", \"API_TOKEN\"]\n",
     );
     trust(&sandbox, "behave");
     let config_file = sandbox.root.join("present.toml");
@@ -582,6 +582,8 @@ fn tc_4519_env_never_leaks() {
         .env("DMUXAI_PLUGIN_NAME", "evil-name")
         .env("ACTIONS_RUNTIME_TOKEN", "actions-runtime-secret")
         .env("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "actions-id-secret")
+        .env("API_KEY", "bare-api-key-value")
+        .env("API_TOKEN", "bare-api-token-value")
         .args(["behave", "env"])
         .stdin(Stdio::null())
         .output()
@@ -601,6 +603,8 @@ fn tc_4519_env_never_leaks() {
     assert!(!text.contains("evil-name"), "{text}");
     assert!(!text.contains("actions-runtime-secret"), "{text}");
     assert!(!text.contains("actions-id-secret"), "{text}");
+    assert!(!text.contains("bare-api-key-value"), "{text}");
+    assert!(!text.contains("bare-api-token-value"), "{text}");
     assert!(
         text.contains("dir=") && text.contains("snapshots"),
         "{text}"
