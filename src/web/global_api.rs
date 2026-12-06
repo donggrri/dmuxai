@@ -589,6 +589,7 @@ mod tests {
             dmuxai_version: None,
             build_commit: None,
             pid: None,
+            pid_start_time: None,
             dmuxai_exit_code: Some(0),
             child_exit_code: None,
             child_signal: None,

@@ -708,6 +708,11 @@ fn tc_2812_runs_list_rows() {
     let failed = "dddddddddddddddd";
     let active = "eeeeeeeeeeeeeeee";
 
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("time")
+        .as_millis() as u64;
+
     let mut m_done = base_manifest(completed, 3_000, "completed");
     m_done["completed_at_ms"] = json!(3_100);
     m_done["duration_ms"] = json!(100);
@@ -720,7 +725,7 @@ fn tc_2812_runs_list_rows() {
     write_manifest(&runs.join(failed), &m_fail);
 
     let stalled_id = "ffffffffffffffff";
-    let mut m_active = base_manifest(active, 4_000, "active");
+    let mut m_active = base_manifest(active, now + 1_000, "active");
     m_active["pid"] = json!(999_999);
     write_manifest(&runs.join(active), &m_active);
 
@@ -2134,6 +2139,7 @@ fn tc_2845_human_status_labels() {
     let mut m_wait = base_manifest(wait_id, 20_000, "awaiting_approval");
     m_wait["completed_at_ms"] = json!(20_500);
     m_wait["duration_ms"] = json!(500);
+    m_wait["end_summary"] = json!({ "plan_hash": "deadbeefdeadbeef" });
     write_manifest(&runs.join(wait_id), &m_wait);
 
     let mut m_fail = base_manifest(fail_id, 10_000, "failed");
@@ -2218,7 +2224,11 @@ fn tc_2846_stale_runs_not_live() {
     let fixture = ServeFixture::new();
     let runs = fixture.runs_dir();
     let stale_id = "2846aaaaaaaaaaaa";
-    let mut m_stale = base_manifest(stale_id, 1_000, "active");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("time")
+        .as_millis() as u64;
+    let mut m_stale = base_manifest(stale_id, now, "active");
     m_stale["pid"] = json!(999_999);
     write_manifest(&runs.join(stale_id), &m_stale);
 

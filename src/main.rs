@@ -737,6 +737,13 @@ async fn run_serve(options: WebOptions) -> Result<(), Box<dyn Error>> {
     };
     let _ = dmuxai::workspace::record_recent_workspace(&workspace_root);
     dmuxai::state_path::warn_write_workspace_metadata(&workspace_root);
+    if let Ok(runs_dir) = dmuxai::run_journal::repo_runs_dir(&workspace_root) {
+        let state_base = dmuxai::state_path::state_base().ok();
+        dmuxai::runs_view::reconcile_runs(
+            &dmuxai::run_journal::JournalStore::new(runs_dir),
+            state_base.as_deref(),
+        );
+    }
     let workspace = dmuxai::workspace::normalize_workspace_path(&workspace_root)
         .unwrap_or_else(|_| workspace_root.display().to_string());
 

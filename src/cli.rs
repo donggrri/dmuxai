@@ -6838,6 +6838,7 @@ fn start_headless_journal(
         dmuxai_version: Some(env!("CARGO_PKG_VERSION").to_string()),
         build_commit: None,
         pid: Some(std::process::id()),
+        pid_start_time: dmuxai::run_journal::process_start_time(std::process::id()),
         dmuxai_exit_code: None,
         child_exit_code: None,
         child_signal: None,
@@ -10802,7 +10803,28 @@ mod tests {
             .is_err()
         );
 
+        let _guard = dmuxai::state_path::test_env_lock();
         let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        std::fs::create_dir_all(state.join("graph-pending")).unwrap();
+        unsafe { std::env::set_var("DMUXAI_STATE_DIR", &state) };
+
+        let plan = dmuxai::board::PendingPlanFile {
+            prompt: "tc_3856".to_owned(),
+            tasks: Vec::new(),
+            steps: Vec::new(),
+            dynamic_cap: None,
+            interview: None,
+        };
+        let (plan_json, plan_hash) = plan.json_and_hash().unwrap();
+        std::fs::write(
+            state
+                .join("graph-pending")
+                .join(format!("{plan_hash}.json")),
+            plan_json,
+        )
+        .unwrap();
+
         let runs = dir.path().join("runs");
         let id = "00000000000000aa";
         write_run_manifest(
@@ -10812,7 +10834,7 @@ mod tests {
             100,
             json!({
                 "links": { "graph_id": "g-1" },
-                "end_summary": { "plan_hash": "0123456789abcdef" }
+                "end_summary": { "plan_hash": plan_hash }
             }),
         );
         std::fs::write(
@@ -10834,7 +10856,7 @@ mod tests {
         assert_eq!(detail["links"]["graph_id"], "g-1");
         assert_eq!(
             detail["approval"]["hint"],
-            "dmuxai run --graph --approve-plan-id 0123456789abcdef -"
+            format!("dmuxai run --graph --approve-plan-id {plan_hash} -")
         );
         let progress = detail["progress"].as_array().unwrap();
         assert_eq!(progress.len(), 2);
@@ -10843,11 +10865,15 @@ mod tests {
         let text = runs_show_output(&store, Some(dir.path()), id, 50, false).unwrap();
         assert!(text.contains("Status:    awaiting_approval"), "{text}");
         assert!(
-            text.contains("Approve:   dmuxai run --graph --approve-plan-id 0123456789abcdef -"),
+            text.contains(&format!(
+                "Approve:   dmuxai run --graph --approve-plan-id {plan_hash} -"
+            )),
             "{text}"
         );
         assert_eq!(text.matches("\"kind\":\"node\"").count(), 3, "{text}");
         assert!(!text.contains("sk-secret-token-12345"), "{text}");
+
+        unsafe { std::env::remove_var("DMUXAI_STATE_DIR") };
 
         let unknown = runs_show_output(&store, None, "ffffffffffffffff", 50, true).unwrap_err();
         assert_eq!(unknown.code, exit::NOT_FOUND);

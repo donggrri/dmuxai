@@ -10,6 +10,10 @@ All notable changes to dmuxai are listed here. Versions follow
 
 - `dmuxai run --requester NAME --request-note TEXT` (env `DMUXAI_REQUESTER` / `DMUXAI_REQUEST_NOTE`; flags win) labels a run with who asked for it and why, for external orchestrators such as Grok Bot. Both are stored in the run manifest (requester `^[a-z0-9][a-z0-9_-]{0,31}$`, `owner` refused; note at most 280 chars, one line, secret-masked), appear in the `--json` outcome, `runs list [--requester R]`, `runs show` and `GET /api/runs`, and never reach agent prompts (SPEC-grokbot-panel FR-4450..FR-4452, PR 1 of the Grokbot panel).
 
+### Fixed
+
+- Runs whose dmuxai process died no longer stay `running` or `awaiting_approval` forever (#446, SPEC-abandoned-runs). `runs list`, `runs show`, `/api/runs` and `serve` start now mark them with the new terminal status `abandoned` (`error_kind: "abandoned"`). Liveness is the PID plus the process start time (new optional manifest field `pid_start_time`, Linux), so a reused PID does not keep a dead run alive; old manifests without a start time are only abandoned when the PID is gone and the last progress is over 1 hour old; on non-Linux nothing is abandoned. An `awaiting_approval` run is abandoned only when a newer request in the same workspace and conversation replaced it or its pending plan is invalid; exit 7 followed by `--approve-plan-id` is unchanged. Compatibility: older dmuxai binaries cannot read an `abandoned` manifest (`invalid run status`); they skip it in lists and `prune` keeps it.
+
 ## [0.5.2] - 2026-12-03
 
 ### Added
