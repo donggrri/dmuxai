@@ -744,20 +744,65 @@ pub fn is_secret_env_name(name: &str) -> bool {
         || upper.contains("PASSWORD")
 }
 
+/// Cursor credentials checked in `runner_status` (`CURSOR_API_KEY`,
+/// `CURSOR_AUTH_TOKEN`) and the grok adapter credential `XAI_API_KEY`.
+/// `OPENROUTER_API_KEY` is named explicitly because a plugin may list it.
+const RUNNER_CREDENTIAL_ENV: &[&str] = &[
+    "CURSOR_API_KEY",
+    "CURSOR_AUTH_TOKEN",
+    "OPENROUTER_API_KEY",
+    "XAI_API_KEY",
+];
+
+/// Vendor prefixes whose environment variables are runner credentials.
+/// These cover names that do not end in `_API_KEY` or `_API_TOKEN`.
+const RUNNER_CREDENTIAL_PREFIXES: &[&str] = &[
+    "ANTHROPIC_",
+    "CURSOR_",
+    "GEMINI_",
+    "GOOGLE_",
+    "OPENAI_",
+    "XAI_",
+];
+
 /// Names the core never passes, even when listed (FR-4513, FR-4519).
+///
+/// Every `DMUXAI_*` name is reserved for the core (including the plugin ids).
+/// `ACTIONS_*` carries GitHub Actions runtime tokens. Runner credentials
+/// (`CURSOR_*` including `CURSOR_AUTH_TOKEN`, `ANTHROPIC_*`, `OPENAI_*`,
+/// `GEMINI_*`, `GOOGLE_*`, `XAI_*`, `OPENROUTER_API_KEY`, and OpenCode auth
+/// names) are never passed. Other secret-like names stay passable after the
+/// second trust confirmation.
 pub fn is_never_passed_env(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
-    matches!(
-        upper.as_str(),
-        "DMUXAI_WEB_TOKEN"
-            | "DMUXAI_CONFIG"
-            | "DMUXAI_MCP_CONFIG"
-            | "CURSOR_API_KEY"
-            | "GITHUB_TOKEN"
-            | "GH_TOKEN"
-    ) || (upper.starts_with("CI_") && upper.contains("TOKEN"))
+    upper.starts_with("DMUXAI_")
+        || upper.starts_with("ACTIONS_")
+        || is_runner_credential_env(&upper)
+        || matches!(upper.as_str(), "GITHUB_TOKEN" | "GH_TOKEN")
+        || (upper.starts_with("CI_") && upper.contains("TOKEN"))
         || upper.ends_with("_API_KEY")
         || upper.ends_with("_API_TOKEN")
+}
+
+fn is_runner_credential_env(upper: &str) -> bool {
+    RUNNER_CREDENTIAL_ENV.contains(&upper)
+        || RUNNER_CREDENTIAL_PREFIXES
+            .iter()
+            .any(|prefix| upper.starts_with(prefix))
+        || is_opencode_auth_env(upper)
+}
+
+/// OpenCode auth names only. `OPENCODE_CONFIG` and `OPENCODE_DB` stay passable.
+fn is_opencode_auth_env(upper: &str) -> bool {
+    let Some(rest) = upper.strip_prefix("OPENCODE_") else {
+        return false;
+    };
+    rest.contains("AUTH")
+        || rest.contains("TOKEN")
+        || rest.contains("KEY")
+        || rest.contains("SECRET")
+        || rest.contains("PASSWORD")
+        || rest.contains("CREDENTIAL")
 }
 
 pub fn permission_diff(before: &Permissions, after: &Permissions) -> String {
