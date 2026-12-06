@@ -17,9 +17,9 @@ use manifest::{
     path_on_windows_drive, permission_diff, protocol_supported, valid_plugin_name,
 };
 pub use manifest::{
-    Permissions, ProtocolDeprecation, SUPPORTED_PROTOCOL_MAJORS, SemVer, SourceClass, core_version,
-    deprecation_warnings_for, is_never_passed_env, is_secret_env_name, protocol_deprecations,
-    trust_carries_across_update, version_satisfies,
+    PERMISSIONS_INFORMATIONAL_LINE, Permissions, ProtocolDeprecation, SUPPORTED_PROTOCOL_MAJORS,
+    SemVer, SourceClass, core_version, deprecation_warnings_for, is_never_passed_env,
+    is_secret_env_name, protocol_deprecations, trust_carries_across_update, version_satisfies,
 };
 pub use spawn::{
     CaptureLimits, Captured, KILL_GRACE, LINE_CAP, STDOUT_CAP, TRUNCATED, capture, mask_outbound,
@@ -43,6 +43,7 @@ directory by hand. install and remove are not part of this version.
 
 Third-party plugin: it runs with your user rights. dmuxai does not sandbox plugins in this version.
 Permissions are not an OS sandbox and this version has no CPU or memory limits: a trusted plugin runs with your privileges and can read your files.
+Permissions are informational in this version: they are shown and pinned, not enforced; a plugin can also read core data through the dmuxai ... --json CLI, which is not limited by [permissions].
 ";
 
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
@@ -104,10 +105,7 @@ impl PluginEnv {
         let user_config = crate::settings::default_user_config_path().ok_or_else(|| {
             "cannot locate the user config (HOME / XDG_CONFIG_HOME unset)".to_owned()
         })?;
-        let workspace = std::env::var_os("DMUXAI_WORKSPACE")
-            .map(PathBuf::from)
-            .or_else(|| std::env::current_dir().ok())
-            .unwrap_or_else(|| PathBuf::from("."));
+        let workspace = workspace_from_process();
         let dmuxai_bin = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("dmuxai"));
         Ok(Self {
             plugin_root,
@@ -118,6 +116,35 @@ impl PluginEnv {
             agent: AgentContext::from_process(),
         })
     }
+}
+
+/// Workspace passed to a plugin as `DMUXAI_WORKSPACE` (FR-4520).
+///
+/// `-C` already stores the canonical directory in the environment. `--config`
+/// selects the user config, and `[workspace] dir` there is the directory the
+/// core would use. The config file path itself is never used.
+fn workspace_from_process() -> PathBuf {
+    if let Some(path) = std::env::var_os("DMUXAI_WORKSPACE").filter(|path| !path.is_empty()) {
+        return PathBuf::from(path);
+    }
+    let configured = crate::settings::load_user_workspace_settings().dir;
+    if let Some(dir) = configured
+        .as_deref()
+        .map(str::trim)
+        .filter(|dir| !dir.is_empty())
+    {
+        let expanded = crate::settings::expand_home(dir);
+        if let Ok(canonical) = crate::workspace::validate_workspace_dir_no_probe(&expanded) {
+            return canonical;
+        }
+        return expanded;
+    }
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+/// FR-4517 lines shown together wherever the no-sandbox disclosure appears.
+fn sandbox_notice() -> String {
+    format!("{NO_SANDBOX_LINE}\n{PERMISSIONS_INFORMATIONAL_LINE}")
 }
 
 pub fn plugin_dir_override_honored() -> bool {
@@ -676,7 +703,7 @@ fn list_json(catalog: &Catalog) -> serde_json::Value {
 fn info_json(plugin: &PluginView, catalog: &Catalog) -> serde_json::Value {
     let mut value = plugin_json(plugin);
     value["plugin_protocol"] = serde_json::json!(SUPPORTED_PROTOCOL_MAJORS);
-    value["sandbox"] = serde_json::json!(NO_SANDBOX_LINE);
+    value["sandbox"] = serde_json::json!(sandbox_notice());
     value["trust_store"] = serde_json::json!(if catalog.digest_mismatch {
         "digest mismatch"
     } else {
@@ -701,7 +728,7 @@ fn plugin_json(plugin: &PluginView) -> serde_json::Value {
         "trust_note": plugin.trust_note,
         "warnings": plugin.warnings,
         "warning": THIRD_PARTY_WARNING,
-        "sandbox": NO_SANDBOX_LINE,
+        "sandbox": sandbox_notice(),
         "permissions": plugin.permissions,
     })
 }
@@ -710,7 +737,7 @@ fn list_text(catalog: &Catalog) -> String {
     let mut out = String::new();
     out.push_str(THIRD_PARTY_WARNING);
     out.push('\n');
-    out.push_str(NO_SANDBOX_LINE);
+    out.push_str(&sandbox_notice());
     out.push('\n');
     if catalog.digest_mismatch {
         out.push_str("trust store: digest mismatch; treating trusted-plugins.json as empty\n");
@@ -815,7 +842,7 @@ fn doctor_report(catalog: &Catalog, env: &PluginEnv) -> DoctorReport {
             "ok".to_owned()
         },
         warning: THIRD_PARTY_WARNING.to_owned(),
-        sandbox: NO_SANDBOX_LINE.to_owned(),
+        sandbox: sandbox_notice(),
         plugins,
     }
 }
@@ -933,7 +960,7 @@ pub fn trust_plugin(
     }
     text.push_str(THIRD_PARTY_WARNING);
     text.push('\n');
-    text.push_str(NO_SANDBOX_LINE);
+    text.push_str(&sandbox_notice());
     text.push_str("\nType yes to trust this plugin: ");
     if !prompt.is_tty {
         return Err(PluginError::usage(

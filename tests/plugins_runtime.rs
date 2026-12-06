@@ -502,6 +502,12 @@ fn tc_4517_sandbox_disclosure() {
     copy_fixture(&sandbox, "behave", "behave", "");
     let seen = trust(&sandbox, "behave");
     assert!(seen.contains("no CPU or memory limits"), "{seen}");
+    let note = dmuxai::plugins::PERMISSIONS_INFORMATIONAL_LINE;
+    assert!(seen.contains(note), "{seen}");
+    assert!(
+        dmuxai::plugins::PLUGIN_USAGE.contains(note),
+        "plugin help missing the permissions line"
+    );
     let info = sandbox.run(&["plugin", "info", "behave"]);
     assert_code(&info, 0, "info");
     assert!(
@@ -509,6 +515,18 @@ fn tc_4517_sandbox_disclosure() {
         "{}",
         stdout(&info)
     );
+    assert!(stdout(&info).contains(note), "{}", stdout(&info));
+    let info_json = sandbox.run(&["plugin", "info", "behave", "--json"]);
+    assert_code(&info_json, 0, "info json");
+    let sandbox_field = json_stdout(&info_json)["sandbox"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        sandbox_field.contains("no CPU or memory limits"),
+        "{sandbox_field}"
+    );
+    assert!(sandbox_field.contains(note), "{sandbox_field}");
     let readme = fs::read_to_string("README.md").unwrap_or_else(|_| {
         fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("README.md")).unwrap()
     });
@@ -516,6 +534,7 @@ fn tc_4517_sandbox_disclosure() {
         readme.contains("no CPU or memory limits"),
         "README missing the limit line"
     );
+    assert!(readme.contains(note), "README missing the permissions line");
 }
 
 // TC-4519
@@ -613,6 +632,36 @@ fn tc_4520_command_dispatch() {
         "{}",
         stdout(&switched)
     );
+    let configured = sandbox.root.join("configured-ws");
+    fs::create_dir_all(&configured).unwrap();
+    let config_dir = sandbox.root.join("cfg-file");
+    fs::create_dir_all(&config_dir).unwrap();
+    let config_file = config_dir.join("dmuxai.toml");
+    fs::write(
+        &config_file,
+        format!("[workspace]\ndir = \"{}\"\n", configured.display()),
+    )
+    .unwrap();
+    let via_config = sandbox
+        .command()
+        .env_remove("DMUXAI_WORKSPACE")
+        .args(["--config", config_file.to_str().unwrap(), "behave", "env"])
+        .output()
+        .unwrap();
+    assert_code(&via_config, 0, "config workspace");
+    let configured_text = stdout(&via_config);
+    let configured_ws = configured.canonicalize().unwrap();
+    assert!(
+        configured_text
+            .lines()
+            .any(|line| line == format!("workspace={}", configured_ws.display())),
+        "{configured_text}"
+    );
+    assert!(
+        !configured_text.contains(&format!("workspace={}", config_file.display())),
+        "{configured_text}"
+    );
+    assert!(!configured_text.contains("LEAK "), "{configured_text}");
     let unknown = sandbox.run(&["not-a-plugin"]);
     assert_eq!(unknown.status.code(), Some(2), "{}", stderr(&unknown));
     install_hook(&sandbox);

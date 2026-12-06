@@ -823,7 +823,7 @@ dmuxai plugin doctor
 
 `list`, `info`, and `doctor` accept `--json`. `dmuxai <command>` runs a trusted, enabled plugin command and returns its exit code. `dmuxai help` lists those commands under `Plugins:` when any plugin is installed.
 
-Third-party plugin: it runs with your user rights. dmuxai does not sandbox plugins in this version. Permissions are not an OS sandbox and this version has no CPU or memory limits: a trusted plugin runs with your privileges and can read your files.
+Third-party plugin: it runs with your user rights. dmuxai does not sandbox plugins in this version. Permissions are not an OS sandbox and this version has no CPU or memory limits: a trusted plugin runs with your privileges and can read your files. Permissions are informational in this version: they are shown and pinned, not enforced; a plugin can also read core data through the dmuxai ... --json CLI, which is not limited by [permissions].
 
 ## Agent graph orchestration (default)
 

@@ -16,6 +16,9 @@ pub const THIRD_PARTY_WARNING: &str = "Third-party plugin: it runs with your use
 /// One-line limit disclosure (FR-4517). Not an OS sandbox.
 pub const NO_SANDBOX_LINE: &str = "Permissions are not an OS sandbox and this version has no CPU or memory limits: a trusted plugin runs with your privileges and can read your files.";
 
+/// Requested `[permissions]` are shown and pinned, not enforced (FR-4517, #452).
+pub const PERMISSIONS_INFORMATIONAL_LINE: &str = "Permissions are informational in this version: they are shown and pinned, not enforced; a plugin can also read core data through the dmuxai ... --json CLI, which is not limited by [permissions].";
+
 pub const WINDOWS_DRIVE_MESSAGE: &str = "plugins on Windows drives are not supported (exec bits and symlinks are unreliable); move it under your Linux home";
 
 /// Directory names and command names: `[a-z][a-z0-9-]{0,31}`.
