@@ -851,6 +851,7 @@ fn execute_in(env: &PluginEnv, command: PluginCommand) -> Result<i32, PluginErro
                     sha256,
                     name,
                     replace,
+                    skip_git: false,
                 },
                 &mut prompt,
             )?;

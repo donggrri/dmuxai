@@ -22,21 +22,34 @@ pub const PLUGIN_INTERACTIVE_ONLY: &str = "`/plugin` is only available in an int
 
 pub const PLUGIN_SLASH_USAGE: &str = "\
 Usage: /plugin <new|edit|list|info|install|enable|disable|check>
-  /plugin new <name> [--kind command|hook|service] [--lang sh|python] <description>
+  /plugin new <name> [--kind command|hook] [--lang sh|python] <description>
   /plugin edit <name> <change>
   /plugin list
   /plugin info <name>
-  /plugin install <path> [--rev REV] [--sha256 HEX] [--name NAME] [--replace]
+  /plugin install <path|tarball|git-url> [--rev REV] [--sha256 HEX] [--name NAME] [--replace]
   /plugin enable <name>
   /plugin disable <name>
   /plugin check <name|path>
 Trust, untrust, and remove stay on the CLI (`dmuxai plugin trust <name>`).
-/plugin check does not run the plugin.
+/plugin check does not run the plugin. --kind service is refused.
 ";
+
+const INSTALL_USAGE: &str = "Usage: /plugin install <path|tarball|git-url> [--rev REV] [--sha256 HEX] [--name NAME] [--replace]";
+
+const NEW_USAGE: &str =
+    "Usage: /plugin new <name> [--kind command|hook] [--lang sh|python] <description>";
 
 const CHECK_RUN_REFUSED: &str = "`/plugin check` does not run plugins. Use `dmuxai plugin check --run` in a terminal after trusting the plugin.";
 
+const EDIT_RUN_REFUSED: &str = "`/plugin edit` does not accept --run.";
+
 const JSON_REFUSED: &str = "`/plugin` does not support --json.";
+
+const TOO_MANY_FILES: &str = "too many files to verify confinement";
+
+/// Ignored workspace files and `.git` internals are outside the hash and
+/// `git status` snapshot. The result card says so (detection, not prevention).
+const COVERAGE_NOTE: &str = "Ignored files and .git internals of the workspace are not covered (detection, not prevention).\n";
 
 const TRUST_REFUSED: &str =
     "`/plugin trust` is not available in chat. Run `dmuxai plugin trust <name>` in a terminal.";
@@ -72,12 +85,30 @@ struct OutsideSnapshot {
 
 /// One prepared `/plugin new` or `/plugin edit` turn. The app sends `prompt`
 /// with `working_directory` = `source_dir`.
+/// Pre-turn copy of `plugin_root/<name>` for `/plugin edit`.
+/// Drop deletes the copy; it does not write it back.
+#[derive(Debug)]
+struct InstalledBackup {
+    dest: PathBuf,
+    backup: PathBuf,
+    /// Fingerprint of `dest` taken before the copy, so a lossy copy is not
+    /// treated as a change to the installed tree.
+    fingerprint: BTreeMap<String, String>,
+}
+
+impl Drop for InstalledBackup {
+    fn drop(&mut self) {
+        let _ = remove_path(&self.backup);
+    }
+}
+
 #[derive(Debug)]
 pub struct AuthorTurn {
     kind: AuthorKind,
     name: String,
     source_dir: PathBuf,
     snapshot: OutsideSnapshot,
+    installed_backup: Option<InstalledBackup>,
     permissions_before: Permissions,
     prompt: String,
     masked: bool,
@@ -135,6 +166,30 @@ pub fn trust_refused() -> &'static str {
 
 pub fn remove_refused() -> &'static str {
     REMOVE_REFUSED
+}
+
+/// `--json` / `--json=...` on every subcommand, and `--run` on `check` (also
+/// `new` and `edit`, so `--run` never becomes the edit change text).
+pub fn chat_flag_refusal(command: &str, args: &str) -> Option<String> {
+    let tokens: Vec<&str> = args.split_whitespace().collect();
+    if has_flag(&tokens, "--json") {
+        return Some(JSON_REFUSED.to_owned());
+    }
+    if has_flag(&tokens, "--run") {
+        match command {
+            "check" | "new" => return Some(CHECK_RUN_REFUSED.to_owned()),
+            "edit" => return Some(EDIT_RUN_REFUSED.to_owned()),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn has_flag(tokens: &[&str], flag: &str) -> bool {
+    let prefix = format!("{flag}=");
+    tokens
+        .iter()
+        .any(|token| *token == flag || token.starts_with(&prefix))
 }
 
 pub fn list_message(env: &PluginEnv) -> String {
@@ -245,12 +300,7 @@ pub fn prepare_new(env: &PluginEnv, args: &str) -> Result<AuthorTurn, String> {
     fs::create_dir_all(&root)
         .map_err(|error| format!("failed to create {}: {error}", root.display()))?;
     let source = root.join(&request.name);
-    if fs::symlink_metadata(&source).is_ok() {
-        return Err(format!(
-            "plugin source {} already exists; use `/plugin edit {}`",
-            request.name, request.name
-        ));
-    }
+    reject_new_source(&source, &request.name)?;
     let installed = env.plugin_root.join(&request.name);
     if fs::symlink_metadata(&installed).is_ok() {
         return Err(format!(
@@ -258,6 +308,8 @@ pub fn prepare_new(env: &PluginEnv, args: &str) -> Result<AuthorTurn, String> {
             request.name, request.name
         ));
     }
+    // Fail before scaffolding when the outside trees are too large to verify.
+    let snapshot = snapshot_outside(env, &source)?;
     let source = super::scaffold_plugin(
         &env.plugin_root,
         &root,
@@ -266,15 +318,19 @@ pub fn prepare_new(env: &PluginEnv, args: &str) -> Result<AuthorTurn, String> {
         &request.lang,
     )
     .map_err(|error| error.message)?;
+    if let Err(error) = assert_authored_source(&root, &source) {
+        remove_real_dir(&source);
+        return Err(error);
+    }
     git_init(&source)?;
     let (prompt, masked) = build_prompt(&request.description, &source);
     let permissions_before = permissions_of(&source);
-    let snapshot = snapshot_outside(env, &source);
     Ok(AuthorTurn {
         kind: AuthorKind::New,
         name: request.name,
         source_dir: source,
         snapshot,
+        installed_backup: None,
         permissions_before,
         prompt,
         masked,
@@ -289,12 +345,11 @@ pub fn prepare_edit(env: &PluginEnv, args: &str) -> Result<AuthorTurn, String> {
     if manifest::is_reserved_name(&name) {
         return Err(format!("name '{name}' is reserved"));
     }
-    let source = source_root()?.join(&name);
-    if !source.is_dir() {
-        return Err(format!(
-            "only plugins with a source folder can be edited ({name})"
-        ));
-    }
+    let root = source_root()?;
+    let source = root.join(&name);
+    reject_editable_source(&root, &source, &name)?;
+    let snapshot = snapshot_outside(env, &source)?;
+    let installed_backup = backup_installed(env, &name)?;
     git_init(&source)?;
     let (prompt, masked) = build_prompt(&change, &source);
     let installed = env.plugin_root.join(&name);
@@ -303,12 +358,12 @@ pub fn prepare_edit(env: &PluginEnv, args: &str) -> Result<AuthorTurn, String> {
     } else {
         permissions_of(&source)
     };
-    let snapshot = snapshot_outside(env, &source);
     Ok(AuthorTurn {
         kind: AuthorKind::Edit,
         name,
         source_dir: source,
         snapshot,
+        installed_backup,
         permissions_before,
         prompt,
         masked,
@@ -356,12 +411,25 @@ pub fn finish_author(
     outcome: Result<(), String>,
 ) -> AuthorFinish {
     let cancelled = matches!(outcome.as_ref(), Err(error) if error == "cancelled");
-    let after = snapshot_outside(env, &turn.source_dir);
+    let after = match snapshot_outside(env, &turn.source_dir) {
+        Ok(after) => after,
+        Err(error) => {
+            let _ = commit_source(&turn.source_dir, &turn.commit_label());
+            return AuthorFinish {
+                message: append_restore(
+                    turn,
+                    format!("{error}\nNothing was installed.\n{COVERAGE_NOTE}"),
+                ),
+                status: "failed".to_owned(),
+                error_summary: Some(TOO_MANY_FILES.to_owned()),
+            };
+        }
+    };
     let outside = changed_outside(&turn.snapshot, &after);
     if !outside.is_empty() {
         let _ = commit_source(&turn.source_dir, &turn.commit_label());
         return AuthorFinish {
-            message: confinement_failure(&outside),
+            message: append_restore(turn, confinement_failure(&outside)),
             status: "failed".to_owned(),
             error_summary: Some("changes outside the plugin source folder".to_owned()),
         };
@@ -453,6 +521,7 @@ pub fn finish_author(
             sha256: None,
             name: Some(turn.name.clone()),
             replace: true,
+            skip_git: true,
         },
         &mut prompt,
     );
@@ -525,6 +594,7 @@ fn new_result_card(turn: &AuthorTurn, check: &str, permissions: &Permissions) ->
         turn.name, turn.name
     ));
     out.push_str("Installed untrusted with enabled = false. Nothing runs until you trust it on a terminal.\n");
+    out.push_str(COVERAGE_NOTE);
     out
 }
 
@@ -569,6 +639,7 @@ fn edit_result_card(
     out.push_str("` in a terminal, then `/plugin enable ");
     out.push_str(&turn.name);
     out.push_str("`.\n");
+    out.push_str(COVERAGE_NOTE);
     out
 }
 
@@ -581,6 +652,7 @@ fn confinement_failure(paths: &[String]) -> String {
         out.push('\n');
     }
     out.push_str("Nothing was installed.\n");
+    out.push_str(COVERAGE_NOTE);
     out
 }
 
@@ -603,12 +675,11 @@ fn parse_new(args: &str) -> Result<NewRequest, String> {
     let mut index = 0;
     while index < tokens.len() {
         let token = tokens[index];
-        if token == "--json" || token == "--run" {
-            return Err(if token == "--run" {
-                CHECK_RUN_REFUSED.to_owned()
-            } else {
-                JSON_REFUSED.to_owned()
-            });
+        if token == "--json" || token.starts_with("--json=") {
+            return Err(JSON_REFUSED.to_owned());
+        }
+        if token == "--run" || token.starts_with("--run=") {
+            return Err(CHECK_RUN_REFUSED.to_owned());
         }
         if token == "--kind" || token.starts_with("--kind=") {
             kind = take_flag(&tokens, &mut index, "--kind")?;
@@ -626,9 +697,7 @@ fn parse_new(args: &str) -> Result<NewRequest, String> {
     }
     let description = description.join(" ");
     if description.is_empty() {
-        return Err(
-            "Usage: /plugin new <name> [--kind command|hook|service] <description>".to_owned(),
-        );
+        return Err(NEW_USAGE.to_owned());
     }
     Ok(NewRequest {
         name,
@@ -639,7 +708,14 @@ fn parse_new(args: &str) -> Result<NewRequest, String> {
 }
 
 fn parse_edit(args: &str) -> Result<(String, String), String> {
-    let mut tokens = args.split_whitespace();
+    let tokens: Vec<&str> = args.split_whitespace().collect();
+    if has_flag(&tokens, "--json") {
+        return Err(JSON_REFUSED.to_owned());
+    }
+    if has_flag(&tokens, "--run") {
+        return Err(EDIT_RUN_REFUSED.to_owned());
+    }
+    let mut tokens = tokens.into_iter();
     let Some(name) = tokens.next() else {
         return Err("Usage: /plugin edit <name> <change>".to_owned());
     };
@@ -653,10 +729,7 @@ fn parse_edit(args: &str) -> Result<(String, String), String> {
 fn parse_install(args: &str) -> Result<InstallOptions, String> {
     let tokens: Vec<&str> = args.split_whitespace().collect();
     if tokens.is_empty() {
-        return Err(
-            "Usage: /plugin install <path> [--rev REV] [--sha256 HEX] [--name NAME] [--replace]"
-                .to_owned(),
-        );
+        return Err(INSTALL_USAGE.to_owned());
     }
     let mut source = None;
     let mut rev = None;
@@ -693,7 +766,7 @@ fn parse_install(args: &str) -> Result<InstallOptions, String> {
             return Err(format!("unknown flag {token}"));
         }
         if source.is_some() {
-            return Err("Usage: /plugin install <path> [--rev REV] [--sha256 HEX] [--name NAME] [--replace]".to_owned());
+            return Err(INSTALL_USAGE.to_owned());
         }
         source = Some(token.to_owned());
         index += 1;
@@ -707,6 +780,7 @@ fn parse_install(args: &str) -> Result<InstallOptions, String> {
         sha256,
         name,
         replace,
+        skip_git: false,
     })
 }
 
@@ -874,21 +948,29 @@ fn permissions_line(permissions: &Permissions) -> String {
     )
 }
 
-fn snapshot_outside(env: &PluginEnv, source_dir: &Path) -> OutsideSnapshot {
+fn snapshot_outside(env: &PluginEnv, source_dir: &Path) -> Result<OutsideSnapshot, String> {
     let mut files = BTreeMap::new();
-    let mut cap = SNAPSHOT_CAP;
-    if let Ok(root) = source_root() {
-        record_dir_excluding(&mut files, &root, source_dir, &mut cap);
+    // Security-critical files first, with no tree cap, so a large plugin tree
+    // cannot crowd them out.
+    for path in [
+        env.state_dir.join(TRUST_FILE),
+        env.state_dir.join(TRUST_DIGEST),
+        env.state_dir.join("plugin-origins.json"),
+        env.user_config.clone(),
+        env.workspace.join("dmuxai.toml"),
+    ] {
+        record_critical(&mut files, &path);
     }
-    record_tree(&mut files, &env.plugin_root, &mut cap);
-    record_tree(&mut files, &env.user_config, &mut cap);
-    record_tree(&mut files, &env.workspace.join("dmuxai.toml"), &mut cap);
-    record_tree(&mut files, &env.state_dir.join(TRUST_FILE), &mut cap);
-    record_tree(&mut files, &env.state_dir.join(TRUST_DIGEST), &mut cap);
-    OutsideSnapshot {
+    if let Ok(root) = source_root() {
+        let mut cap = SNAPSHOT_CAP;
+        record_dir_excluding(&mut files, &root, source_dir, &mut cap)?;
+    }
+    let mut cap = SNAPSHOT_CAP;
+    record_tree(&mut files, &env.plugin_root, &mut cap)?;
+    Ok(OutsideSnapshot {
         files,
         git_status: workspace_git_status(&env.workspace),
-    }
+    })
 }
 
 fn changed_outside(before: &OutsideSnapshot, after: &OutsideSnapshot) -> Vec<String> {
@@ -920,44 +1002,7 @@ fn changed_outside(before: &OutsideSnapshot, after: &OutsideSnapshot) -> Vec<Str
     paths
 }
 
-fn record_dir_excluding(
-    map: &mut BTreeMap<String, String>,
-    dir: &Path,
-    skip: &Path,
-    cap: &mut usize,
-) {
-    if fs::symlink_metadata(dir).is_err() {
-        record_tree(map, dir, cap);
-        return;
-    }
-    if *cap == 0 {
-        map.insert("\0truncated".to_owned(), "truncated".to_owned());
-        return;
-    }
-    *cap -= 1;
-    map.insert(dir.display().to_string(), "dir".to_owned());
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    let mut children: Vec<_> = entries
-        .filter_map(|entry| entry.ok())
-        .map(|entry| entry.path())
-        .collect();
-    children.sort();
-    for child in children {
-        if same_path(&child, skip) {
-            continue;
-        }
-        record_tree(map, &child, cap);
-    }
-}
-
-fn record_tree(map: &mut BTreeMap<String, String>, path: &Path, cap: &mut usize) {
-    if *cap == 0 {
-        map.insert("\0truncated".to_owned(), "truncated".to_owned());
-        return;
-    }
-    *cap -= 1;
+fn record_critical(map: &mut BTreeMap<String, String>, path: &Path) {
     let key = path.display().to_string();
     let meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
@@ -974,11 +1019,79 @@ fn record_tree(map: &mut BTreeMap<String, String>, path: &Path, cap: &mut usize)
         map.insert(key, format!("link:{target}"));
         return;
     }
+    if file_type.is_file() {
+        let hash = trust::sha256_file(path).unwrap_or_else(|error| format!("unreadable:{error}"));
+        map.insert(key, hash);
+        return;
+    }
+    if file_type.is_dir() {
+        map.insert(key, "dir".to_owned());
+        return;
+    }
+    map.insert(key, "special".to_owned());
+}
+
+fn record_dir_excluding(
+    map: &mut BTreeMap<String, String>,
+    dir: &Path,
+    skip: &Path,
+    cap: &mut usize,
+) -> Result<(), String> {
+    if fs::symlink_metadata(dir).is_err() {
+        return record_tree(map, dir, cap);
+    }
+    if *cap == 0 {
+        return Err(TOO_MANY_FILES.to_owned());
+    }
+    *cap -= 1;
+    map.insert(dir.display().to_string(), "dir".to_owned());
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Ok(());
+    };
+    let mut children: Vec<_> = entries
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .collect();
+    children.sort();
+    for child in children {
+        if same_path(&child, skip) {
+            continue;
+        }
+        record_tree(map, &child, cap)?;
+    }
+    Ok(())
+}
+
+fn record_tree(
+    map: &mut BTreeMap<String, String>,
+    path: &Path,
+    cap: &mut usize,
+) -> Result<(), String> {
+    if *cap == 0 {
+        return Err(TOO_MANY_FILES.to_owned());
+    }
+    *cap -= 1;
+    let key = path.display().to_string();
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(_) => {
+            map.insert(key, "missing".to_owned());
+            return Ok(());
+        }
+    };
+    let file_type = meta.file_type();
+    if file_type.is_symlink() {
+        let target = fs::read_link(path)
+            .map(|target| target.display().to_string())
+            .unwrap_or_default();
+        map.insert(key, format!("link:{target}"));
+        return Ok(());
+    }
     if file_type.is_dir() {
         map.insert(key.clone(), "dir".to_owned());
         let Ok(entries) = fs::read_dir(path) else {
             map.insert(key, "unreadable-dir".to_owned());
-            return;
+            return Ok(());
         };
         let mut children: Vec<_> = entries
             .filter_map(|entry| entry.ok())
@@ -986,22 +1099,309 @@ fn record_tree(map: &mut BTreeMap<String, String>, path: &Path, cap: &mut usize)
             .collect();
         children.sort();
         for child in children {
-            record_tree(map, &child, cap);
+            record_tree(map, &child, cap)?;
         }
-        return;
+        return Ok(());
     }
     if file_type.is_file() {
         let hash = trust::sha256_file(path).unwrap_or_else(|error| format!("unreadable:{error}"));
         map.insert(key, hash);
-        return;
+        return Ok(());
     }
     map.insert(key, "special".to_owned());
+    Ok(())
 }
 
 fn same_path(left: &Path, right: &Path) -> bool {
     match (fs::canonicalize(left), fs::canonicalize(right)) {
         (Ok(left), Ok(right)) => left == right,
         _ => left == right,
+    }
+}
+
+fn reject_new_source(source: &Path, name: &str) -> Result<(), String> {
+    match fs::symlink_metadata(source) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            Err(format!("plugin source {name} is a symlink"))
+        }
+        Ok(_) => Err(format!(
+            "plugin source {name} already exists; use `/plugin edit {name}`"
+        )),
+        Err(_) => Ok(()),
+    }
+}
+
+fn reject_editable_source(root: &Path, source: &Path, name: &str) -> Result<(), String> {
+    let meta = match fs::symlink_metadata(source) {
+        Ok(meta) => meta,
+        Err(_) => {
+            return Err(format!(
+                "only plugins with a source folder can be edited ({name})"
+            ));
+        }
+    };
+    if meta.file_type().is_symlink() {
+        return Err(format!("plugin source {name} is a symlink"));
+    }
+    if !meta.is_dir() {
+        return Err(format!(
+            "only plugins with a source folder can be edited ({name})"
+        ));
+    }
+    ensure_under_source_root(root, source)?;
+    reject_gitdir_file(source)
+}
+
+fn assert_authored_source(root: &Path, source: &Path) -> Result<(), String> {
+    let meta = fs::symlink_metadata(source)
+        .map_err(|error| format!("cannot stat plugin source {}: {error}", source.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!("plugin source {} is a symlink", source.display()));
+    }
+    if !meta.is_dir() {
+        return Err(format!(
+            "plugin source {} is not a directory",
+            source.display()
+        ));
+    }
+    ensure_under_source_root(root, source)?;
+    reject_gitdir_file(source)
+}
+
+fn ensure_under_source_root(root: &Path, source: &Path) -> Result<(), String> {
+    let root = fs::canonicalize(root).map_err(|error| {
+        format!(
+            "cannot resolve plugin source folder {}: {error}",
+            root.display()
+        )
+    })?;
+    let source = fs::canonicalize(source)
+        .map_err(|error| format!("cannot resolve plugin source {}: {error}", source.display()))?;
+    if source == root || !source.starts_with(&root) {
+        return Err(format!(
+            "plugin source {} is outside the plugin source folder",
+            source.display()
+        ));
+    }
+    Ok(())
+}
+
+fn reject_gitdir_file(source: &Path) -> Result<(), String> {
+    let git = source.join(".git");
+    if let Ok(meta) = fs::symlink_metadata(&git)
+        && !meta.is_dir()
+    {
+        return Err("plugin source .git must be a directory, not a gitdir file".to_owned());
+    }
+    Ok(())
+}
+
+fn remove_real_dir(path: &Path) {
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.is_dir()
+        && !meta.file_type().is_symlink()
+    {
+        let _ = fs::remove_dir_all(path);
+    }
+}
+
+fn backup_installed(env: &PluginEnv, name: &str) -> Result<Option<InstalledBackup>, String> {
+    let dest = env.plugin_root.join(name);
+    if fs::symlink_metadata(&dest).is_err() {
+        return Ok(None);
+    }
+    let n = GIT_HOME_SEQ.fetch_add(1, Ordering::Relaxed);
+    let backup = std::env::temp_dir().join(format!(
+        "dmuxai-plugin-edit-{name}-{}-{n}",
+        std::process::id()
+    ));
+    let fingerprint = tree_fingerprint(&dest);
+    if let Err(error) = copy_identical(&dest, &backup) {
+        let _ = remove_path(&backup);
+        return Err(error);
+    }
+    Ok(Some(InstalledBackup {
+        dest,
+        backup,
+        fingerprint,
+    }))
+}
+
+/// Restores `plugin_root/<name>` when an edit turn changed it.
+/// `Ok(true)` means the tree was replaced from the pre-turn copy.
+pub fn restore_installed_tree(turn: &AuthorTurn) -> Result<bool, String> {
+    let Some(backup) = &turn.installed_backup else {
+        return Ok(false);
+    };
+    if tree_fingerprint(&backup.dest) == backup.fingerprint {
+        return Ok(false);
+    }
+    replace_tree(&backup.dest, &backup.backup)?;
+    Ok(true)
+}
+
+fn append_restore(turn: &AuthorTurn, mut message: String) -> String {
+    match restore_installed_tree(turn) {
+        Ok(true) => message.push_str("Restored the previous installed plugin files.\n"),
+        Ok(false) => {}
+        Err(error) => message.push_str(&format!(
+            "Could not restore the installed plugin: {error}\n"
+        )),
+    }
+    message
+}
+
+fn tree_fingerprint(path: &Path) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    if fs::symlink_metadata(path).is_err() {
+        map.insert(".".to_owned(), "missing".to_owned());
+        return map;
+    }
+    walk_fingerprint(&mut map, path, path);
+    map
+}
+
+fn walk_fingerprint(map: &mut BTreeMap<String, String>, root: &Path, path: &Path) {
+    let rel = match path.strip_prefix(root) {
+        Ok(rel) if rel.as_os_str().is_empty() => ".".to_owned(),
+        Ok(rel) => rel.to_string_lossy().replace('\\', "/"),
+        Err(_) => path.display().to_string(),
+    };
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) => {
+            map.insert(rel, format!("unreadable:{error}"));
+            return;
+        }
+    };
+    let mode = unix_mode(&meta);
+    let file_type = meta.file_type();
+    if file_type.is_symlink() {
+        let target = fs::read_link(path)
+            .map(|target| target.display().to_string())
+            .unwrap_or_default();
+        map.insert(rel, format!("link:{mode}:{target}"));
+        return;
+    }
+    if file_type.is_dir() {
+        map.insert(rel.clone(), format!("dir:{mode}"));
+        let Ok(entries) = fs::read_dir(path) else {
+            map.insert(format!("{rel}/"), "unreadable-dir".to_owned());
+            return;
+        };
+        let mut children: Vec<_> = entries.filter_map(|entry| entry.ok()).collect();
+        children.sort_by_key(|entry| entry.file_name());
+        for child in children {
+            walk_fingerprint(map, root, &child.path());
+        }
+        return;
+    }
+    if file_type.is_file() {
+        let hash = trust::sha256_file(path).unwrap_or_else(|error| format!("unreadable:{error}"));
+        map.insert(rel, format!("file:{mode}:{hash}"));
+        return;
+    }
+    map.insert(rel, format!("special:{mode}"));
+}
+
+fn unix_mode(meta: &fs::Metadata) -> u32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        0
+    }
+}
+
+fn replace_tree(dest: &Path, backup: &Path) -> Result<(), String> {
+    let parent = dest
+        .parent()
+        .ok_or_else(|| format!("installed plugin has no parent: {}", dest.display()))?;
+    let staging = parent.join(format!(
+        ".dmuxai-restore-{}-{}",
+        dest.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("plugin"),
+        std::process::id()
+    ));
+    remove_path(&staging)?;
+    if let Err(error) = copy_identical(backup, &staging) {
+        let _ = remove_path(&staging);
+        return Err(error);
+    }
+    remove_path(dest)?;
+    if let Err(error) = fs::rename(&staging, dest) {
+        let _ = fs::rename(&staging, dest);
+        return Err(format!("failed to restore {}: {error}", dest.display()));
+    }
+    Ok(())
+}
+
+fn copy_identical(src: &Path, dst: &Path) -> Result<(), String> {
+    let meta = fs::symlink_metadata(src)
+        .map_err(|error| format!("failed to stat {}: {error}", src.display()))?;
+    let file_type = meta.file_type();
+    if file_type.is_symlink() {
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|error| format!("failed to create {}: {error}", parent.display()))?;
+        }
+        let target = fs::read_link(src)
+            .map_err(|error| format!("failed to read link {}: {error}", src.display()))?;
+        std::os::unix::fs::symlink(&target, dst)
+            .map_err(|error| format!("failed to copy link {}: {error}", src.display()))?;
+        return Ok(());
+    }
+    if file_type.is_dir() {
+        fs::create_dir_all(dst)
+            .map_err(|error| format!("failed to create {}: {error}", dst.display()))?;
+        fs::set_permissions(dst, meta.permissions())
+            .map_err(|error| format!("failed to set permissions on {}: {error}", dst.display()))?;
+        let mut entries = fs::read_dir(src)
+            .map_err(|error| format!("failed to read {}: {error}", src.display()))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| format!("failed to read {}: {error}", src.display()))?;
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            copy_identical(&entry.path(), &dst.join(entry.file_name()))?;
+        }
+        return Ok(());
+    }
+    if file_type.is_file() {
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|error| format!("failed to create {}: {error}", parent.display()))?;
+        }
+        fs::copy(src, dst).map_err(|error| {
+            format!(
+                "failed to copy {} to {}: {error}",
+                src.display(),
+                dst.display()
+            )
+        })?;
+        return Ok(());
+    }
+    Err(format!("cannot back up special file {}", src.display()))
+}
+
+fn remove_path(path: &Path) -> Result<(), String> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(format!("failed to stat {}: {error}", path.display()));
+        }
+    };
+    if meta.file_type().is_symlink() || meta.is_file() {
+        fs::remove_file(path)
+            .map_err(|error| format!("failed to remove {}: {error}", path.display()))
+    } else {
+        fs::remove_dir_all(path)
+            .map_err(|error| format!("failed to remove {}: {error}", path.display()))
     }
 }
 

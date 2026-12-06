@@ -507,6 +507,7 @@ enabled = true
             sha256: None,
             name: None,
             replace: false,
+            skip_git: false,
         },
         &mut prompt,
     )
@@ -848,6 +849,7 @@ fn tc_4507_agent_context_skips_trust_and_refuses_remove() {
                 sha256: None,
                 name: None,
                 replace: false,
+                skip_git: false,
             },
             &mut prompt,
         )

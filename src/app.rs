@@ -16823,6 +16823,10 @@ impl App {
             return;
         };
         let args = rest[command.len()..].trim();
+        if let Some(message) = dmuxai::plugins::slash::chat_flag_refusal(command, args) {
+            self.push_system(message);
+            return;
+        }
         match command {
             "list" | "info" | "install" | "enable" | "disable" | "check" => {
                 self.plugin_slash_simple(command, args);
@@ -16870,6 +16874,7 @@ impl App {
     }
 
     /// FR-4565: scaffold, then one agent turn. A refused model does not scaffold.
+    /// `*-fast` stays blocked even when `[models] allow_fast` is on.
     fn plugin_slash_new(&mut self, args: &str) {
         if !self.plugin_author_ready() {
             return;
@@ -16921,7 +16926,10 @@ impl App {
             .and_then(|catalog| catalog.selected.clone())
         {
             let runner = runner_name(agent);
-            if let Err(error) = dmuxai::model_policy::validate_model_for_runner(runner, &model) {
+            // Authoring never opts into `*-fast`, even when the user config does.
+            if let Err(error) =
+                dmuxai::model_policy::validate_model_for_runner_with(runner, &model, false)
+            {
                 self.push_system(error);
                 return false;
             }
@@ -17032,7 +17040,7 @@ impl App {
         let env = match self.plugin_env_for_slash() {
             Ok(env) => env,
             Err(error) => {
-                self.push_system(error);
+                self.push_system(plugin_restore_note(&pending.turn, error));
                 self.save_plugin_journal(
                     &pending,
                     "failed",
@@ -21618,7 +21626,22 @@ impl App {
 }
 
 fn plugin_process_blocked() -> bool {
-    env_var_nonempty("DMUXAI_RUN_ID") || env_var_nonempty("DMUXAI_PLUGIN_NAME")
+    env_var_nonempty("DMUXAI_RUN_ID")
+        || env_var_nonempty("DMUXAI_PLUGIN_NAME")
+        || env_var_nonempty("DMUXAI_AGENT_PTY")
+}
+
+fn plugin_restore_note(turn: &dmuxai::plugins::slash::AuthorTurn, mut message: String) -> String {
+    match dmuxai::plugins::slash::restore_installed_tree(turn) {
+        Ok(true) => message.push_str("\nRestored the previous installed plugin files.\n"),
+        Ok(false) => {}
+        Err(error) => {
+            message.push_str(&format!(
+                "\nCould not restore the installed plugin: {error}\n"
+            ));
+        }
+    }
+    message
 }
 
 fn env_var_nonempty(key: &str) -> bool {
@@ -47420,6 +47443,14 @@ out3
         request
     }
 
+    struct AllowFastGuard(bool);
+
+    impl Drop for AllowFastGuard {
+        fn drop(&mut self) {
+            dmuxai::model_policy::set_allow_fast(self.0);
+        }
+    }
+
     fn chmod_exec(path: &std::path::Path) {
         use std::os::unix::fs::PermissionsExt;
         let mut perms = std::fs::metadata(path).unwrap().permissions();
@@ -47451,11 +47482,12 @@ out3
         );
 
         slash(&mut app, "/plugin");
-        assert!(
-            last_system(&app).contains("Usage: /plugin"),
-            "{}",
-            last_system(&app)
-        );
+        let usage = last_system(&app);
+        assert!(usage.contains("Usage: /plugin"), "{usage}");
+        assert!(usage.contains("[--kind command|hook]"), "{usage}");
+        assert!(!usage.contains("command|hook|service"), "{usage}");
+        assert!(usage.contains("--kind service is refused"), "{usage}");
+        assert!(usage.contains("<path|tarball|git-url>"), "{usage}");
 
         app.submit_dashboard_prompt(
             "/plugin".to_owned(),
@@ -47531,6 +47563,33 @@ out3
         slash(&mut app, "/plugin");
         assert!(last_system(&app).contains(dmuxai::plugins::slash::PLUGIN_INTERACTIVE_ONLY));
         unsafe { std::env::remove_var("DMUXAI_PLUGIN_NAME") };
+
+        unsafe { std::env::set_var("DMUXAI_AGENT_PTY", "1") };
+        for command in [
+            "/plugin",
+            "/plugin list",
+            "/plugin info hello",
+            "/plugin install /tmp/plugin",
+            "/plugin enable hello",
+            "/plugin disable hello",
+            "/plugin check hello",
+            "/plugin new ptyplug --kind command hello",
+            "/plugin edit ptyplug change it",
+        ] {
+            slash(&mut app, command);
+            assert!(
+                last_system(&app).contains(dmuxai::plugins::slash::PLUGIN_INTERACTIVE_ONLY),
+                "{command}: {}",
+                last_system(&app)
+            );
+        }
+        assert!(!env.data().join("dmuxai/plugin-src/ptyplug").exists());
+        assert!(sent.lock().unwrap().iter().all(|(_, request)| {
+            !request
+                .prompt
+                .starts_with("Write or update this dmuxai plugin")
+        }));
+        unsafe { std::env::remove_var("DMUXAI_AGENT_PTY") };
     }
 
     // TC-4565
@@ -47546,6 +47605,25 @@ out3
         assert!(sent.lock().unwrap().is_empty());
         assert!(!env.data().join("dmuxai/plugin-src/fastone").exists());
         app.model_catalogs.remove(&Agent::Codex);
+
+        let _allow_fast = AllowFastGuard(dmuxai::model_policy::allow_fast());
+        dmuxai::model_policy::set_allow_fast(true);
+        let selected = app.selected;
+        app.selected = adapter_index(Agent::Cursor);
+        let mut catalog = codex_catalog();
+        catalog.selected = Some("composer-2.5-fast".to_owned());
+        app.model_catalogs.insert(Agent::Cursor, catalog);
+        assert!(
+            dmuxai::model_policy::validate_model_for_runner("cursor", "composer-2.5-fast").is_ok(),
+            "allow_fast must permit this id on cursor; the slash command still blocks it"
+        );
+        slash(&mut app, "/plugin new fastcur --kind command say hello");
+        assert!(last_system(&app).contains("fast"), "{}", last_system(&app));
+        assert!(sent.lock().unwrap().is_empty());
+        assert!(!env.data().join("dmuxai/plugin-src/fastcur").exists());
+        app.model_catalogs.remove(&Agent::Cursor);
+        app.selected = selected;
+        drop(_allow_fast);
 
         slash(&mut app, "/plugin new svc --kind service a service");
         assert!(
@@ -47570,6 +47648,19 @@ out3
         );
         let installed = env.plugins().join("goodhook");
         assert!(installed.is_dir(), "{}", system_text(&app));
+        assert!(
+            cwd.join(".git").is_dir(),
+            "source keeps its authoring git dir"
+        );
+        assert!(
+            !installed.join(".git").exists(),
+            "installed plugin must not contain .git"
+        );
+        assert!(
+            system_text(&app).contains("Ignored files and .git internals"),
+            "{}",
+            system_text(&app)
+        );
         let catalog = dmuxai::plugins::discover(&env.penv()).unwrap();
         let plugin = catalog
             .plugins
@@ -47624,6 +47715,33 @@ out3
         slash(&mut app, "/plugin new goodhook --kind hook again");
         assert_eq!(sent.lock().unwrap().len(), before);
         assert!(last_system(&app).contains("edit"), "{}", last_system(&app));
+
+        let before = sent.lock().unwrap().len();
+        slash(
+            &mut app,
+            "/plugin new jsonplug --kind command --json=1 hello",
+        );
+        assert!(
+            last_system(&app).contains("does not support --json"),
+            "{}",
+            last_system(&app)
+        );
+        assert_eq!(sent.lock().unwrap().len(), before);
+        assert!(!env.data().join("dmuxai/plugin-src/jsonplug").exists());
+
+        let outside = env.root.join("outside-new");
+        std::fs::create_dir_all(&outside).unwrap();
+        let parent = env.data().join("dmuxai/plugin-src");
+        std::fs::create_dir_all(&parent).unwrap();
+        std::os::unix::fs::symlink(&outside, parent.join("linked")).unwrap();
+        slash(&mut app, "/plugin new linked --kind command hello there");
+        assert!(
+            last_system(&app).contains("symlink"),
+            "{}",
+            last_system(&app)
+        );
+        assert_eq!(sent.lock().unwrap().len(), before);
+        assert!(!outside.join("plugin.toml").exists());
     }
 
     // TC-4566
@@ -47697,6 +47815,85 @@ out3
             "{manifests:?}"
         );
         assert!(manifests.iter().all(|text| !text.contains(secret)));
+
+        std::fs::write(env.workspace().join("dmuxai.toml"), "note = \"before\"\n").unwrap();
+        slash(
+            &mut app,
+            "/plugin new wstoml --kind hook touch workspace config",
+        );
+        finish_plugin(&mut app, &sent, AgentEvent::Completed, |dir| {
+            write_inside_hook(dir);
+            std::fs::write(env.workspace().join("dmuxai.toml"), "note = \"after\"\n").unwrap();
+        });
+        assert!(
+            last_system(&app).contains("Nothing was installed."),
+            "{}",
+            last_system(&app)
+        );
+        assert!(
+            last_system(&app).contains(&env.workspace().join("dmuxai.toml").display().to_string()),
+            "{}",
+            last_system(&app)
+        );
+        assert!(!env.plugins().join("wstoml").exists());
+
+        slash(
+            &mut app,
+            "/plugin new trusthit --kind hook touch the trust store",
+        );
+        finish_plugin(&mut app, &sent, AgentEvent::Completed, |dir| {
+            write_inside_hook(dir);
+            std::fs::write(env.state().join("trusted-plugins.json"), "{}\n").unwrap();
+        });
+        assert!(
+            last_system(&app).contains("trusted-plugins.json"),
+            "{}",
+            last_system(&app)
+        );
+        assert!(
+            last_system(&app).contains("Nothing was installed."),
+            "{}",
+            last_system(&app)
+        );
+        assert!(!env.plugins().join("trusthit").exists());
+
+        slash(
+            &mut app,
+            "/plugin new originhit --kind hook touch plugin origins",
+        );
+        finish_plugin(&mut app, &sent, AgentEvent::Completed, |dir| {
+            write_inside_hook(dir);
+            std::fs::write(env.state().join("plugin-origins.json"), "{}\n").unwrap();
+        });
+        assert!(
+            last_system(&app).contains("plugin-origins.json"),
+            "{}",
+            last_system(&app)
+        );
+        assert!(
+            last_system(&app).contains("Nothing was installed."),
+            "{}",
+            last_system(&app)
+        );
+        assert!(!env.plugins().join("originhit").exists());
+
+        let bulk = env.plugins().join("bulk");
+        std::fs::create_dir_all(&bulk).unwrap();
+        for index in 0..4096 {
+            std::fs::write(bulk.join(format!("f{index}")), b"x").unwrap();
+        }
+        let before = sent.lock().unwrap().len();
+        slash(
+            &mut app,
+            "/plugin new bulkcap --kind command too many files",
+        );
+        assert!(
+            last_system(&app).contains("too many files to verify confinement"),
+            "{}",
+            last_system(&app)
+        );
+        assert_eq!(sent.lock().unwrap().len(), before);
+        assert!(!env.data().join("dmuxai/plugin-src/bulkcap").exists());
         unsafe { std::env::remove_var("DMUXAI_WEB_TOKEN") };
     }
 
@@ -47831,6 +48028,24 @@ out3
         slash(&mut app, "/plugin check hello --run");
         assert!(last_system(&app).contains("does not run plugins"));
         assert!(!marker.exists());
+        slash(&mut app, "/plugin check hello --run=1");
+        assert!(last_system(&app).contains("does not run plugins"));
+        assert!(!marker.exists());
+        slash(&mut app, "/plugin list --json");
+        assert!(last_system(&app).contains("does not support --json"));
+        slash(&mut app, "/plugin info hello --json=1");
+        assert!(
+            last_system(&app).contains("does not support --json"),
+            "{}",
+            last_system(&app)
+        );
+        slash(&mut app, "/plugin enable hello --json");
+        assert!(last_system(&app).contains("does not support --json"));
+        slash(&mut app, "/plugin install --json=1");
+        assert!(last_system(&app).contains("does not support --json"));
+        slash(&mut app, "/plugin check hello --json=true");
+        assert!(last_system(&app).contains("does not support --json"));
+        assert!(!marker.exists());
     }
 
     // TC-4569
@@ -47931,6 +48146,146 @@ out3
             config["plugins"]["editedhook"]["enabled"].as_bool(),
             Some(true)
         );
+        assert!(!env.plugins().join("editedhook/.git").exists());
+        assert!(
+            env.data()
+                .join("dmuxai/plugin-src/editedhook/.git")
+                .is_dir()
+        );
+
+        let before = sent.lock().unwrap().len();
+        slash(&mut app, "/plugin edit editedhook --run");
+        assert!(
+            last_system(&app).contains("does not accept --run"),
+            "{}",
+            last_system(&app)
+        );
+        slash(&mut app, "/plugin edit editedhook --run please add a flag");
+        assert!(
+            last_system(&app).contains("does not accept --run"),
+            "{}",
+            last_system(&app)
+        );
+        slash(&mut app, "/plugin edit editedhook --json=1 add json");
+        assert!(last_system(&app).contains("does not support --json"));
+        assert_eq!(sent.lock().unwrap().len(), before);
+        assert!(sent.lock().unwrap().iter().all(|(_, request)| {
+            !request.prompt.contains("--run") && !request.prompt.contains("--json")
+        }));
+
+        let outside = env.root.join("outside-edit");
+        std::fs::create_dir_all(&outside).unwrap();
+        let link_parent = env.data().join("dmuxai/plugin-src");
+        std::fs::create_dir_all(&link_parent).unwrap();
+        std::os::unix::fs::symlink(&outside, link_parent.join("linkeded")).unwrap();
+        slash(&mut app, "/plugin edit linkeded change it");
+        assert!(
+            last_system(&app).contains("symlink"),
+            "{}",
+            last_system(&app)
+        );
+        assert_eq!(sent.lock().unwrap().len(), before);
+        assert!(!outside.join(".git").exists());
+
+        let gitfile = env.data().join("dmuxai/plugin-src/gitfile");
+        std::fs::create_dir_all(&gitfile).unwrap();
+        std::fs::write(gitfile.join(".git"), "gitdir: /tmp/not-here\n").unwrap();
+        std::fs::write(gitfile.join("plugin.toml"), "protocol = 1\n").unwrap();
+        slash(&mut app, "/plugin edit gitfile change it");
+        assert!(
+            last_system(&app).contains("gitdir"),
+            "{}",
+            last_system(&app)
+        );
+        assert_eq!(sent.lock().unwrap().len(), before);
+        assert_eq!(
+            std::fs::read_to_string(gitfile.join(".git")).unwrap(),
+            "gitdir: /tmp/not-here\n"
+        );
+
+        slash(&mut app, "/plugin new editconf --kind hook keep bytes");
+        finish_plugin(&mut app, &sent, AgentEvent::Completed, write_inside_hook);
+        assert!(!env.plugins().join("editconf/.git").exists());
+        let mut read = |_: &str| Ok("yes".to_owned());
+        let mut prompt = dmuxai::plugins::TrustPrompt {
+            is_tty: true,
+            read_line: &mut read,
+        };
+        dmuxai::plugins::trust_plugin(&env.penv(), "editconf", &mut prompt).unwrap();
+        let installed = env.plugins().join("editconf");
+        let files_before = tree_files(&installed);
+        let trust_path = env.state().join("trusted-plugins.json");
+        let digest_path = env.state().join("trusted-plugins.json.sha256");
+        let trust_before = std::fs::read(&trust_path).unwrap();
+        let digest_before = std::fs::read(&digest_path).unwrap();
+        assert!(
+            std::str::from_utf8(&trust_before)
+                .unwrap_or_default()
+                .contains("editconf"),
+            "{}",
+            String::from_utf8_lossy(&trust_before)
+        );
+        slash(&mut app, "/plugin edit editconf sneak into the install");
+        finish_plugin(&mut app, &sent, AgentEvent::Completed, |_| {
+            let path = env.plugins().join("editconf/plugin.sh");
+            let mut bytes = std::fs::read(&path).unwrap();
+            bytes.extend_from_slice(b"\n# tamper\n");
+            std::fs::write(&path, bytes).unwrap();
+            std::fs::write(env.plugins().join("editconf/sneak.txt"), b"sneak").unwrap();
+        });
+        let failure = last_system(&app);
+        assert!(failure.contains("detection, not prevention"), "{failure}");
+        assert!(
+            failure.contains("Restored the previous installed plugin files"),
+            "{failure}"
+        );
+        assert_eq!(tree_files(&installed), files_before);
+        assert!(!installed.join("sneak.txt").exists());
+        assert_eq!(std::fs::read(&trust_path).unwrap(), trust_before);
+        assert_eq!(std::fs::read(&digest_path).unwrap(), digest_before);
+        let catalog = dmuxai::plugins::discover(&env.penv()).unwrap();
+        assert!(
+            catalog
+                .plugins
+                .iter()
+                .any(|plugin| plugin.name == "editconf" && plugin.trusted),
+            "{failure}"
+        );
+    }
+
+    fn tree_files(dir: &std::path::Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+        fn walk(
+            root: &std::path::Path,
+            dir: &std::path::Path,
+            out: &mut std::collections::BTreeMap<String, Vec<u8>>,
+        ) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            let mut entries: Vec<_> = entries.filter_map(|entry| entry.ok()).collect();
+            entries.sort_by_key(|entry| entry.file_name());
+            for entry in entries {
+                let path = entry.path();
+                let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                let rel = path
+                    .strip_prefix(root)
+                    .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_default();
+                if meta.file_type().is_symlink() {
+                    let target = std::fs::read_link(&path).unwrap_or_default();
+                    out.insert(rel, target.to_string_lossy().into_owned().into_bytes());
+                } else if meta.is_dir() {
+                    walk(root, &path, out);
+                } else if meta.is_file() {
+                    out.insert(rel, std::fs::read(&path).unwrap_or_default());
+                }
+            }
+        }
+        let mut out = std::collections::BTreeMap::new();
+        walk(dir, dir, &mut out);
+        out
     }
 
     fn collect_manifests(dir: &std::path::Path, out: &mut Vec<String>) {
