@@ -8,9 +8,11 @@ Third-party: the built-in planning interview skill [`skills/builtin/grilling`](s
 
 Product direction and model policy: see [MISSION.md](MISSION.md) (primary CLIs: **cursor-agent** then **agy**; graph workflows use **composer-2.5** only).
 
-DmuxAI is a Ratatui client for three real, structured, headless coding-agent
-CLIs. It does not scrape ANSI terminal screens and does not assemble prompts
-into shell commands.
+DmuxAI drives installed coding-agent CLIs with structured protocols and a
+durable conversation. It does not scrape ANSI terminal screens and does not
+assemble prompts into shell commands. Plain `dmuxai` opens the web dashboard.
+`dmuxai --tui` is the terminal UI, which is deprecated (see
+[docs/VISION.md](docs/VISION.md)).
 
 | Agent | Transport | Conversation continuity |
 | --- | --- | --- |
@@ -18,9 +20,30 @@ into shell commands.
 | Cursor | `--print --output-format stream-json` NDJSON | durable `session_id` + `--resume` |
 | AGY | stream-json input/output NDJSON | durable `conversation_id` + `--conversation` |
 
+Built-in presets `grok` (ACP on Linux by default; legacy streaming JSON if
+`[agents] grok_protocol = "legacy"`) and `opencode` register when those CLIs
+are installed. Any other headless CLI is a `[[agents.custom]]` runner
+([below](#attach-any-agent-cli)).
+
+## Core and plugins
+
+The headless CLI (`dmuxai run --json`, plus `status`, `events`, and `runs`)
+is the stable control surface for an upper agent. The web dashboard is a
+built-in plugin: still compiled in and on by default, and planned to move to
+its own repository later. Customization is meant to grow through plugins, not
+by growing core. Plugin design is in progress and is not shipped.
+
+`@run:` / `@conv:` session references are core and shipped (see
+[usage](#calling-dmuxai-from-an-agent)), and so is the `dmuxai memory` CLI with
+its trusted-requester write lane ([usage](#memory-cli)). The Grokbot panel is
+a planned plugin, not core ([docs/GROKBOT.md](docs/GROKBOT.md),
+[SPEC-grokbot-panel](docs/specs/SPEC-grokbot-panel.md)). See
+[docs/CORE.md](docs/CORE.md), [docs/VISION.md](docs/VISION.md), and
+[MISSION.md](MISSION.md).
+
 ## What it looks like
 
-TUI (`dmuxai` in a project directory; here AGY answering in Ask mode):
+TUI (`dmuxai --tui` in a project directory; here AGY answering):
 
 ![DmuxAI TUI](docs/images/tui.png)
 
@@ -309,6 +332,37 @@ and it is only re-sent on a resumed session when it changed.
 
 Details: [SPEC-obsidian-memory](docs/specs/SPEC-obsidian-memory.md).
 
+### Memory CLI
+
+`dmuxai memory` reads and writes the same memory from a script or an upper
+agent (`-C DIR`, `--json` on every verb; memory not configured exits `3`):
+
+```bash
+dmuxai memory context [--project P]                  # the <memory> block
+dmuxai memory search "query" [--limit N]             # entries with ids
+dmuxai memory list [--target X]
+dmuxai memory pending                                # queued proposals (with proposedBy)
+dmuxai memory propose --text "..." [--target X]      # queue a proposal for a human
+dmuxai memory add --text "..." --requester grok      # trusted requesters only: direct write
+dmuxai memory edit --id e1a2b3c4 --text "..." --requester grok
+dmuxai memory remove --id e1a2b3c4 --requester grok
+```
+
+`add`, `edit` and `remove` need `--requester R` (or `DMUXAI_REQUESTER`) with
+`R` listed in the **user** config:
+
+```toml
+# ~/.config/dmuxai/dmuxai.toml (a workspace dmuxai.toml value is ignored)
+[memory]
+trusted_requesters = ["grok"]   # default: empty
+```
+
+They also refuse (exit `5`) inside a dmuxai agent run (`DMUXAI_RUN_ID` set).
+Everyone else uses `memory propose`; approving or rejecting stays with the
+human (dashboard or `/memory`). Lane writes never touch `human.md` and are
+logged without the text to `queue/lane-log.jsonl`. Full reference:
+[docs/API.md](docs/API.md#dmuxai-memory-memory-cli-and-trusted-write-lane-spec-grokbot-panel).
+
 ## Calling dmuxai from an agent
 
 DmuxAI is usable without the terminal, from the repo it runs in. `--json` keeps
@@ -321,14 +375,46 @@ dmuxai runners --json                                 # registered runners, admi
 dmuxai models [--agent ID] [--json]                   # available models and runner model policy
 dmuxai run "summarize this repo" --agent agy --json   # one-shot; add --progress for live progress, --graph for the planner
 dmuxai run "continue @run:12b3" --agent cursor --json # cite a run or conversation (@conv:<id>); @<path> is unchanged
+dmuxai run "summarize this repo" --agent agy --requester bot --request-note "weekly summary" --json
 dmuxai todo add "Write docs" --body "API.md first"
 dmuxai events --follow --json                         # tail .dmuxai/events.jsonl (agent, activity, node, graph, todo)
 dmuxai runs list --status failed --json               # recorded runs (same fields as GET /api/runs)
+dmuxai runs list --status abandoned --requester bot --json
 dmuxai runs show <run_id> --json                      # manifest, graph view, approval hint, progress tail, diff
 dmuxai runs show <run_id> --patch                     # masked unified diff only (when captured)
 ```
 
 `@run:<id>` and `@conv:<id>` cite an earlier run or conversation. The id may be exact or a unique prefix of at least 4 characters. A prompt accepts at most 3 references; each summary is clipped to 4000 characters and the injected block to 12000. The block is untrusted history, secret-masked, and is not stored on the turn. `@<path>` file tokens are unchanged.
+
+`--requester NAME` and `--request-note TEXT` (or `DMUXAI_REQUESTER` /
+`DMUXAI_REQUEST_NOTE`; a flag wins) tag who asked for a `run` or `todo run`
+and why. The name is `^[a-z0-9][a-z0-9_-]{0,31}$` and `owner` is reserved.
+The note is one line, at most 280 characters, and secret-masked. The tag is
+stored on the run and shown by `runs list`, `runs show`, and `GET /api/runs`.
+It is not sent to the agent. `todo run` takes the same two flags.
+
+`abandoned` is a terminal run status (`error_kind: "abandoned"`).
+`runs list`, `runs show`, `GET /api/runs`, and `dmuxai serve` startup mark a
+run abandoned when a `running` or `active` process is gone (on Linux, the PID
+plus the process start time; an old manifest without a start time only after
+the PID is gone and the last progress is over an hour old), or when a newer
+request in the same workspace and conversation replaced an
+`awaiting_approval` run, or that pending plan is invalid. A live run is left
+alone. Exit 7 followed by `--approve-plan-id` is unchanged. An
+`awaiting_approval` run is not abandoned just because its process exited.
+Non-Linux builds do not mark runs abandoned. Older binaries cannot load an
+`abandoned` manifest.
+
+After that, the status is visible as:
+
+- `dmuxai runs` — second column of `id`, `status`, `created_at_ms` (this
+  command prints the stored status; it does not itself reconcile)
+- `dmuxai runs list` — `status` column `abandoned`, `error_kind` column
+  `abandoned`; filter with `--status abandoned`
+- `dmuxai runs show <id>` — `Status: abandoned` and `Error kind: abandoned`
+
+`dmuxai status` is the workspace snapshot (agents, to-dos, last graph,
+events). It does not list journal status `abandoned`.
 
 MCP over stdio exposes the same operations as tools; most clients take a
 command/args pair:
@@ -340,10 +426,9 @@ command/args pair:
 The server works on the repo named by `DMUXAI_WORKSPACE`, or on its working
 directory when that is unset. Claude Desktop has no `cwd` field, so pass the
 repo explicitly. These configs are **not yet tested with Claude Desktop
-itself**. `dmuxai mcp` was checked with a raw stdio JSON-RPC session:
-`initialize` and `tools/list` (`todo_add`, `todo_list`, `run`, `status`,
-`events_since`, `models`) both answer. Run history is exposed as `runs_list` and
-`runs_show` (same data as `dmuxai runs list|show`).
+itself**. The shipped tool list is in
+[docs/API.md](docs/API.md#3-mcp-server). New MCP tools are on hold
+([docs/CORE.md](docs/CORE.md)).
 
 Claude Desktop on Linux (`claude_desktop_config.json`):
 
@@ -391,7 +476,7 @@ curl -s -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:7420/api/state"
 
 With `dmuxai --web` the dashboard's Chat panel does everything the TUI does:
 prompt box (Enter sends, Shift+Enter adds a line), streaming transcript,
-agent/mode/model/effort pickers, every slash command (buttons or Ctrl+K), cancel,
+agent, model, and effort pickers, every slash command (buttons or Ctrl+K), cancel,
 new/load conversation and share. Agents can drive the same actions through
 `POST /api/command`.
 
