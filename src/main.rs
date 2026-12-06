@@ -74,6 +74,7 @@ enum CliAction {
     /// Subcommand-local help text printed instead of the root usage (FR-2617).
     HelpTopic(&'static str),
     Version,
+    VersionJson,
     Run(WebOptions),
     RunTui,
     Serve(WebOptions),
@@ -131,6 +132,7 @@ Usage:
   dmuxai mcp
   dmuxai init [--workspace] [--force]
   dmuxai self-update [--check] [--version X.Y.Z] [--force] [--json]
+  dmuxai plugin list|info|trust|untrust|enable|disable|doctor
 
 Options:
   -h, --help             Print this help message and exit
@@ -260,19 +262,29 @@ where
         // Preserve the original single-action semantics exactly: `--help`
         // returns immediately, `--version` is honored only while the action is
         // still `Run`, and any other argument returns `Unknown` at that point.
-        let mut help_or_version: Option<CliAction> = None;
+        let mut saw_version = false;
+        let mut saw_json = false;
         for arg in &args {
             match arg.as_str() {
                 "-h" | "--help" => return CliAction::Help,
-                "-V" | "--version" => {
-                    if help_or_version.is_none() {
-                        help_or_version = Some(CliAction::Version);
-                    }
+                "-V" | "--version" => saw_version = true,
+                "--json"
+                    if saw_version
+                        || args.iter().any(|item| item == "-V" || item == "--version") =>
+                {
+                    saw_json = true;
                 }
+                "--json" => return CliAction::Unknown("--json".to_owned()),
                 other => return CliAction::Unknown(other.to_owned()),
             }
         }
-        return help_or_version.unwrap_or_else(|| CliAction::Run(WebOptions::default()));
+        if saw_version && saw_json {
+            return CliAction::VersionJson;
+        }
+        if saw_version {
+            return CliAction::Version;
+        }
+        return CliAction::Run(WebOptions::default());
     }
 
     // With `serve`/`--web`/`--tui`/`mcp-memory`/web flags present, `--help` and
@@ -544,6 +556,26 @@ async fn async_main(args: Vec<String>) -> Result<(), Box<dyn Error>> {
         let code = dmuxai::stage_skills::run_cli(&args[1..], &workspace, &settings.stage_skills);
         std::process::exit(code);
     }
+    if args.first().map(String::as_str) == Some("help")
+        && !args.iter().any(|arg| arg == "-h" || arg == "--help")
+    {
+        print!("{USAGE}");
+        if let Some(section) = dmuxai::plugins::help_section_from_process() {
+            println!("{section}");
+        }
+        return Ok(());
+    }
+    if let Some(word) = args.first()
+        && !word.starts_with('-')
+        && !cli::SUBCOMMANDS.contains(&word.as_str())
+        && word != "serve"
+        && word != "mcp-memory"
+        && word != "skills"
+        && word != "help"
+        && let Some(code) = dmuxai::plugins::dispatch_from_process(word, &args[1..]).await
+    {
+        std::process::exit(code);
+    }
     let term_json = args.first().map(String::as_str) == Some("term")
         && args
             .iter()
@@ -561,6 +593,15 @@ async fn async_main(args: Vec<String>) -> Result<(), Box<dyn Error>> {
         }
         CliAction::Version => {
             println!("dmuxai {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        CliAction::VersionJson => {
+            let body = serde_json::json!({
+                "name": "dmuxai",
+                "version": env!("CARGO_PKG_VERSION"),
+                "plugin_protocol": dmuxai::plugins::SUPPORTED_PROTOCOL_MAJORS,
+            });
+            println!("{body}");
             Ok(())
         }
         CliAction::Unknown(flag) => {

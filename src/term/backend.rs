@@ -78,6 +78,8 @@ impl PtyBackend {
         for variable in INTERNAL_ENV_VARS {
             command.env_remove(variable);
         }
+        // FR-4507: a PTY child is an agent context and must not approve trust.
+        command.env("DMUXAI_AGENT_PTY", "1");
         if let Ok(run_id) = std::env::var(crate::term::policy::RUN_ID_ENV)
             && !run_id.trim().is_empty()
         {

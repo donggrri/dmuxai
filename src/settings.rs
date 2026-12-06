@@ -513,6 +513,8 @@ struct DmuxToml {
     jira: Option<JiraToml>,
     workspace: Option<WorkspaceSettings>,
     board: Option<BoardSettings>,
+    /// `[plugins]` is user-config only (SPEC-plugins FR-4505).
+    plugins: Option<toml::Value>,
     /// `[stages.<stage>]` skill mapping (SPEC-stage-skills FR-1500).
     stages: Option<std::collections::BTreeMap<String, crate::stage_skills::StageToml>>,
     /// `[skills]` sources (SPEC-stage-skills FR-1501).
@@ -937,6 +939,12 @@ impl DmuxSettings {
                     {
                         settings.config_warnings.push(
                             "[memory] trusted_requesters in workspace dmuxai.toml is ignored (user config only)"
+                                .to_owned(),
+                        );
+                    }
+                    if parsed.plugins.take().is_some() {
+                        settings.config_warnings.push(
+                            "[plugins] in workspace dmuxai.toml is ignored (user config only)"
                                 .to_owned(),
                         );
                     }
