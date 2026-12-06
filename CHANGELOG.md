@@ -6,6 +6,10 @@ All notable changes to dmuxai are listed here. Versions follow
 
 ## Unreleased
 
+### Docs
+
+- [docs/CORE.md](docs/CORE.md) classifies shipped and planned behavior (core, built-in dashboard plugin, plugin candidate, planned plugin, on hold, deprecated). README and [docs/API.md](docs/API.md) now describe `--requester` / `--request-note` and how run status `abandoned` appears in `runs`, `runs list`, and `runs show`.
+
 ### Added
 
 - Plugin author kit (SPEC-plugins PR 2b): `dmuxai plugin new` writes a command or hook skeleton, and `dmuxai plugin check [--run]` validates it from a temporary copy without trusting or installing it. `docs/PLUGINS.md` is the author guide. `examples/plugins/hello-command` and `examples/plugins/notify-hook` are exercised by tests. Service plugins are not available to third-party authors yet.
