@@ -109,7 +109,7 @@ Global flags `--config` and `-C` / `--workspace-dir` apply to these commands
 | ACP session transport (Linux) | core | How cursor-agent (opt-in) and grok (default) speak to the CLI. Not a second product. | FR-1306, FR-1320 |
 | `[[agents.custom]]` headless runners | core | Any declared headless CLI must be runnable. Untrusted workspace entries are stripped. | FR-330, FR-2199 |
 | Model policy (`*-fast` blocked, per-runner allow lists) | core | Rejects a disallowed model before a process starts. | FR-910 |
-| Runner fallback chains | core | A failed or stalled turn is handed to the next allowed runner inside the same run. Unsure: this is reliability of `run`, and a later plugin could own the chain if `run` reported the failure and stopped. | FR-2100, FR-2104 |
+| Runner fallback chains | core | Decided: run reliability, small. A failed or stalled turn is handed to the next allowed runner inside the same run. | FR-2100, FR-2104 |
 | Permission denial and missing writes | core | A turn that was supposed to edit must not succeed silently when writes are blocked. | FR-300, FR-1860, FR-1861 |
 
 ### Orchestration and board
@@ -118,7 +118,7 @@ Global flags `--config` and `-C` / `--workspace-dir` apply to these commands
 | --- | --- | --- | --- |
 | Graph judge, plan, execute, replan, and persisted graph runs | core | Default path for a prompt that is not a direct `--agent` turn, including the approval gate. | FR-930, FR-1885, FR-1887 |
 | Spec-first step insertion (`[workflow] spec_first`) | core | The plan ratchet that inserts spec and test steps before the plan hash. `--no-spec-first` opts out per run. | FR-3500, FR-3503 |
-| Decision board (`dmuxai board`, user-level store) | plugin candidate | Coordinator inbox that launches `run --graph`. Plan approval does not need the board (`--approve-plan-id` is core). Unsure: bots already wait on `board wait` for a human decision, so some of this store is the approval boundary. | FR-3100, FR-3101 |
+| Decision board (`dmuxai board`, user-level store) | core | Decided: the human approval surface for upper agents; approval stays human-only. Bots wait on `board wait` for the human decision and launch `run --graph` from it. | FR-3100, FR-3101 |
 
 ### Memory
 
@@ -133,7 +133,7 @@ Global flags `--config` and `-C` / `--workspace-dir` apply to these commands
 | Feature | Class | Reason | FR refs |
 | --- | --- | --- | --- |
 | Human spec review (`dmuxai spec-review`) | core | Pauses a spec-first run until a human decides. An agent run cannot approve, reject, or request changes. | FR-3709 |
-| Grill interview (`dmuxai interview`, `--no-grill`, exit 8) | plugin candidate | Question loop before planning. Default on for graph planning, but a run can skip it. Unsure: while it is on, exit 8 is part of the headless contract. | FR-3915 |
+| Grill interview (`dmuxai interview`, `--no-grill`, exit 8) | plugin candidate | Decided: optional workflow, not needed for core runs. It stays shipped and on by default for graph planning (exit 8 stays in the headless contract) until a plugin replaces it. | FR-3915 |
 
 ### Dashboard and web
 
