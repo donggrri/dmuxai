@@ -132,7 +132,7 @@ Usage:
   dmuxai mcp
   dmuxai init [--workspace] [--force]
   dmuxai self-update [--check] [--version X.Y.Z] [--force] [--json]
-  dmuxai plugin list|info|install|remove|trust|untrust|enable|disable|doctor
+  dmuxai plugin list|info|install|remove|trust|untrust|enable|disable|doctor|new|check
 
 Options:
   -h, --help             Print this help message and exit
@@ -485,6 +485,17 @@ fn main() -> std::process::ExitCode {
     }
 }
 
+/// `plugin new` and `plugin check` do not load the user config (FR-4554, FR-4556).
+fn plugin_author_command(args: &[String]) -> bool {
+    matches!(
+        (
+            args.first().map(String::as_str),
+            args.get(1).map(String::as_str)
+        ),
+        (Some("plugin"), Some("new" | "check"))
+    )
+}
+
 fn run_main() -> Result<(), Box<dyn Error>> {
     let (workspace_flag, remaining_args) =
         match dmuxai::workspace::extract_workspace_dir_flag(std::env::args().skip(1)) {
@@ -523,7 +534,11 @@ fn run_main() -> Result<(), Box<dyn Error>> {
             .ok()
             .filter(|v| !v.is_empty())
     });
+    // `plugin new` and `plugin check` must not read the user config (FR-4554, FR-4556).
+    // An unreadable `DMUXAI_CONFIG` fails `Path::exists` and would exit here before
+    // the author commands run.
     if let Some(raw_path) = &config_path
+        && !plugin_author_command(&remaining_args)
         && !std::path::Path::new(raw_path).exists()
     {
         eprintln!("config file not found: {raw_path}");

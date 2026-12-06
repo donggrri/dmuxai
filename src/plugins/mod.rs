@@ -1,7 +1,9 @@
-//! Plugin discovery, trust, and command dispatch.
+//! Plugin discovery, trust, command dispatch, and the author kit.
 //!
-//! SPEC-plugins PR 2a. Hook and service kinds are parsed and listed only.
+//! SPEC-plugins PR 2a and PR 2b. The core does not deliver hooks or launch
+//! services; `plugin check --run` feeds fixture events to a hook executable.
 
+mod author;
 mod config;
 mod install;
 mod manifest;
@@ -13,18 +15,24 @@ use std::fs::{self, OpenOptions};
 use std::io::{IsTerminal, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
+pub use author::{
+    CHECK_HOOK_SECRET, CHECK_RUN_RIGHTS_LINE, CheckReport, SERVICES_NOT_AVAILABLE, check_path,
+    scaffold_plugin,
+};
 pub use install::{
     InstallOptions, InstallReport, git_clone_args, git_origin, install_plugin, remove_plugin,
     validate_git_url,
 };
+pub use manifest::override_deprecations_for_test;
 use manifest::{
-    HOST_API_V1, NO_SANDBOX_LINE, THIRD_PARTY_WARNING, WINDOWS_DRIVE_MESSAGE, is_reserved_name,
-    path_on_windows_drive, permission_diff, protocol_supported, valid_plugin_name,
+    HOST_API_V1, NO_SANDBOX_LINE, WINDOWS_DRIVE_MESSAGE, is_reserved_name, path_on_windows_drive,
+    permission_diff, protocol_supported, valid_plugin_name,
 };
 pub use manifest::{
     PERMISSIONS_INFORMATIONAL_LINE, Permissions, ProtocolDeprecation, SUPPORTED_PROTOCOL_MAJORS,
-    SemVer, SourceClass, core_version, deprecation_warnings_for, is_never_passed_env,
-    is_secret_env_name, protocol_deprecations, trust_carries_across_update, version_satisfies,
+    SemVer, SourceClass, THIRD_PARTY_WARNING, core_version, deprecation_warnings_for,
+    is_never_passed_env, is_secret_env_name, protocol_deprecations, trust_carries_across_update,
+    version_satisfies,
 };
 pub use spawn::{
     CaptureLimits, Captured, KILL_GRACE, LINE_CAP, STDOUT_CAP, TRUNCATED, capture, mask_outbound,
@@ -33,7 +41,7 @@ pub use spawn::{
 pub use trust::{AgentContext, TrustPrompt, TrustRecord};
 
 pub const PLUGIN_USAGE: &str = "\
-Usage: dmuxai plugin list|info|install|remove|trust|untrust|enable|disable|doctor
+Usage: dmuxai plugin list|info|install|remove|trust|untrust|enable|disable|doctor|new|check
 
 Manage third-party plugins. install copies a directory, a .tar/.tar.gz/.tgz
 archive, or an https:// or ssh:// git URL into the user plugin directory.
@@ -49,6 +57,9 @@ The plugin is installed untrusted.
   enable <name>             Enable a plugin in the user config
   disable <name>            Disable a plugin in the user config
   doctor [--json]           Report plugins that are not safe to run
+  new <name> --kind KIND    Write a skeleton (KIND: command|hook|service)
+  check <path> [--run] [--json]
+                            Validate a plugin; --run executes a temp copy
 
 Third-party plugin: it runs with your user rights. dmuxai does not sandbox plugins in this version.
 Permissions are not an OS sandbox and this version has no CPU or memory limits: a trusted plugin runs with your privileges and can read your files.
@@ -125,6 +136,33 @@ impl PluginEnv {
             agent: AgentContext::from_process(),
         })
     }
+
+    /// `plugin new` and `plugin check` (FR-4554, FR-4556).
+    ///
+    /// Does not read the user config or `DMUXAI_CONFIG`, and does not require
+    /// `HOME` or `XDG_CONFIG_HOME`. The workspace is `DMUXAI_WORKSPACE` when
+    /// that variable is set, otherwise the current directory.
+    pub fn for_author() -> Self {
+        let plugin_root = resolve_plugin_root().unwrap_or_default();
+        let state_dir = crate::state_path::state_base().unwrap_or_default();
+        let workspace = author_workspace();
+        let dmuxai_bin = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("dmuxai"));
+        Self {
+            plugin_root,
+            state_dir,
+            user_config: PathBuf::new(),
+            workspace,
+            dmuxai_bin,
+            agent: AgentContext::from_process(),
+        }
+    }
+}
+
+fn author_workspace() -> PathBuf {
+    if let Some(path) = std::env::var_os("DMUXAI_WORKSPACE").filter(|path| !path.is_empty()) {
+        return PathBuf::from(path);
+    }
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
 /// Workspace passed to a plugin as `DMUXAI_WORKSPACE` (FR-4520).
@@ -220,6 +258,17 @@ pub enum PluginCommand {
         name: String,
     },
     Doctor {
+        json: bool,
+    },
+    New {
+        name: String,
+        kind: String,
+        lang: String,
+        dir: Option<String>,
+    },
+    Check {
+        path: String,
+        run: bool,
         json: bool,
     },
     Install {
@@ -633,11 +682,19 @@ pub fn help_section_from_process() -> Option<String> {
 }
 
 pub fn execute_cli(command: PluginCommand) -> i32 {
-    let env = match PluginEnv::from_process() {
-        Ok(env) => env,
-        Err(error) => {
-            eprintln!("error: {error}");
-            return 2;
+    let author = matches!(
+        &command,
+        PluginCommand::New { .. } | PluginCommand::Check { .. }
+    );
+    let env = if author {
+        PluginEnv::for_author()
+    } else {
+        match PluginEnv::from_process() {
+            Ok(env) => env,
+            Err(error) => {
+                eprintln!("error: {error}");
+                return 2;
+            }
         }
     };
     match execute_in(&env, command) {
@@ -650,7 +707,13 @@ pub fn execute_cli(command: PluginCommand) -> i32 {
 }
 
 fn execute_in(env: &PluginEnv, command: PluginCommand) -> Result<i32, PluginError> {
-    print_workspace_plugin_warning();
+    let reads_config = !matches!(
+        command,
+        PluginCommand::New { .. } | PluginCommand::Check { .. }
+    );
+    if reads_config {
+        print_workspace_plugin_warning();
+    }
     match command {
         PluginCommand::List { json } => {
             let catalog = discover(env)?;
@@ -725,6 +788,35 @@ fn execute_in(env: &PluginEnv, command: PluginCommand) -> Result<i32, PluginErro
                 );
             } else {
                 print!("{}", doctor_text(&report));
+            }
+            if report.ok { Ok(0) } else { Ok(1) }
+        }
+        PluginCommand::New {
+            name,
+            kind,
+            lang,
+            dir,
+        } => {
+            let parent = match dir {
+                Some(dir) => PathBuf::from(dir),
+                None => std::env::current_dir().map_err(|error| {
+                    PluginError::usage(format!("cannot read the current directory: {error}"))
+                })?,
+            };
+            let dest = scaffold_plugin(&env.plugin_root, &parent, &name, &kind, &lang)?;
+            println!("wrote {}", dest.display());
+            println!("dmuxai plugin check {}", dest.display());
+            Ok(0)
+        }
+        PluginCommand::Check { path, run, json } => {
+            let report = check_path(Path::new(&path), run, &env.dmuxai_bin)?;
+            if let Some(line) = &report.rights_line {
+                eprintln!("{line}");
+            }
+            if json {
+                println!("{}", report.json);
+            } else {
+                print!("{}", report.text);
             }
             if report.ok { Ok(0) } else { Ok(1) }
         }
@@ -978,6 +1070,13 @@ fn doctor_text(report: &DoctorReport) -> String {
         {
             out.push_str(&format!("  {note}\n"));
         }
+        if let Some(warnings) = plugin.get("warnings").and_then(|value| value.as_array()) {
+            for warning in warnings {
+                if let Some(text) = warning.as_str().filter(|text| !text.is_empty()) {
+                    out.push_str(&format!("  warning: {text}\n"));
+                }
+            }
+        }
         if let Some(log) = plugin.get("log").and_then(|v| v.as_str())
             && !log.is_empty()
         {
@@ -989,6 +1088,11 @@ fn doctor_text(report: &DoctorReport) -> String {
     }
     out.push_str(if report.ok { "ok\n" } else { "broken\n" });
     out
+}
+
+pub fn doctor_text_for(env: &PluginEnv) -> Result<String, PluginError> {
+    let catalog = discover(env)?;
+    Ok(doctor_text(&doctor_report(&catalog, env)))
 }
 
 fn read_log(env: &PluginEnv, name: &str) -> String {
@@ -1473,7 +1577,7 @@ fn trim_log(path: &Path, cap: u64) {
 #[cfg(test)]
 mod tests {
     use std::thread;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use super::*;
 
@@ -2155,6 +2259,113 @@ esac
             }
         }
         assert!(gone, "grandchild {pid} outlived the captured parent");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // FR-4526: a child that ignores stdin while filling stdout must not deadlock
+    // the capture, and a sleeper that never reads stdin is cut by the timeout.
+    #[test]
+    fn tc_4526_stdin_write_does_not_deadlock() {
+        let root = std::env::temp_dir().join(format!("dmuxai-plugin-stdin-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let script = root.join("stdin.sh");
+        fs::write(
+            &script,
+            r#"#!/bin/sh
+mode="$1"
+case "$mode" in
+flood)
+  dd if=/dev/zero bs=1024 count=256 status=none | tr '\0' 'Q'
+  ;;
+sleep)
+  printf '%s\n' "$$" > "$2"
+  exec sleep 30
+  ;;
+esac
+"#,
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&script).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&script, perms).unwrap();
+        }
+        let payload = vec![b'Z'; 256 * 1024];
+        assert!(payload.len() > 128 * 1024);
+        let limits = CaptureLimits {
+            stdout_cap: STDOUT_CAP,
+            line_cap: LINE_CAP,
+            stderr_tail: 4096,
+            timeout: Some(Duration::from_secs(3)),
+            kill_grace: Duration::from_millis(200),
+        };
+        let started = Instant::now();
+        let flood = super::spawn::capture_with_stdin(
+            &script,
+            &["flood".to_owned()],
+            &root,
+            &[],
+            &limits,
+            Some(&payload),
+        )
+        .unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "stdin flood hung: {:?}",
+            started.elapsed()
+        );
+        assert!(!flood.timed_out, "{flood:?}");
+        assert_eq!(flood.exit_code, Some(0), "{flood:?}");
+        assert!(
+            flood.line_truncated || flood.stdout_truncated,
+            "output was not capped: {}",
+            flood.stdout.len()
+        );
+        assert!(flood.stdout.contains('Q'), "{}", flood.stdout.len());
+        assert!(flood.stdout.contains(TRUNCATED), "{}", flood.stdout.len());
+        assert!(
+            flood.stdout.len() <= STDOUT_CAP + TRUNCATED.len() + 2,
+            "{}",
+            flood.stdout.len()
+        );
+
+        let marker = root.join("sleep-pid");
+        let sleep_limits = CaptureLimits {
+            timeout: Some(Duration::from_millis(1500)),
+            ..limits
+        };
+        let slept = super::spawn::capture_with_stdin(
+            &script,
+            &["sleep".to_owned(), marker.display().to_string()],
+            &root,
+            &[],
+            &sleep_limits,
+            Some(&payload),
+        )
+        .unwrap();
+        assert!(slept.timed_out, "{slept:?}");
+        let pid: i32 = fs::read_to_string(&marker)
+            .unwrap_or_default()
+            .trim()
+            .parse()
+            .expect("sleeper pid");
+        let mut gone = false;
+        for _ in 0..50 {
+            if unsafe { libc::kill(pid, 0) } != 0 {
+                gone = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        if !gone {
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+            }
+        }
+        assert!(gone, "sleeper {pid} outlived the timeout");
         let _ = fs::remove_dir_all(&root);
     }
 

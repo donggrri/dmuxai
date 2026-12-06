@@ -1,0 +1,14 @@
+protocol = 1
+name = "notify-hook"
+version = "0.1.0"
+description = "Print a desktop-style line for each hook event"
+dmuxai = ">=0.5.0, <1.0.0"
+
+[exec]
+command = ["./notify.py"]
+timeout_secs = 5
+
+[[provides]]
+kind = "hook"
+name = "notify-hook"
+events = ["completed", "failed"]

@@ -114,7 +114,7 @@ pub enum AgentCommand {
     SelfUpdate(dmuxai::self_update::Options),
     /// `memory` read verbs, propose, and the trusted write lane (FR-4459..FR-4463).
     Memory(MemoryCommand),
-    /// `plugin list|info|install|remove|trust|untrust|enable|disable|doctor` (SPEC-plugins PR 2a').
+    /// `plugin list|info|install|remove|trust|untrust|enable|disable|doctor|new|check` (SPEC-plugins PR 2a, 2a', 2b).
     Plugin(dmuxai::plugins::PluginCommand),
 }
 
@@ -3094,7 +3094,7 @@ fn parse_plugin(args: &[String]) -> Result<dmuxai::plugins::PluginCommand, Strin
     }];
     let Some(sub) = args.first() else {
         return Err(
-            "plugin needs list, info, install, remove, trust, untrust, enable, disable, or doctor"
+            "plugin needs list, info, install, remove, trust, untrust, enable, disable, doctor, new, or check"
                 .to_owned(),
         );
     };
@@ -3149,6 +3149,74 @@ fn parse_plugin(args: &[String]) -> Result<dmuxai::plugins::PluginCommand, Strin
         "doctor" => {
             let parsed = parse_flags(rest, JSON_FLAG, false)?;
             Ok(PluginCommand::Doctor {
+                json: parsed.flags.contains_key("--json"),
+            })
+        }
+        "new" => {
+            const FLAGS: &[FlagSpec] = &[
+                FlagSpec {
+                    names: &["--kind"],
+                    takes_value: true,
+                    hidden: false,
+                },
+                FlagSpec {
+                    names: &["--lang"],
+                    takes_value: true,
+                    hidden: false,
+                },
+                FlagSpec {
+                    names: &["--dir"],
+                    takes_value: true,
+                    hidden: false,
+                },
+            ];
+            let parsed = parse_flags(rest, FLAGS, true)?;
+            let Some(name) = parsed.positionals.first() else {
+                return Err("plugin new needs a plugin name".to_owned());
+            };
+            if parsed.positionals.len() != 1 {
+                return Err("plugin new takes one plugin name".to_owned());
+            }
+            let Some(kind) = parsed.flags.get("--kind").cloned().flatten() else {
+                return Err("plugin new needs --kind command|hook|service".to_owned());
+            };
+            let lang = parsed
+                .flags
+                .get("--lang")
+                .cloned()
+                .flatten()
+                .unwrap_or_else(|| "sh".to_owned());
+            let dir = parsed.flags.get("--dir").cloned().flatten();
+            Ok(PluginCommand::New {
+                name: name.clone(),
+                kind,
+                lang,
+                dir,
+            })
+        }
+        "check" => {
+            const FLAGS: &[FlagSpec] = &[
+                FlagSpec {
+                    names: &["--run"],
+                    takes_value: false,
+                    hidden: false,
+                },
+                FlagSpec {
+                    names: &["--json"],
+                    takes_value: false,
+                    hidden: false,
+                },
+            ];
+            let parsed = parse_flags(rest, FLAGS, true)?;
+            let Some(path) = parsed.positionals.first() else {
+                return Err("plugin check needs a plugin directory".to_owned());
+            };
+            if parsed.positionals.len() != 1 {
+                return Err("plugin check takes one plugin directory".to_owned());
+            }
+            Ok(PluginCommand::Check {
+                path: path.clone(),
+                run: parsed.flags.contains_key("--run"),
                 json: parsed.flags.contains_key("--json"),
             })
         }
