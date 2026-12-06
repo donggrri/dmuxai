@@ -142,12 +142,30 @@ pub fn capture(
     env: &[(String, String)],
     limits: &CaptureLimits,
 ) -> Result<Captured, String> {
+    capture_with_stdin(program, args, cwd, env, limits, None)
+}
+
+/// Like [`capture`], and writes `stdin_bytes` then closes stdin.
+///
+/// `plugin check --run` uses this to feed fixture hook events (FR-4556).
+pub fn capture_with_stdin(
+    program: &Path,
+    args: &[String],
+    cwd: &Path,
+    env: &[(String, String)],
+    limits: &CaptureLimits,
+    stdin_bytes: Option<&[u8]>,
+) -> Result<Captured, String> {
     let mut command = Command::new(program);
     command
         .args(args)
         .current_dir(cwd)
         .env_clear()
-        .stdin(Stdio::null())
+        .stdin(if stdin_bytes.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     for (key, value) in env {
@@ -161,6 +179,12 @@ pub fn capture(
     let mut child = command
         .spawn()
         .map_err(|error| format!("failed to spawn {}: {error}", program.display()))?;
+    if let Some(bytes) = stdin_bytes
+        && let Some(mut pipe) = child.stdin.take()
+    {
+        use std::io::Write;
+        let _ = pipe.write_all(bytes);
+    }
     let mut stdout = child.stdout.take();
     let mut stderr = child.stderr.take();
     if let Some(pipe) = stdout.as_ref() {

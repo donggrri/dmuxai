@@ -1,7 +1,9 @@
-//! Plugin discovery, trust, and command dispatch.
+//! Plugin discovery, trust, command dispatch, and the author kit.
 //!
-//! SPEC-plugins PR 2a. Hook and service kinds are parsed and listed only.
+//! SPEC-plugins PR 2a and PR 2b. The core does not deliver hooks or launch
+//! services; `plugin check --run` feeds fixture events to a hook executable.
 
+mod author;
 mod config;
 mod manifest;
 mod spawn;
@@ -12,14 +14,20 @@ use std::fs::{self, OpenOptions};
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
+pub use author::{
+    CHECK_HOOK_SECRET, CHECK_RUN_RIGHTS_LINE, CheckReport, SERVICES_NOT_AVAILABLE, check_path,
+    scaffold_plugin,
+};
+pub use manifest::override_deprecations_for_test;
 use manifest::{
-    HOST_API_V1, NO_SANDBOX_LINE, THIRD_PARTY_WARNING, WINDOWS_DRIVE_MESSAGE, is_reserved_name,
-    path_on_windows_drive, permission_diff, protocol_supported, valid_plugin_name,
+    HOST_API_V1, NO_SANDBOX_LINE, WINDOWS_DRIVE_MESSAGE, is_reserved_name, path_on_windows_drive,
+    permission_diff, protocol_supported, valid_plugin_name,
 };
 pub use manifest::{
     PERMISSIONS_INFORMATIONAL_LINE, Permissions, ProtocolDeprecation, SUPPORTED_PROTOCOL_MAJORS,
-    SemVer, SourceClass, core_version, deprecation_warnings_for, is_never_passed_env,
-    is_secret_env_name, protocol_deprecations, trust_carries_across_update, version_satisfies,
+    SemVer, SourceClass, THIRD_PARTY_WARNING, core_version, deprecation_warnings_for,
+    is_never_passed_env, is_secret_env_name, protocol_deprecations, trust_carries_across_update,
+    version_satisfies,
 };
 pub use spawn::{
     CaptureLimits, Captured, KILL_GRACE, LINE_CAP, STDOUT_CAP, TRUNCATED, capture, mask_outbound,
@@ -28,7 +36,7 @@ pub use spawn::{
 pub use trust::{AgentContext, TrustPrompt, TrustRecord};
 
 pub const PLUGIN_USAGE: &str = "\
-Usage: dmuxai plugin list|info|trust|untrust|enable|disable|doctor
+Usage: dmuxai plugin list|info|trust|untrust|enable|disable|doctor|new|check
 
 Manage third-party plugins. Place a plugin directory under the user plugin
 directory by hand. install and remove are not part of this version.
@@ -40,6 +48,9 @@ directory by hand. install and remove are not part of this version.
   enable <name>             Enable a plugin in the user config
   disable <name>            Disable a plugin in the user config
   doctor [--json]           Report plugins that are not safe to run
+  new <name> --kind KIND    Write a skeleton (KIND: command|hook|service)
+  check <path> [--run] [--json]
+                            Validate a plugin; --run executes a temp copy
 
 Third-party plugin: it runs with your user rights. dmuxai does not sandbox plugins in this version.
 Permissions are not an OS sandbox and this version has no CPU or memory limits: a trusted plugin runs with your privileges and can read your files.
@@ -191,13 +202,39 @@ pub fn path_is_windows_drive(path: &Path) -> bool {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PluginCommand {
-    List { json: bool },
-    Info { name: String, json: bool },
-    Trust { name: String },
-    Untrust { name: String },
-    Enable { name: String },
-    Disable { name: String },
-    Doctor { json: bool },
+    List {
+        json: bool,
+    },
+    Info {
+        name: String,
+        json: bool,
+    },
+    Trust {
+        name: String,
+    },
+    Untrust {
+        name: String,
+    },
+    Enable {
+        name: String,
+    },
+    Disable {
+        name: String,
+    },
+    Doctor {
+        json: bool,
+    },
+    New {
+        name: String,
+        kind: String,
+        lang: String,
+        dir: Option<String>,
+    },
+    Check {
+        path: String,
+        run: bool,
+        json: bool,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -597,7 +634,13 @@ pub fn execute_cli(command: PluginCommand) -> i32 {
 }
 
 fn execute_in(env: &PluginEnv, command: PluginCommand) -> Result<i32, PluginError> {
-    print_workspace_plugin_warning();
+    let reads_config = !matches!(
+        command,
+        PluginCommand::New { .. } | PluginCommand::Check { .. }
+    );
+    if reads_config {
+        print_workspace_plugin_warning();
+    }
     match command {
         PluginCommand::List { json } => {
             let catalog = discover(env)?;
@@ -672,6 +715,35 @@ fn execute_in(env: &PluginEnv, command: PluginCommand) -> Result<i32, PluginErro
                 );
             } else {
                 print!("{}", doctor_text(&report));
+            }
+            if report.ok { Ok(0) } else { Ok(1) }
+        }
+        PluginCommand::New {
+            name,
+            kind,
+            lang,
+            dir,
+        } => {
+            let parent = match dir {
+                Some(dir) => PathBuf::from(dir),
+                None => std::env::current_dir().map_err(|error| {
+                    PluginError::usage(format!("cannot read the current directory: {error}"))
+                })?,
+            };
+            let dest = scaffold_plugin(&env.plugin_root, &parent, &name, &kind, &lang)?;
+            println!("wrote {}", dest.display());
+            println!("dmuxai plugin check {}", dest.display());
+            Ok(0)
+        }
+        PluginCommand::Check { path, run, json } => {
+            let report = check_path(Path::new(&path), run, &env.dmuxai_bin)?;
+            if let Some(line) = &report.rights_line {
+                eprintln!("{line}");
+            }
+            if json {
+                println!("{}", report.json);
+            } else {
+                print!("{}", report.text);
             }
             if report.ok { Ok(0) } else { Ok(1) }
         }
@@ -876,6 +948,13 @@ fn doctor_text(report: &DoctorReport) -> String {
         {
             out.push_str(&format!("  {note}\n"));
         }
+        if let Some(warnings) = plugin.get("warnings").and_then(|value| value.as_array()) {
+            for warning in warnings {
+                if let Some(text) = warning.as_str().filter(|text| !text.is_empty()) {
+                    out.push_str(&format!("  warning: {text}\n"));
+                }
+            }
+        }
         if let Some(log) = plugin.get("log").and_then(|v| v.as_str())
             && !log.is_empty()
         {
@@ -887,6 +966,11 @@ fn doctor_text(report: &DoctorReport) -> String {
     }
     out.push_str(if report.ok { "ok\n" } else { "broken\n" });
     out
+}
+
+pub fn doctor_text_for(env: &PluginEnv) -> Result<String, PluginError> {
+    let catalog = discover(env)?;
+    Ok(doctor_text(&doctor_report(&catalog, env)))
 }
 
 fn read_log(env: &PluginEnv, name: &str) -> String {

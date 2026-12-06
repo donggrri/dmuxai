@@ -2,6 +2,8 @@
 //!
 //! SPEC-plugins FR-4500, FR-4501, FR-4502, FR-4550, FR-4553.
 
+use std::cell::RefCell;
+
 use serde::{Deserialize, Serialize};
 
 /// Plugin protocol majors this core accepts. v1 ships major 1 only; a previous
@@ -152,6 +154,64 @@ pub struct ProtocolDeprecation {
 /// Protocol elements deprecated in this core. Empty until the first deprecation.
 pub fn protocol_deprecations() -> &'static [ProtocolDeprecation] {
     &[]
+}
+
+thread_local! {
+    static DEPRECATION_OVERRIDE: RefCell<Option<&'static [ProtocolDeprecation]>> =
+        const { RefCell::new(None) };
+}
+
+/// Restores the previous deprecation list when dropped. For tests: no protocol
+/// element is deprecated yet, so `plugin check` and `doctor` are exercised with
+/// a stand-in list on this thread only.
+pub struct DeprecationOverride {
+    previous: Option<&'static [ProtocolDeprecation]>,
+}
+
+impl Drop for DeprecationOverride {
+    fn drop(&mut self) {
+        let previous = self.previous;
+        DEPRECATION_OVERRIDE.with(|cell| {
+            *cell.borrow_mut() = previous;
+        });
+    }
+}
+
+pub fn override_deprecations_for_test(
+    items: &'static [ProtocolDeprecation],
+) -> DeprecationOverride {
+    let previous = DEPRECATION_OVERRIDE.with(|cell| cell.replace(Some(items)));
+    DeprecationOverride { previous }
+}
+
+fn current_deprecations() -> Vec<(String, String)> {
+    let overridden = DEPRECATION_OVERRIDE.with(|cell| {
+        cell.borrow().map(|items| {
+            items
+                .iter()
+                .map(|item| (item.key.to_owned(), item.removal_version.to_owned()))
+                .collect::<Vec<_>>()
+        })
+    });
+    if let Some(items) = overridden {
+        return items;
+    }
+    let mut items: Vec<(String, String)> = protocol_deprecations()
+        .iter()
+        .map(|item| (item.key.to_owned(), item.removal_version.to_owned()))
+        .collect();
+    // Debug builds only: lets `plugin check` and `doctor` show a removal version
+    // while `protocol_deprecations()` is still empty. Release builds ignore it.
+    #[cfg(debug_assertions)]
+    if let Ok(spec) = std::env::var("DMUXAI_TEST_DEPRECATION")
+        && let Some((key, version)) = spec.split_once('=')
+        && !key.is_empty()
+        && !version.is_empty()
+        && !items.iter().any(|(existing, _)| existing == key)
+    {
+        items.push((key.to_owned(), version.to_owned()));
+    }
+    items
 }
 
 pub fn deprecation_warnings_for(keys: &[String], registry: &[ProtocolDeprecation]) -> Vec<String> {
@@ -706,11 +766,11 @@ fn collect_unknown_keys(
             }
         }
     }
+    let deprecated = current_deprecations();
     for key in keys_of(table) {
-        if let Some(item) = protocol_deprecations().iter().find(|item| item.key == key) {
+        if let Some((_, removal)) = deprecated.iter().find(|(name, _)| name == &key) {
             warnings.push(format!(
-                "manifest key '{key}' is deprecated and will be removed in {}; it still works",
-                item.removal_version
+                "manifest key '{key}' is deprecated and will be removed in {removal}; it still works"
             ));
         }
     }

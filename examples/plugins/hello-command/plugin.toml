@@ -1,0 +1,12 @@
+protocol = 1
+name = "hello-command"
+version = "0.1.0"
+description = "Print a greeting"
+dmuxai = ">=0.5.0, <1.0.0"
+
+[exec]
+command = ["./hello.sh"]
+
+[[provides]]
+kind = "command"
+name = "hello-command"

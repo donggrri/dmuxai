@@ -809,6 +809,8 @@ prewarm_idle_secs = 300     # idle timeout in seconds before unprompted warm pro
 
 Third-party plugins live in `$XDG_CONFIG_HOME/dmuxai/plugins/<name>/` (or `~/.config/dmuxai/plugins/<name>/`). Each directory has a `plugin.toml` with `protocol = 1`. This version does not install or remove plugins; copy a directory there yourself.
 
+Author guide: [docs/PLUGINS.md](docs/PLUGINS.md).
+
 ```text
 dmuxai plugin list
 dmuxai plugin info <name>
@@ -817,7 +819,11 @@ dmuxai plugin untrust <name>
 dmuxai plugin enable <name>
 dmuxai plugin disable <name>
 dmuxai plugin doctor
+dmuxai plugin new <name> --kind command|hook [--lang sh|python] [--dir DIR]
+dmuxai plugin check <path> [--run] [--json]
 ```
+
+`plugin new` writes a skeleton outside the installed plugin directory. `plugin check --run` executes a temporary copy and does not trust or install the plugin. Service plugins are not available yet.
 
 `plugin trust` asks you to type `yes` on a terminal. A pipe, a flag, or an environment variable cannot approve. Trust is refused while `DMUXAI_RUN_ID`, `DMUXAI_PLUGIN_NAME`, or `DMUXAI_AGENT_PTY` is set. A trusted plugin runs from a private snapshot of its directory. Its environment is cleared and rebuilt; dashboard tokens, `DMUXAI_CONFIG`, and runner API keys are not passed through.
 
