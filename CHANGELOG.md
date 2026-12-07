@@ -30,6 +30,10 @@ All notable changes to dmuxai are listed here. Versions follow
 
 - Runs whose dmuxai process died no longer stay `running` or `awaiting_approval` forever (#446, SPEC-abandoned-runs). `runs list`, `runs show`, `/api/runs` and `serve` start now mark them with the new terminal status `abandoned` (`error_kind: "abandoned"`). Liveness is the PID plus the process start time (new optional manifest field `pid_start_time`, Linux), so a reused PID does not keep a dead run alive; old manifests without a start time are only abandoned when the PID is gone and the last progress is over 1 hour old; on non-Linux nothing is abandoned. An `awaiting_approval` run is abandoned only when a newer request in the same workspace and conversation replaced it or its pending plan is invalid; exit 7 followed by `--approve-plan-id` is unchanged. Compatibility: older dmuxai binaries cannot read an `abandoned` manifest (`invalid run status`); they skip it in lists and `prune` keeps it.
 
+### Tests
+
+- `src/graph/spec_first.rs`: `tc_3518_test_command_drains_large_output_and_emits_heartbeats` prints the tail marker last on both stdout and stderr. The two streams share one 8 KiB tail and their order is not guaranteed, so a marker on one stream could be pushed out by the other (#465 tracks the process-group kill gap found while reviewing it).
+
 ## [0.5.2] - 2026-12-03
 
 ### Added
