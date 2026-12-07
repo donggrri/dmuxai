@@ -1578,6 +1578,9 @@ mod tests {
 
         // Build ~1 MiB to stdout AND ~1 MiB to stderr using pure POSIX sh
         // (64-byte string doubled 8 times = 16 KiB; 64 iterations = 1 MiB each).
+        // stdout and stderr share one RollingTail and their cross-stream order
+        // is not guaranteed, so the marker is printed as the last line on both
+        // streams; whichever pipe drains last still ends with the marker.
         let big_ok_cmd = "\
             s='0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'; \
             s=\"$s$s\"; s=\"$s$s\"; s=\"$s$s\"; s=\"$s$s\"; \
@@ -1587,7 +1590,7 @@ mod tests {
               printf 'E%s\\n' \"$s\" >&2; \
               i=$((i + 1)); \
             done; \
-            printf 'OK_TAIL_MARKER\\n'";
+            printf 'OK_TAIL_MARKER\\n'; printf 'OK_TAIL_MARKER\\n' >&2";
         let started = Instant::now();
         let (gate_ok, res_ok) = run_test_command(dir.path(), big_ok_cmd, Duration::from_secs(10));
         assert!(res_ok.is_ok(), "large output exit 0 failed: {res_ok:?}");
@@ -1601,6 +1604,9 @@ mod tests {
         assert!(gate_ok.output_tail.len() <= TEST_GATE_TAIL_BYTES);
         assert!(gate_ok.output_tail.contains("OK_TAIL_MARKER"));
 
+        // stdout and stderr share one RollingTail and their cross-stream order
+        // is not guaranteed, so the marker is printed as the last line on both
+        // streams; whichever pipe drains last still ends with the marker.
         let big_fail_cmd = "\
             s='0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'; \
             s=\"$s$s\"; s=\"$s$s\"; s=\"$s$s\"; s=\"$s$s\"; \
@@ -1610,7 +1616,7 @@ mod tests {
               printf 'E%s\\n' \"$s\" >&2; \
               i=$((i + 1)); \
             done; \
-            printf 'FAIL_TAIL_MARKER\\n' >&2; exit 1";
+            printf 'FAIL_TAIL_MARKER\\n'; printf 'FAIL_TAIL_MARKER\\n' >&2; exit 1";
         let (gate_fail, res_fail) =
             run_test_command(dir.path(), big_fail_cmd, Duration::from_secs(10));
         assert!(res_fail.is_err());
