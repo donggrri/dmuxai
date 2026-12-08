@@ -46125,6 +46125,24 @@ out3
                 "{prompt}"
             );
         }
+
+        let prompt = "summarize how the add function works";
+        let (mut app, sent) = test_app();
+        app.settings.workflow.spec_first = SpecFirstMode::Full;
+        app.settings.workflow.spec_review = Some(false);
+        app.headless_submit_prompt(&headless_agent_request(prompt))
+            .expect("plain turn");
+        assert!(
+            app.graph_session.is_none(),
+            "{prompt} must not start a spec-first graph"
+        );
+        let requests = sent.lock().unwrap();
+        assert_eq!(requests.len(), 1, "{prompt}");
+        assert!(requests[0].1.prompt.contains(prompt), "{prompt}");
+        assert!(
+            !requests[0].1.prompt.contains("Write or update the spec"),
+            "{prompt}"
+        );
     }
 
     // TC-4682 / FR-4682: a judge-simple read request stays one implement turn.
@@ -46179,6 +46197,8 @@ out3
         app.settings.workflow.spec_review = Some(false);
         app.settings.workflow.test_command = "true".to_owned();
         assert!(!app.spec_first_exempt("implement x", TriageSource::Override, "override"));
+        assert!(!app.spec_first_exempt("add function foo", TriageSource::Override, "override"));
+        assert!(!app.spec_first_exempt("build it", TriageSource::Override, "override"));
         app.submit_direct_run("implement x".into(), Agent::Codex, OverrideKind::Agent);
         let ids: Vec<_> = app
             .graph_session

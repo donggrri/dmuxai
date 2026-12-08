@@ -146,11 +146,12 @@ fn read_intent_opener(lower: &str, trimmed: &str) -> bool {
 }
 
 /// Case-insensitive write-verb check used by [`is_read_intent_prompt`] and the
-/// trivial-prompt spec-first exemption (D-4683). `add` is an ASCII whole word,
-/// and it does not count when followed by whitespace and `function`.
+/// trivial-prompt spec-first exemption (D-4683). English verbs match ASCII
+/// whole words. Korean verbs match as substrings. A whole-word `add` does not
+/// count when the previous word is `the`, `a`, or `an`.
 pub fn prompt_has_write_verb(text: &str) -> bool {
     let lower = text.trim().to_ascii_lowercase();
-    const VERBS: &[&str] = &[
+    const ENGLISH: &[&str] = &[
         "write",
         "create",
         "fix",
@@ -164,6 +165,12 @@ pub fn prompt_has_write_verb(text: &str) -> bool {
         "rename",
         "save",
         "generate",
+        "build",
+        "code",
+        "draft",
+        "add",
+    ];
+    const KOREAN: &[&str] = &[
         "수정",
         "구현",
         "추가",
@@ -175,30 +182,51 @@ pub fn prompt_has_write_verb(text: &str) -> bool {
         "작성",
         "바꿔",
         "변경",
+        "리팩터",
     ];
-    VERBS.iter().any(|verb| lower.contains(verb)) || add_word_is_write_verb(&lower)
+    ENGLISH.iter().any(|verb| english_write_verb(&lower, verb))
+        || KOREAN.iter().any(|verb| lower.contains(verb))
 }
 
-fn add_word_is_write_verb(lower: &str) -> bool {
-    let bytes = lower.as_bytes();
-    for (index, _) in lower.match_indices("add") {
-        let before_ok = index == 0 || !bytes[index - 1].is_ascii_alphabetic();
-        let after = index + 3;
-        let after_ok = after == bytes.len() || !bytes[after].is_ascii_alphabetic();
-        if !before_ok || !after_ok {
+fn english_write_verb(lower: &str, verb: &str) -> bool {
+    let mut start = 0usize;
+    while let Some(rel) = lower[start..].find(verb) {
+        let at = start + rel;
+        if ascii_word_bounded(lower, at, verb.len())
+            && (verb != "add" || !add_after_article(lower, at))
+        {
+            return true;
+        }
+        start = at + 1;
+    }
+    false
+}
+
+fn ascii_word_bounded(text: &str, at: usize, len: usize) -> bool {
+    let bytes = text.as_bytes();
+    let before_ok = at == 0 || !is_ascii_word_byte(bytes[at - 1]);
+    let after = at + len;
+    let after_ok = after >= bytes.len() || !is_ascii_word_byte(bytes[after]);
+    before_ok && after_ok
+}
+
+fn is_ascii_word_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+/// Noun use such as "how the add function works". Imperative `add function …`
+/// has no preceding article and stays a write verb.
+fn add_after_article(lower: &str, at: usize) -> bool {
+    let before = lower[..at].trim_end();
+    for article in ["the", "an", "a"] {
+        let Some(start) = before.len().checked_sub(article.len()) else {
             continue;
+        };
+        if &before[start..] == article
+            && (start == 0 || !is_ascii_word_byte(before.as_bytes()[start - 1]))
+        {
+            return true;
         }
-        let rest = lower[after..].trim_start();
-        if let Some(tail) = rest.strip_prefix("function") {
-            let bounded = tail
-                .as_bytes()
-                .first()
-                .is_none_or(|byte| !byte.is_ascii_alphabetic());
-            if bounded {
-                continue;
-            }
-        }
-        return true;
     }
     false
 }
@@ -537,6 +565,9 @@ DATA-nonce1>>>>
             "왜 그래",
             "summarize how the add function works",
             "explain the address",
+            "summarize the changes",
+            "explain the changelog",
+            "list the prefixes",
         ] {
             assert!(is_read_intent_prompt(prompt), "{prompt}");
         }
@@ -546,6 +577,10 @@ DATA-nonce1>>>>
             "explain and fix the bug",
             "list files then delete tmp",
             "explain and add tests",
+            "can you add function foo",
+            "can you code it",
+            "can you draft it",
+            "설명하고 리팩터해",
             "implement x",
             "fix the typo",
             "hi",
