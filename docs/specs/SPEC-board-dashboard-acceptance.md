@@ -58,6 +58,7 @@ fake agent children.
 | FR-3608 | Must | A scripted `POST /api/board/{id}/decision` without the human browser headers (`Sec-Fetch-Site`, `Sec-Fetch-Mode`, `X-Dmuxai-Human: 1`) is refused with 403, records nothing and starts no run. |
 | FR-3609 | Must | Settings → Runners (was the More menu; SPEC-dashboard-settings-sidebar FR-4325) opens a Runners panel that lists cursor-agent and agy with a status badge, version and masked account derived from the fake CLIs (the plain email never appears in the page), and toggling the enable switch of a runner writes `[runners.<id>] enabled = false` to the user config and shows the Disabled badge; toggling it back removes the key. Opening the dashboard alone spawns no probe. |
 | FR-3610 | Must | In view-only `dmuxai serve` the board shows no Ask, Ask & revise, Run or Note-only controls; Send is store-only; Approve records the decision, starts no run and the thread shows `auto-run skipped: view-only dashboard`. |
+| FR-3611 | Must | With the sessions sidebar open, the item modal and its backdrop are drawn above the sidebar, so the modal's left edge, title and buttons are visible and clickable (issue #467). |
 | NFR-3600 | Must | Each browser test finishes in under 60 s, leaves no child process behind and never touches the real user config, state or ports 7420 and 7472. |
 
 ## 5. Acceptance scenarios and test design
@@ -75,6 +76,7 @@ fake agent children.
 | TC-3608 | FR-3608 | `tests/web_board_e2e.rs` `tc_3608_scripted_decision_without_human_headers_refused` |
 | TC-3609 | FR-3609 | `tests/web_board_e2e.rs` `tc_3609_runners_panel_status_masking_and_enable_toggle` |
 | TC-3610 | FR-3610 | `tests/web_board_e2e.rs` `tc_3610_view_only_serve_hides_launch_controls` |
+| TC-3611 | FR-3611 | `tests/web_board_e2e.rs` `tc_3611_board_modal_sits_above_open_sessions_sidebar` |
 
 ## 6. Manual verification checklist (informative)
 

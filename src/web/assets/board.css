@@ -189,6 +189,11 @@ body.board-modal-open {
   overflow: hidden;
 }
 
+/* #board-drawer-wrap lives inside #board, so its z-index is capped by this stacking context. */
+body.board-modal-open #board.center-view.open {
+  z-index: 1200;
+}
+
 .board-drawer-wrap {
   position: fixed;
   inset: 0;

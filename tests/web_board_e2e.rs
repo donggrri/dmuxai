@@ -1,4 +1,4 @@
-//! Board dashboard browser acceptance (SPEC-board-dashboard-acceptance FR-3600..FR-3610).
+//! Board dashboard browser acceptance (SPEC-board-dashboard-acceptance FR-3600..FR-3611).
 
 use std::ffi::OsStr;
 use std::fs;
@@ -1696,6 +1696,97 @@ print(json.dumps(result))
     assert!(
         log.trim().is_empty(),
         "view-only serve must not invoke planner/run child: {log}"
+    );
+}
+
+// TC-3611 (FR-3611): item modal stacks above the open sessions sidebar (#467).
+#[test]
+#[ignore = "needs Chrome and playwright; run with --ignored"]
+fn tc_3611_board_modal_sits_above_open_sessions_sidebar() {
+    let Some((chrome, python)) = prepare() else {
+        return;
+    };
+    let env = setup_env();
+    let item = board_add(
+        &env,
+        "Sidebar stacking item",
+        "Modal must sit above the open sessions sidebar",
+        "needs_decision",
+    );
+    let id = item["id"].as_str().expect("id");
+    let (_guard, url) = start_web(&env, &[]);
+
+    let script = format!(
+        r##"{OPEN_BOARD}
+result = {{"ok": False, "stage": "launch"}}
+stage = "launch"
+try:
+    with sync_playwright() as p:
+        browser = p.chromium.launch(
+            executable_path=chrome, headless=True, args=["--no-sandbox"])
+        try:
+            page = browser.new_page(viewport={{"width": 1280, "height": 800}})
+            stage = "open_board"
+            open_board(page)
+            stage = "reopen_sidebar"
+            if not page.locator("#sessions-sidebar.open").count():
+                page.click("#sessions-toggle")
+            page.wait_for_selector("#sessions-sidebar.open", timeout=10000)
+            page.wait_for_function(
+                """() => {{
+                  const s = document.querySelector('#sessions-sidebar.open');
+                  if (!s) return false;
+                  const r = s.getBoundingClientRect();
+                  return r.width > 200 && r.left < 20 && r.right > 200;
+                }}""",
+                timeout=5000)
+            stage = "open_item"
+            open_item(page)
+            stage = "hit_test"
+            hit = page.evaluate("""() => {{
+                const drawer = document.getElementById('board-drawer');
+                const title = document.getElementById('board-drawer-title');
+                const r = drawer.getBoundingClientRect();
+                const tr = title.getBoundingClientRect();
+                const inside = (el) => !!(el && el.closest && el.closest('#board-drawer'));
+                const leftEl = document.elementFromPoint(r.left + 20, r.top + 40);
+                const titleEl = document.elementFromPoint(
+                    tr.left + tr.width / 2, tr.top + tr.height / 2);
+                return {{
+                    sidebarOpen: !!document.querySelector('#sessions-sidebar.open'),
+                    leftInside: inside(leftEl),
+                    titleInside: inside(titleEl)
+                }};
+            }}""")
+            result.update(hit)
+            if hit.get("sidebarOpen") and hit.get("leftInside") and hit.get("titleInside"):
+                result["ok"] = True
+                result["stage"] = "done"
+            else:
+                result["ok"] = False
+                result["stage"] = "hit_test"
+        except Exception as e:
+            result["ok"] = False
+            result["stage"] = stage
+            result["error"] = repr(e)
+        finally:
+            try:
+                browser.close()
+            except Exception:
+                pass
+except Exception as e:
+    result["ok"] = False
+    result["stage"] = stage
+    result["error"] = repr(e)
+print(json.dumps(result))
+"##
+    );
+
+    let result = run_probe(&python, &chrome, &script, &[&url, id]);
+    assert_eq!(
+        result.get("ok").and_then(|v| v.as_bool()),
+        Some(true),
+        "{result}"
     );
 }
 
