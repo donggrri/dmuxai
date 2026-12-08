@@ -4399,6 +4399,42 @@ with sync_playwright() as p:
     page = browser.new_page(viewport={"width": 1280, "height": 800})
     page.goto(url, wait_until="domcontentloaded", timeout=20000)
     page.wait_for_selector('#board-toggle', state="attached", timeout=20000)
+    page.wait_for_selector('#sessions-sidebar.open', timeout=20000)
+    page.click('#sessions-close')
+    page.wait_for_function(
+        """() => {
+          const badge = document.getElementById('sessions-toggle-badge');
+          const toggle = document.getElementById('sessions-toggle');
+          const sidebar = document.getElementById('sessions-sidebar');
+          if (!badge || badge.hidden || !toggle || !sidebar || sidebar.classList.contains('open')) {
+            return false;
+          }
+          return badge.textContent === '2'
+            && toggle.getAttribute('aria-label') === 'Sessions, 2 need decision'
+            && toggle.getAttribute('title') === 'Sessions, 2 need decision'
+            && toggle.contains(badge);
+        }""",
+        timeout=20000,
+    )
+    sessions_closed = page.evaluate(
+        """() => {
+          const badge = document.getElementById('sessions-toggle-badge');
+          const toggle = document.getElementById('sessions-toggle');
+          const sidebar = document.getElementById('sessions-sidebar');
+          const board = document.getElementById('board');
+          return {
+            count: badge ? badge.textContent : '',
+            hidden: !!(badge && badge.hidden),
+            ariaHidden: badge ? (badge.getAttribute('aria-hidden') || '') : '',
+            label: toggle ? (toggle.getAttribute('aria-label') || '') : '',
+            title: toggle ? (toggle.getAttribute('title') || '') : '',
+            sidebarOpen: !!(sidebar && sidebar.classList.contains('open')),
+            inToggle: !!(toggle && badge && toggle.contains(badge)),
+            boardHidden: !!(board && board.hidden),
+          };
+        }"""
+    )
+    sessions_closed["visible"] = page.locator('#sessions-toggle-badge').is_visible()
     if not page.locator('#sessions-sidebar.open').count():
         page.click('#sessions-toggle')
         page.wait_for_selector('#sessions-sidebar.open', timeout=5000)
@@ -4490,6 +4526,7 @@ with sync_playwright() as p:
     ).count()
     browser.close()
     print(json.dumps({
+        "sessions_closed": sessions_closed,
         "closed": closed,
         "before": before,
         "token_hidden": token_hidden,
@@ -4504,6 +4541,23 @@ with sync_playwright() as p:
         &script,
         &[&url, live_id, orphan_id, &shots_arg],
         Duration::from_secs(90),
+    );
+
+    let sessions_closed = &result["sessions_closed"];
+    assert_eq!(sessions_closed["sidebarOpen"], false, "{result}");
+    assert_eq!(sessions_closed["boardHidden"], true, "{result}");
+    assert_eq!(sessions_closed["hidden"], false, "{result}");
+    assert_eq!(sessions_closed["visible"], true, "{result}");
+    assert_eq!(sessions_closed["inToggle"], true, "{result}");
+    assert_eq!(sessions_closed["ariaHidden"], "true", "{result}");
+    assert_eq!(sessions_closed["count"], "2", "{result}");
+    assert_eq!(
+        sessions_closed["label"], "Sessions, 2 need decision",
+        "{result}"
+    );
+    assert_eq!(
+        sessions_closed["title"], "Sessions, 2 need decision",
+        "{result}"
     );
 
     let closed = &result["closed"];

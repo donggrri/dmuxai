@@ -25,6 +25,7 @@ var BOARD_SPEC_POLL_MS = 15000;
 var boardSpecPollTimer = null;
 var boardSpecPollBusy = false;
 var boardFocusReviewId = '';
+var boardFocusItemId = '';
 var boardFocusReviewTimer = null;
 var boardSelectedId = null;
 var boardSelectedItem = null;
@@ -462,16 +463,35 @@ function boardUpdateBadge() {
     seenReviews[rec.review_id] = true;
     count += 1;
   }
+  var sessionsToggle = document.getElementById('sessions-toggle');
+  var sessionsBadge = document.getElementById('sessions-toggle-badge');
   if (count > 0) {
     badge.hidden = false;
     badge.textContent = String(count);
     badge.title = count + ' need decision';
     toggle.setAttribute('aria-label', 'Board, ' + count + ' need decision');
+    if (sessionsBadge) {
+      sessionsBadge.hidden = false;
+      sessionsBadge.textContent = String(count);
+    }
+    if (sessionsToggle) {
+      var sessionsLabel = 'Sessions, ' + count + ' need decision';
+      sessionsToggle.setAttribute('aria-label', sessionsLabel);
+      sessionsToggle.title = sessionsLabel;
+    }
   } else {
     badge.hidden = true;
     badge.textContent = '';
     badge.removeAttribute('title');
     toggle.setAttribute('aria-label', 'Board');
+    if (sessionsBadge) {
+      sessionsBadge.hidden = true;
+      sessionsBadge.textContent = '';
+    }
+    if (sessionsToggle) {
+      sessionsToggle.setAttribute('aria-label', 'Sidebar');
+      sessionsToggle.title = 'Open the navigation sidebar';
+    }
   }
 }
 
@@ -481,7 +501,7 @@ function boardSpecReviewSig(reviews) {
   for (var i = 0; i < list.length; i++) {
     var rec = list[i];
     if (!rec || !rec.review_id) { continue; }
-    parts.push(String(rec.review_id) + ':' + String(rec.status || ''));
+    parts.push(String(rec.review_id) + ':' + String(rec.status || '') + ':' + (rec.orphaned ? '1' : '0'));
   }
   parts.sort();
   return parts.join('\n');
@@ -517,6 +537,37 @@ function boardStartSpecPoll() {
 function boardFocusQueuedReview() {
   if (!boardFocusReviewId || !boardUiOpen) { return; }
   var card = document.getElementById('board-spec-review-card-' + boardFocusReviewId);
+  if (!card) {
+    var itemId = boardFocusItemId;
+    if (!itemId) {
+      var reviews = boardSpecReviews || [];
+      for (var i = 0; i < reviews.length; i++) {
+        var rec = reviews[i];
+        if (rec && String(rec.review_id) === boardFocusReviewId && rec.board_item_id) {
+          itemId = String(rec.board_item_id);
+          break;
+        }
+      }
+    }
+    if (!itemId) {
+      for (var j = 0; j < boardItems.length; j++) {
+        var item = boardItems[j];
+        if (item && item.spec_review && String(item.spec_review.review_id) === boardFocusReviewId && item.id) {
+          itemId = String(item.id);
+          break;
+        }
+      }
+    }
+    if (itemId) {
+      var cards = document.querySelectorAll('.board-decision-card[data-item-id]');
+      for (var c = 0; c < cards.length; c++) {
+        if (cards[c].getAttribute('data-item-id') === itemId) {
+          card = cards[c];
+          break;
+        }
+      }
+    }
+  }
   if (!card) { return; }
   try { card.scrollIntoView({ block: 'center' }); } catch (err) { /* ignore */ }
   try { card.focus(); } catch (err2) { /* ignore */ }
@@ -526,11 +577,13 @@ window.dmuxaiPendingSpecReviews = function () {
   return (boardSpecReviews || []).slice();
 };
 
-window.dmuxaiQueueSpecReviewFocus = function (reviewId) {
+window.dmuxaiQueueSpecReviewFocus = function (reviewId, boardItemId) {
   boardFocusReviewId = reviewId ? String(reviewId) : '';
+  boardFocusItemId = boardItemId ? String(boardItemId) : '';
   if (boardFocusReviewTimer !== null) { window.clearTimeout(boardFocusReviewTimer); }
   boardFocusReviewTimer = window.setTimeout(function () {
     boardFocusReviewId = '';
+    boardFocusItemId = '';
     boardFocusReviewTimer = null;
   }, 5000);
 };
@@ -1054,6 +1107,7 @@ function boardSyncViewState() {
     boardOpenStream();
   } else {
     boardFocusReviewId = '';
+    boardFocusItemId = '';
     boardCloseStream();
     boardCloseDrawer();
   }

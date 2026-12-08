@@ -634,7 +634,7 @@ function runsAppendSpecReviewLine(header, run) {
     btn.type = 'button';
     btn.addEventListener('click', function () {
       if (typeof window.dmuxaiQueueSpecReviewFocus === 'function') {
-        window.dmuxaiQueueSpecReviewFocus(rec.review_id);
+        window.dmuxaiQueueSpecReviewFocus(rec.review_id, rec.board_item_id);
       }
       if (typeof window.dmuxaiSetCenterView === 'function') {
         window.dmuxaiSetCenterView('board', { focus: false });

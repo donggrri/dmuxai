@@ -2038,7 +2038,11 @@ mod tests {
         let sessions = &INDEX_HTML[sessions_at..sessions_end];
         assert!(sessions.contains("aria-label=\"Sidebar\""), "{sessions}");
         assert!(sessions.contains("aria-expanded=\"false\""), "{sessions}");
-        assert!(sessions.ends_with('☰'), "{sessions}");
+        assert!(sessions.contains('☰'), "{sessions}");
+        assert!(
+            sessions.contains("id=\"sessions-toggle-badge\""),
+            "{sessions}"
+        );
 
         let sidebar = INDEX_HTML
             .find("<nav id=\"sessions-sidebar\"")
@@ -3640,5 +3644,22 @@ mod tests {
         assert!(BOARD_JS.contains("board-spec-review-card-"));
         assert!(RUNS_JS.contains("Open in Board"));
         assert!(RUNS_JS.contains("Waiting for spec review"));
+        assert!(INDEX_HTML.contains(
+            "id=\"sessions-toggle-badge\" class=\"board-badge view-indicator\" aria-hidden=\"true\" hidden"
+        ));
+        assert!(BOARD_JS.contains("getElementById('sessions-toggle-badge')"));
+        assert!(BOARD_JS.contains("'Sessions, '"));
+        let sig = BOARD_JS
+            .split("function boardSpecReviewSig")
+            .nth(1)
+            .expect("review sig");
+        let sig_fn = sig
+            .split("function boardPollSpecReviews")
+            .next()
+            .expect("poll");
+        assert!(sig_fn.contains("rec.orphaned"), "{sig_fn}");
+        assert!(BOARD_JS.contains(".board-decision-card[data-item-id]"));
+        assert!(BOARD_JS.contains("rec.board_item_id"));
+        assert!(RUNS_JS.contains("dmuxaiQueueSpecReviewFocus(rec.review_id, rec.board_item_id)"));
     }
 }
