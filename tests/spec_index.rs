@@ -33,6 +33,8 @@
 //   amendment note -> `tc_3846_fr3420_amended`.
 // FR-4577 / TC-4577: waiting_decision docs in README, API.md, and CHANGELOG
 //   -> `tc_4577_waiting_decision_docs`.
+// FR-4666 / TC-4665: README and docs/API.md list `/debug`
+//   -> `tc_4665_debug_command_docs`.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -1311,6 +1313,20 @@ fn tc_4577_waiting_decision_docs() {
         "CHANGELOG lacks pending spec review"
     );
     assert!(!unreleased.contains("?token="));
+}
+
+// TC-4665 / FR-4666: README and docs/API.md list the `/debug` command.
+#[test]
+fn tc_4665_debug_command_docs() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let readme = fs::read_to_string(root.join("README.md")).unwrap();
+    let api = fs::read_to_string(root.join("docs/API.md")).unwrap();
+    assert!(readme.contains("/debug"), "README must list /debug");
+    assert!(api.contains("/debug"), "docs/API.md must list /debug");
+    assert!(
+        readme.contains("reproduce") && api.contains("reproduce"),
+        "docs should name the debug stages"
+    );
 }
 
 #[test]

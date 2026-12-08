@@ -952,6 +952,7 @@ and [docs/API.md](docs/API.md). For each normal prompt the **selected agent** ju
 
 - `/plan <prompt>` — plan first (skips judge), same approval gate as complex.
 - `/direct <prompt>` — selected agent only, no judge (`triage.source: override`).
+- `/debug <bug>` — selected agent only, no judge, with a built-in prompt that reports reproduce, root cause, minimal fix, and verify (issue #484).
 - `/graph continue` — resume after a sensitive step gate (merge/DB/auth-class jobs).
 - `/graph override <node> <runner> <model-id>` — change a pending node's runner/model.
 - `/graph approve`, `/graph edit <feedback>`, `/graph reject`, `/graph replan [note]` —

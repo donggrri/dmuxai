@@ -468,7 +468,10 @@ sensitive step gate (`waiting_gate`) needs `/graph continue`. While
 `awaiting_approval`, not `done`.
 
 `POST /api/prompt` submits the text exactly like pressing Enter in the TUI
-(slash commands included). `attachments` lists up to 10 names returned by
+(slash commands included). `/debug <bug description>` runs the selected agent
+once, like `/direct` (no judge, no planner), with a built-in prompt that
+reports reproduce, root cause, minimal fix, and verify. The dashboard
+command palette (Ctrl+K) asks for the bug text and posts `/debug <text>`. `attachments` lists up to 10 names returned by
 `POST /api/attachments`; the images join the next turn like `/image` or a
 clipboard paste in the TUI (Cursor and AGY get `@<absolute path>` tokens, Codex
 an "Attached images" line). Uploads and `DELETE /api/attachments/{name}` need
