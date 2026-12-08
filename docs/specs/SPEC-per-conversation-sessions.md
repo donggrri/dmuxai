@@ -81,8 +81,7 @@ This supersedes the "different conversation" refusal in FR-1623. Everything else
 | TC-4645 | FR-4645 | Automated (settings): missing key → 3; `0` → 1; `20` → 8; `2` → 2; string value → config error. |
 | TC-4646 | FR-4646, NFR-4640 | Automated: an extra session idle past the timeout (injected clock or test hook) is dropped on tick; the primary is never dropped; a later prompt in that conversation spawns a new session and passes `resume_session`. |
 | TC-4647 | FR-4647 | Automated: select model M for X, then start X in a second conversation. Expected: the new session receives `select_model(M)` before `send`; `request_models` / `request_status` are only sent to the primary. |
-| TC-4648 | FR-4640 | Web (`tests/web_*`, fake runner): two conversations run the same fake agent at once; both show the running spinner in Sessions and both replies arrive. |
-| TC-4649 | FR-4640, FR-4644, NFR-4640 | Manual (dashboard, fake runner): screenshots of two conversations running the same agent, and the cap-reached notice. |
+| TC-4648 | FR-4640, FR-4644, NFR-4640 | Web (`tests/web_per_conversation_sessions.rs`, fake runner): two conversations run the same fake agent at once; both show the running spinner in Sessions and both replies arrive. Manual (dashboard, fake runner): screenshots of two conversations running the same agent, and the cap-reached notice. |
 
 ## 6. Amendment to SPEC-concurrent-conversations
 
