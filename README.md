@@ -696,6 +696,11 @@ DmuxAI needs no configuration to start. Run `dmuxai` in a project folder:
   `[[agents.custom]]` entry named `grok` replaces the built-in runner. The
   built-in grok runner takes no graph nodes unless you list `grok` in
   `[graph] allowed_runners`.
+- **Same agent, several conversations:** `[agents] max_sessions_per_agent`
+  (default 3, range 1..8) is how many conversations may run one agent at the
+  same time. At the limit a new conversation is told to wait or pick another
+  agent. An extra session that sits idle for 10 minutes is stopped; the
+  agent's startup session is not.
 
 To start from a commented config that lists the runners it detected:
 

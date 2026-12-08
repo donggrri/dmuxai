@@ -1793,6 +1793,96 @@ fn conversation_save_exit_code(error: &ConversationError) -> i32 {
 /// default 5 s connection timeout would only delay the exit.
 const SHORT_CLOSE_BUSY_TIMEOUT: Duration = Duration::from_millis(250);
 
+const EXTRA_SESSION_IDLE_LIMIT: Duration = Duration::from_secs(600);
+
+/// Running-turn identity (FR-4641). One agent may have a turn in several
+/// conversations; each one is a separate adapter session.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct TurnKey {
+    agent: Agent,
+    conversation_id: StoredConversationId,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionSlot {
+    Primary,
+    Extra,
+}
+
+enum SessionWorker {
+    Task(JoinHandle<()>),
+    Detached,
+}
+
+struct ExtraSession {
+    adapter: Box<dyn AgentAdapter>,
+    worker: SessionWorker,
+    idle_since: Option<Instant>,
+}
+
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+enum SessionOp {
+    SelectModel {
+        agent: Agent,
+        session_id: u64,
+        model: String,
+    },
+    SelectEffort {
+        agent: Agent,
+        session_id: u64,
+        effort: String,
+    },
+    Send {
+        agent: Agent,
+        session_id: u64,
+    },
+    RequestModels {
+        agent: Agent,
+        session_id: u64,
+    },
+    RequestStatus {
+        agent: Agent,
+        session_id: u64,
+    },
+    Cancel {
+        agent: Agent,
+        session_id: u64,
+    },
+}
+
+type SessionFactory = Arc<dyn Fn(Agent) -> (Box<dyn AgentAdapter>, SessionWorker) + Send + Sync>;
+
+struct ClosedAdapter {
+    agent: Agent,
+}
+
+impl AgentAdapter for ClosedAdapter {
+    fn agent(&self) -> Agent {
+        self.agent
+    }
+
+    fn send(&self, _request: AgentRequest) -> Result<(), AdapterError> {
+        Err(AdapterError::RuntimeStopped)
+    }
+
+    fn cancel(&self) -> Result<(), AdapterError> {
+        Ok(())
+    }
+
+    fn request_models(&self) -> Result<(), AdapterError> {
+        Err(AdapterError::RuntimeStopped)
+    }
+
+    fn select_model(&self, _model: String) -> Result<(), AdapterError> {
+        Ok(())
+    }
+
+    fn select_effort(&self, _effort: String) -> Result<(), AdapterError> {
+        Ok(())
+    }
+}
+
 pub struct App {
     exit: bool,
     stop: Arc<std::sync::atomic::AtomicBool>,
@@ -1804,11 +1894,11 @@ pub struct App {
     /// Transcript index of the user message of a graph step whose start the
     /// runner refused as busy; the retry reuses it instead of appending the
     /// same prompt again.
-    busy_retry_user_message: HashMap<Agent, usize>,
+    busy_retry_user_message: HashMap<TurnKey, usize>,
     /// Transcript index of the user message each agent's latest turn pushed
     /// (or reused). A busy refusal of that turn marks exactly this message for
     /// reuse, even when parallel steps on other runners pushed theirs after it.
-    turn_user_message: HashMap<Agent, usize>,
+    turn_user_message: HashMap<TurnKey, usize>,
     /// See [`DashboardPrompt`].
     dashboard_prompts: Vec<DashboardPrompt>,
     /// Last id handed to a dashboard prompt (`PromptAccepted::prompt_id`).
@@ -1822,13 +1912,26 @@ pub struct App {
     adapters: Vec<Box<dyn AgentAdapter>>,
     event_rx: mpsc::Receiver<AgentOutput>,
     workers: Vec<JoinHandle<()>>,
+    /// Sender retained so extra sessions publish on the same event channel (FR-4648).
+    event_tx: mpsc::Sender<AgentOutput>,
+    extra_sessions: HashMap<TurnKey, ExtraSession>,
+    session_slots: HashMap<TurnKey, SessionSlot>,
+    /// Conversation whose turn currently owns the primary adapter.
+    primary_running: HashMap<Agent, StoredConversationId>,
+    session_factory: SessionFactory,
+    #[cfg_attr(not(test), allow(dead_code))]
+    session_ops: Arc<Mutex<Vec<SessionOp>>>,
+    /// Conversation of the `AgentOutput` currently being applied.
+    turn_scope: Option<StoredConversationId>,
+    /// Model or effort changed while a session of this agent was running.
+    selection_sync_pending: HashSet<Agent>,
     engine: ConversationEngine,
     conversation_id: StoredConversationId,
     conversation_title: String,
     next_internal_turn_id: u64,
     /// Internal judge (and similar) turn ids whose adapter output must be dropped.
     retired_internal_turns: HashSet<String>,
-    active_turns: HashMap<Agent, ActiveTurn>,
+    active_turns: HashMap<TurnKey, ActiveTurn>,
     pub fallback_history: Vec<dmuxai::runner_fallback::FallbackRecord>,
     /// Handover state for the next submitted turn (SPEC-runner-fallback
     /// FR-2118, TC-2130). Consumed by the submit path so it can never leak into a
@@ -2031,7 +2134,7 @@ pub struct App {
     /// conversation database, per agent (FR-2140). Only the waiting of a save
     /// that failed counts, so a long turn is not punished by its own runtime
     /// and a save that follows a successful one gets the whole budget again.
-    conversation_save_waited: HashMap<Agent, Duration>,
+    conversation_save_waited: HashMap<TurnKey, Duration>,
     /// Conversation saves that failed after the retry budget (FR-2140).
     turn_save_failures: Vec<TurnSaveFailure>,
     /// Turn ids that already showed the "Could not save <agent> output" notice
@@ -2057,8 +2160,8 @@ pub struct App {
     doc_open_tickets: Option<Arc<Mutex<dmuxai::web::OpenTickets>>>,
     message_link_cache: MessageLinkCache,
     visible_chat_link_rows: Vec<Vec<ChatFileLink>>,
-    pub(crate) run_states: HashMap<Agent, RunState>,
-    busy_fallback_starts: Mutex<HashMap<Agent, (Instant, u64)>>,
+    pub(crate) run_states: HashMap<TurnKey, RunState>,
+    busy_fallback_starts: Mutex<HashMap<TurnKey, (Instant, u64)>>,
     pub(crate) injected_now: Option<Instant>,
     pub(crate) switch_pending: Option<PathBuf>,
     pub(crate) switch_ready: Option<PathBuf>,
@@ -2089,7 +2192,7 @@ pub struct App {
     headless_meta_sink: Option<HeadlessMetaSink>,
     headless_last_meta: HeadlessRunMeta,
     last_tool_progress_state: HashMap<(Agent, String), String>,
-    last_output_heartbeat_at: HashMap<Agent, Instant>,
+    last_output_heartbeat_at: HashMap<TurnKey, Instant>,
 }
 
 pub type ProgressSink = Box<dyn FnMut(&str) + Send>;
@@ -2193,6 +2296,668 @@ fn program_is_executable_os(
 }
 
 impl App {
+    fn clock(&self) -> Instant {
+        self.injected_now.unwrap_or_else(Instant::now)
+    }
+
+    fn turn_key_now(&self, agent: Agent) -> TurnKey {
+        let conversation_id = self
+            .turn_scope
+            .clone()
+            .unwrap_or_else(|| self.conversation_id.clone());
+        TurnKey {
+            agent,
+            conversation_id,
+        }
+    }
+
+    fn active_turn_for(&self, agent: Agent) -> Option<&ActiveTurn> {
+        if self.turn_scope.is_some() {
+            return self.active_turns.get(&self.turn_key_now(agent));
+        }
+        let here = TurnKey {
+            agent,
+            conversation_id: self.conversation_id.clone(),
+        };
+        if let Some(turn) = self.active_turns.get(&here) {
+            return Some(turn);
+        }
+        let mut found = None;
+        let mut count = 0;
+        for (key, turn) in &self.active_turns {
+            if key.agent == agent {
+                count += 1;
+                found = Some(turn);
+            }
+        }
+        if count == 1 { found } else { None }
+    }
+
+    fn active_turn_for_mut(&mut self, agent: Agent) -> Option<&mut ActiveTurn> {
+        let key = if self.turn_scope.is_some() {
+            self.turn_key_now(agent)
+        } else {
+            let here = TurnKey {
+                agent,
+                conversation_id: self.conversation_id.clone(),
+            };
+            if self.active_turns.contains_key(&here) {
+                here
+            } else {
+                let keys: Vec<TurnKey> = self
+                    .active_turns
+                    .keys()
+                    .filter(|key| key.agent == agent)
+                    .cloned()
+                    .collect();
+                if keys.len() == 1 {
+                    keys[0].clone()
+                } else {
+                    return None;
+                }
+            }
+        };
+        self.active_turns.get_mut(&key)
+    }
+
+    fn agent_has_turn(&self, agent: Agent) -> bool {
+        self.active_turns.keys().any(|key| key.agent == agent)
+    }
+
+    fn running_conversation_count(&self, agent: Agent) -> usize {
+        self.active_turns
+            .keys()
+            .filter(|key| key.agent == agent)
+            .count()
+    }
+
+    fn turn_busy_here(&self, agent: Agent) -> bool {
+        let here = TurnKey {
+            agent,
+            conversation_id: self.conversation_id.clone(),
+        };
+        if self.active_turns.contains_key(&here) {
+            return true;
+        }
+        self.busy_agents.contains(&agent) && !self.agent_has_turn(agent)
+    }
+
+    fn release_agent_busy(&mut self, agent: Agent) {
+        if !self.agent_has_turn(agent) {
+            self.busy_agents.remove(&agent);
+        }
+    }
+
+    fn session_cap_refusal(&self, agent: Agent) -> Option<String> {
+        if self.turn_busy_here(agent) {
+            return None;
+        }
+        let running = self.running_conversation_count(agent);
+        let limit = usize::from(self.settings.max_sessions_per_agent);
+        if running >= limit {
+            let runner_id = runner_name(agent);
+            Some(format!(
+                "agent '{runner_id}' already runs in {running} conversations (limit {limit}, [agents] max_sessions_per_agent); wait or pick another agent"
+            ))
+        } else {
+            None
+        }
+    }
+
+    /// A real (non-quiet) graph still owns the primary and blocks other sends.
+    fn graph_cross_conversation_block(&self, agent: Agent) -> Option<String> {
+        if self.quiet_graph_run || self.graph_session.is_none() {
+            return None;
+        }
+        let other = self.active_turns.iter().find(|(key, turn)| {
+            key.agent == agent
+                && key.conversation_id != self.conversation_id
+                && turn.graph_node_id.is_some()
+        })?;
+        let title = self.conversation_title_for(other.0.conversation_id.as_str());
+        let runner_id = runner_name(agent);
+        Some(format!(
+            "agent '{runner_id}' is running in another conversation ({title}); wait or pick another agent"
+        ))
+    }
+
+    fn refuse_parallel_submit(&mut self, agent: Agent, prompt: &str) -> bool {
+        if self.turn_busy_here(agent) {
+            self.input = prompt.to_owned();
+            self.push_system(format!(
+                "{agent} is busy; cancel the active turn before sending another prompt."
+            ));
+            return true;
+        }
+        if let Some(message) = self.graph_cross_conversation_block(agent) {
+            self.input = prompt.to_owned();
+            self.push_system(message);
+            return true;
+        }
+        if let Some(message) = self.session_cap_refusal(agent) {
+            self.input = prompt.to_owned();
+            self.push_system(message);
+            return true;
+        }
+        false
+    }
+
+    fn insert_active_turn(&mut self, agent: Agent, turn: ActiveTurn) {
+        let key = TurnKey {
+            agent,
+            conversation_id: turn.conversation_id.clone(),
+        };
+        let slot = self
+            .session_slots
+            .get(&key)
+            .copied()
+            .unwrap_or(SessionSlot::Primary);
+        self.session_slots.insert(key.clone(), slot);
+        match slot {
+            SessionSlot::Primary => {
+                self.primary_running
+                    .insert(agent, turn.conversation_id.clone());
+            }
+            SessionSlot::Extra => {
+                if let Some(extra) = self.extra_sessions.get_mut(&key) {
+                    extra.idle_since = None;
+                }
+            }
+        }
+        self.active_turns.insert(key, turn);
+    }
+
+    fn take_active_turn(&mut self, agent: Agent) -> Option<ActiveTurn> {
+        let key = if self.turn_scope.is_some() {
+            self.turn_key_now(agent)
+        } else {
+            let here = TurnKey {
+                agent,
+                conversation_id: self.conversation_id.clone(),
+            };
+            if self.active_turns.contains_key(&here) {
+                here
+            } else {
+                let keys: Vec<TurnKey> = self
+                    .active_turns
+                    .keys()
+                    .filter(|key| key.agent == agent)
+                    .cloned()
+                    .collect();
+                if keys.len() == 1 {
+                    keys[0].clone()
+                } else {
+                    return None;
+                }
+            }
+        };
+        let turn = self.active_turns.remove(&key)?;
+        self.mark_session_idle(agent, &turn.conversation_id);
+        if self.agent_has_turn(agent) {
+            self.busy_agents.insert(agent);
+        } else {
+            self.busy_agents.remove(&agent);
+        }
+        Some(turn)
+    }
+
+    fn mark_session_idle(&mut self, agent: Agent, conversation_id: &StoredConversationId) {
+        let key = TurnKey {
+            agent,
+            conversation_id: conversation_id.clone(),
+        };
+        if self.active_turns.contains_key(&key) {
+            return;
+        }
+        if self
+            .primary_running
+            .get(&agent)
+            .is_some_and(|id| id == conversation_id)
+        {
+            self.primary_running.remove(&agent);
+        }
+        let now = self.clock();
+        if let Some(extra) = self.extra_sessions.get_mut(&key) {
+            extra.idle_since = Some(now);
+        }
+        self.sync_pending_selection(agent, conversation_id);
+    }
+
+    fn configure_fresh_session(&self, agent: Agent, adapter: &dyn AgentAdapter) {
+        let Some(catalog) = self.model_catalogs.get(&agent) else {
+            return;
+        };
+        if let Some(model) = catalog.selected.clone() {
+            let _ = adapter.select_model(model);
+        }
+        if let Some(effort) = catalog.selected_effort.clone() {
+            let _ = adapter.select_effort(effort);
+        }
+    }
+
+    fn spawn_extra_session(&mut self, agent: Agent, conversation_id: &StoredConversationId) {
+        let key = TurnKey {
+            agent,
+            conversation_id: conversation_id.clone(),
+        };
+        let factory = Arc::clone(&self.session_factory);
+        let (adapter, worker) = factory(agent);
+        self.configure_fresh_session(agent, adapter.as_ref());
+        self.extra_sessions.insert(
+            key,
+            ExtraSession {
+                adapter,
+                worker,
+                idle_since: None,
+            },
+        );
+    }
+
+    fn bind_session_for_send(
+        &mut self,
+        agent: Agent,
+        conversation_id: &StoredConversationId,
+        force_primary: bool,
+    ) -> SessionSlot {
+        let key = TurnKey {
+            agent,
+            conversation_id: conversation_id.clone(),
+        };
+        if !force_primary && self.extra_sessions.contains_key(&key) {
+            if let Some(extra) = self.extra_sessions.get_mut(&key) {
+                extra.idle_since = None;
+            }
+            self.session_slots.insert(key, SessionSlot::Extra);
+            return SessionSlot::Extra;
+        }
+        let primary_free = match self.primary_running.get(&agent) {
+            None => true,
+            Some(id) => id == conversation_id,
+        };
+        if force_primary || primary_free {
+            self.session_slots.insert(key, SessionSlot::Primary);
+            self.primary_running.insert(agent, conversation_id.clone());
+            return SessionSlot::Primary;
+        }
+        self.spawn_extra_session(agent, conversation_id);
+        self.session_slots.insert(
+            TurnKey {
+                agent,
+                conversation_id: conversation_id.clone(),
+            },
+            SessionSlot::Extra,
+        );
+        SessionSlot::Extra
+    }
+
+    fn send_on_slot(
+        &self,
+        agent: Agent,
+        conversation_id: &StoredConversationId,
+        slot: SessionSlot,
+        request: AgentRequest,
+        graph_node: bool,
+    ) -> Result<(), AdapterError> {
+        let dispatch = |adapter: &dyn AgentAdapter| {
+            if graph_node {
+                adapter.send_graph_node(request.clone())
+            } else {
+                adapter.send(request.clone())
+            }
+        };
+        match slot {
+            SessionSlot::Primary => dispatch(self.adapters[adapter_index(agent)].as_ref()),
+            SessionSlot::Extra => {
+                let key = TurnKey {
+                    agent,
+                    conversation_id: conversation_id.clone(),
+                };
+                let Some(extra) = self.extra_sessions.get(&key) else {
+                    return Err(AdapterError::RuntimeStopped);
+                };
+                dispatch(extra.adapter.as_ref())
+            }
+        }
+    }
+
+    fn unbind_session_if_idle(&mut self, agent: Agent, conversation_id: &StoredConversationId) {
+        let key = TurnKey {
+            agent,
+            conversation_id: conversation_id.clone(),
+        };
+        if self.active_turns.contains_key(&key) {
+            return;
+        }
+        if self
+            .primary_running
+            .get(&agent)
+            .is_some_and(|id| id == conversation_id)
+        {
+            self.primary_running.remove(&agent);
+        }
+        let now = self.clock();
+        if let Some(extra) = self.extra_sessions.get_mut(&key) {
+            extra.idle_since = Some(now);
+        }
+    }
+
+    fn cancel_agent_session(&mut self, agent: Agent) -> Result<(), AdapterError> {
+        let key = TurnKey {
+            agent,
+            conversation_id: self.conversation_id.clone(),
+        };
+        match self.session_slots.get(&key).copied() {
+            Some(SessionSlot::Extra) => {
+                if let Some(extra) = self.extra_sessions.get(&key) {
+                    extra.adapter.cancel()
+                } else {
+                    Ok(())
+                }
+            }
+            _ => self.adapters[adapter_index(agent)].cancel(),
+        }
+    }
+
+    fn drop_extra_session(&mut self, key: &TurnKey) {
+        let Some(extra) = self.extra_sessions.remove(key) else {
+            return;
+        };
+        let _ = extra.adapter.cancel();
+        drop(extra.adapter);
+        if let SessionWorker::Task(handle) = extra.worker {
+            handle.abort();
+        }
+        self.session_slots.remove(key);
+    }
+
+    fn reap_idle_extra_sessions(&mut self) {
+        let now = self.clock();
+        let mut live = HashSet::new();
+        live.insert(self.conversation_id.as_str().to_owned());
+        if let Ok(cards) = self.engine.list() {
+            for card in cards {
+                live.insert(card.id.as_str().to_owned());
+            }
+        }
+        let drop_keys: Vec<TurnKey> = self
+            .extra_sessions
+            .iter()
+            .filter_map(|(key, extra)| {
+                if self.active_turns.contains_key(key) {
+                    return None;
+                }
+                let aged = extra.idle_since.is_some_and(|since| {
+                    now.saturating_duration_since(since) >= EXTRA_SESSION_IDLE_LIMIT
+                });
+                let gone = !live.contains(key.conversation_id.as_str());
+                if aged || gone {
+                    Some(key.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for key in drop_keys {
+            self.drop_extra_session(&key);
+        }
+    }
+
+    fn push_selection_to_idle_extras(&mut self, agent: Agent) {
+        let model = self
+            .model_catalogs
+            .get(&agent)
+            .and_then(|catalog| catalog.selected.clone());
+        let effort = self
+            .model_catalogs
+            .get(&agent)
+            .and_then(|catalog| catalog.selected_effort.clone());
+        let keys: Vec<TurnKey> = self
+            .extra_sessions
+            .keys()
+            .filter(|key| key.agent == agent)
+            .cloned()
+            .collect();
+        for key in keys {
+            if self.active_turns.contains_key(&key) {
+                self.selection_sync_pending.insert(agent);
+                continue;
+            }
+            if let Some(extra) = self.extra_sessions.get(&key) {
+                if let Some(model) = model.clone() {
+                    let _ = extra.adapter.select_model(model);
+                }
+                if let Some(effort) = effort.clone() {
+                    let _ = extra.adapter.select_effort(effort);
+                }
+            }
+        }
+    }
+
+    fn apply_model_selection(&mut self, agent: Agent, model: String) -> Result<(), AdapterError> {
+        if !self.primary_running.contains_key(&agent) {
+            self.adapters[adapter_index(agent)].select_model(model.clone())?;
+        } else {
+            self.selection_sync_pending.insert(agent);
+        }
+        if let Some(catalog) = self.model_catalogs.get_mut(&agent) {
+            catalog.selected = Some(model);
+        }
+        self.push_selection_to_idle_extras(agent);
+        Ok(())
+    }
+
+    fn apply_effort_selection(&mut self, agent: Agent, effort: String) -> Result<(), AdapterError> {
+        if !self.primary_running.contains_key(&agent) {
+            self.adapters[adapter_index(agent)].select_effort(effort.clone())?;
+        } else {
+            self.selection_sync_pending.insert(agent);
+        }
+        if let Some(catalog) = self.model_catalogs.get_mut(&agent) {
+            catalog.selected_effort = Some(effort);
+        }
+        self.push_selection_to_idle_extras(agent);
+        Ok(())
+    }
+
+    fn sync_pending_selection(&mut self, agent: Agent, conversation_id: &StoredConversationId) {
+        if !self.selection_sync_pending.contains(&agent) {
+            return;
+        }
+        let key = TurnKey {
+            agent,
+            conversation_id: conversation_id.clone(),
+        };
+        if self.active_turns.contains_key(&key) {
+            return;
+        }
+        let model = self
+            .model_catalogs
+            .get(&agent)
+            .and_then(|catalog| catalog.selected.clone());
+        let effort = self
+            .model_catalogs
+            .get(&agent)
+            .and_then(|catalog| catalog.selected_effort.clone());
+        let slot = self
+            .session_slots
+            .get(&key)
+            .copied()
+            .unwrap_or(SessionSlot::Primary);
+        match slot {
+            SessionSlot::Primary => {
+                if let Some(model) = model.clone() {
+                    let _ = self.adapters[adapter_index(agent)].select_model(model);
+                }
+                if let Some(effort) = effort.clone() {
+                    let _ = self.adapters[adapter_index(agent)].select_effort(effort);
+                }
+            }
+            SessionSlot::Extra => {
+                if let Some(extra) = self.extra_sessions.get(&key) {
+                    if let Some(model) = model.clone() {
+                        let _ = extra.adapter.select_model(model);
+                    }
+                    if let Some(effort) = effort {
+                        let _ = extra.adapter.select_effort(effort);
+                    }
+                }
+            }
+        }
+        let still_running = self.primary_running.contains_key(&agent)
+            || self
+                .extra_sessions
+                .keys()
+                .any(|key| key.agent == agent && self.active_turns.contains_key(key));
+        if !still_running {
+            self.selection_sync_pending.remove(&agent);
+        }
+    }
+
+    fn stored_run_state(&self, agent: Agent) -> Option<&RunState> {
+        let key = self.turn_key_now(agent);
+        if let Some(state) = self.run_states.get(&key) {
+            return Some(state);
+        }
+        if self.turn_scope.is_some() {
+            return None;
+        }
+        let mut found = None;
+        let mut count = 0;
+        for (candidate, state) in &self.run_states {
+            if candidate.agent == agent {
+                count += 1;
+                found = Some(state);
+            }
+        }
+        if count == 1 { found } else { None }
+    }
+
+    fn insert_run_state(&mut self, agent: Agent, state: RunState) {
+        let key = self.turn_key_now(agent);
+        self.run_states.insert(key, state);
+    }
+
+    #[cfg(test)]
+    fn remove_run_state(&mut self, agent: Agent) -> Option<RunState> {
+        let key = self.turn_key_now(agent);
+        if let Some(state) = self.run_states.remove(&key) {
+            return Some(state);
+        }
+        let keys: Vec<TurnKey> = self
+            .run_states
+            .keys()
+            .filter(|key| key.agent == agent)
+            .cloned()
+            .collect();
+        if keys.len() == 1 {
+            self.run_states.remove(&keys[0])
+        } else {
+            None
+        }
+    }
+
+    fn clear_busy_fallback(&self, agent: Agent) {
+        let key = self.turn_key_now(agent);
+        if let Ok(mut starts) = self.busy_fallback_starts.lock() {
+            starts.remove(&key);
+        }
+    }
+
+    fn remember_turn_user(&mut self, agent: Agent, index: usize) {
+        let key = self.turn_key_now(agent);
+        self.turn_user_message.insert(key, index);
+    }
+
+    fn turn_user_index(&self, agent: Agent) -> Option<usize> {
+        let key = self.turn_key_now(agent);
+        if let Some(index) = self.turn_user_message.get(&key).copied() {
+            return Some(index);
+        }
+        if self.turn_scope.is_some() {
+            return None;
+        }
+        let mut found = None;
+        let mut count = 0;
+        for (candidate, index) in &self.turn_user_message {
+            if candidate.agent == agent {
+                count += 1;
+                found = Some(*index);
+            }
+        }
+        if count == 1 { found } else { None }
+    }
+
+    fn take_busy_retry(&mut self, agent: Agent) -> Option<usize> {
+        let key = self.turn_key_now(agent);
+        if let Some(index) = self.busy_retry_user_message.remove(&key) {
+            return Some(index);
+        }
+        if self.turn_scope.is_some() {
+            return None;
+        }
+        let keys: Vec<TurnKey> = self
+            .busy_retry_user_message
+            .keys()
+            .filter(|key| key.agent == agent)
+            .cloned()
+            .collect();
+        if keys.len() == 1 {
+            self.busy_retry_user_message.remove(&keys[0])
+        } else {
+            None
+        }
+    }
+
+    fn remember_busy_retry(&mut self, agent: Agent, index: usize) {
+        let key = self.turn_key_now(agent);
+        self.busy_retry_user_message.insert(key, index);
+    }
+
+    fn has_busy_retry(&self, agent: Agent) -> bool {
+        let key = self.turn_key_now(agent);
+        self.busy_retry_user_message.contains_key(&key)
+            || (self.turn_scope.is_none()
+                && self
+                    .busy_retry_user_message
+                    .keys()
+                    .any(|candidate| candidate.agent == agent))
+    }
+
+    fn save_waited(&self, agent: Agent) -> Duration {
+        let key = self.turn_key_now(agent);
+        self.conversation_save_waited
+            .get(&key)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    fn add_save_waited(&mut self, agent: Agent, waited: Duration) {
+        let key = self.turn_key_now(agent);
+        *self.conversation_save_waited.entry(key).or_default() += waited;
+    }
+
+    fn clear_save_waited(&mut self, agent: Agent) {
+        let key = self.turn_key_now(agent);
+        self.conversation_save_waited.remove(&key);
+    }
+
+    fn note_output_heartbeat(&mut self, agent: Agent, now: Instant) -> bool {
+        let key = self.turn_key_now(agent);
+        let should = match self.last_output_heartbeat_at.get(&key) {
+            None => true,
+            Some(last) => now.duration_since(*last) >= Duration::from_secs(30),
+        };
+        if should {
+            self.last_output_heartbeat_at.insert(key, now);
+        }
+        should
+    }
+
+    fn clear_output_heartbeat(&mut self, agent: Agent) {
+        let key = self.turn_key_now(agent);
+        self.last_output_heartbeat_at.remove(&key);
+    }
+
     pub fn set_progress_sink(&mut self, sink: ProgressSink) {
         self.progress_sink = Some(sink);
     }
@@ -2630,7 +3395,9 @@ impl App {
             adapters.push(adapter);
             workers.push(worker);
         }
-        drop(event_tx);
+        let factory_tx = event_tx.clone();
+        let factory_root = workspace_root.clone();
+        let factory_cursor = cursor_config.clone();
 
         let mut app = Self::with_runtime(
             adapters,
@@ -2642,6 +3409,22 @@ impl App {
             mcp_servers,
             mcp_warnings.clone(),
         )?;
+        app.event_tx = event_tx;
+        app.session_factory = Arc::new(move |agent| {
+            let (adapter, worker) = match agent {
+                Agent::Codex => spawn_codex_adapter(factory_tx.clone(), factory_root.clone()),
+                Agent::Cursor => spawn_cursor_adapter(
+                    factory_tx.clone(),
+                    factory_root.clone(),
+                    factory_cursor.clone(),
+                ),
+                Agent::Agy => spawn_agy_adapter(factory_tx.clone(), factory_root.clone()),
+                Agent::Custom(index) => {
+                    spawn_custom_adapter(index, factory_tx.clone(), factory_root.clone())
+                }
+            };
+            (adapter, SessionWorker::Task(worker))
+        });
         for warning in mcp_warnings {
             app.push_startup_notice(warning);
         }
@@ -2680,6 +3463,7 @@ impl App {
             .as_ref()
             .map(|config| dmuxai::memory::MemoryHandle::from_config(config, &workspace_root));
         let mcp_registry = Arc::new(McpRegistry::new(mcp_servers, mcp_warnings));
+        let (event_tx, _session_rx) = event_channel();
         let cursor_config_model = Self::configured_cursor_model(&settings);
         let mut app = Self {
             memory,
@@ -2713,6 +3497,16 @@ impl App {
             adapters,
             event_rx,
             workers,
+            event_tx,
+            extra_sessions: HashMap::new(),
+            session_slots: HashMap::new(),
+            primary_running: HashMap::new(),
+            session_factory: Arc::new(|agent| {
+                (Box::new(ClosedAdapter { agent }), SessionWorker::Detached)
+            }),
+            session_ops: Arc::new(Mutex::new(Vec::new())),
+            turn_scope: None,
+            selection_sync_pending: HashSet::new(),
             engine,
             conversation_id: snapshot.id.clone(),
             conversation_title: snapshot.title.clone(),
@@ -3010,25 +3804,26 @@ impl App {
     }
 
     pub fn run_state(&self, agent: Agent) -> RunState {
-        if let Some(state) = self.run_states.get(&agent) {
-            state.clone()
-        } else if self.busy_agents.contains(&agent) {
+        if let Some(state) = self.stored_run_state(agent) {
+            return state.clone();
+        }
+        let busy_here = self.turn_busy_here(agent)
+            || (self.busy_agents.contains(&agent) && self.running_conversation_count(agent) == 0);
+        if busy_here {
+            let key = self.turn_key_now(agent);
+            let node = self.active_graph_node_for_agent(agent);
+            let started = self.injected_now.unwrap_or_else(Instant::now);
             let mut starts = self.busy_fallback_starts.lock().unwrap();
-            let (started_at, started_at_ms) = *starts.entry(agent).or_insert_with(|| {
-                (
-                    self.injected_now.unwrap_or_else(Instant::now),
-                    unix_ms_now(),
-                )
-            });
+            let (started_at, started_at_ms) = *starts
+                .entry(key)
+                .or_insert_with(|| (started, unix_ms_now()));
             RunState::Running {
                 started_at,
                 started_at_ms,
-                node: self.active_graph_node_for_agent(agent),
+                node,
             }
         } else {
-            if let Ok(mut starts) = self.busy_fallback_starts.lock() {
-                starts.remove(&agent);
-            }
+            self.clear_busy_fallback(agent);
             RunState::Idle
         }
     }
@@ -3036,10 +3831,9 @@ impl App {
     /// Moves `agent` from `Running` to its terminal run state (FR-820/822),
     /// keeping the start time and node of the run that just ended.
     fn end_run_state(&mut self, agent: Agent, success: bool, cancelled: bool) {
-        if let Ok(mut starts) = self.busy_fallback_starts.lock() {
-            starts.remove(&agent);
-        }
-        let (started_at_ms, duration, node) = match self.run_states.get(&agent) {
+        self.clear_busy_fallback(agent);
+        let key = self.turn_key_now(agent);
+        let (started_at_ms, duration, node) = match self.run_states.get(&key) {
             Some(RunState::Running {
                 started_at,
                 started_at_ms,
@@ -3074,7 +3868,7 @@ impl App {
                 node,
             }
         };
-        self.run_states.insert(agent, end_state);
+        self.run_states.insert(key, end_state);
     }
 
     pub fn reduced_motion(&self) -> bool {
@@ -3100,6 +3894,7 @@ impl App {
     }
 
     pub fn tick(&mut self) -> bool {
+        self.reap_idle_extra_sessions();
         for adapter in &self.adapters {
             let _ = adapter.tick();
         }
@@ -3220,6 +4015,21 @@ impl App {
     pub async fn shutdown(&mut self) {
         // Dropping every command sender closes each actor's receiver. Each
         // actor then cleans up the child/process task it exclusively owns.
+        let extras: Vec<ExtraSession> = self
+            .extra_sessions
+            .drain()
+            .map(|(_, extra)| extra)
+            .collect();
+        for extra in extras {
+            let _ = extra.adapter.cancel();
+            drop(extra.adapter);
+            if let SessionWorker::Task(mut worker) = extra.worker
+                && timeout(Duration::from_secs(2), &mut worker).await.is_err()
+            {
+                worker.abort();
+                let _ = worker.await;
+            }
+        }
         self.adapters.clear();
         for mut worker in self.workers.drain(..) {
             if timeout(Duration::from_secs(2), &mut worker).await.is_err() {
@@ -3437,14 +4247,6 @@ impl App {
 
         // A follow-up sent while a run is active waits in the queue and starts
         // on its own once the run ends (see `flush_followup_queue`).
-        if let Some(active) = self.active_turns.get(&target_agent)
-            && active.conversation_id.as_str() != self.conversation_id.as_str()
-        {
-            let title = self.conversation_title_for(active.conversation_id.as_str());
-            return Err(RunTodoError::Busy(format!(
-                "agent '{runner_id}' is running in another conversation ({title}); wait or pick another agent"
-            )));
-        }
 
         if allow_queue && queued_id.is_none() && !display_is_slash && self.followup_should_queue() {
             if let Some(mode_str) = mode.as_ref().map(|s| s.trim()).filter(|s| !s.is_empty()) {
@@ -3472,7 +4274,16 @@ impl App {
         // works, exactly like typing them in the TUI (SPEC-dashboard-parity FR-783).
         // The typed text decides: a route turns a prompt into `/plan …` or
         // `/direct …`, which is still a prompt and still waits for the agent.
-        if !display_is_slash && self.busy_agents.contains(&target_agent) {
+        if let Some(message) = self.graph_cross_conversation_block(target_agent) {
+            return Err(RunTodoError::Busy(message));
+        }
+        if let Some(message) = self.session_cap_refusal(target_agent) {
+            return Err(RunTodoError::Busy(message));
+        }
+
+        // Slash commands (except the `//` escape) are allowed while the agent
+        // works, exactly like typing them in the TUI (SPEC-dashboard-parity FR-783).
+        if !display_is_slash && self.turn_busy_here(target_agent) {
             return Err(RunTodoError::Busy(format!("agent '{runner_id}' is busy")));
         }
 
@@ -3595,7 +4406,7 @@ impl App {
         }
         self.busy_agents
             .iter()
-            .any(|agent| !self.active_turns.contains_key(agent))
+            .any(|agent| !self.agent_has_turn(*agent))
     }
 
     fn conversation_title_for(&self, conversation_id: &str) -> String {
@@ -4004,8 +4815,7 @@ impl App {
             }
             _ => model.to_owned(),
         };
-        self.adapters[adapter_index(agent)]
-            .select_model(selected.clone())
+        self.apply_model_selection(agent, selected.clone())
             .map_err(|error| error.to_string())?;
         self.quiet_model_echo.insert(agent, selected.clone());
         if let Some(catalog) = self.model_catalogs.get_mut(&agent) {
@@ -4033,13 +4843,7 @@ impl App {
         if !options.is_empty() && !options.iter().any(|option| option == effort) {
             return;
         }
-        if self.adapters[adapter_index(agent)]
-            .select_effort(effort.to_owned())
-            .is_ok()
-            && let Some(catalog) = self.model_catalogs.get_mut(&agent)
-        {
-            catalog.selected_effort = Some(effort.to_owned());
-        }
+        let _ = self.apply_effort_selection(agent, effort.to_owned());
     }
 
     /// Restores a task's saved picker state on select (FR-2322). Empty settings
@@ -4700,7 +5504,7 @@ impl App {
             }
             SessionCommand::SelectModel { agent, model } => {
                 let target = self.resolve_dashboard_agent(agent.as_deref())?;
-                if self.busy_agents.contains(&target) {
+                if self.turn_busy_here(target) {
                     return Err(RunTodoError::Busy(format!(
                         "Finish or cancel the {target} turn before changing models."
                     )));
@@ -4715,7 +5519,6 @@ impl App {
                         model.trim()
                     )));
                 };
-                let index = adapter_index(target);
                 self.quiet_model_echo.remove(&target);
                 // Same Cursor model pin as the TUI picker (SPEC-cursor-model-pin).
                 if target == Agent::Cursor
@@ -4729,14 +5532,15 @@ impl App {
                         info.label,
                         dmuxai::model_policy::ALLOWED_MODEL
                     ));
-                    let _ = self.adapters[index]
-                        .select_model(dmuxai::model_policy::ALLOWED_MODEL.to_owned());
                     if let Some(catalog) = self.model_catalogs.get_mut(&target) {
                         catalog.selected = Some(dmuxai::model_policy::ALLOWED_MODEL.to_owned());
                     }
+                    let _ = self.apply_model_selection(
+                        target,
+                        dmuxai::model_policy::ALLOWED_MODEL.to_owned(),
+                    );
                 } else {
-                    self.adapters[index]
-                        .select_model(info.id.clone())
+                    self.apply_model_selection(target, info.id.clone())
                         .map_err(|error| {
                             RunTodoError::Invalid(format!(
                                 "Could not select {} for {target}: {error}",
@@ -4757,7 +5561,7 @@ impl App {
                         "Reasoning effort is available for Codex only.".to_owned(),
                     ));
                 }
-                if self.busy_agents.contains(&target) {
+                if self.turn_busy_here(target) {
                     return Err(RunTodoError::Busy(
                         "Finish or cancel the Codex turn before changing effort.".to_owned(),
                     ));
@@ -4773,8 +5577,7 @@ impl App {
                         "effort '{effort}' is not offered by the selected model"
                     )));
                 }
-                self.adapters[adapter_index(target)]
-                    .select_effort(effort.clone())
+                self.apply_effort_selection(target, effort.clone())
                     .map_err(|error| {
                         RunTodoError::Invalid(format!(
                             "Could not select Codex effort {effort}: {error}"
@@ -4913,6 +5716,11 @@ impl App {
     fn drain_agent_events(&mut self) -> DrainEventsOutcome {
         let mut outcome = DrainEventsOutcome::default();
         while let Ok(mut output) = self.event_rx.try_recv() {
+            let previous_scope = self.turn_scope.clone();
+            self.turn_scope = output
+                .conversation_id
+                .as_ref()
+                .map(|id| StoredConversationId::new(id.as_str()));
             self.attach_model_catalog_hint(&mut output);
             self.feed_progress_sink(&output);
             self.maybe_emit_activity_event(&output);
@@ -4937,6 +5745,7 @@ impl App {
                     outcome.completed = true;
                 }
             }
+            self.turn_scope = previous_scope;
         }
         outcome
     }
@@ -4982,7 +5791,7 @@ impl App {
             return;
         };
         let runner = self.agent_runner_name(output.agent);
-        let active = self.active_turns.get(&output.agent).cloned();
+        let active = self.active_turn_for(output.agent).cloned();
         let task = active
             .as_ref()
             .map(|a| a.conversation_id.as_str().to_owned())
@@ -5047,12 +5856,8 @@ impl App {
             }
             AgentEvent::TextDelta(text) => {
                 let now = std::time::Instant::now();
-                let should_heartbeat = match self.last_output_heartbeat_at.get(&output.agent) {
-                    None => true,
-                    Some(last) => now.duration_since(*last) >= std::time::Duration::from_secs(30),
-                };
+                let should_heartbeat = self.note_output_heartbeat(output.agent, now);
                 if should_heartbeat {
-                    self.last_output_heartbeat_at.insert(output.agent, now);
                     let msg = crate::progress::sanitize_text_summary(
                         text,
                         crate::progress::MAX_SUMMARY_CHARS,
@@ -5074,12 +5879,12 @@ impl App {
             AgentEvent::Started => {
                 self.last_tool_progress_state
                     .retain(|(agent, _), _| *agent != output.agent);
-                self.last_output_heartbeat_at.remove(&output.agent);
+                self.clear_output_heartbeat(output.agent);
             }
             AgentEvent::Completed | AgentEvent::Cancelled | AgentEvent::Error(_) => {
                 self.last_tool_progress_state
                     .retain(|(agent, _), _| *agent != output.agent);
-                self.last_output_heartbeat_at.remove(&output.agent);
+                self.clear_output_heartbeat(output.agent);
             }
             _ => {}
         }
@@ -5104,8 +5909,7 @@ impl App {
                 return;
             }
             if let Some(hint) = self
-                .active_turns
-                .get(&output.agent)
+                .active_turn_for(output.agent)
                 .and_then(|turn| turn.model_catalog_hint.clone())
             {
                 // Re-verify against the catalog as currently known: never attach
@@ -5155,11 +5959,7 @@ impl App {
     /// event.
     fn conversation_save_budget_left(&mut self, agent: Agent) -> Duration {
         let budget = self.conversation_save_budget;
-        let waited = self
-            .conversation_save_waited
-            .get(&agent)
-            .copied()
-            .unwrap_or_default();
+        let waited = self.save_waited(agent);
         budget.saturating_sub(waited)
     }
 
@@ -5192,13 +5992,23 @@ impl App {
         if matches!(&saved, Err(ConversationError::Busy(_))) {
             // The wait for a locked database counts against the budget of the
             // turn: the save path must not block once per event.
-            let waited = self.conversation_save_waited.entry(agent).or_default();
-            *waited += started.elapsed();
+            self.add_save_waited(agent, started.elapsed());
         }
         saved.map(|_| ())
     }
 
-    fn apply_agent_output(&mut self, mut output: AgentOutput) -> bool {
+    fn apply_agent_output(&mut self, output: AgentOutput) -> bool {
+        let previous_scope = self.turn_scope.clone();
+        self.turn_scope = output
+            .conversation_id
+            .as_ref()
+            .map(|id| StoredConversationId::new(id.as_str()));
+        let changed = self.apply_agent_output_inner(output);
+        self.turn_scope = previous_scope;
+        changed
+    }
+
+    fn apply_agent_output_inner(&mut self, mut output: AgentOutput) -> bool {
         self.attach_model_catalog_hint(&mut output);
         if self.in_fanout_run {
             let leg_event = match (&output.conversation_id, &output.turn_id) {
@@ -5231,8 +6041,8 @@ impl App {
                     output.event,
                     AgentEvent::Completed | AgentEvent::Error(_) | AgentEvent::Cancelled
                 ) {
-                    self.busy_agents.remove(&output.agent);
-                    self.active_turns.remove(&output.agent);
+                    self.release_agent_busy(output.agent);
+                    self.take_active_turn(output.agent);
                 }
                 return true;
             }
@@ -5262,7 +6072,7 @@ impl App {
 
         match (&output.conversation_id, &output.turn_id) {
             (Some(conversation_id), Some(turn_id)) => {
-                let Some(active) = self.active_turns.get(&output.agent) else {
+                let Some(active) = self.active_turn_for(output.agent) else {
                     return false;
                 };
                 if active.conversation_id.as_str() != conversation_id.as_str()
@@ -5422,8 +6232,7 @@ impl App {
             return false;
         }
         let Some(retry) = self
-            .active_turns
-            .get(&agent)
+            .active_turn_for(agent)
             .and_then(|active| active.retry_fresh_request.clone())
         else {
             return false;
@@ -5442,14 +6251,19 @@ impl App {
         }
         let is_graph = self.active_graph_node_for_agent(agent).is_some();
         let retry = self.prepare_outbound(retry);
-        let send_result = if is_graph {
-            self.adapters[adapter_index(agent)].send_graph_node(retry.clone())
-        } else {
-            self.adapters[adapter_index(agent)].send(retry.clone())
-        };
+        let conversation_id = StoredConversationId::new(retry.conversation_id.as_str());
+        let slot = self
+            .session_slots
+            .get(&TurnKey {
+                agent,
+                conversation_id: conversation_id.clone(),
+            })
+            .copied()
+            .unwrap_or(SessionSlot::Primary);
+        let send_result = self.send_on_slot(agent, &conversation_id, slot, retry, is_graph);
         match send_result {
             Ok(()) => {
-                if let Some(active) = self.active_turns.get_mut(&agent) {
+                if let Some(active) = self.active_turn_for_mut(agent) {
                     // Only one fresh retry per turn.
                     active.retry_fresh_request = None;
                 }
@@ -5489,7 +6303,7 @@ impl App {
         else {
             return false;
         };
-        let Some(active) = self.active_turns.get(&agent).cloned() else {
+        let Some(active) = self.active_turn_for(agent).cloned() else {
             return false;
         };
 
@@ -5666,8 +6480,8 @@ impl App {
 
             // The failed runner must not block the target: the chain may hand
             // the turn to the same runner with another model.
-            self.busy_agents.remove(&agent);
-            let removed_active = self.active_turns.remove(&agent);
+            self.release_agent_busy(agent);
+            let removed_active = self.take_active_turn(agent);
             // The conversation engine refuses a second turn for the same runner
             // while the failed turn is still running, so a same-runner handover
             // has to finish the failed turn before the new one starts.
@@ -5694,7 +6508,7 @@ impl App {
                     chain.record(record.clone());
                     // The target turn continues this chain: its copy must carry
                     // the record of this hop too.
-                    if let Some(new_active) = self.active_turns.get_mut(&new_agent)
+                    if let Some(new_active) = self.active_turn_for_mut(new_agent)
                         && let Some(new_chain) = new_active.fallback_chain.as_mut()
                     {
                         new_chain.record(record.clone());
@@ -5722,7 +6536,7 @@ impl App {
                     // The target did not start: restore the state and try the
                     // next target (FR-2132 / TC-2132).
                     if let Some(old) = removed_active {
-                        self.active_turns.insert(agent, old);
+                        self.insert_active_turn(agent, old);
                     }
                     self.busy_agents.insert(agent);
                     self.selected = selected_before;
@@ -5972,12 +6786,12 @@ impl App {
             let message = Some(Self::truncate_agent_lifecycle_message(err.to_string()));
             self.emit_agent_lifecycle(agent, "error", message, Some(err.kind.as_str().to_owned()));
         }
-        self.agent_lifecycle.remove(&agent);
-        self.busy_agents.remove(&agent);
-        self.session_conversations = None;
-        if let Ok(mut starts) = self.busy_fallback_starts.lock() {
-            starts.remove(&agent);
+        if !self.agent_has_turn(agent) {
+            self.agent_lifecycle.remove(&agent);
         }
+        self.release_agent_busy(agent);
+        self.session_conversations = None;
+        self.clear_busy_fallback(agent);
         self.activities.remove(&agent);
         self.end_run_state(agent, false, false);
         let output_text = self.last_agent_output_text(agent);
@@ -6617,7 +7431,7 @@ impl App {
 
     fn open_model_picker(&mut self) {
         let agent = self.adapters[self.selected].agent();
-        if self.busy_agents.contains(&agent) {
+        if self.turn_busy_here(agent) {
             self.messages.push(Message::new(
                 Role::System,
                 format!("Finish or cancel the {agent} turn before changing models."),
@@ -6705,10 +7519,6 @@ impl App {
                     return;
                 };
                 let agent = picker.agent;
-                let adapter_index = Agent::all()
-                    .iter()
-                    .position(|candidate| *candidate == agent)
-                    .expect("picker agent belongs to Agent::all()");
                 self.quiet_model_echo.remove(&agent);
                 if agent == Agent::Cursor
                     && let Err(error) = dmuxai::model_policy::validate_model_for_runner(
@@ -6721,8 +7531,10 @@ impl App {
                         model.label,
                         dmuxai::model_policy::ALLOWED_MODEL
                     ));
-                    let _ = self.adapters[adapter_index]
-                        .select_model(dmuxai::model_policy::ALLOWED_MODEL.to_owned());
+                    let _ = self.apply_model_selection(
+                        agent,
+                        dmuxai::model_policy::ALLOWED_MODEL.to_owned(),
+                    );
                     let catalog = self
                         .model_catalogs
                         .get_mut(&agent)
@@ -6731,7 +7543,7 @@ impl App {
                     self.persist_task_settings();
                     return;
                 }
-                match self.adapters[adapter_index].select_model(model.id.clone()) {
+                match self.apply_model_selection(agent, model.id.clone()) {
                     Ok(()) => {
                         let catalog = self
                             .model_catalogs
@@ -6770,7 +7582,7 @@ impl App {
             self.push_system("Reasoning effort is available for Codex only.");
             return;
         }
-        if self.busy_agents.contains(&agent) {
+        if self.turn_busy_here(agent) {
             self.push_system("Finish or cancel the Codex turn before changing effort.");
             return;
         }
@@ -6812,7 +7624,7 @@ impl App {
             }
             KeyCode::Enter if !options.is_empty() => {
                 let effort = options[picker.cursor].clone();
-                match self.adapters[adapter_index(agent)].select_effort(effort.clone()) {
+                match self.apply_effort_selection(agent, effort.clone()) {
                     Ok(()) => {
                         self.effort_picker = None;
                         if let Some(catalog) = self.model_catalogs.get_mut(&agent) {
@@ -7238,11 +8050,7 @@ impl App {
                 return;
             }
             let agent = self.adapters[self.selected].agent();
-            if self.busy_agents.contains(&agent) {
-                self.input = prompt;
-                self.push_system(format!(
-                    "{agent} is busy; cancel the active turn before sending another prompt."
-                ));
+            if self.refuse_parallel_submit(agent, &prompt) {
                 return;
             }
             self.begin_user_prompt_turn();
@@ -7345,7 +8153,7 @@ impl App {
             .map(|fallback| fallback.original_prompt.clone())
             .unwrap_or_else(|| prompt.clone());
         let fallback_display_text = pending_display_text.clone();
-        if self.busy_agents.contains(&agent) {
+        if self.turn_busy_here(agent) {
             if restore_input_on_failure {
                 self.input = Self::restored_input_text(&prompt, pending_display_text.as_deref());
             }
@@ -7354,6 +8162,22 @@ impl App {
             ));
             self.clear_pending_turn_policy();
             return Err(RunTodoError::Busy(format!("{agent} is busy")));
+        }
+        if let Some(message) = self.graph_cross_conversation_block(agent) {
+            if restore_input_on_failure {
+                self.input = prompt.clone();
+            }
+            self.push_system(message.clone());
+            self.clear_pending_turn_policy();
+            return Err(RunTodoError::Busy(message));
+        }
+        if let Some(message) = self.session_cap_refusal(agent) {
+            if restore_input_on_failure {
+                self.input = prompt.clone();
+            }
+            self.push_system(message.clone());
+            self.clear_pending_turn_policy();
+            return Err(RunTodoError::Busy(message));
         }
 
         if !allow_defer && self.pending_summary.is_some() {
@@ -7399,8 +8223,11 @@ impl App {
                         if let Some(catalog) = self.model_catalogs.get_mut(&agent) {
                             catalog.selected = Some(dmuxai::model_policy::ALLOWED_MODEL.to_owned());
                         }
-                        let _ = self.adapters[adapter_index]
-                            .select_model(dmuxai::model_policy::ALLOWED_MODEL.to_owned());
+                        if !self.primary_running.contains_key(&agent) {
+                            let _ = self.adapters[adapter_index]
+                                .select_model(dmuxai::model_policy::ALLOWED_MODEL.to_owned());
+                        }
+                        self.push_selection_to_idle_extras(agent);
                     }
                 }
                 None => {
@@ -7409,7 +8236,10 @@ impl App {
                     if let Some(catalog) = self.model_catalogs.get_mut(&agent) {
                         catalog.selected = Some(model.clone());
                     }
-                    let _ = self.adapters[adapter_index].select_model(model);
+                    if !self.primary_running.contains_key(&agent) {
+                        let _ = self.adapters[adapter_index].select_model(model);
+                    }
+                    self.push_selection_to_idle_extras(agent);
                 }
             }
         }
@@ -7517,7 +8347,10 @@ impl App {
         };
         let fanout_worktree = self
             .active_turns
-            .get(&agent)
+            .get(&TurnKey {
+                agent,
+                conversation_id: self.conversation_id.clone(),
+            })
             .and_then(|active| active.fanout_worktree.clone());
         let mut adapter_request = adapter_request(
             request,
@@ -7667,12 +8500,16 @@ impl App {
         };
 
         let is_graph = self.active_graph_node_for_agent(agent).is_some();
+        let force_primary = (is_graph && !self.quiet_graph_run) || self.in_fanout_run;
         let adapter_request = self.prepare_outbound(adapter_request);
-        let send_result = if is_graph {
-            self.adapters[adapter_index].send_graph_node(adapter_request)
-        } else {
-            self.adapters[adapter_index].send(adapter_request)
-        };
+        let slot = self.bind_session_for_send(agent, &stored_conversation_id, force_primary);
+        let send_result = self.send_on_slot(
+            agent,
+            &stored_conversation_id,
+            slot,
+            adapter_request,
+            is_graph,
+        );
         let shown_text = pending_display_text
             .clone()
             .filter(|t| !t.trim().is_empty())
@@ -7695,7 +8532,7 @@ impl App {
             .collect();
         // A retried graph step whose first start was refused as busy already
         // has its user message in the transcript; reuse it (no duplicate).
-        let reuse = self.busy_retry_user_message.remove(&agent).filter(|index| {
+        let reuse = self.take_busy_retry(agent).filter(|index| {
             self.messages.get(*index).is_some_and(|message| {
                 matches!(message.role, Role::User) && message.content == user_message.content
             })
@@ -7710,7 +8547,7 @@ impl App {
                 self.messages.len() - 1
             }
         };
-        self.turn_user_message.insert(agent, user_index);
+        self.remember_turn_user(agent, user_index);
         self.note_user_message_posted(user_index);
         match send_result {
             Ok(()) => {
@@ -7743,7 +8580,7 @@ impl App {
                         *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(scan);
                     });
                 }
-                self.active_turns.insert(
+                self.insert_active_turn(
                     agent,
                     ActiveTurn {
                         conversation_id: stored_conversation_id.clone(),
@@ -7763,7 +8600,7 @@ impl App {
                 );
                 // FR-2140: the next turn starts with a fresh busy-retry budget
                 // and no longer carries the previous turn's save failures.
-                self.conversation_save_waited.remove(&agent);
+                self.clear_save_waited(agent);
                 self.turn_save_failures
                     .retain(|failure| failure.agent != agent);
                 self.conversation_turn_ids
@@ -7773,7 +8610,7 @@ impl App {
                 self.busy_agents.insert(agent);
                 self.session_conversations = None;
                 let node = self.active_graph_node_for_agent(agent);
-                self.run_states.insert(
+                self.insert_run_state(
                     agent,
                     RunState::Running {
                         started_at: Instant::now(),
@@ -7794,6 +8631,7 @@ impl App {
                 Ok(stored_turn_id)
             }
             Err(error) => {
+                self.unbind_session_if_idle(agent, &stored_conversation_id);
                 self.pending_prompt_application = None;
                 self.clear_pending_turn_policy();
                 let failed = TurnOutput {
@@ -7830,8 +8668,15 @@ impl App {
             return;
         }
         let from_deferred = from_deferred.is_some();
-        let selected_has_turn =
-            self.busy_agents.contains(&agent) || self.active_turns.contains_key(&agent);
+        if !from_deferred
+            && !self.turn_busy_here(agent)
+            && self.agent_has_turn(agent)
+            && self.pending_plan.as_ref().map(|pending| pending.agent) != Some(agent)
+            && self.pending_triage.as_ref().map(|pending| pending.agent) != Some(agent)
+        {
+            return;
+        }
+        let selected_has_turn = self.turn_busy_here(agent);
         // SPEC-grill-interview FR-3909: Esc / Ctrl+C on a waiting interview cancels it.
         if !selected_has_turn
             && self.pending_plan.is_none()
@@ -7853,13 +8698,11 @@ impl App {
         }
         let triage_agent = self.pending_triage.as_ref().map(|pending| pending.agent);
         let plan_agent = self.pending_plan.as_ref().map(|pending| pending.agent);
-        let was_tracking = self.busy_agents.contains(&agent)
-            || self.active_turns.contains_key(&agent)
-            || triage_agent == Some(agent)
-            || plan_agent == Some(agent);
+        let was_tracking =
+            self.turn_busy_here(agent) || triage_agent == Some(agent) || plan_agent == Some(agent);
 
         if !from_deferred
-            && let Err(error) = self.adapters[self.selected].cancel()
+            && let Err(error) = self.cancel_agent_session(agent)
             && was_tracking
         {
             self.messages.push(Message::new(
@@ -7876,7 +8719,7 @@ impl App {
                 return;
             };
             self.retire_internal_turn(pending.agent, pending.turn_id.as_str(), false);
-            self.busy_agents.remove(&plan_agent);
+            self.release_agent_busy(plan_agent);
             self.activities.remove(&plan_agent);
             self.end_run_state(plan_agent, false, true);
             if pending.edit_previous_json.is_some() {
@@ -7915,7 +8758,7 @@ impl App {
             let Some(pending) = self.pending_triage.take() else {
                 return;
             };
-            self.busy_agents.remove(&agent);
+            self.release_agent_busy(agent);
             self.activities.remove(&agent);
             self.end_run_state(agent, false, true);
             self.record_pending_triage_io(&pending, false);
@@ -7964,7 +8807,7 @@ impl App {
             // Record the terminal status before dropping the active turn. A later
             // adapter `Cancelled` then finds no match and cannot add a second line.
             // Summary runs are busy without an active turn and keep their own notice.
-            if let Some(active) = self.active_turns.get(&agent).cloned() {
+            if let Some(active) = self.active_turn_for(agent).cloned() {
                 let stored_output = TurnOutput {
                     conversation_id: active.conversation_id.clone(),
                     turn_id: active.turn_id.clone(),
@@ -8045,7 +8888,7 @@ impl App {
         self.cursor_session_maybe_read_only = true;
         for adapter in &self.adapters {
             let agent = adapter.agent();
-            if self.active_turns.contains_key(&agent) {
+            if self.agent_has_turn(agent) {
                 continue;
             }
             let _ = adapter.reset();
@@ -8057,8 +8900,10 @@ impl App {
         self.graph_node_details.clear();
         // Keep graph node mappings for runners still mid-turn (possibly in another
         // conversation) so graph completion still runs when they finish (FR-1625).
+        let running_agents: HashSet<Agent> =
+            self.active_turns.keys().map(|key| key.agent).collect();
         self.graph_agent_nodes
-            .retain(|agent, _| self.active_turns.contains_key(agent));
+            .retain(|agent, _| running_agents.contains(agent));
         self.clear_graph_defer_state();
         self.messages.clear();
         self.turn_user_message.clear();
@@ -8273,7 +9118,7 @@ impl App {
         match self.adapters[slot].send(self.prepare_outbound(request)) {
             Ok(()) => {
                 self.busy_agents.insert(agent);
-                self.run_states.insert(
+                self.insert_run_state(
                     agent,
                     RunState::Running {
                         started_at: Instant::now(),
@@ -8327,7 +9172,7 @@ impl App {
                         return false;
                     };
                     let _ = self.adapters[adapter_index(pending.agent)].cancel();
-                    self.busy_agents.remove(&pending.agent);
+                    self.release_agent_busy(pending.agent);
                     self.activities.remove(&pending.agent);
                     self.end_run_state(pending.agent, false, false);
                     if let Some(deferred) = pending.deferred {
@@ -8348,7 +9193,7 @@ impl App {
                 let Some(pending) = self.pending_summary.take() else {
                     return false;
                 };
-                self.busy_agents.remove(&pending.agent);
+                self.release_agent_busy(pending.agent);
                 self.activities.remove(&pending.agent);
                 self.end_run_state(pending.agent, true, false);
                 let visible = pending.conversation_id == self.conversation_id;
@@ -8393,7 +9238,7 @@ impl App {
                 let Some(pending) = self.pending_summary.take() else {
                     return false;
                 };
-                self.busy_agents.remove(&pending.agent);
+                self.release_agent_busy(pending.agent);
                 self.activities.remove(&pending.agent);
                 let cancelled = matches!(output.event, AgentEvent::Cancelled);
                 self.end_run_state(pending.agent, false, cancelled);
@@ -8503,7 +9348,7 @@ impl App {
                 let now = Instant::now();
                 let started_at_ms = unix_ms_now();
                 self.busy_agents.insert(agent);
-                self.run_states.insert(
+                self.insert_run_state(
                     agent,
                     RunState::Running {
                         started_at: now,
@@ -8559,7 +9404,7 @@ impl App {
                         return false;
                     };
                     self.retire_internal_turn(pending.agent, pending.turn_id.as_str(), true);
-                    self.busy_agents.remove(&pending.agent);
+                    self.release_agent_busy(pending.agent);
                     self.activities.remove(&pending.agent);
                     self.end_run_state(pending.agent, false, false);
                     let elapsed_ms = pending.started.elapsed().as_millis() as u64;
@@ -8581,7 +9426,7 @@ impl App {
                 let Some(pending) = self.pending_triage.take() else {
                     return false;
                 };
-                self.busy_agents.remove(&pending.agent);
+                self.release_agent_busy(pending.agent);
                 self.activities.remove(&pending.agent);
                 self.end_run_state(pending.agent, true, false);
                 let elapsed_ms = pending.started.elapsed().as_millis() as u64;
@@ -8630,13 +9475,13 @@ impl App {
                     return false;
                 };
                 if Self::internal_turn_busy_error(&output.event).is_some() {
-                    self.busy_agents.remove(&pending.agent);
+                    self.release_agent_busy(pending.agent);
                     self.activities.remove(&pending.agent);
                     self.end_run_state(pending.agent, false, false);
                     self.defer_internal_turn(DeferredInternalTurn::Triage(pending));
                     return true;
                 }
-                self.busy_agents.remove(&pending.agent);
+                self.release_agent_busy(pending.agent);
                 self.activities.remove(&pending.agent);
                 self.end_run_state(pending.agent, false, false);
                 let elapsed_ms = pending.started.elapsed().as_millis() as u64;
@@ -9864,11 +10709,7 @@ impl App {
             self.push_system("Another conversation summary is already running.");
             return;
         }
-        if self.busy_agents.contains(&agent) {
-            self.input = prompt;
-            self.push_system(format!(
-                "{agent} is busy; cancel the active turn before sending another prompt."
-            ));
+        if self.refuse_parallel_submit(agent, &prompt) {
             return;
         }
         self.set_title_if_untitled_local(&prompt);
@@ -9918,11 +10759,7 @@ impl App {
             self.push_system("Another conversation summary is already running.");
             return;
         }
-        if self.busy_agents.contains(&agent) {
-            self.input = shown;
-            self.push_system(format!(
-                "{agent} is busy; cancel the active turn before sending another prompt."
-            ));
+        if self.refuse_parallel_submit(agent, &shown) {
             return;
         }
         self.set_title_if_untitled_local(&shown);
@@ -10976,7 +11813,7 @@ impl App {
                 let now = Instant::now();
                 let started_at_ms = unix_ms_now();
                 self.busy_agents.insert(agent);
-                self.run_states.insert(
+                self.insert_run_state(
                     agent,
                     RunState::Running {
                         started_at: now,
@@ -11331,7 +12168,7 @@ impl App {
                         return false;
                     };
                     self.retire_internal_turn(pending.agent, pending.turn_id.as_str(), true);
-                    self.busy_agents.remove(&pending.agent);
+                    self.release_agent_busy(pending.agent);
                     self.activities.remove(&pending.agent);
                     self.end_run_state(pending.agent, false, false);
                     self.record_pending_plan_io(&pending, false);
@@ -11372,7 +12209,7 @@ impl App {
                     return false;
                 };
                 self.retire_internal_turn(pending.agent, pending.turn_id.as_str(), false);
-                self.busy_agents.remove(&pending.agent);
+                self.release_agent_busy(pending.agent);
                 self.activities.remove(&pending.agent);
                 self.end_run_state(pending.agent, true, false);
                 if let Some(doc_write) = pending.doc_write.as_ref() {
@@ -11544,14 +12381,14 @@ impl App {
                     return false;
                 };
                 if Self::internal_turn_busy_error(&output.event).is_some() {
-                    self.busy_agents.remove(&pending.agent);
+                    self.release_agent_busy(pending.agent);
                     self.activities.remove(&pending.agent);
                     self.end_run_state(pending.agent, false, false);
                     self.defer_internal_turn(DeferredInternalTurn::Plan(pending));
                     return true;
                 }
                 self.retire_internal_turn(pending.agent, pending.turn_id.as_str(), false);
-                self.busy_agents.remove(&pending.agent);
+                self.release_agent_busy(pending.agent);
                 self.activities.remove(&pending.agent);
                 self.end_run_state(pending.agent, false, false);
                 let detail = match output.event {
@@ -11612,7 +12449,7 @@ impl App {
             return;
         };
         self.retire_internal_turn(pending.agent, pending.turn_id.as_str(), true);
-        self.busy_agents.remove(&pending.agent);
+        self.release_agent_busy(pending.agent);
         self.activities.remove(&pending.agent);
         self.end_run_state(pending.agent, false, false);
         self.record_pending_plan_io(&pending, false);
@@ -12045,7 +12882,7 @@ impl App {
                 ));
                 let now = Instant::now();
                 self.busy_agents.insert(agent);
-                self.run_states.insert(
+                self.insert_run_state(
                     agent,
                     RunState::Running {
                         started_at: now,
@@ -12267,7 +13104,7 @@ impl App {
         match self.adapters[index].send(self.prepare_outbound(request)) {
             Ok(()) => {
                 self.busy_agents.insert(pending.agent);
-                self.run_states.insert(
+                self.insert_run_state(
                     pending.agent,
                     RunState::Running {
                         started_at: now,
@@ -12317,7 +13154,7 @@ impl App {
         match self.adapters[index].send(self.prepare_outbound(request)) {
             Ok(()) => {
                 self.busy_agents.insert(pending.agent);
-                self.run_states.insert(
+                self.insert_run_state(
                     pending.agent,
                     RunState::Running {
                         started_at: now,
@@ -12356,7 +13193,7 @@ impl App {
         match self.adapters[index].send(self.prepare_outbound(request)) {
             Ok(()) => {
                 self.busy_agents.insert(pending.agent);
-                self.run_states.insert(
+                self.insert_run_state(
                     pending.agent,
                     RunState::Running {
                         started_at: now,
@@ -12854,7 +13691,7 @@ impl App {
                         return false;
                     };
                     self.retire_internal_turn(pending.agent, pending.turn_id.as_str(), true);
-                    self.busy_agents.remove(&pending.agent);
+                    self.release_agent_busy(pending.agent);
                     self.activities.remove(&pending.agent);
                     self.end_run_state(pending.agent, false, false);
                     self.finish_replan_rejected(pending, "buffer overflow".to_owned(), true);
@@ -12868,7 +13705,7 @@ impl App {
                     return false;
                 };
                 self.retire_internal_turn(pending.agent, pending.turn_id.as_str(), false);
-                self.busy_agents.remove(&pending.agent);
+                self.release_agent_busy(pending.agent);
                 self.activities.remove(&pending.agent);
                 self.end_run_state(pending.agent, true, false);
                 match parse_replan(pending.buffer.as_str()) {
@@ -12930,14 +13767,14 @@ impl App {
                     return false;
                 };
                 if Self::internal_turn_busy_error(&output.event).is_some() {
-                    self.busy_agents.remove(&pending.agent);
+                    self.release_agent_busy(pending.agent);
                     self.activities.remove(&pending.agent);
                     self.end_run_state(pending.agent, false, false);
                     self.defer_internal_turn(DeferredInternalTurn::Replan(pending));
                     return true;
                 }
                 self.retire_internal_turn(pending.agent, pending.turn_id.as_str(), false);
-                self.busy_agents.remove(&pending.agent);
+                self.release_agent_busy(pending.agent);
                 self.activities.remove(&pending.agent);
                 self.end_run_state(pending.agent, false, false);
                 let message = match output.event {
@@ -12971,7 +13808,7 @@ impl App {
             return;
         };
         self.retire_internal_turn(pending.agent, pending.turn_id.as_str(), true);
-        self.busy_agents.remove(&pending.agent);
+        self.release_agent_busy(pending.agent);
         self.activities.remove(&pending.agent);
         self.end_run_state(pending.agent, false, false);
         self.finish_replan_rejected(pending, "timeout".to_owned(), true);
@@ -13059,13 +13896,19 @@ impl App {
         conversation_id: &str,
         run: &GraphRun,
     ) {
-        self.graph_agent_nodes.remove(&agent);
-        self.quiet_graph_run = false;
-        if self
+        let live_here = self
             .graph_session
             .as_ref()
-            .is_some_and(|session| session.run().conversation_id == conversation_id)
-        {
+            .is_some_and(|session| session.run().conversation_id == conversation_id);
+        // Another conversation may still be running this agent on the live graph.
+        // Dropping the map or the quiet flag would steal that session.
+        if live_here || !self.agent_has_turn(agent) {
+            self.graph_agent_nodes.remove(&agent);
+            if !self.agent_has_turn(agent) {
+                self.quiet_graph_run = false;
+            }
+        }
+        if live_here {
             self.graph_session = None;
             self.graph_assignment_line.clear();
             self.busy_retry_user_message.clear();
@@ -13830,7 +14673,7 @@ impl App {
             return;
         };
         self.retire_internal_turn(pending.agent, pending.turn_id.as_str(), true);
-        self.busy_agents.remove(&pending.agent);
+        self.release_agent_busy(pending.agent);
         self.activities.remove(&pending.agent);
         self.end_run_state(pending.agent, false, false);
         let elapsed_ms = pending.started.elapsed().as_millis() as u64;
@@ -13871,9 +14714,9 @@ impl App {
             AgentEvent::Started => {
                 self.busy_agents.insert(agent);
                 self.streaming_messages.remove(&agent);
-                if !matches!(self.run_states.get(&agent), Some(RunState::Running { .. })) {
+                if !matches!(self.stored_run_state(agent), Some(RunState::Running { .. })) {
                     let node = self.active_graph_node_for_agent(agent);
-                    self.run_states.insert(
+                    self.insert_run_state(
                         agent,
                         RunState::Running {
                             started_at: Instant::now(),
@@ -14097,7 +14940,7 @@ impl App {
     }
 
     fn buffer_offscreen_live_event(&mut self, agent: Agent, event: AgentEvent) {
-        let Some(turn) = self.active_turns.get_mut(&agent) else {
+        let Some(turn) = self.active_turn_for_mut(agent) else {
             return;
         };
         match event {
@@ -14260,16 +15103,16 @@ impl App {
             }
         }
 
-        for (agent, turn) in self.active_turns.iter_mut() {
+        for (key, turn) in self.active_turns.iter_mut() {
             if turn.conversation_id.as_str() == conversation_id.as_str() {
                 turn.offscreen_activity.clear();
-                if !self.turn_user_message.contains_key(agent)
+                if !self.turn_user_message.contains_key(key)
                     && let Some(user_idx) = self
                         .messages
                         .iter()
                         .rposition(|message| matches!(message.role, Role::User))
                 {
-                    self.turn_user_message.insert(*agent, user_idx);
+                    self.turn_user_message.insert(key.clone(), user_idx);
                 }
             }
         }
@@ -14356,13 +15199,14 @@ impl App {
                 self.emit_agent_lifecycle(agent, "error", message, error_kind);
             }
         }
-        self.agent_lifecycle.remove(&agent);
-        self.busy_agents.remove(&agent);
+        self.release_agent_busy(agent);
         self.session_conversations = None;
-        if let Ok(mut starts) = self.busy_fallback_starts.lock() {
-            starts.remove(&agent);
+        self.clear_busy_fallback(agent);
+        if self.turn_scope.is_some() && self.turn_scope.as_ref() != Some(&self.conversation_id) {
+            // A background turn must not wipe the displayed conversation's rows.
+        } else {
+            self.activities.remove(&agent);
         }
-        self.activities.remove(&agent);
         self.end_run_state(agent, success, is_cancelled);
         let output_text = self.last_agent_output_text(agent);
         self.note_skill_interview_turn_end(agent, success, error_string.as_deref(), &output_text);
@@ -14377,10 +15221,13 @@ impl App {
         let output_message_id = self
             .last_agent_output_index(agent)
             .map(|index| format!("{}:{index}", self.conversation_id.as_str()));
-        let active_turn = self.active_turns.remove(&agent);
+        let active_turn = self.take_active_turn(agent);
+        if !self.agent_has_turn(agent) {
+            self.agent_lifecycle.remove(&agent);
+        }
         // FR-2140: the turn is over, so the next one starts with a fresh
         // busy-retry budget for its conversation saves.
-        self.conversation_save_waited.remove(&agent);
+        self.clear_save_waited(agent);
         if let Some(active) = active_turn.as_ref()
             && active.conversation_id.as_str() != self.conversation_id.as_str()
             && !active.offscreen_activity.is_empty()
@@ -14394,8 +15241,11 @@ impl App {
         let finished_conversation = active_turn
             .as_ref()
             .map(|active| active.conversation_id.clone());
-        self.streaming_messages.remove(&agent);
-        self.tool_messages.remove(&agent);
+        let finished_here = finished_conversation.as_ref() == Some(&self.conversation_id);
+        if finished_here {
+            self.streaming_messages.remove(&agent);
+            self.tool_messages.remove(&agent);
+        }
         let graph_node_id = active_turn
             .as_ref()
             .and_then(|active| active.graph_node_id.clone());
@@ -14441,7 +15291,24 @@ impl App {
         let background_graph_turn = finished_conversation
             .as_ref()
             .is_some_and(|id| id.as_str() != self.conversation_id.as_str());
-        if let Some(node_id) = self.graph_agent_nodes.remove(&agent) {
+        let mapped_node = self.graph_agent_nodes.get(&agent).cloned();
+        // Node ids repeat across runs (`step-1`). Keep the map when it names a
+        // different node, or when another live turn of this agent owns the
+        // current graph and happens to use the same id.
+        let other_owns_live_graph = self.active_turns.iter().any(|(other, turn)| {
+            other.agent == agent
+                && finished_conversation
+                    .as_ref()
+                    .is_some_and(|id| other.conversation_id.as_str() != id.as_str())
+                && graph_node_id.is_some()
+                && turn.graph_node_id == graph_node_id
+                && self.graph_session.as_ref().is_some_and(|session| {
+                    session.run().conversation_id == other.conversation_id.as_str()
+                })
+        });
+        let keep_other_node =
+            (mapped_node.is_some() && mapped_node != graph_node_id) || other_owns_live_graph;
+        if !keep_other_node && let Some(node_id) = self.graph_agent_nodes.remove(&agent) {
             if background_graph_turn {
                 if let Some(conversation_id) = finished_conversation.as_ref() {
                     self.complete_background_graph_node(
@@ -14463,8 +15330,8 @@ impl App {
                 self.defer_graph_node_start(agent, assignment);
                 // This agent's own turn message, not just the newest user
                 // message (a parallel step may have pushed one since).
-                if let Some(index) = self.turn_user_message.get(&agent).copied() {
-                    self.busy_retry_user_message.insert(agent, index);
+                if let Some(index) = self.turn_user_index(agent) {
+                    self.remember_busy_retry(agent, index);
                 }
                 return;
             } else if !success && is_cancelled {
@@ -14647,7 +15514,7 @@ impl App {
     fn cancel_active_replan_turn(&mut self) {
         if let Some(pending) = self.pending_replan.take() {
             self.retire_internal_turn(pending.agent, pending.turn_id.as_str(), true);
-            self.busy_agents.remove(&pending.agent);
+            self.release_agent_busy(pending.agent);
             self.activities.remove(&pending.agent);
             self.end_run_state(pending.agent, false, false);
         }
@@ -14832,7 +15699,7 @@ impl App {
                         .map(|(agent, _node_id)| agent)
                         .collect();
                     for agent in agents {
-                        if let Some(active) = self.active_turns.remove(&agent) {
+                        if let Some(active) = self.take_active_turn(agent) {
                             let stored_output = TurnOutput {
                                 conversation_id: active.conversation_id,
                                 turn_id: active.turn_id,
@@ -14841,7 +15708,7 @@ impl App {
                             };
                             let _ = self.engine.record_turn_outputs(&[stored_output]);
                         }
-                        self.busy_agents.remove(&agent);
+                        self.release_agent_busy(agent);
                         self.streaming_messages.remove(&agent);
                         self.activities.remove(&agent);
                         self.tool_messages.remove(&agent);
@@ -14882,9 +15749,14 @@ impl App {
                         self.set_headless_last_graph_id(graph_id);
                     }
                     self.clear_graph_defer_state();
-                    for (agent, _node_id) in self.graph_agent_nodes.drain() {
+                    let drained_agents: Vec<Agent> = self
+                        .graph_agent_nodes
+                        .drain()
+                        .map(|(agent, _)| agent)
+                        .collect();
+                    for agent in drained_agents {
                         let _ = self.adapters[adapter_index(agent)].cancel();
-                        if let Some(active) = self.active_turns.remove(&agent) {
+                        if let Some(active) = self.take_active_turn(agent) {
                             let stored_output = TurnOutput {
                                 conversation_id: active.conversation_id,
                                 turn_id: active.turn_id,
@@ -14893,7 +15765,7 @@ impl App {
                             };
                             let _ = self.engine.record_turn_outputs(&[stored_output]);
                         }
-                        self.busy_agents.remove(&agent);
+                        self.release_agent_busy(agent);
                         self.streaming_messages.remove(&agent);
                         self.activities.remove(&agent);
                         self.tool_messages.remove(&agent);
@@ -14935,9 +15807,14 @@ impl App {
                         self.set_headless_last_graph_id(graph_id);
                     }
                     self.clear_graph_defer_state();
-                    for (agent, _node_id) in self.graph_agent_nodes.drain() {
+                    let drained_agents: Vec<Agent> = self
+                        .graph_agent_nodes
+                        .drain()
+                        .map(|(agent, _)| agent)
+                        .collect();
+                    for agent in drained_agents {
                         let _ = self.adapters[adapter_index(agent)].cancel();
-                        if let Some(active) = self.active_turns.remove(&agent) {
+                        if let Some(active) = self.take_active_turn(agent) {
                             let stored_output = TurnOutput {
                                 conversation_id: active.conversation_id,
                                 turn_id: active.turn_id,
@@ -14946,7 +15823,7 @@ impl App {
                             };
                             let _ = self.engine.record_turn_outputs(&[stored_output]);
                         }
-                        self.busy_agents.remove(&agent);
+                        self.release_agent_busy(agent);
                         self.streaming_messages.remove(&agent);
                         self.activities.remove(&agent);
                         self.tool_messages.remove(&agent);
@@ -15019,7 +15896,30 @@ impl App {
     }
 
     fn active_graph_node_for_agent(&self, agent: Agent) -> Option<String> {
-        self.graph_agent_nodes.get(&agent).cloned()
+        let key = self.turn_key_now(agent);
+        if let Some(turn) = self.active_turns.get(&key) {
+            return turn.graph_node_id.clone();
+        }
+        // The map entry is the node being started when no turn of the live
+        // graph owns it yet (start_graph_node inserts it before try_submit).
+        // Node ids repeat across runs (`step-1`), so another conversation's
+        // turn only owns the map when it is that live graph's conversation.
+        let mapped = self.graph_agent_nodes.get(&agent).cloned()?;
+        let session_conv = self
+            .graph_session
+            .as_ref()
+            .map(|session| session.run().conversation_id.clone());
+        let owned_by_live_other = self.active_turns.iter().any(|(other, turn)| {
+            other.agent == agent
+                && other.conversation_id.as_str() != key.conversation_id.as_str()
+                && turn.graph_node_id.as_deref() == Some(mapped.as_str())
+                && session_conv.as_deref() == Some(other.conversation_id.as_str())
+        });
+        if owned_by_live_other {
+            None
+        } else {
+            Some(mapped)
+        }
     }
 
     fn clear_graph_defer_state(&mut self) {
@@ -15032,7 +15932,7 @@ impl App {
     /// busy refusal (the refusal is then only a TUI notice).
     fn busy_retry_pending(&self, agent: Agent) -> bool {
         self.graph_session.is_some()
-            && self.busy_retry_user_message.contains_key(&agent)
+            && self.has_busy_retry(agent)
             && self.graph_defer.has_queued(agent)
     }
 
@@ -17292,7 +18192,7 @@ impl App {
             Ok(()) => {
                 let started_ms = unix_ms_now();
                 self.busy_agents.insert(agent);
-                self.run_states.insert(
+                self.insert_run_state(
                     agent,
                     RunState::Running {
                         started_at: Instant::now(),
@@ -17361,7 +18261,7 @@ impl App {
         let Some(pending) = self.pending_plugin_author.take() else {
             return;
         };
-        self.busy_agents.remove(&pending.agent);
+        self.release_agent_busy(pending.agent);
         self.activities.remove(&pending.agent);
         let cancelled = matches!(outcome.as_ref(), Err(error) if error == "cancelled");
         self.end_run_state(pending.agent, outcome.is_ok(), cancelled);
@@ -17687,7 +18587,7 @@ impl App {
         let Some(hub) = self.dashboard.clone() else {
             return;
         };
-        let Some(active) = self.active_turns.get(&agent).cloned() else {
+        let Some(active) = self.active_turn_for(agent).cloned() else {
             return;
         };
         let runner = self.agent_runner_name(agent);
@@ -19044,7 +19944,7 @@ impl App {
             );
         }
         self.busy_agents.insert(agent);
-        self.active_turns.insert(
+        self.insert_active_turn(
             agent,
             ActiveTurn {
                 conversation_id: leg_conversation_id.clone(),
@@ -19393,8 +20293,8 @@ impl App {
                             }
                             self.in_fanout_run = false;
                             self.fanout_trackers.clear();
-                            self.busy_agents.remove(&agent);
-                            self.active_turns.remove(&agent);
+                            self.release_agent_busy(agent);
+                            self.take_active_turn(agent);
                             if let Some(meta) = fanout_judge.as_mut() {
                                 meta.duration_ms = judge_started.elapsed().as_millis() as u64;
                                 meta.model = track.model.clone().or(meta.model.clone());
@@ -20964,8 +21864,7 @@ impl App {
                 && let RunState::Running { started_at, .. } = self.run_state(agent)
             {
                 let is_current = self
-                    .active_turns
-                    .get(&agent)
+                    .active_turn_for(agent)
                     .map(|at| at.conversation_id.as_str() == self.conversation_id.as_str())
                     .unwrap_or(true);
                 if is_current {
@@ -23410,12 +24309,14 @@ mod tests {
     }
     struct RecordingAdapter {
         agent: Agent,
+        session_id: u64,
         sent: SentRequests,
         cancelled: CancelRequests,
         fail_send: bool,
         fail_select_model: bool,
         unsupported_modes: Vec<TurnPolicy>,
         selected_models: SelectedModels,
+        ops: Arc<Mutex<Vec<SessionOp>>>,
     }
 
     impl AgentAdapter for RecordingAdapter {
@@ -23430,16 +24331,28 @@ mod tests {
             if self.unsupported_modes.contains(&request.policy) {
                 return Err(AdapterError::Unsupported);
             }
+            self.ops.lock().unwrap().push(SessionOp::Send {
+                agent: self.agent,
+                session_id: self.session_id,
+            });
             self.sent.lock().unwrap().push((self.agent, request));
             Ok(())
         }
 
         fn cancel(&self) -> Result<(), AdapterError> {
+            self.ops.lock().unwrap().push(SessionOp::Cancel {
+                agent: self.agent,
+                session_id: self.session_id,
+            });
             self.cancelled.lock().unwrap().push(self.agent);
             Ok(())
         }
 
         fn request_models(&self) -> Result<(), AdapterError> {
+            self.ops.lock().unwrap().push(SessionOp::RequestModels {
+                agent: self.agent,
+                session_id: self.session_id,
+            });
             Ok(())
         }
 
@@ -23447,6 +24360,11 @@ mod tests {
             if self.fail_select_model {
                 return Err(AdapterError::Unsupported);
             }
+            self.ops.lock().unwrap().push(SessionOp::SelectModel {
+                agent: self.agent,
+                session_id: self.session_id,
+                model: model.clone(),
+            });
             self.selected_models
                 .lock()
                 .unwrap()
@@ -23454,9 +24372,84 @@ mod tests {
             Ok(())
         }
 
-        fn select_effort(&self, _effort: String) -> Result<(), AdapterError> {
+        fn select_effort(&self, effort: String) -> Result<(), AdapterError> {
+            self.ops.lock().unwrap().push(SessionOp::SelectEffort {
+                agent: self.agent,
+                session_id: self.session_id,
+                effort,
+            });
             Ok(())
         }
+
+        fn request_status(&self) -> Result<(), AdapterError> {
+            self.ops.lock().unwrap().push(SessionOp::RequestStatus {
+                agent: self.agent,
+                session_id: self.session_id,
+            });
+            // Match the trait default so /status still surfaces a notice in tests.
+            Err(AdapterError::Unsupported)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn recording_adapter(
+        agent: Agent,
+        session_id: u64,
+        sent: &SentRequests,
+        cancelled: &CancelRequests,
+        selected_models: &SelectedModels,
+        ops: &Arc<Mutex<Vec<SessionOp>>>,
+        fail_send: bool,
+        fail_select_model: bool,
+        unsupported_modes: Vec<TurnPolicy>,
+    ) -> RecordingAdapter {
+        RecordingAdapter {
+            agent,
+            session_id,
+            sent: Arc::clone(sent),
+            cancelled: Arc::clone(cancelled),
+            fail_send,
+            fail_select_model,
+            unsupported_modes,
+            selected_models: Arc::clone(selected_models),
+            ops: Arc::clone(ops),
+        }
+    }
+
+    fn install_recording_factory(
+        app: &mut App,
+        sent: &SentRequests,
+        cancelled: &CancelRequests,
+        selected_models: &SelectedModels,
+        failing_agent: Option<Agent>,
+        failing_select_model: Option<Agent>,
+        unsupported: &[(Agent, TurnPolicy)],
+    ) {
+        let ops = Arc::clone(&app.session_ops);
+        let next_id = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1));
+        let sent = Arc::clone(sent);
+        let cancelled = Arc::clone(cancelled);
+        let selected_models = Arc::clone(selected_models);
+        let unsupported = unsupported.to_vec();
+        app.session_factory = Arc::new(move |agent| {
+            let session_id = next_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let adapter = recording_adapter(
+                agent,
+                session_id,
+                &sent,
+                &cancelled,
+                &selected_models,
+                &ops,
+                failing_agent == Some(agent),
+                failing_select_model == Some(agent),
+                unsupported
+                    .iter()
+                    .filter(|(candidate, _)| *candidate == agent)
+                    .map(|(_, mode)| *mode)
+                    .collect(),
+            );
+            (Box::new(adapter), SessionWorker::Detached)
+        });
     }
 
     static TEST_STATE_DIR: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
@@ -23541,18 +24534,21 @@ mod tests {
         let sent = Arc::new(Mutex::new(Vec::new()));
         let cancelled = Arc::new(Mutex::new(Vec::new()));
         let selected_models = Arc::new(Mutex::new(Vec::new()));
+        let ops = Arc::new(Mutex::new(Vec::new()));
         let adapters = Agent::all()
             .into_iter()
             .map(|agent| {
-                Box::new(RecordingAdapter {
+                Box::new(recording_adapter(
                     agent,
-                    sent: Arc::clone(&sent),
-                    cancelled: Arc::clone(&cancelled),
-                    fail_send: failing_agent == Some(agent),
-                    fail_select_model: failing_select_model == Some(agent),
-                    unsupported_modes: Vec::new(),
-                    selected_models: Arc::clone(&selected_models),
-                }) as Box<dyn AgentAdapter>
+                    0,
+                    &sent,
+                    &cancelled,
+                    &selected_models,
+                    &ops,
+                    failing_agent == Some(agent),
+                    failing_select_model == Some(agent),
+                    Vec::new(),
+                )) as Box<dyn AgentAdapter>
             })
             .collect();
         let (event_tx, event_rx) = event_channel();
@@ -23569,6 +24565,16 @@ mod tests {
             Vec::new(),
         )
         .unwrap();
+        app.session_ops = ops;
+        install_recording_factory(
+            &mut app,
+            &sent,
+            &cancelled,
+            &selected_models,
+            failing_agent,
+            failing_select_model,
+            &[],
+        );
         // Most unit tests were authored with Codex as the implicit active runner.
         app.selected = adapter_index(Agent::Codex);
         app.color_enabled = true;
@@ -23599,18 +24605,21 @@ mod tests {
         let sent = Arc::new(Mutex::new(Vec::new()));
         let cancelled = Arc::new(Mutex::new(Vec::new()));
         let selected_models = Arc::new(Mutex::new(Vec::new()));
+        let ops = Arc::new(Mutex::new(Vec::new()));
         let adapters = Agent::all()
             .into_iter()
             .map(|agent| {
-                Box::new(RecordingAdapter {
+                Box::new(recording_adapter(
                     agent,
-                    sent: Arc::clone(&sent),
-                    cancelled: Arc::clone(&cancelled),
-                    fail_send: false,
-                    fail_select_model: false,
-                    unsupported_modes: Vec::new(),
-                    selected_models: Arc::clone(&selected_models),
-                }) as Box<dyn AgentAdapter>
+                    0,
+                    &sent,
+                    &cancelled,
+                    &selected_models,
+                    &ops,
+                    false,
+                    false,
+                    Vec::new(),
+                )) as Box<dyn AgentAdapter>
             })
             .collect();
         let (event_tx, event_rx) = event_channel();
@@ -23626,6 +24635,17 @@ mod tests {
             Vec::new(),
         )
         .unwrap();
+        app.session_ops = Arc::clone(&ops);
+        app.event_tx = event_tx.clone();
+        install_recording_factory(
+            &mut app,
+            &sent,
+            &cancelled,
+            &selected_models,
+            None,
+            None,
+            &[],
+        );
         app.selected = adapter_index(Agent::Codex);
         app.color_enabled = true;
         app.skip_judge_for_tests = true;
@@ -23656,22 +24676,25 @@ mod tests {
         let sent = Arc::new(Mutex::new(Vec::new()));
         let cancelled = Arc::new(Mutex::new(Vec::new()));
         let selected_models = Arc::new(Mutex::new(Vec::new()));
+        let ops = Arc::new(Mutex::new(Vec::new()));
         let adapters = Agent::all()
             .into_iter()
             .map(|agent| {
-                Box::new(RecordingAdapter {
-                    fail_select_model: false,
+                Box::new(recording_adapter(
                     agent,
-                    sent: Arc::clone(&sent),
-                    cancelled: Arc::clone(&cancelled),
-                    fail_send: false,
-                    unsupported_modes: unsupported
+                    0,
+                    &sent,
+                    &cancelled,
+                    &selected_models,
+                    &ops,
+                    false,
+                    false,
+                    unsupported
                         .iter()
                         .filter(|(candidate, _)| *candidate == agent)
                         .map(|(_, mode)| *mode)
                         .collect(),
-                    selected_models: Arc::clone(&selected_models),
-                }) as Box<dyn AgentAdapter>
+                )) as Box<dyn AgentAdapter>
             })
             .collect();
         let (event_tx, event_rx) = event_channel();
@@ -23687,6 +24710,16 @@ mod tests {
             Vec::new(),
         )
         .unwrap();
+        app.session_ops = ops;
+        install_recording_factory(
+            &mut app,
+            &sent,
+            &cancelled,
+            &selected_models,
+            None,
+            None,
+            unsupported,
+        );
         app.selected = adapter_index(Agent::Codex);
         PlanGateHarness {
             app,
@@ -24473,7 +25506,7 @@ mod tests {
         complete_sent_graph_turn(&mut app, &sent, 0);
         let (agent, request) = sent.lock().unwrap()[1].clone();
         assert!(app.apply_agent_output(busy_refusal(agent, &request)));
-        assert!(app.busy_retry_user_message.contains_key(&Agent::Cursor));
+        assert!(app.has_busy_retry(Agent::Cursor));
 
         app.dispatch_graph_actions(vec![GraphAction::Failed("stopped".to_owned())]);
         assert!(app.graph_session.is_none());
@@ -26172,8 +27205,7 @@ out3
         // finishing the turn via apply_agent_output(AgentEvent::Completed) makes it done
         // and the hub snapshot todos reflect it
         let active = app
-            .active_turns
-            .get(&Agent::Agy)
+            .active_turn_for(Agent::Agy)
             .cloned()
             .expect("active turn for agy");
         assert!(app.apply_agent_output(AgentOutput {
@@ -26514,7 +27546,7 @@ out3
         assert!(matches!(err_ar, RunTodoError::AlreadyRunning));
 
         // Finish todo_ar so AGY is not busy
-        let active = app.active_turns.get(&Agent::Agy).cloned().unwrap();
+        let active = app.active_turn_for(Agent::Agy).cloned().unwrap();
         app.apply_agent_output(AgentOutput {
             agent: Agent::Agy,
             conversation_id: Some(ConversationId::new(active.conversation_id.as_str())),
@@ -26539,7 +27571,7 @@ out3
                 },
             )
             .unwrap();
-        let active_can = app.active_turns.get(&Agent::Agy).cloned().unwrap();
+        let active_can = app.active_turn_for(Agent::Agy).cloned().unwrap();
         app.selected = adapter_index(Agent::Agy);
         app.cancel_selected();
         let cancelled_todo = store.get(&todo_can.id).unwrap();
@@ -26571,7 +27603,7 @@ out3
                 },
             )
             .unwrap();
-        let active_err = app.active_turns.get(&Agent::Agy).cloned().unwrap();
+        let active_err = app.active_turn_for(Agent::Agy).cloned().unwrap();
         assert!(app.apply_agent_output(AgentOutput {
             agent: Agent::Agy,
             conversation_id: Some(ConversationId::new(active_err.conversation_id.as_str())),
@@ -29005,7 +30037,7 @@ out3
         }));
 
         assert!(!app.busy_agents.contains(&Agent::Codex));
-        assert!(!app.active_turns.contains_key(&Agent::Codex));
+        assert!(!app.agent_has_turn(Agent::Codex));
         assert!(
             app.messages
                 .last()
@@ -29115,7 +30147,7 @@ out3
             event: AgentEvent::Started,
         }));
         assert!(app.busy_agents.contains(&Agent::Codex));
-        assert!(app.active_turns.contains_key(&Agent::Codex));
+        assert!(app.agent_has_turn(Agent::Codex));
 
         // Real adapters build the "already running" `Error` from the context of
         // the request that arrives while the adapter session still tracks an
@@ -29133,7 +30165,7 @@ out3
             event: AgentEvent::Completed,
         }));
         assert!(!app.busy_agents.contains(&Agent::Codex));
-        assert!(!app.active_turns.contains_key(&Agent::Codex));
+        assert!(!app.agent_has_turn(Agent::Codex));
 
         app.input = "second".to_owned();
         app.submit_prompt();
@@ -29146,7 +30178,7 @@ out3
         assert!(app.busy_agents.contains(&Agent::Codex));
         // Request B is now the tracked turn; A no longer has an entry. This is
         // the state the adapter's rejection is delivered against.
-        assert!(app.active_turns.contains_key(&Agent::Codex));
+        assert!(app.agent_has_turn(Agent::Codex));
 
         // The adapter rejects request B while its session is still busy,
         // attributing the `Error` to B's ids. The current code matches B
@@ -29167,7 +30199,7 @@ out3
         // dropped (no matching entry), which is safe because A already
         // finished.
         assert!(!app.busy_agents.contains(&Agent::Codex));
-        assert!(!app.active_turns.contains_key(&Agent::Codex));
+        assert!(!app.agent_has_turn(Agent::Codex));
         let deferred = app
             .graph_defer
             .queued_for_test(Agent::Codex)
@@ -29205,7 +30237,7 @@ out3
         let engine =
             ConversationEngine::open(std::path::Path::new(":memory:"), &workspace).unwrap();
         let (mut app, _, cancelled) = test_app_runtime(engine, None);
-        app.active_turns.insert(
+        app.insert_active_turn(
             Agent::Codex,
             ActiveTurn {
                 conversation_id: app.conversation_id.clone(),
@@ -29227,7 +30259,7 @@ out3
         app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
 
         assert_eq!(&*cancelled.lock().unwrap(), &[Agent::Codex]);
-        assert!(!app.active_turns.contains_key(&Agent::Codex));
+        assert!(!app.agent_has_turn(Agent::Codex));
         assert!(!app.busy_agents.contains(&Agent::Codex));
     }
 
@@ -30714,7 +31746,7 @@ out3
     // TC-424 / FR-423: drain_agent_events returning completion always triggers immediate draw.
     fn tc_424_drain_agent_events_completion_triggers_immediate_draw() {
         let (mut app, _) = test_app();
-        app.active_turns.insert(
+        app.insert_active_turn(
             Agent::Cursor,
             ActiveTurn {
                 conversation_id: StoredConversationId::new(app.conversation_id.as_str()),
@@ -30768,7 +31800,7 @@ out3
         let (mut app, _) = test_app();
         let now = Instant::now();
         let old_time = now - Duration::from_secs(65);
-        app.active_turns.insert(
+        app.insert_active_turn(
             Agent::Agy,
             ActiveTurn {
                 conversation_id: StoredConversationId::new(app.conversation_id.as_str()),
@@ -32084,6 +33116,8 @@ out3
             .map(|agent| {
                 Box::new(RecordingAdapter {
                     agent,
+                    session_id: 0,
+                    ops: Arc::new(Mutex::new(Vec::new())),
                     sent: Arc::clone(&sent),
                     cancelled: Arc::clone(&cancelled),
                     fail_send: fail_agents.contains(&agent),
@@ -32454,6 +33488,8 @@ out3
             .map(|agent| {
                 Box::new(RecordingAdapter {
                     agent,
+                    session_id: 0,
+                    ops: Arc::new(Mutex::new(Vec::new())),
                     sent: Arc::clone(&sent),
                     cancelled: Arc::new(Mutex::new(Vec::new())),
                     fail_send: false,
@@ -32840,6 +33876,8 @@ out3
             .map(|agent| {
                 Box::new(RecordingAdapter {
                     agent,
+                    session_id: 0,
+                    ops: Arc::new(Mutex::new(Vec::new())),
                     sent: Arc::clone(&sent),
                     cancelled: Arc::new(Mutex::new(Vec::new())),
                     fail_send: false,
@@ -32920,6 +33958,8 @@ out3
             .map(|agent| {
                 Box::new(RecordingAdapter {
                     agent,
+                    session_id: 0,
+                    ops: Arc::new(Mutex::new(Vec::new())),
                     sent: Arc::clone(&sent),
                     cancelled: Arc::new(Mutex::new(Vec::new())),
                     fail_send: false,
@@ -33661,6 +34701,8 @@ out3
                     Box::new(RecordingAdapter {
                         fail_select_model: false,
                         agent,
+                        session_id: 0,
+                        ops: Arc::new(Mutex::new(Vec::new())),
                         sent: Arc::clone(&sent),
                         cancelled: Arc::clone(&cancelled),
                         fail_send: false,
@@ -36067,8 +37109,7 @@ out3
         let request = sent.lock().unwrap()[0].1.clone();
         let agent = app.adapters[app.selected].agent();
         let scan_slot = app
-            .active_turns
-            .get(&agent)
+            .active_turn_for(agent)
             .expect("active turn")
             .workspace_scan
             .clone();
@@ -36115,8 +37156,7 @@ out3
         let request = sent.lock().unwrap()[0].1.clone();
         let agent = app.adapters[app.selected].agent();
         let scan_slot = app
-            .active_turns
-            .get(&agent)
+            .active_turn_for(agent)
             .expect("active turn")
             .workspace_scan
             .clone();
@@ -36200,8 +37240,7 @@ out3
 
         // Turn complete: Done with duration
         let active1 = app
-            .active_turns
-            .get(&Agent::Codex)
+            .active_turn_for(Agent::Codex)
             .cloned()
             .expect("active turn");
         assert!(app.apply_agent_output(AgentOutput {
@@ -36221,8 +37260,7 @@ out3
         app.submit_prompt();
         assert_eq!(app.run_state(Agent::Codex).to_view().state, "running");
         let active2 = app
-            .active_turns
-            .get(&Agent::Codex)
+            .active_turn_for(Agent::Codex)
             .cloned()
             .expect("active turn 2");
         assert!(app.apply_agent_output(AgentOutput {
@@ -36241,8 +37279,7 @@ out3
         app.submit_prompt();
         assert_eq!(app.run_state(Agent::Codex).to_view().state, "running");
         let active3 = app
-            .active_turns
-            .get(&Agent::Codex)
+            .active_turn_for(Agent::Codex)
             .cloned()
             .expect("active turn 3");
         assert!(app.apply_agent_output(AgentOutput {
@@ -36266,7 +37303,7 @@ out3
 
         // Start a turn
         let start = Instant::now();
-        app.run_states.insert(
+        app.insert_run_state(
             Agent::Codex,
             RunState::Running {
                 started_at: start,
@@ -36291,7 +37328,7 @@ out3
         );
 
         // Failed turn: shows ✗ failed
-        app.run_states.insert(
+        app.insert_run_state(
             Agent::Codex,
             RunState::Failed {
                 duration: Some(Duration::from_secs(3)),
@@ -36308,14 +37345,14 @@ out3
         assert!(text_failed.contains("3s"), "expected 3s in: {text_failed}");
 
         // Finish without a Running entry omits elapsed time (does not show 0s)
-        app.run_states.remove(&Agent::Codex);
+        app.remove_run_state(Agent::Codex);
         app.finish_turn_outcome_with_error(Agent::Codex, true, None);
         let text_no_elapsed = render_test_buffer(&mut app);
         assert!(text_no_elapsed.contains("✓ done"));
         assert!(!text_no_elapsed.contains("✓ done 0s"));
 
         // Fallback run_state records start once when busy without a run entry
-        app.run_states.remove(&Agent::Codex);
+        app.remove_run_state(Agent::Codex);
         app.busy_agents.insert(Agent::Codex);
         let first_run = app.run_state(Agent::Codex);
         let (first_inst, first_ms) = match first_run {
@@ -36365,7 +37402,7 @@ out3
 
         // When running, fast redraw is needed
         let start = Instant::now();
-        app.run_states.insert(
+        app.insert_run_state(
             Agent::Codex,
             RunState::Running {
                 started_at: start,
@@ -36509,8 +37546,7 @@ out3
         app.input = "first conversation prompt".to_owned();
         app.submit_prompt();
         let active_first = app
-            .active_turns
-            .get(&Agent::Cursor)
+            .active_turn_for(Agent::Cursor)
             .cloned()
             .expect("cursor turn active");
         assert!(app.apply_agent_output(AgentOutput {
@@ -36578,8 +37614,7 @@ out3
         app.input = "done task".to_owned();
         app.submit_prompt();
         let active_first = app
-            .active_turns
-            .get(&Agent::Cursor)
+            .active_turn_for(Agent::Cursor)
             .cloned()
             .expect("cursor turn active");
         assert!(app.apply_agent_output(AgentOutput {
@@ -36636,6 +37671,8 @@ out3
             app.adapters.push(Box::new(RecordingAdapter {
                 fail_select_model: false,
                 agent: Agent::Custom(0),
+                session_id: 0,
+                ops: Arc::new(Mutex::new(Vec::new())),
                 sent,
                 cancelled,
                 fail_send: false,
@@ -36901,6 +37938,8 @@ out3
                 Box::new(RecordingAdapter {
                     fail_select_model: false,
                     agent,
+                    session_id: 0,
+                    ops: Arc::new(Mutex::new(Vec::new())),
                     sent: Arc::clone(&sent),
                     cancelled: Arc::clone(&cancelled),
                     fail_send: false,
@@ -42273,8 +43312,7 @@ out3
         assert!(outcome.errored);
         assert_eq!(outcome.error_kind.as_deref(), Some("model_unavailable"));
         assert!(
-            app.active_turns
-                .get(&agent)
+            app.active_turn_for(agent)
                 .map(|t| t.model_catalog_hint.clone())
                 .unwrap_or(None)
                 .is_none()
@@ -43360,7 +44398,7 @@ out3
         let (agent, request) = h.sent.lock().unwrap()[0].clone();
 
         // Mutate the active turn's turn_id to an unknown ID so record_activity returns error
-        if let Some(active) = h.app.active_turns.get_mut(&agent) {
+        if let Some(active) = h.app.active_turn_for_mut(agent) {
             active.turn_id = StoredTurnId::new("nonexistent-turn-id");
         }
         let fake_request = AgentRequest {
@@ -43663,10 +44701,246 @@ out3
         assert_eq!(app_activities, plain_vec);
     }
 
-    // TC-1623 / FR-1623: same agent cannot run in two conversations at once.
+    fn session_ops(app: &App) -> Vec<SessionOp> {
+        app.session_ops.lock().unwrap().clone()
+    }
+
+    fn complete_recorded(app: &mut App, sent: &SentRequests, index: usize, text: &str) {
+        let (agent, request) = sent.lock().unwrap()[index].clone();
+        assert!(app.apply_agent_output(triage_output(
+            agent,
+            &request,
+            AgentEvent::TextDelta(text.to_owned())
+        )));
+        assert!(app.apply_agent_output(triage_output(agent, &request, AgentEvent::Completed)));
+    }
+
+    // TC-4640 / FR-4640, FR-4641: the same agent runs in two conversations at once.
+    #[test]
+    fn tc_4640_same_agent_two_conversations_run_concurrently() {
+        let mut h = plan_gate_test_app();
+        let a = h.app.conversation_id.clone();
+        let first = submit_direct_agent(&mut h.app, "codex", "alpha in A");
+        assert!(!first.queued);
+        h.app.create_conversation(Some("conversation B".to_owned()));
+        let b = h.app.conversation_id.clone();
+        let second = submit_direct_agent(&mut h.app, "codex", "beta in B");
+        assert!(!second.queued);
+        assert!(h.app.followup_queue.is_empty());
+        assert_eq!(h.app.running_conversation_count(Agent::Codex), 2);
+        assert!(
+            h.app
+                .extra_sessions
+                .keys()
+                .any(|key| key.agent == Agent::Codex && key.conversation_id == b),
+            "conversation B has its own session"
+        );
+        assert!(session_ops(&h.app).iter().any(|op| matches!(
+            op,
+            SessionOp::Send { session_id, .. } if *session_id != 0
+        )));
+        let sent = h.sent.lock().unwrap().clone();
+        drop(h.sent.lock().unwrap());
+        assert_eq!(sent.len(), 2);
+        complete_recorded(&mut h.app, &h.sent, 1, "reply-b");
+        assert!(h.app.messages.iter().any(|m| m.content.contains("reply-b")));
+        assert!(!h.app.messages.iter().any(|m| m.content.contains("reply-a")));
+        h.app.select_conversation(a.clone());
+        complete_recorded(&mut h.app, &h.sent, 0, "reply-a");
+        assert!(h.app.messages.iter().any(|m| m.content.contains("reply-a")));
+        assert!(!h.app.messages.iter().any(|m| m.content.contains("reply-b")));
+        h.app.select_conversation(b);
+        assert!(h.app.messages.iter().any(|m| m.content.contains("reply-b")));
+        assert!(!h.app.messages.iter().any(|m| m.content.contains("reply-a")));
+    }
+
+    // The older conversation's turn can finish while the newer graph is live.
+    #[test]
+    fn tc_4640_older_turn_finishes_before_the_live_graph() {
+        let mut h = plan_gate_test_app();
+        let a = h.app.conversation_id.clone();
+        submit_direct_agent(&mut h.app, "codex", "alpha in A");
+        h.app.create_conversation(Some("conversation B".to_owned()));
+        let b = h.app.conversation_id.clone();
+        submit_direct_agent(&mut h.app, "codex", "beta in B");
+        complete_recorded(&mut h.app, &h.sent, 0, "reply-a");
+        assert!(
+            !h.app.conversation_run_active(a.as_str()),
+            "A finishes while B is the live graph"
+        );
+        assert!(h.app.conversation_run_active(b.as_str()));
+        complete_recorded(&mut h.app, &h.sent, 1, "reply-b");
+        assert!(!h.app.conversation_run_active(b.as_str()));
+        assert!(h.app.graph_session.is_none());
+        h.app.select_conversation(a);
+        assert!(h.app.messages.iter().any(|m| m.content.contains("reply-a")));
+    }
+
+    // TC-4641 / FR-4641: interleaved events stay in their own conversation.
+    #[test]
+    fn tc_4641_interleaved_output_stays_in_its_conversation() {
+        let mut h = plan_gate_test_app();
+        let a = h.app.conversation_id.clone();
+        submit_direct_agent(&mut h.app, "codex", "work A");
+        h.app.create_conversation(Some("conversation B".to_owned()));
+        submit_direct_agent(&mut h.app, "codex", "work B");
+        let sent = h.sent.lock().unwrap().clone();
+        let (agent_a, request_a) = sent[0].clone();
+        let (agent_b, request_b) = sent[1].clone();
+        assert!(h.app.apply_agent_output(triage_output(
+            agent_a,
+            &request_a,
+            AgentEvent::TextDelta("only-a".to_owned())
+        )));
+        assert!(!h.app.messages.iter().any(|m| m.content.contains("only-a")));
+        assert!(h.app.apply_agent_output(triage_output(
+            agent_a,
+            &request_a,
+            AgentEvent::Activity(dmuxai::activity::ActivityItem::Tool {
+                name: "execute".to_owned(),
+                target: "tool-a".to_owned(),
+                status: dmuxai::activity::ToolStatus::Running,
+                duration_ms: None,
+                detail: String::new(),
+            }),
+        )));
+        assert!(!transcript_has_activity_line(&h.app, "tool-a"));
+        assert!(h.app.apply_agent_output(triage_output(
+            agent_b,
+            &request_b,
+            AgentEvent::TextDelta("only-b".to_owned())
+        )));
+        assert!(h.app.messages.iter().any(|m| m.content.contains("only-b")));
+        assert!(!h.app.messages.iter().any(|m| m.content.contains("only-a")));
+        h.app.select_conversation(a);
+        assert!(h.app.messages.iter().any(|m| m.content.contains("only-a")));
+        assert!(transcript_has_activity_line(&h.app, "tool-a"));
+        assert!(!h.app.messages.iter().any(|m| m.content.contains("only-b")));
+    }
+
+    // TC-4642 / FR-4642: cancel stops only the displayed conversation's session.
+    #[test]
+    fn tc_4642_cancel_stops_only_that_conversation_session() {
+        let mut h = plan_gate_test_app();
+        let a = h.app.conversation_id.clone();
+        submit_direct_agent(&mut h.app, "codex", "keep A");
+        h.app.create_conversation(Some("conversation B".to_owned()));
+        submit_direct_agent(&mut h.app, "codex", "cancel B");
+        h.app.cancel_selected();
+        let cancels: Vec<u64> = session_ops(&h.app)
+            .into_iter()
+            .filter_map(|op| match op {
+                SessionOp::Cancel { session_id, .. } => Some(session_id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(cancels, vec![1], "only B's extra session is cancelled");
+        assert!(
+            !h.app
+                .conversation_run_active(h.app.conversation_id.as_str())
+        );
+        assert!(h.app.conversation_run_active(a.as_str()));
+        let (agent, request) = h.sent.lock().unwrap()[0].clone();
+        assert!(
+            h.app
+                .apply_agent_output(triage_output(agent, &request, AgentEvent::Completed))
+        );
+        assert!(!h.app.agent_has_turn(Agent::Codex));
+        let again = submit_direct_agent(&mut h.app, "codex", "after cancel");
+        assert!(!again.queued);
+        assert!(
+            h.app
+                .conversation_run_active(h.app.conversation_id.as_str())
+        );
+    }
+
+    // TC-4643 / FR-4643: a follow-up in one conversation waits only for that turn.
+    #[test]
+    fn tc_4643_followup_queue_is_per_conversation() {
+        let mut h = plan_gate_test_app();
+        let a = h.app.conversation_id.clone();
+        submit_direct_agent(&mut h.app, "codex", "run A");
+        h.app.create_conversation(Some("conversation B".to_owned()));
+        let b = h.app.conversation_id.clone();
+        submit_direct_agent(&mut h.app, "codex", "run B");
+        let queued = h
+            .app
+            .submit_dashboard_prompt(
+                "follow B".to_owned(),
+                Some("codex".to_owned()),
+                None,
+                Some("direct".to_owned()),
+                Vec::new(),
+                true,
+                None,
+                true,
+            )
+            .expect("queued");
+        assert!(queued.queued);
+        assert_eq!(h.sent.lock().unwrap().len(), 2);
+        let view = h.app.session_view();
+        assert!(view.run_active);
+        assert!(
+            view.conversations
+                .iter()
+                .any(|c| c.id == a.as_str() && c.running)
+        );
+        assert!(
+            view.conversations
+                .iter()
+                .any(|c| c.id == b.as_str() && c.running)
+        );
+        complete_recorded(&mut h.app, &h.sent, 1, "done B");
+        assert!(
+            h.sent.lock().unwrap().len() >= 3,
+            "B's follow-up starts while A is still running"
+        );
+        assert!(h.app.conversation_run_active(a.as_str()));
+        assert!(h.app.conversation_run_active(b.as_str()));
+    }
+
+    // TC-4644 / FR-4644: at the cap a new conversation is refused and nothing is written.
+    #[test]
+    fn tc_4644_cap_refuses_another_conversation() {
+        let mut h = plan_gate_test_app();
+        h.app.settings.max_sessions_per_agent = 2;
+        submit_direct_agent(&mut h.app, "codex", "run A");
+        h.app.create_conversation(Some("conversation B".to_owned()));
+        submit_direct_agent(&mut h.app, "codex", "run B");
+        h.app.create_conversation(Some("conversation C".to_owned()));
+        let before_messages = h.app.messages.len();
+        let before_sent = h.sent.lock().unwrap().len();
+        let before_sessions = h.app.extra_sessions.len();
+        let refused = h.app.submit_dashboard_prompt(
+            "run C".to_owned(),
+            Some("codex".to_owned()),
+            None,
+            Some("direct".to_owned()),
+            Vec::new(),
+            true,
+            None,
+            true,
+        );
+        let message = match refused {
+            Err(RunTodoError::Busy(message)) => message,
+            other => panic!("expected cap refusal, got {other:?}"),
+        };
+        assert_eq!(
+            message,
+            "agent 'codex' already runs in 2 conversations (limit 2, [agents] max_sessions_per_agent); wait or pick another agent"
+        );
+        assert_eq!(h.sent.lock().unwrap().len(), before_sent);
+        assert_eq!(h.app.extra_sessions.len(), before_sessions);
+        assert_eq!(h.app.messages.len(), before_messages);
+        assert!(!h.app.messages.iter().any(|m| m.content.contains("run C")));
+    }
+
+    // TC-1623 / FR-4644: limit 1 restores one conversation per agent, with the cap text.
     #[test]
     fn tc_1623_same_agent_other_conversation_refused() {
         let mut h = plan_gate_test_app();
+        h.app.settings.max_sessions_per_agent = 1;
+        let a = h.app.conversation_id.clone();
         submit_direct_agent(&mut h.app, "codex", "first in A");
         h.app.create_conversation(Some("conversation B".to_owned()));
         let refused = h.app.submit_dashboard_prompt(
@@ -43679,10 +44953,147 @@ out3
             None,
             true,
         );
-        assert!(
-            matches!(refused, Err(RunTodoError::Busy(message)) if message.contains("another conversation"))
+        let message = match refused {
+            Err(RunTodoError::Busy(message)) => message,
+            other => panic!("expected cap refusal, got {other:?}"),
+        };
+        assert_eq!(
+            message,
+            "agent 'codex' already runs in 1 conversations (limit 1, [agents] max_sessions_per_agent); wait or pick another agent"
         );
         assert_eq!(h.sent.lock().unwrap().len(), 1);
+        h.app.select_conversation(a);
+        let queued = h
+            .app
+            .submit_dashboard_prompt(
+                "follow up in A".to_owned(),
+                Some("codex".to_owned()),
+                None,
+                Some("direct".to_owned()),
+                Vec::new(),
+                true,
+                None,
+                true,
+            )
+            .expect("same-conversation follow-up queues");
+        assert!(queued.queued);
+        assert_eq!(h.sent.lock().unwrap().len(), 1);
+    }
+
+    // TC-4646 / FR-4646: an idle extra session is dropped; the primary stays.
+    #[test]
+    fn tc_4646_idle_extra_session_is_dropped_and_resume_is_kept() {
+        let mut h = plan_gate_test_app();
+        let base = Instant::now();
+        h.app.injected_now = Some(base);
+        let a = h.app.conversation_id.clone();
+        submit_direct_agent(&mut h.app, "codex", "primary turn");
+        h.app.create_conversation(Some("conversation B".to_owned()));
+        let b = h.app.conversation_id.clone();
+        submit_direct_agent(&mut h.app, "codex", "extra turn");
+        assert!(
+            h.app
+                .extra_sessions
+                .keys()
+                .any(|key| key.conversation_id == b)
+        );
+        let (agent, request) = h.sent.lock().unwrap()[1].clone();
+        assert!(h.app.apply_agent_output(triage_output(
+            agent,
+            &request,
+            AgentEvent::ProviderSessionBound("prov-b".to_owned())
+        )));
+        complete_recorded(&mut h.app, &h.sent, 1, "extra done");
+        assert!(
+            h.app
+                .extra_sessions
+                .keys()
+                .any(|key| key.conversation_id == b),
+            "the extra session stays until it is idle long enough"
+        );
+        assert!(
+            h.app.conversation_run_active(a.as_str()),
+            "the primary turn keeps running"
+        );
+        h.app.injected_now = Some(base + Duration::from_secs(601));
+        h.app.tick();
+        assert!(
+            !h.app
+                .extra_sessions
+                .keys()
+                .any(|key| key.conversation_id == b),
+            "idle extra session is dropped"
+        );
+        assert_eq!(h.app.adapters.len(), Agent::all().len());
+        assert!(
+            h.app
+                .extra_sessions
+                .keys()
+                .all(|key| key.agent != Agent::Codex || key.conversation_id != a)
+        );
+        h.app.select_conversation(b);
+        submit_direct_agent(&mut h.app, "codex", "after idle");
+        let resumed = h
+            .sent
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .1
+            .resume_session
+            .clone();
+        assert_eq!(resumed.as_deref(), Some("prov-b"));
+        assert!(session_ops(&h.app).iter().any(|op| matches!(
+            op,
+            SessionOp::Send { session_id, .. } if *session_id >= 2
+        )));
+    }
+
+    // TC-4647 / FR-4647: a new extra session gets the current model before send.
+    #[test]
+    fn tc_4647_extra_session_receives_model_before_send() {
+        let mut h = plan_gate_test_app();
+        let catalog = h.app.model_catalogs.get_mut(&Agent::Codex).unwrap();
+        catalog.selected = Some("composer-2.5".to_owned());
+        catalog.selected_effort = Some("high".to_owned());
+        submit_direct_agent(&mut h.app, "codex", "first");
+        h.app.create_conversation(Some("conversation B".to_owned()));
+        submit_direct_agent(&mut h.app, "codex", "second");
+        let ops = session_ops(&h.app);
+        let extra_send = ops
+            .iter()
+            .position(|op| matches!(op, SessionOp::Send { session_id, .. } if *session_id != 0));
+        let extra_model = ops.iter().position(|op| matches!(
+            op,
+            SessionOp::SelectModel { session_id, model, .. } if *session_id != 0 && model == "composer-2.5"
+        ));
+        let extra_effort = ops.iter().position(|op| matches!(
+            op,
+            SessionOp::SelectEffort { session_id, effort, .. } if *session_id != 0 && effort == "high"
+        ));
+        let send_at = extra_send.expect("extra send");
+        assert!(extra_model.expect("select_model") < send_at);
+        assert!(extra_effort.expect("select_effort") < send_at);
+        let index = adapter_index(Agent::Codex);
+        h.app.adapters[index].request_models().unwrap();
+        assert!(h.app.adapters[index].request_status().is_err());
+        let ops = session_ops(&h.app);
+        assert!(
+            ops.iter()
+                .any(|op| matches!(op, SessionOp::RequestModels { session_id: 0, .. }))
+        );
+        assert!(
+            ops.iter()
+                .any(|op| matches!(op, SessionOp::RequestStatus { session_id: 0, .. }))
+        );
+        assert!(!ops.iter().any(|op| matches!(
+            op,
+            SessionOp::RequestModels { session_id, .. } if *session_id != 0
+        )));
+        assert!(!ops.iter().any(|op| matches!(
+            op,
+            SessionOp::RequestStatus { session_id, .. } if *session_id != 0
+        )));
     }
 
     // TC-1624 / FR-1624: Sessions list marks each running conversation.
@@ -45133,7 +46544,7 @@ out3
         app.input = "analyze the codebase".to_owned();
         app.submit_prompt();
 
-        let old_turn_id = app.active_turns.get(&Agent::Agy).unwrap().turn_id.clone();
+        let old_turn_id = app.active_turn_for(Agent::Agy).unwrap().turn_id.clone();
         assert!(app.busy_agents.contains(&Agent::Agy));
         assert_eq!(sent.lock().unwrap().len(), 1);
 
@@ -45160,8 +46571,8 @@ out3
         // agy not busy, codex busy and owns the active turn
         assert!(!app.busy_agents.contains(&Agent::Agy));
         assert!(app.busy_agents.contains(&Agent::Codex));
-        assert!(app.active_turns.contains_key(&Agent::Codex));
-        assert!(!app.active_turns.contains_key(&Agent::Agy));
+        assert!(app.agent_has_turn(Agent::Codex));
+        assert!(!app.agent_has_turn(Agent::Agy));
 
         // a system message with "runner fallback: agy" exists
         assert!(
@@ -45615,8 +47026,7 @@ out3
         app.input = "second turn".to_owned();
         app.submit_prompt();
         let active = app
-            .active_turns
-            .get(&Agent::Agy)
+            .active_turn_for(Agent::Agy)
             .expect("the new agy turn is active");
         assert!(active.fallback_chain.is_none());
         assert_eq!(active.fallback_original_prompt, "second turn");
@@ -45710,8 +47120,7 @@ out3
         app.submit_prompt();
 
         let agy_turn_id = app
-            .active_turns
-            .get(&Agent::Agy)
+            .active_turn_for(Agent::Agy)
             .expect("the agy turn is active")
             .turn_id
             .clone();
