@@ -2588,13 +2588,15 @@ print(json.dumps(result))
     assert_eq!(shown["lane"], "needs_decision", "{shown}");
 }
 
-// TC-4609 (SPEC-board-make-plan FR-4609): a pending bot question hides
-// Request changes. A typed request draft moves into the empty chat composer
-// when the question arrives, and Request changes returns after the owner replies.
+// TC-4609 / TC-4610 / TC-4611 / TC-4612 (SPEC-board-make-plan FR-4609..FR-4612):
+// a pending bot question hides Request changes. A typed request draft moves
+// into the empty chat composer when the question arrives, and Request changes
+// returns after the owner replies. The same probe checks a stale interview
+// response, a held interview draft, and an in-flight decision failure.
 // `board say --from owner` is refused off a TTY, so the reply uses the composer.
 #[test]
 #[ignore = "needs Chrome and playwright; run with --ignored"]
-fn tc_4609_request_changes_hidden_while_question_pending() {
+fn tc_4609_4610_4611_4612_request_changes_hidden_while_question_pending() {
     let Some((chrome, python)) = prepare() else {
         return;
     };
@@ -2631,13 +2633,21 @@ fn tc_4609_request_changes_hidden_while_question_pending() {
         "needs_decision",
     );
     let clear_id = clear["id"].as_str().expect("id").to_owned();
+    let flight = board_add(
+        &env,
+        "In flight",
+        "Decision still running",
+        "needs_decision",
+    );
+    let flight_id = flight["id"].as_str().expect("id").to_owned();
     let bin = env!("CARGO_BIN_EXE_dmuxai");
     let script = OPEN_BOARD.to_string()
         + r#"
 import os, subprocess
 pending_id = item_id
-clear_id, bin_path, workspace, state_dir, config_dir, home_dir = sys.argv[4:10]
+clear_id, flight_id, bin_path, workspace, state_dir, config_dir, home_dir = sys.argv[4:11]
 DRAFT = 'keep this draft'
+FLIGHT_DRAFT = 'flight draft'
 
 def cli_env():
     env = os.environ.copy()
@@ -2656,25 +2666,46 @@ def say(card, sender, text):
         stdout=subprocess.DEVNULL,
     )
 
-def open_card(page, card_id, title):
+def click_card(page, card_id):
     page.evaluate("""(id) => {
       const dec = document.querySelector('.board-decision-card[data-item-id="' + id + '"] .board-decision-title');
       if (dec) { dec.click(); return; }
       const card = document.querySelector('.board-card[data-item-id="' + id + '"] .board-card-title');
       if (card) { card.click(); }
     }""", card_id)
+
+def open_card(page, card_id, title):
+    def is_item_get(response):
+        path = response.url.split('?')[0].rstrip('/')
+        return response.request.method == 'GET' and path.endswith('/api/board/' + card_id)
+    with page.expect_response(is_item_get, timeout=10000):
+        click_card(page, card_id)
     page.wait_for_function(
         "(title) => document.getElementById('board-drawer-title') && document.getElementById('board-drawer-title').textContent === title",
         arg=title,
         timeout=10000,
     )
     page.wait_for_selector('#board-chat-input', timeout=10000)
-
-def menu_state(page):
-    page.locator('#board-drawer-more').click()
     page.wait_for_function(
-        "() => document.getElementById('board-drawer-more') && document.getElementById('board-drawer-more').getAttribute('aria-expanded') === 'true'",
-        timeout=5000,
+        """(id) => {
+          const more = document.getElementById('board-drawer-more');
+          return !!(more && more.isConnected && boardSelectedId === id);
+        }""",
+        arg=card_id,
+        timeout=10000,
+    )
+
+def menu_state(page, card_id):
+    page.wait_for_function(
+        """(id) => {
+          const more = document.getElementById('board-drawer-more');
+          if (!more || !more.isConnected || boardSelectedId !== id) return false;
+          if (more.getAttribute('aria-expanded') === 'true') return true;
+          more.click();
+          return false;
+        }""",
+        arg=card_id,
+        timeout=10000,
     )
     return page.evaluate("""() => {
       const changes = document.getElementById('board-drawer-request-changes');
@@ -2692,6 +2723,12 @@ def menu_state(page):
       };
     }""")
 
+def close_menu(page):
+    page.evaluate("""() => {
+      const more = document.getElementById('board-drawer-more');
+      if (more && more.getAttribute('aria-expanded') === 'true') more.click();
+    }""")
+
 result = {}
 stage = 'launch'
 with sync_playwright() as p:
@@ -2701,14 +2738,14 @@ with sync_playwright() as p:
         page = browser.new_page(viewport={'width': 1280, 'height': 800})
         stage = 'open'
         open_board(page)
-        open_item(page)
+        open_card(page, pending_id, 'Bot question')
         stage = 'pending'
-        result['pending'] = menu_state(page)
-        page.keyboard.press('Escape')
+        result['pending'] = menu_state(page, pending_id)
+        close_menu(page)
         stage = 'clear'
         open_card(page, clear_id, 'No question')
         result['chat_before'] = page.locator('#board-chat-input').input_value()
-        result['clear'] = menu_state(page)
+        result['clear'] = menu_state(page, clear_id)
         stage = 'type'
         page.locator('#board-drawer-request-changes').click()
         page.wait_for_selector('#board-request-text', state='visible', timeout=5000)
@@ -2731,6 +2768,9 @@ with sync_playwright() as p:
             })""",
             DRAFT,
         )
+        stage = 'after_bot'
+        result['after_bot'] = menu_state(page, clear_id)
+        close_menu(page)
         stage = 'owner'
         page.evaluate("""() => {
           const note = document.getElementById('board-chat-note-only');
@@ -2746,7 +2786,229 @@ with sync_playwright() as p:
             arg=DRAFT,
             timeout=10000,
         )
-        result['after_owner'] = menu_state(page)
+        result['after_owner'] = menu_state(page, clear_id)
+        close_menu(page)
+        stage = 'stale'
+        result['stale'] = page.evaluate("""async () => {
+          const titleB = (document.getElementById('board-drawer-title') || {}).textContent || '';
+          const cardBId = boardSelectedId;
+          const cardBItem = boardSelectedItem;
+          const cardA = { id: 'card-a-probe', title: 'A', planning: { state: 'interviewing', interview_id: 'int-a' } };
+          boardRequestHeldDraft[cardA.id] = 'keep-a';
+          boardInterviewMovedDraft[cardA.id] = 'keep-a';
+          let release;
+          const gate = new Promise((resolve) => { release = resolve; });
+          const orig = window.fetch;
+          window.fetch = function (url, init) {
+            if (String(url).indexOf('/api/interviews/int-a') !== -1) {
+              return gate.then(() => new Response(JSON.stringify({ next: 'answers', questions: [{ title: 'From A' }] }), {
+                status: 200,
+                headers: { 'Content-Type': 'application/json' }
+              }));
+            }
+            return orig.apply(this, arguments);
+          };
+          const host = document.createElement('div');
+          document.body.appendChild(host);
+          const empty = document.createElement('textarea');
+          empty.id = 'board-interview-answer';
+          empty.value = '';
+          try {
+            boardSelectedItem = cardA;
+            boardSelectedId = cardA.id;
+            boardRenderInterview(host, cardA);
+            document.body.appendChild(empty);
+            boardSelectedItem = cardBItem;
+            boardSelectedId = cardBId;
+            release();
+            await new Promise((resolve) => setTimeout(resolve, 30));
+            return {
+              held: boardRequestHeldDraft[cardA.id] || '',
+              moved: boardInterviewMovedDraft[cardA.id] || '',
+              empty: empty.value,
+              title: (document.getElementById('board-drawer-title') || {}).textContent || '',
+              titleB: titleB,
+              painted: !!host.querySelector('.board-interview-questions'),
+            };
+          } finally {
+            window.fetch = orig;
+            host.remove();
+            if (empty.parentNode) empty.remove();
+            boardSelectedItem = cardBItem;
+            boardSelectedId = cardBId;
+          }
+        }""")
+        stage = 'held'
+        result['held'] = page.evaluate("""() => {
+          function cleanup(node) { if (node && node.parentNode) node.remove(); }
+          function restore(itemId) {
+            const old = document.getElementById('board-request-box');
+            cleanup(old);
+            const anchor = document.createElement('div');
+            document.body.appendChild(anchor);
+            boardOpenRequestBox({ id: itemId, lane: 'needs_decision', thread: [] }, anchor);
+            const area = document.getElementById('board-request-text');
+            const value = area ? area.value : null;
+            cleanup(document.getElementById('board-request-box'));
+            cleanup(anchor);
+            return value;
+          }
+          function park(itemId, text) {
+            const section = document.createElement('section');
+            section.id = 'board-interview';
+            const ta = document.createElement('textarea');
+            ta.id = 'board-interview-answer';
+            ta.value = '';
+            section.appendChild(ta);
+            document.body.appendChild(section);
+            const item = { id: itemId, lane: 'needs_decision', planning: { state: 'interviewing', interview_id: 'int-probe' } };
+            boardParkRequestDraft(item, text, '');
+            return { section: section, ta: ta };
+          }
+          const kept = park('probe-kept', 'parked draft');
+          cleanup(kept.section);
+          const keptValue = restore('probe-kept');
+          const edited = park('probe-edited', 'parked draft');
+          edited.ta.value = 'edited draft';
+          boardRememberInterviewAnswer('probe-edited', edited.ta.value);
+          cleanup(edited.section);
+          const editedValue = restore('probe-edited');
+          const cleared = park('probe-cleared', 'parked draft');
+          cleared.ta.value = '';
+          boardRememberInterviewAnswer('probe-cleared', '');
+          cleanup(cleared.section);
+          const clearedValue = restore('probe-cleared');
+          return { kept: keptValue, edited: editedValue, cleared: clearedValue };
+        }""")
+        stage = 'submit'
+        result['submit'] = page.evaluate("""async () => {
+          const savedItem = boardSelectedItem;
+          const savedId = boardSelectedId;
+          const item = { id: 'probe-submit', title: 'Probe', lane: 'needs_decision', planning: { state: 'interviewing', interview_id: 'int-submit' } };
+          const host = document.createElement('div');
+          const drawer = document.getElementById('board-drawer') || document.body;
+          drawer.appendChild(host);
+          const orig = window.fetch;
+          const savedOpen = boardOpenDrawer;
+          const savedRefresh = boardRefreshList;
+          const savedRender = boardRenderDrawer;
+          boardOpenDrawer = function () {};
+          boardRefreshList = function () {};
+          boardRenderDrawer = function () {};
+          window.fetch = function (url, init) {
+            const u = String(url);
+            const method = (init && init.method) || 'GET';
+            if (u.indexOf('/api/interviews/int-submit') === -1) return orig.apply(this, arguments);
+            const body = method === 'GET'
+              ? { next: 'answers', questions: [{ title: 'Q1' }] }
+              : { next: 'confirm', decisions: ['kept'] };
+            return Promise.resolve(new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+          };
+          try {
+            boardSelectedItem = item;
+            boardSelectedId = item.id;
+            boardRenderInterview(host, item);
+            let ta = null;
+            for (let i = 0; i < 20 && !ta; i++) {
+              ta = host.querySelector('#board-interview-answer');
+              if (!ta) await new Promise((resolve) => setTimeout(resolve, 10));
+            }
+            if (!ta) return { error: 'no answer box' };
+            ta.value = 'submitted text';
+            ta.dispatchEvent(new Event('input'));
+            const buttons = host.querySelectorAll('button');
+            let sendBtn = null;
+            for (let b = 0; b < buttons.length; b++) {
+              if (buttons[b].textContent === 'Send answers') sendBtn = buttons[b];
+            }
+            if (!sendBtn) return { error: 'no send button' };
+            sendBtn.click();
+            for (let i = 0; i < 40; i++) {
+              if (!boardRequestHeldDraft[item.id] && !boardInterviewMovedDraft[item.id]) break;
+              await new Promise((resolve) => setTimeout(resolve, 25));
+            }
+            const old = document.getElementById('board-request-box');
+            if (old) old.remove();
+            const anchor = document.createElement('div');
+            document.body.appendChild(anchor);
+            boardOpenRequestBox({ id: item.id, lane: 'needs_decision', thread: [] }, anchor);
+            const area = document.getElementById('board-request-text');
+            const value = area ? area.value : null;
+            const box = document.getElementById('board-request-box');
+            if (box) box.remove();
+            anchor.remove();
+            return { value: value };
+          } finally {
+            window.fetch = orig;
+            boardOpenDrawer = savedOpen;
+            boardRefreshList = savedRefresh;
+            boardRenderDrawer = savedRender;
+            host.remove();
+            boardSelectedItem = savedItem;
+            boardSelectedId = savedId;
+          }
+        }""")
+        stage = 'flight'
+        open_card(page, flight_id, 'In flight')
+        menu_state(page, flight_id)
+        page.locator('#board-drawer-request-changes').click()
+        page.wait_for_selector('#board-request-text', state='visible', timeout=5000)
+        page.fill('#board-request-text', FLIGHT_DRAFT)
+        flight_routes = []
+        def hold_decision(route):
+            flight_routes.append(route)
+        page.route('**/api/board/' + flight_id + '/decision', hold_decision)
+        with page.expect_request(lambda r: r.method == 'POST' and flight_id in r.url and r.url.split('?')[0].rstrip('/').endswith('/decision')):
+            page.locator('#board-request-send').click()
+        if not flight_routes:
+            raise RuntimeError('decision route was not held')
+        say(flight_id, 'bot:test', 'question while deciding')
+        page.wait_for_function(
+            """(draft) => {
+              const box = document.getElementById('board-request-box');
+              const chat = document.getElementById('board-chat-input');
+              return !box && !!chat && chat.value === draft;
+            }""",
+            arg=FLIGHT_DRAFT,
+            timeout=10000,
+        )
+        flight_routes[0].fulfill(status=400, content_type='application/json', body='{"error":"nope"}')
+        page.wait_for_function(
+            """() => {
+              const busy = document.getElementById('board-ask-busy');
+              return !!(busy && !busy.hidden && busy.classList.contains('board-ask-error') && busy.textContent === 'nope');
+            }""",
+            timeout=10000,
+        )
+        result['flight'] = page.evaluate(
+            """(draft) => {
+              const busy = document.getElementById('board-ask-busy');
+              const chat = document.getElementById('board-chat-input');
+              return {
+                hidden: !busy || !!busy.hidden,
+                error: !!(busy && busy.classList.contains('board-ask-error')),
+                text: busy ? (busy.textContent || '') : '',
+                chat: chat ? chat.value : '',
+                box: !!document.getElementById('board-request-box'),
+              };
+            }""",
+            FLIGHT_DRAFT,
+        )
+        page.evaluate("""() => { if (boardSelectedItem) boardRenderDrawer(boardSelectedItem); }""")
+        result['flight_redraw'] = page.evaluate(
+            """(draft) => {
+              const busy = document.getElementById('board-ask-busy');
+              const chat = document.getElementById('board-chat-input');
+              return {
+                hidden: !busy || !!busy.hidden,
+                error: !!(busy && busy.classList.contains('board-ask-error')),
+                text: busy ? (busy.textContent || '') : '',
+                chat: chat ? chat.value : '',
+                box: !!document.getElementById('board-request-box'),
+              };
+            }""",
+            FLIGHT_DRAFT,
+        )
         stage = 'done'
     except Exception as e:
         result['error'] = stage + ': ' + repr(e)
@@ -2759,7 +3021,7 @@ print(json.dumps(result))
 "#;
     let result = {
         let (_guard, url) = start_web(&env, &[]);
-        run_probe(
+        run_probe_for(
             &python,
             &chrome,
             &script,
@@ -2767,12 +3029,14 @@ print(json.dumps(result))
                 &url,
                 &pending_id,
                 &clear_id,
+                &flight_id,
                 bin,
                 env.workspace.to_str().expect("workspace"),
                 env.state.to_str().expect("state"),
                 env.config.to_str().expect("config"),
                 env.home.to_str().expect("home"),
             ],
+            Duration::from_secs(120),
         )
     };
     assert!(result.get("error").is_none(), "probe failed: {result}");
@@ -2788,7 +3052,34 @@ print(json.dumps(result))
     assert_eq!(result["clear"]["changes_shown"], true, "{result}");
     assert_eq!(result["moved"]["box_count"], 0, "{result}");
     assert_eq!(result["moved"]["chat"], "keep this draft", "{result}");
+    let after_bot = &result["after_bot"];
+    assert!(
+        after_bot["changes_absent"].as_bool() == Some(true)
+            || after_bot["changes_hidden"].as_bool() == Some(true),
+        "{result}"
+    );
+    assert_eq!(after_bot["changes_shown"], false, "{result}");
+    assert_eq!(after_bot["reject_shown"], true, "{result}");
     assert_eq!(result["after_owner"]["changes_shown"], true, "{result}");
+    let stale = &result["stale"];
+    assert_eq!(stale["held"], "keep-a", "{result}");
+    assert_eq!(stale["moved"], "keep-a", "{result}");
+    assert_eq!(stale["empty"], "", "{result}");
+    assert_eq!(stale["title"], stale["titleB"], "{result}");
+    assert_eq!(stale["painted"], false, "{result}");
+    assert_eq!(result["held"]["kept"], "parked draft", "{result}");
+    assert_eq!(result["held"]["edited"], "edited draft", "{result}");
+    assert_eq!(result["held"]["cleared"], "", "{result}");
+    assert_eq!(result["submit"]["value"], "", "{result}");
+    assert!(result["submit"].get("error").is_none(), "{result}");
+    for key in ["flight", "flight_redraw"] {
+        let snap = &result[key];
+        assert_eq!(snap["hidden"], false, "{result}");
+        assert_eq!(snap["error"], true, "{result}");
+        assert_eq!(snap["text"], "nope", "{result}");
+        assert_eq!(snap["chat"], "flight draft", "{result}");
+        assert_eq!(snap["box"], false, "{result}");
+    }
 }
 
 // --- SPEC-spec-review-gate FR-3714, FR-3715 (real board child) ---

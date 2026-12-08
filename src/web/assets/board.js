@@ -56,6 +56,8 @@ var boardRequestFlight = 0;
 var boardRequestInFlightId = null;
 var boardRequestHeldDraft = {};
 var boardInterviewMovedDraft = {};
+var boardRequestFlightNotice = {};
+var boardInterviewEpoch = 0;
 var BOARD_SPEC_VERDICT_LABELS = {
   approved: 'Spec approved',
   changes_requested: 'Changes requested',
@@ -314,11 +316,28 @@ function boardRenderInterview(drawer, item) {
   notice.hidden = true;
   section.appendChild(notice);
   drawer.appendChild(section);
+  var itemId = item && item.id ? item.id : '';
+  var epoch = ++boardInterviewEpoch;
+  /* FR-4610: a late interview response must not paint another card or
+     rewrite that card's draft. */
+  function interviewStillCurrent() {
+    if (epoch !== boardInterviewEpoch) { return false; }
+    if (!section.isConnected) { return false; }
+    if (boardSelectedId !== itemId) { return false; }
+    var open = boardSelectedItem;
+    if (open && open.id === itemId) {
+      var planningNow = open.planning;
+      var openInterview = planningNow && planningNow.interview_id ? String(planningNow.interview_id) : '';
+      if (openInterview !== id) { return false; }
+    }
+    return true;
+  }
   function say(text) { notice.textContent = text; notice.hidden = false; }
   function render(record) {
-    var previousAnswer = document.getElementById('board-interview-answer');
-    if (previousAnswer && item && item.id) {
-      boardRememberInterviewAnswer(item.id, previousAnswer.value);
+    if (!interviewStillCurrent()) { return; }
+    var previousAnswer = section.querySelector('#board-interview-answer');
+    if (previousAnswer && itemId) {
+      boardRememberInterviewAnswer(itemId, previousAnswer.value);
     }
     body.textContent = '';
     var nextEnum = window.DMUXAI_INTERVIEW_NEXT || {
@@ -357,7 +376,7 @@ function boardRenderInterview(drawer, item) {
       ta.setAttribute('aria-label', 'Interview answers');
       boardApplyInterviewAnswerDraft(ta, item);
       ta.addEventListener('input', function () {
-        if (item && item.id) { boardRememberInterviewAnswer(item.id, ta.value); }
+        if (itemId) { boardRememberInterviewAnswer(itemId, ta.value); }
       });
       body.appendChild(ta);
     }
@@ -389,10 +408,22 @@ function boardRenderInterview(drawer, item) {
         }
         boardFetchJson('POST', '/api/interviews/' + encodeURIComponent(id) + '/' + action, payload, true)
           .then(function (updated) {
+            /* FR-4610: a response for a drawer that has moved on must not
+               touch that item's draft. FR-4611: a matching answer submit
+               clears it. Blank the box before render so remember() cannot
+               copy the submitted text back. Accept-all, wrap-up, and cancel
+               do not clear a held draft. */
+            if (!interviewStillCurrent()) { return; }
+            if (action === 'answer' && payload.text && itemId) {
+              if (ta) { ta.value = ''; }
+              delete boardRequestHeldDraft[itemId];
+              delete boardInterviewMovedDraft[itemId];
+            }
             if (updated) { render(updated); }
             say(action === 'cancel' ? 'Interview cancelled.' : 'Saved. Continue planning with: dmuxai interview continue ' + id);
           })
           .catch(function (err) {
+            if (!interviewStillCurrent()) { return; }
             say(err && err.status === 403 ? 'Refused (403): answer with a click in the dashboard.'
               : (err && err.message) || 'Interview answer failed');
           });
@@ -403,8 +434,12 @@ function boardRenderInterview(drawer, item) {
     if (record.hint) { body.appendChild(boardEl('p', 'board-interview-hint', 'Next: ' + record.hint)); }
   }
   boardFetchJson('GET', '/api/interviews/' + encodeURIComponent(id))
-    .then(function (record) { if (record) { render(record); } })
+    .then(function (record) {
+      if (!record || !interviewStillCurrent()) { return; }
+      render(record);
+    })
     .catch(function () {
+      if (!interviewStillCurrent()) { return; }
       body.textContent = 'Open the interview with: dmuxai interview show ' + id;
     });
 }
@@ -1218,6 +1253,7 @@ function boardCloseDrawer() {
   boardPlanConflictId = null;
   boardRequestFlight += 1;
   boardRequestInFlightId = null;
+  boardRequestFlightNotice = {};
   boardAskRunnersFetched = false;
   boardAskRunners = null;
   if (focusTarget && focusTarget.isConnected && typeof focusTarget.focus === 'function') {
@@ -1597,14 +1633,48 @@ function boardSubmitRequestChanges(item) {
   boardDecide(item.id, 'request_changes', { text: text }).then(function () {
     if (flight !== boardRequestFlight) { return; }
     boardRequestInFlightId = null;
+    boardClearRequestFlightNotice(item.id);
     boardRemoveRequestBox();
   }).catch(function (err) {
     if (flight !== boardRequestFlight) { return; }
     boardRequestInFlightId = null;
-    var btn = document.getElementById('board-request-send');
-    if (btn) { btn.disabled = false; }
-    boardShowRequestNotice((err && err.message) ? err.message : 'Request failed');
+    var message = (err && err.message) ? err.message : 'Request failed';
+    var notice = document.getElementById('board-request-notice');
+    if (notice) {
+      var btn = document.getElementById('board-request-send');
+      if (btn) { btn.disabled = false; }
+      boardShowRequestNotice(message);
+      return;
+    }
+    /* FR-4612: the box is already gone, so the drawer status line keeps the error. */
+    if (boardSelectedId === item.id) {
+      boardRequestFlightNotice[item.id] = message;
+      boardApplyRequestFlightNotice(item.id);
+    }
   });
+}
+
+function boardClearRequestFlightNotice(itemId) {
+  var message = boardRequestFlightNotice[itemId];
+  if (!message) { return; }
+  delete boardRequestFlightNotice[itemId];
+  if (boardSelectedId !== itemId) { return; }
+  var busy = document.getElementById('board-ask-busy');
+  if (busy && busy.textContent === message) {
+    busy.textContent = '';
+    busy.hidden = true;
+    busy.classList.remove('board-ask-error');
+  }
+}
+
+function boardApplyRequestFlightNotice(itemId) {
+  var message = boardRequestFlightNotice[itemId];
+  if (!message || boardSelectedId !== itemId) { return; }
+  var busy = document.getElementById('board-ask-busy');
+  if (!busy || busy.textContent === 'Asking planner\u2026') { return; }
+  busy.hidden = false;
+  busy.classList.add('board-ask-error');
+  busy.textContent = message;
 }
 
 /* FR-4609: the only pending-question rule. (a) grill interview is open.
@@ -1633,8 +1703,10 @@ function boardRememberInterviewAnswer(id, value) {
   if (!id) { return; }
   if (value) {
     boardInterviewMovedDraft[id] = value;
+    boardRequestHeldDraft[id] = value;
   } else {
     delete boardInterviewMovedDraft[id];
+    delete boardRequestHeldDraft[id];
   }
 }
 
@@ -1644,23 +1716,30 @@ function boardApplyInterviewAnswerDraft(ta, item) {
     ta.value = boardInterviewMovedDraft[item.id];
     return;
   }
-  if (boardPendingAnswerId(item) === 'board-interview-answer' && boardRequestHeldDraft[item.id]) {
+  if (boardRequestHeldDraft[item.id]) {
     ta.value = boardRequestHeldDraft[item.id];
     boardInterviewMovedDraft[item.id] = ta.value;
-    delete boardRequestHeldDraft[item.id];
   }
 }
 
 function boardParkRequestDraft(item, requestText, chatDraft) {
   if (!item || !item.id || requestText === '') { return chatDraft; }
   var answerId = boardPendingAnswerId(item);
-  var answer = answerId ? document.getElementById(answerId) : null;
+  var answer = null;
+  if (answerId === 'board-interview-answer') {
+    var section = document.getElementById('board-interview');
+    answer = section ? section.querySelector('#board-interview-answer') : null;
+  } else if (answerId) {
+    answer = document.getElementById(answerId);
+  }
   if (answer && answer.value === '') {
-    delete boardRequestHeldDraft[item.id];
     if (answerId === 'board-interview-answer') {
+      answer.value = requestText;
       boardInterviewMovedDraft[item.id] = requestText;
+      boardRequestHeldDraft[item.id] = requestText;
       return chatDraft;
     }
+    delete boardRequestHeldDraft[item.id];
     return requestText;
   }
   boardRequestHeldDraft[item.id] = requestText;
@@ -1741,6 +1820,7 @@ function boardRenderDrawer(item) {
   if (prevItemId && prevItemId !== item.id) {
     boardRequestFlight += 1;
     boardRequestInFlightId = null;
+    delete boardRequestFlightNotice[prevItemId];
   }
   var preserveRequest = !!(existingRequest && prevItemId === item.id);
   var requestDraft = '';
@@ -1789,7 +1869,8 @@ function boardRenderDrawer(item) {
       boardStartAskPoll(item.id);
     }
   }
-  var existingInterview = document.getElementById('board-interview-answer');
+  var interviewRoot = document.getElementById('board-interview');
+  var existingInterview = interviewRoot ? interviewRoot.querySelector('#board-interview-answer') : null;
   if (prevItemId === item.id && existingInterview && item.id) {
     boardRememberInterviewAnswer(item.id, existingInterview.value);
   }
@@ -2217,15 +2298,19 @@ function boardRenderDrawer(item) {
   askBusy.id = 'board-ask-busy';
   askBusy.setAttribute('aria-live', 'polite');
   askBusy.setAttribute('role', 'status');
-  if (!boardLaunchAllowed) {
+  if (isBusy) {
+    askBusy.hidden = false;
+    askBusy.textContent = 'Asking planner\u2026';
+  } else if (boardRequestFlightNotice[item.id]) {
+    askBusy.hidden = false;
+    askBusy.classList.add('board-ask-error');
+    askBusy.textContent = boardRequestFlightNotice[item.id];
+  } else if (!boardLaunchAllowed) {
     askBusy.hidden = true;
   } else if (pendingAsk && pendingAsk.error) {
     askBusy.hidden = false;
     askBusy.classList.add('board-ask-error');
     askBusy.textContent = pendingAsk.error;
-  } else if (isBusy) {
-    askBusy.hidden = false;
-    askBusy.textContent = 'Asking planner\u2026';
   } else {
     askBusy.hidden = true;
   }
