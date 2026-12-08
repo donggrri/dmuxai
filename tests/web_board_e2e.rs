@@ -342,6 +342,22 @@ fn board_cli(env: &Env, args: &[&str]) -> Output {
     cmd.output().expect("board cli")
 }
 
+fn attach_conversation(env: &Env, id: &str, conversation_id: &str) {
+    let item_path = env.state.join("board/items").join(format!("{id}.json"));
+    let mut raw: serde_json::Value =
+        serde_json::from_slice(&fs::read(&item_path).expect("item json")).expect("item");
+    let ws = raw["workspace"]["path"].as_str().unwrap_or("").to_owned();
+    raw["sessions"] = serde_json::json!([{
+        "kind": "run",
+        "conversation_id": conversation_id,
+        "workspace_path": ws,
+        "status": "completed",
+        "started_ms": 1,
+        "ended_ms": 2
+    }]);
+    fs::write(&item_path, serde_json::to_vec_pretty(&raw).unwrap()).expect("write session");
+}
+
 fn board_add(env: &Env, title: &str, summary: &str, lane: &str) -> serde_json::Value {
     let out = board_cli(
         env,
@@ -2214,6 +2230,82 @@ with sync_playwright() as p:
         stage = 'plan_text'
         page.fill('#board-chat-input', 'revise this')
         result['plan_text'] = primary()
+        stage = 'plain_chat'
+        page_errors = []
+        page.on('pageerror', lambda exc: page_errors.append(str(exc)))
+        page.locator('#board-drawer-open-chat').click()
+        page.wait_for_function("""() => {{
+          const board = document.getElementById('board');
+          const chat = document.getElementById('chat-toggle');
+          return !!(board && board.hidden && chat && chat.classList.contains('active'));
+        }}""", timeout=10000)
+        result['plain_chat'] = page.evaluate("""() => {{
+          const board = document.getElementById('board');
+          const chat = document.getElementById('chat-toggle');
+          return {{
+            board_hidden: !!(board && board.hidden),
+            chat_active: !!(chat && chat.classList.contains('active')),
+          }};
+        }}""")
+        result['plain_chat']['pageerrors'] = list(page_errors)
+        stage = 'session_chat'
+        if not page.locator('#sessions-sidebar.open').count():
+            page.click('#sessions-toggle')
+        page.click('#board-toggle')
+        page.wait_for_selector('#board:not([hidden])', timeout=20000)
+        if page.locator('#sessions-sidebar.open').count():
+            page.click('#sessions-close')
+        page.wait_for_selector('.board-decision-card[data-item-id="' + item_id + '"]', timeout=20000)
+        page.evaluate("""(id) => {{
+          const dec = document.querySelector(
+            '.board-decision-card[data-item-id="' + id + '"] .board-decision-title');
+          if (dec) {{ dec.click(); return; }}
+          const card = document.querySelector(
+            '.board-card[data-item-id="' + id + '"] .board-card-title');
+          if (card) card.click();
+        }}""", item_id)
+        page.wait_for_function("""() => {{
+          const title = document.getElementById('board-drawer-title');
+          const chat = document.getElementById('board-drawer-open-chat');
+          return !!(title && title.textContent.includes('Menu planless') && chat);
+        }}""", timeout=20000)
+        commands = []
+        def on_command(route):
+            raw = route.request.post_data or '{{}}'
+            try:
+                body = json.loads(raw)
+            except Exception:
+                body = {{}}
+            commands.append(body)
+            if body.get('command') in ('load_conversation', 'prepare_open_conversation'):
+                route.fulfill(status=200, content_type='application/json', body='{{}}')
+                return
+            route.continue_()
+        page.route('**/api/command', on_command)
+        current = page.evaluate("""async () => {{
+          const info = await boardFetchJson('GET', '/api/workspace');
+          return (info && info.current) || '';
+        }}""")
+        page.evaluate("""(current) => {{
+          const item = boardSelectedItem;
+          const sessions = item && Array.isArray(item.sessions) ? item.sessions : [];
+          sessions.forEach(function (link) {{
+            if (link && link.conversation_id) link.workspace_path = current;
+          }});
+          const btn = document.getElementById('board-drawer-open-chat');
+          if (btn) btn.click();
+        }}""", current)
+        page.wait_for_function("""() => {{
+          const board = document.getElementById('board');
+          const chat = document.getElementById('chat-toggle');
+          return !!(board && board.hidden && chat && chat.classList.contains('active'));
+        }}""", timeout=10000)
+        result['session_chat'] = {{
+            'commands': commands,
+            'pageerrors': page_errors,
+            'board_hidden': page.evaluate("() => !!document.getElementById('board').hidden"),
+            'chat_active': page.evaluate("() => document.getElementById('chat-toggle').classList.contains('active')"),
+        }}
         stage = 'done'
     except Exception as e:
         result['error'] = stage + ': ' + repr(e)
@@ -2225,13 +2317,15 @@ with sync_playwright() as p:
 print(json.dumps(result))
 "##
     );
+    attach_conversation(&env, &planless_id, "conv-planless");
     let result = {
         let (_guard, url) = start_web(&env, &[]);
-        run_probe(
+        run_probe_for(
             &python,
             &chrome,
             &script,
             &[&url, &planless_id, &planned_id],
+            Duration::from_secs(90),
         )
     };
     assert!(result.get("error").is_none(), "probe failed: {result}");
@@ -2295,6 +2389,31 @@ print(json.dumps(result))
     assert_eq!(result["plan_text"]["disabled"], false, "{result}");
     assert_eq!(result["plan_text"]["revise_hidden"], false, "{result}");
     assert_eq!(result["plan_text"]["revise_text"], "계획 수정", "{result}");
+    assert_eq!(result["plain_chat"]["board_hidden"], true, "{result}");
+    assert_eq!(result["plain_chat"]["chat_active"], true, "{result}");
+    assert!(
+        result["plain_chat"]["pageerrors"]
+            .as_array()
+            .is_some_and(|errors| errors.is_empty()),
+        "{result}"
+    );
+    assert_eq!(result["session_chat"]["board_hidden"], true, "{result}");
+    assert_eq!(result["session_chat"]["chat_active"], true, "{result}");
+    assert!(
+        result["session_chat"]["pageerrors"]
+            .as_array()
+            .is_some_and(|errors| errors.is_empty()),
+        "{result}"
+    );
+    let session_commands = result["session_chat"]["commands"]
+        .as_array()
+        .expect("session commands");
+    assert!(
+        session_commands
+            .iter()
+            .any(|cmd| { cmd["command"] == "load_conversation" && cmd["id"] == "conv-planless" }),
+        "{result}"
+    );
 
     let serve_script = format!(
         r##"{OPEN_BOARD}
@@ -2335,6 +2454,33 @@ with sync_playwright() as p:
             revise_hidden: !revise || revise.hidden,
           }};
         }}""")
+        stage = 'open_chat'
+        page_errors = []
+        commands = []
+        page.on('pageerror', lambda exc: page_errors.append(str(exc)))
+        def on_request(request):
+            if request.method != 'POST':
+                return
+            path = request.url.split('?')[0].rstrip('/')
+            if not path.endswith('/api/command'):
+                return
+            try:
+                commands.append(json.loads(request.post_data or '{{}}'))
+            except Exception:
+                commands.append({{}})
+        page.on('request', on_request)
+        page.locator('#board-drawer-open-chat').click()
+        page.wait_for_function("""() => {{
+          const board = document.getElementById('board');
+          const chat = document.getElementById('chat-toggle');
+          return !!(board && board.hidden && chat && chat.classList.contains('active'));
+        }}""", timeout=10000)
+        result['open_chat'] = {{
+            'pageerrors': page_errors,
+            'commands': commands,
+            'board_hidden': page.evaluate("() => !!document.getElementById('board').hidden"),
+            'chat_active': page.evaluate("() => document.getElementById('chat-toggle').classList.contains('active')"),
+        }}
         stage = 'done'
     except Exception as e:
         result['error'] = stage + ': ' + repr(e)
@@ -2346,6 +2492,7 @@ with sync_playwright() as p:
 print(json.dumps(result))
 "##
     );
+    attach_conversation(&env, &serve_id, "conv-serve");
     let serve_result = {
         let (_guard, url) = start_serve(&env, &[]);
         run_probe(&python, &chrome, &serve_script, &[&url, &serve_id])
@@ -2377,6 +2524,29 @@ print(json.dumps(result))
     assert_eq!(serve_result["typed"]["mode"], "send", "{serve_result}");
     assert_eq!(
         serve_result["typed"]["revise_hidden"], true,
+        "{serve_result}"
+    );
+    assert_eq!(
+        serve_result["open_chat"]["board_hidden"], true,
+        "{serve_result}"
+    );
+    assert_eq!(
+        serve_result["open_chat"]["chat_active"], true,
+        "{serve_result}"
+    );
+    assert!(
+        serve_result["open_chat"]["pageerrors"]
+            .as_array()
+            .is_some_and(|errors| errors.is_empty()),
+        "{serve_result}"
+    );
+    let serve_commands = serve_result["open_chat"]["commands"]
+        .as_array()
+        .expect("serve commands");
+    assert!(
+        serve_commands
+            .iter()
+            .all(|cmd| cmd["command"] != "load_conversation"),
         "{serve_result}"
     );
 }
@@ -2797,14 +2967,25 @@ with sync_playwright() as p:
           boardRequestHeldDraft[cardA.id] = 'keep-a';
           boardInterviewMovedDraft[cardA.id] = 'keep-a';
           let release;
+          let lateReads = 0;
           const gate = new Promise((resolve) => { release = resolve; });
           const orig = window.fetch;
           window.fetch = function (url, init) {
             if (String(url).indexOf('/api/interviews/int-a') !== -1) {
-              return gate.then(() => new Response(JSON.stringify({ next: 'answers', questions: [{ title: 'From A' }] }), {
-                status: 200,
-                headers: { 'Content-Type': 'application/json' }
-              }));
+              return gate.then(() => {
+                const resp = new Response(JSON.stringify({ next: 'answers', questions: [{ title: 'From A' }] }), {
+                  status: 200,
+                  headers: { 'Content-Type': 'application/json' }
+                });
+                const read = resp.text.bind(resp);
+                resp.text = function () {
+                  return read().then((body) => {
+                    lateReads += 1;
+                    return body;
+                  });
+                };
+                return resp;
+              });
             }
             return orig.apply(this, arguments);
           };
@@ -2821,7 +3002,10 @@ with sync_playwright() as p:
             boardSelectedItem = cardBItem;
             boardSelectedId = cardBId;
             release();
-            await new Promise((resolve) => setTimeout(resolve, 30));
+            const waitStarted = Date.now();
+            while (lateReads < 1 && Date.now() - waitStarted < 5000) {
+              await new Promise((resolve) => setTimeout(resolve, 0));
+            }
             return {
               held: boardRequestHeldDraft[cardA.id] || '',
               moved: boardInterviewMovedDraft[cardA.id] || '',
@@ -2829,6 +3013,7 @@ with sync_playwright() as p:
               title: (document.getElementById('board-drawer-title') || {}).textContent || '',
               titleB: titleB,
               painted: !!host.querySelector('.board-interview-questions'),
+              late: lateReads,
             };
           } finally {
             window.fetch = orig;
@@ -2944,6 +3129,98 @@ with sync_playwright() as p:
             boardRefreshList = savedRefresh;
             boardRenderDrawer = savedRender;
             host.remove();
+            boardSelectedItem = savedItem;
+            boardSelectedId = savedId;
+          }
+        }""")
+        stage = 'submit_epoch'
+        result['submit_epoch'] = page.evaluate("""async () => {
+          const savedItem = boardSelectedItem;
+          const savedId = boardSelectedId;
+          const item = { id: 'probe-epoch', title: 'Epoch', lane: 'needs_decision', planning: { state: 'interviewing', interview_id: 'int-epoch' } };
+          const host = document.createElement('div');
+          const drawer = document.getElementById('board-drawer') || document.body;
+          drawer.appendChild(host);
+          const orig = window.fetch;
+          let releasePost;
+          const postGate = new Promise((resolve) => { releasePost = resolve; });
+          const savedOpen = boardOpenDrawer;
+          const savedRefresh = boardRefreshList;
+          const savedRender = boardRenderDrawer;
+          boardOpenDrawer = function () {};
+          boardRefreshList = function () {};
+          boardRenderDrawer = function () {};
+          window.fetch = function (url, init) {
+            const u = String(url);
+            const method = (init && init.method) || 'GET';
+            if (u.indexOf('/api/interviews/int-epoch') === -1) return orig.apply(this, arguments);
+            if (method === 'GET') {
+              return Promise.resolve(new Response(JSON.stringify({ next: 'answers', questions: [{ title: 'Q1' }] }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+            }
+            return postGate.then(() => new Response(JSON.stringify({ next: 'confirm', decisions: ['kept'] }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+          };
+          const host3 = document.createElement('div');
+          try {
+            boardSelectedItem = item;
+            boardSelectedId = item.id;
+            boardRenderInterview(host, item);
+            let ta = null;
+            for (let i = 0; i < 30 && !ta; i++) {
+              ta = host.querySelector('#board-interview-answer');
+              if (!ta) await new Promise((resolve) => setTimeout(resolve, 10));
+            }
+            if (!ta) return { error: 'no answer box' };
+            ta.value = 'stale epoch text';
+            ta.dispatchEvent(new Event('input'));
+            let sendBtn = null;
+            const buttons = host.querySelectorAll('button');
+            for (let b = 0; b < buttons.length; b++) {
+              if (buttons[b].textContent === 'Send answers') sendBtn = buttons[b];
+            }
+            if (!sendBtn) return { error: 'no send button' };
+            const epochBefore = boardInterviewEpoch;
+            sendBtn.click();
+            const host2 = document.createElement('div');
+            host.appendChild(host2);
+            boardRenderInterview(host2, item);
+            const bumped = boardInterviewEpoch !== epochBefore;
+            releasePost();
+            for (let i = 0; i < 40; i++) {
+              if (!boardRequestHeldDraft[item.id] && !boardInterviewMovedDraft[item.id]) break;
+              await new Promise((resolve) => setTimeout(resolve, 25));
+            }
+            document.body.appendChild(host3);
+            boardRenderInterview(host3, item);
+            let ta3 = null;
+            for (let i = 0; i < 30 && !ta3; i++) {
+              ta3 = host3.querySelector('#board-interview-answer');
+              if (!ta3) await new Promise((resolve) => setTimeout(resolve, 10));
+            }
+            const restored = ta3 ? ta3.value : '';
+            const old = document.getElementById('board-request-box');
+            if (old) old.remove();
+            const anchor = document.createElement('div');
+            document.body.appendChild(anchor);
+            boardOpenRequestBox({ id: item.id, lane: 'needs_decision', thread: [] }, anchor);
+            const area = document.getElementById('board-request-text');
+            const value = area ? area.value : null;
+            const box = document.getElementById('board-request-box');
+            if (box) box.remove();
+            anchor.remove();
+            return {
+              held: boardRequestHeldDraft[item.id] || '',
+              moved: boardInterviewMovedDraft[item.id] || '',
+              restored: restored,
+              value: value,
+              bumped: bumped,
+            };
+          } finally {
+            window.fetch = orig;
+            boardOpenDrawer = savedOpen;
+            boardRefreshList = savedRefresh;
+            boardRenderDrawer = savedRender;
+            host.remove();
+            if (host3.parentNode) host3.remove();
             boardSelectedItem = savedItem;
             boardSelectedId = savedId;
           }
@@ -3067,11 +3344,18 @@ print(json.dumps(result))
     assert_eq!(stale["empty"], "", "{result}");
     assert_eq!(stale["title"], stale["titleB"], "{result}");
     assert_eq!(stale["painted"], false, "{result}");
+    assert!(stale["late"].as_u64().unwrap_or(0) >= 1, "{result}");
     assert_eq!(result["held"]["kept"], "parked draft", "{result}");
     assert_eq!(result["held"]["edited"], "edited draft", "{result}");
     assert_eq!(result["held"]["cleared"], "", "{result}");
     assert_eq!(result["submit"]["value"], "", "{result}");
     assert!(result["submit"].get("error").is_none(), "{result}");
+    assert!(result["submit_epoch"].get("error").is_none(), "{result}");
+    assert_eq!(result["submit_epoch"]["bumped"], true, "{result}");
+    assert_eq!(result["submit_epoch"]["held"], "", "{result}");
+    assert_eq!(result["submit_epoch"]["moved"], "", "{result}");
+    assert_eq!(result["submit_epoch"]["restored"], "", "{result}");
+    assert_eq!(result["submit_epoch"]["value"], "", "{result}");
     for key in ["flight", "flight_redraw"] {
         let snap = &result[key];
         assert_eq!(snap["hidden"], false, "{result}");

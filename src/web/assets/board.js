@@ -408,17 +408,28 @@ function boardRenderInterview(drawer, item) {
         }
         boardFetchJson('POST', '/api/interviews/' + encodeURIComponent(id) + '/' + action, payload, true)
           .then(function (updated) {
-            /* FR-4730: a response for a drawer that has moved on must not
-               touch that item's draft. FR-4731: a matching answer submit
-               clears it. Blank the box before render so remember() cannot
-               copy the submitted text back. Accept-all, wrap-up, and cancel
-               do not clear a held draft. */
-            if (!interviewStillCurrent()) { return; }
-            if (action === 'answer' && payload.text && itemId) {
-              if (ta) { ta.value = ''; }
+            /* FR-4730: a moved-on drawer must not change that other item's
+               draft, and the generation token blocks DOM writes from this
+               callback. FR-4731: a successful answer for the interview still
+               on screen clears the held draft even when a same-card
+               re-render bumped the token. Blank those boxes so the next
+               render cannot copy the submitted text back. Accept-all,
+               wrap-up, and cancel do not clear a held draft. */
+            var openItem = boardSelectedItem;
+            var sameItem = !!(itemId && boardSelectedId === itemId && openItem && String(openItem.id) === String(itemId));
+            var openInterview = sameItem && openItem.planning && openItem.planning.interview_id
+              ? String(openItem.planning.interview_id) : '';
+            var sameInterview = sameItem && (!openInterview || openInterview === id);
+            if (action === 'answer' && payload.text && sameInterview) {
               delete boardRequestHeldDraft[itemId];
               delete boardInterviewMovedDraft[itemId];
+              var sections = document.querySelectorAll('#board-interview');
+              for (var si = 0; si < sections.length; si++) {
+                var box = sections[si].querySelector('#board-interview-answer');
+                if (box) { box.value = ''; }
+              }
             }
+            if (!interviewStillCurrent()) { return; }
             if (updated) { render(updated); }
             say(action === 'cancel' ? 'Interview cancelled.' : 'Saved. Continue planning with: dmuxai interview continue ' + id);
           })
@@ -1375,9 +1386,56 @@ function boardSessionMdPath(link, rel) {
   return ws.replace(/[\\/]+$/, '') + '/' + rel;
 }
 
+/* FR-4726: the header Open in Chat button has no work-session error node.
+   A missing errEl must not throw; the drawer status line or a note beside
+   the button carries the message instead. */
+function boardShowSessionChatError(errEl, message) {
+  var text = message || '';
+  if (errEl) {
+    errEl.textContent = text;
+    return;
+  }
+  var busy = document.getElementById('board-ask-busy');
+  if (busy) {
+    if (!text) {
+      if (busy.getAttribute('data-open-chat-error') === '1') {
+        busy.textContent = '';
+        busy.hidden = true;
+        busy.classList.remove('board-ask-error');
+        busy.removeAttribute('data-open-chat-error');
+      }
+      return;
+    }
+    busy.hidden = false;
+    busy.classList.add('board-ask-error');
+    busy.setAttribute('data-open-chat-error', '1');
+    busy.textContent = text;
+    return;
+  }
+  var note = document.getElementById('board-drawer-open-chat-error');
+  if (!text) {
+    if (note) {
+      note.textContent = '';
+      note.hidden = true;
+    }
+    return;
+  }
+  var btn = document.getElementById('board-drawer-open-chat');
+  if (!note && btn && btn.parentNode) {
+    note = boardEl('span', 'board-open-chat-error', '');
+    note.id = 'board-drawer-open-chat-error';
+    note.setAttribute('role', 'status');
+    btn.insertAdjacentElement('afterend', note);
+  }
+  if (note) {
+    note.hidden = false;
+    note.textContent = text;
+  }
+}
+
 function boardOpenSessionChat(link, errEl) {
-  if (!boardLaunchAllowed || !link.conversation_id) { return; }
-  errEl.textContent = '';
+  if (!boardLaunchAllowed || !link || !link.conversation_id) { return; }
+  boardShowSessionChatError(errEl, '');
   var conversation = String(link.conversation_id);
   var workspace = String(link.workspace_path || '');
   boardFetchJson('GET', '/api/workspace').then(function (info) {
@@ -1401,7 +1459,7 @@ function boardOpenSessionChat(link, errEl) {
       }
     });
   }).catch(function (err) {
-    errEl.textContent = (err && err.message) || 'Could not open the conversation.';
+    boardShowSessionChatError(errEl, (err && err.message) || 'Could not open the conversation.');
   });
 }
 
@@ -1895,12 +1953,19 @@ function boardRenderDrawer(item) {
       for (var si = sessions.length - 1; si >= 0; si--) {
         if (sessions[si] && sessions[si].conversation_id) { withConv = sessions[si]; break; }
       }
-      if (withConv && typeof boardOpenSessionChat === 'function') {
+      if (boardLaunchAllowed && withConv && typeof boardOpenSessionChat === 'function') {
         boardOpenSessionChat(withConv, null);
       } else {
         boardCloseDrawer();
         var chatBtn = document.querySelector('[data-view="chat"]');
-        if (chatBtn) { chatBtn.click(); }
+        if (chatBtn) {
+          chatBtn.click();
+        } else if (typeof window.dmuxaiShowChat === 'function') {
+          window.dmuxaiShowChat();
+        } else {
+          var chatToggle = document.getElementById('chat-toggle');
+          if (chatToggle) { chatToggle.click(); }
+        }
       }
     });
     heading.appendChild(dChat);
