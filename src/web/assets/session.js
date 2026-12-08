@@ -520,6 +520,18 @@
         }
       });
     }
+    // Settings and the workspace button live in the footer, outside that nav.
+    // Same overlay close, still without writing the pin. Wide screens are unchanged.
+    var footer = ui.sessionsSidebar ? ui.sessionsSidebar.querySelector('.sidebar-footer') : null;
+    if (footer) {
+      footer.addEventListener('click', function (e) {
+        var item = e.target && e.target.closest ? e.target.closest('button') : null;
+        if (!item || !sessionsOpen || window.innerWidth >= SIDEBAR_WIDE_MIN) { return; }
+        if (item.id === 'settings-toggle' || item.id === 'workspace-button') {
+          setSessionsOpen(false, false);
+        }
+      });
+    }
     if (ui.sessionsBackdrop) {
       ui.sessionsBackdrop.addEventListener('click', function () {
         setSessionsOpen(false, true);

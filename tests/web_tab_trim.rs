@@ -1867,15 +1867,37 @@ fn tc_4581_workspace_path_hidden_until_shortcut() {
     dispatch_alt_w(&mut session, false);
     let shown = path_state(&mut session);
     assert_eq!(shown["shown"], true, "Alt+W reveals the path: {shown}");
+    let info_open = eval_json(
+        &mut session,
+        r#"(() => {
+          const info = document.getElementById('ws-info');
+          const b = document.getElementById('workspace-button');
+          return {
+            hidden: info.hidden,
+            expanded: document.getElementById('ws-info-toggle').getAttribute('aria-expanded'),
+            text: (b.textContent || '').trim()
+          };
+        })()"#,
+    );
+    assert_eq!(
+        info_open["hidden"], false,
+        "Alt+W shows #ws-info: {info_open}"
+    );
+    assert_eq!(info_open["expanded"], "true", "{info_open}");
+    assert_eq!(
+        info_open["text"], shown["full"],
+        "Alt+W shows the full path: {info_open} {shown}"
+    );
     dispatch_alt_w(&mut session, false);
     let again = path_state(&mut session);
     assert_eq!(again["hidden"], true, "Alt+W hides the path: {again}");
 
-    pointer_click(&mut session, "ws-info-toggle");
+    // Hiding the path leaves #ws-info open, so do not toggle it shut.
     wait_for_truthy(
         &mut session,
-        "!document.getElementById('ws-info').hidden",
-        "workspace info open",
+        "!document.getElementById('ws-info').hidden \
+           && document.getElementById('ws-info-toggle').getAttribute('aria-expanded') === 'true'",
+        "workspace info stays open after hiding the path",
         5,
     );
     pointer_click(&mut session, "ws-path-toggle");
@@ -2094,6 +2116,31 @@ fn tc_4582_sidebar_pinned_open_by_default() {
         "footer Settings reachable: {footer}"
     );
     assert_eq!(footer["status"], true, "footer status reachable: {footer}");
+
+    let pin_before = eval_json(
+        &mut narrow,
+        "localStorage.getItem('dmuxai.sessions.pin.' + snapshot.workspace)",
+    );
+    pointer_click(&mut narrow, "settings-toggle");
+    wait_for_truthy(
+        &mut narrow,
+        &format!(
+            "(() => {{ const s = document.getElementById('settings'); \
+               return !!s && !s.hidden && s.classList.contains('open') \
+                 && document.getElementById('settings-toggle').getAttribute('aria-pressed') === 'true' \
+                 && ({SIDEBAR_CLOSED}); }})()"
+        ),
+        "Settings at 800px closes the overlay and opens",
+        10,
+    );
+    let pin_after = eval_json(
+        &mut narrow,
+        "localStorage.getItem('dmuxai.sessions.pin.' + snapshot.workspace)",
+    );
+    assert_eq!(
+        pin_after, pin_before,
+        "overlay close keeps the stored pin: before {pin_before} after {pin_after}"
+    );
 }
 
 #[cfg(unix)]

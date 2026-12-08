@@ -172,6 +172,13 @@
 
   function togglePathReveal() {
     pathRevealed = !pathRevealed;
+    // Revealing the path also opens the collapsed status block. Hiding leaves it.
+    if (pathRevealed) {
+      var panel = $('ws-info');
+      var infoToggle = $('ws-info-toggle');
+      if (panel) { panel.hidden = false; }
+      if (infoToggle) { infoToggle.setAttribute('aria-expanded', 'true'); }
+    }
     paintWorkspaceButton();
   }
 
