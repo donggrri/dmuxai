@@ -318,7 +318,7 @@ function boardRenderInterview(drawer, item) {
   drawer.appendChild(section);
   var itemId = item && item.id ? item.id : '';
   var epoch = ++boardInterviewEpoch;
-  /* FR-4610: a late interview response must not paint another card or
+  /* FR-4730: a late interview response must not paint another card or
      rewrite that card's draft. */
   function interviewStillCurrent() {
     if (epoch !== boardInterviewEpoch) { return false; }
@@ -408,8 +408,8 @@ function boardRenderInterview(drawer, item) {
         }
         boardFetchJson('POST', '/api/interviews/' + encodeURIComponent(id) + '/' + action, payload, true)
           .then(function (updated) {
-            /* FR-4610: a response for a drawer that has moved on must not
-               touch that item's draft. FR-4611: a matching answer submit
+            /* FR-4730: a response for a drawer that has moved on must not
+               touch that item's draft. FR-4731: a matching answer submit
                clears it. Blank the box before render so remember() cannot
                copy the submitted text back. Accept-all, wrap-up, and cancel
                do not clear a held draft. */
@@ -1646,7 +1646,7 @@ function boardSubmitRequestChanges(item) {
       boardShowRequestNotice(message);
       return;
     }
-    /* FR-4612: the box is already gone, so the drawer status line keeps the error. */
+    /* FR-4732: the box is already gone, so the drawer status line keeps the error. */
     if (boardSelectedId === item.id) {
       boardRequestFlightNotice[item.id] = message;
       boardApplyRequestFlightNotice(item.id);
@@ -1677,7 +1677,7 @@ function boardApplyRequestFlightNotice(itemId) {
   busy.textContent = message;
 }
 
-/* FR-4609: the only pending-question rule. (a) grill interview is open.
+/* FR-4729: the only pending-question rule. (a) grill interview is open.
    (b) the latest thread entry is from the planner or a bot, so the owner
    has not replied yet. */
 function boardPendingAnswerId(item) {

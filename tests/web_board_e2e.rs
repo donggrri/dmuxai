@@ -1791,7 +1791,7 @@ print(json.dumps(result))
     );
 }
 
-// TC-4603 / TC-4604 (SPEC-board-make-plan FR-4603, FR-4604): a planless card
+// TC-4723 / TC-4724 (SPEC-board-make-plan FR-4723, FR-4724): a planless card
 // on a launch-capable dashboard shows `#board-chat-send` as `계획 세우기` /
 // `draft`. A card with a plan is not `draft`. View-only `serve` stays
 // `보내기` / `send`. The draft click posts `{draft:true}` with no typed text,
@@ -1800,7 +1800,7 @@ print(json.dumps(result))
 // `#board-make-plan` element.
 #[test]
 #[ignore = "needs Chrome and playwright; run with --ignored"]
-fn tc_4603_4604_make_plan_button_for_planless_card() {
+fn tc_4723_4724_make_plan_button_for_planless_card() {
     let Some((chrome, python)) = prepare() else {
         return;
     };
@@ -2026,14 +2026,14 @@ print(json.dumps(result))
     assert!(serve_shown["plan"].is_null(), "{serve_shown}");
 }
 
-// TC-4606 / TC-4607 (SPEC-board-make-plan FR-4606, FR-4607): the card modal
+// TC-4726 / TC-4727 (SPEC-board-make-plan FR-4726, FR-4727): the card modal
 // keeps Approve plus a ⋯ menu (Request changes, Reject, lane), a large
 // primary Open in Chat beside the title, one adaptive composer button, and a closed
 // 옵션 disclosure. The open menu is hit-testable, and Escape closes only the
 // menu.
 #[test]
 #[ignore = "needs Chrome and playwright; run with --ignored"]
-fn tc_4606_4607_simplified_modal() {
+fn tc_4726_4727_simplified_modal() {
     let Some((chrome, python)) = prepare() else {
         return;
     };
@@ -2381,12 +2381,12 @@ print(json.dumps(result))
     );
 }
 
-// TC-4608 (SPEC-board-make-plan FR-4608): Request changes opens an inline box
+// TC-4728 (SPEC-board-make-plan FR-4728): Request changes opens an inline box
 // instead of window.prompt. Empty send and a rejected decision do not record
 // a verdict; Escape and 취소 close only the box.
 #[test]
 #[ignore = "needs Chrome and playwright; run with --ignored"]
-fn tc_4608_request_changes_inline_box() {
+fn tc_4728_request_changes_inline_box() {
     let Some((chrome, python)) = prepare() else {
         return;
     };
@@ -2588,7 +2588,7 @@ print(json.dumps(result))
     assert_eq!(shown["lane"], "needs_decision", "{shown}");
 }
 
-// TC-4609 / TC-4610 / TC-4611 / TC-4612 (SPEC-board-make-plan FR-4609..FR-4612):
+// TC-4729 / TC-4730 / TC-4731 / TC-4732 (SPEC-board-make-plan FR-4729..FR-4732):
 // a pending bot question hides Request changes. A typed request draft moves
 // into the empty chat composer when the question arrives, and Request changes
 // returns after the owner replies. The same probe checks a stale interview
@@ -2596,7 +2596,7 @@ print(json.dumps(result))
 // `board say --from owner` is refused off a TTY, so the reply uses the composer.
 #[test]
 #[ignore = "needs Chrome and playwright; run with --ignored"]
-fn tc_4609_4610_4611_4612_request_changes_hidden_while_question_pending() {
+fn tc_4729_4730_4731_4732_request_changes_hidden_while_question_pending() {
     let Some((chrome, python)) = prepare() else {
         return;
     };
