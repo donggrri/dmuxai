@@ -189,9 +189,11 @@ body.board-modal-open {
   overflow: hidden;
 }
 
-/* #board-drawer-wrap lives inside #board, so its z-index is capped by this stacking context. */
+/* #board-drawer-wrap lives inside #board, so this stacking context must stay
+   above the sidebars (20) and below the body-level overlays (50+).
+   The Markdown viewer (1300) and workspace dialog (1200) stay above. */
 body.board-modal-open #board.center-view.open {
-  z-index: 1200;
+  z-index: 21;
 }
 
 .board-drawer-wrap {
