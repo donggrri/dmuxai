@@ -3240,6 +3240,8 @@ exit 0
             by: None,
             feedback: feedback.map(str::to_owned),
             decided_ms: None,
+            owner_pid: None,
+            owner_pid_start_time: None,
         }
     }
 

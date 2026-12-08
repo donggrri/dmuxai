@@ -3672,6 +3672,8 @@ fn tc_4341_web_spec_review_card_renders() {
         by: None,
         feedback: None,
         decided_ms: None,
+        owner_pid: None,
+        owner_pid_start_time: None,
     };
     store.create(&record).expect("seed spec review record");
 
@@ -4305,4 +4307,595 @@ with sync_playwright() as p:
 
     let conf = &result["confirm"];
     assert_eq!(conf["hasHint"].as_bool(), Some(false), "{result}");
+}
+
+// SPEC-spec-review-gate UX-4600 / TC-4603: Board lists a live and an orphaned
+// spec review from another workspace, and Dismiss cancels the orphan.
+// The nav badge counts a live review while the Board view stays closed.
+#[test]
+#[ignore = "needs Chrome and playwright; run with --ignored"]
+fn tc_4603_board_lists_orphan_spec_reviews() {
+    let Some((chrome, python)) = prepare() else {
+        return;
+    };
+    let env = setup_env();
+    let other = env.workspace.parent().unwrap().join("other-ws");
+    fs::create_dir_all(other.join("docs/specs")).expect("other specs dir");
+    fs::write(
+        other.join("docs/specs/SPEC-sample.md"),
+        "# Sample spec\n\nSynthetic review text.\n",
+    )
+    .expect("sample spec");
+
+    let store = dmuxai::graph::spec_review::SpecReviewStore::new(&env.state);
+    let pid = std::process::id();
+    let start = dmuxai::run_journal::process_start_time(pid);
+    let mut child = std::process::Command::new("true")
+        .spawn()
+        .expect("spawn true");
+    let dead = child.id();
+    let _ = child.wait();
+    let now = dmuxai::graph::spec_review::unix_now_ms();
+    let live_id = "live-tc-4583";
+    let orphan_id = "orphan-tc-4583";
+    let workspace = other.to_string_lossy().into_owned();
+    let record = |id: &str, summary: &str, owner: u32, owner_start: Option<u64>| {
+        dmuxai::graph::spec_review::SpecReviewRecord {
+            review_id: id.to_owned(),
+            graph_id: id.to_owned(),
+            run_id: "not-a-run-id".to_owned(),
+            workspace: workspace.clone(),
+            prompt_summary: summary.to_owned(),
+            spec_paths: vec!["docs/specs/SPEC-sample.md".to_owned()],
+            spec_digest: "digest-4583".to_owned(),
+            round: 1,
+            max_rounds: 5,
+            status: dmuxai::graph::spec_review::ReviewStatus::Pending,
+            created_ms: now,
+            updated_ms: now,
+            board_item_id: None,
+            verdict: None,
+            by: None,
+            feedback: None,
+            decided_ms: None,
+            owner_pid: Some(owner),
+            owner_pid_start_time: owner_start,
+        }
+    };
+    store
+        .create(&record(live_id, "Live pending spec", pid, start))
+        .expect("seed live review");
+    store
+        .create(&record(
+            orphan_id,
+            "Orphan pending spec",
+            dead,
+            Some(u64::MAX),
+        ))
+        .expect("seed orphan review");
+
+    let (_guard, url) = start_web(&env, &[]);
+    let shots = shots_dir(&env);
+    let shots_arg = shots.to_string_lossy().into_owned();
+    let tail = r#"
+live_id = sys.argv[3]
+orphan_id = sys.argv[4]
+shots = sys.argv[5]
+import os
+from urllib.parse import urlparse, parse_qs
+
+def url_token(u):
+    parts = urlparse(u)
+    for blob in (parts.query, parts.fragment):
+        vals = parse_qs(blob).get("token")
+        if vals:
+            return vals[0]
+    return ""
+
+TOKEN = url_token(url)
+
+with sync_playwright() as p:
+    browser = p.chromium.launch(executable_path=chrome, headless=True, args=["--no-sandbox"])
+    page = browser.new_page(viewport={"width": 1280, "height": 800})
+    page.goto(url, wait_until="domcontentloaded", timeout=20000)
+    page.wait_for_selector('#board-toggle', state="attached", timeout=20000)
+    page.wait_for_selector('#sessions-sidebar.open', timeout=20000)
+    page.click('#sessions-close')
+    page.wait_for_function(
+        """() => {
+          const badge = document.getElementById('sessions-toggle-badge');
+          const toggle = document.getElementById('sessions-toggle');
+          const sidebar = document.getElementById('sessions-sidebar');
+          if (!badge || badge.hidden || !toggle || !sidebar || sidebar.classList.contains('open')) {
+            return false;
+          }
+          return badge.textContent === '2'
+            && toggle.getAttribute('aria-label') === 'Sessions, 2 need decision'
+            && toggle.getAttribute('title') === 'Sessions, 2 need decision'
+            && toggle.contains(badge);
+        }""",
+        timeout=20000,
+    )
+    sessions_closed = page.evaluate(
+        """() => {
+          const badge = document.getElementById('sessions-toggle-badge');
+          const toggle = document.getElementById('sessions-toggle');
+          const sidebar = document.getElementById('sessions-sidebar');
+          const board = document.getElementById('board');
+          return {
+            count: badge ? badge.textContent : '',
+            hidden: !!(badge && badge.hidden),
+            ariaHidden: badge ? (badge.getAttribute('aria-hidden') || '') : '',
+            label: toggle ? (toggle.getAttribute('aria-label') || '') : '',
+            title: toggle ? (toggle.getAttribute('title') || '') : '',
+            sidebarOpen: !!(sidebar && sidebar.classList.contains('open')),
+            inToggle: !!(toggle && badge && toggle.contains(badge)),
+            boardHidden: !!(board && board.hidden),
+          };
+        }"""
+    )
+    sessions_closed["visible"] = page.locator('#sessions-toggle-badge').is_visible()
+    if not page.locator('#sessions-sidebar.open').count():
+        page.click('#sessions-toggle')
+        page.wait_for_selector('#sessions-sidebar.open', timeout=5000)
+    page.wait_for_function(
+        """() => {
+          const board = document.getElementById('board');
+          const badge = document.getElementById('board-badge');
+          const toggle = document.getElementById('board-toggle');
+          if (!board || !board.hidden || !badge || badge.hidden || !toggle) { return false; }
+          return badge.textContent === '2'
+            && toggle.getAttribute('aria-label') === 'Board, 2 need decision';
+        }""",
+        timeout=20000,
+    )
+    page.wait_for_selector('#board-badge', state="visible", timeout=5000)
+    closed = page.evaluate(
+        """() => {
+          const badge = document.getElementById('board-badge');
+          const board = document.getElementById('board');
+          const toggle = document.getElementById('board-toggle');
+          return {
+            count: badge ? badge.textContent : '',
+            badgeHidden: !!(badge && badge.hidden),
+            boardHidden: !!(board && board.hidden),
+            label: toggle ? (toggle.getAttribute('aria-label') || '') : '',
+            title: badge ? (badge.getAttribute('title') || '') : '',
+          };
+        }"""
+    )
+    closed["visible"] = page.locator('#board-badge').is_visible()
+    open_board_view(page)
+    page.wait_for_selector('.board-decision-card[data-review-id="' + live_id + '"]', timeout=20000)
+    page.wait_for_selector(
+        '.board-decision-card[data-review-id="' + orphan_id + '"] .board-review-badge-orphaned',
+        timeout=20000)
+    before = page.evaluate(
+        """(ids) => {
+          function card(id) {
+            return document.querySelector('.board-decision-card[data-review-id="' + id + '"]');
+          }
+          function buttons(id) {
+            const node = card(id);
+            return node ? [...node.querySelectorAll('button')].map((b) => b.textContent.trim()) : [];
+          }
+          const badge = document.getElementById('board-badge');
+          const orphan = card(ids.orphan);
+          const live = card(ids.live);
+          const dismiss = orphan
+            ? [...orphan.querySelectorAll('button')].find((b) => b.textContent.trim() === 'Dismiss')
+            : null;
+          const badgeNode = orphan ? orphan.querySelector('.board-review-badge-orphaned') : null;
+          return {
+            liveButtons: buttons(ids.live),
+            orphanButtons: buttons(ids.orphan),
+            orphanBadge: badgeNode ? badgeNode.textContent : '',
+            liveHasOrphan: !!(live && live.querySelector('.board-review-badge-orphaned')),
+            count: badge ? badge.textContent : '',
+            empty: !!document.querySelector('#board-my-decisions .empty'),
+            liveText: live ? live.innerText : '',
+            reason: orphan ? orphan.innerText : '',
+            dismissTitle: dismiss ? (dismiss.getAttribute('title') || '') : '',
+            links: live ? live.querySelectorAll('a.md-path-link').length : 0,
+            liveCardId: live ? live.id : '',
+          };
+        }""",
+        {"live": live_id, "orphan": orphan_id},
+    )
+    os.makedirs(shots, exist_ok=True)
+    page.screenshot(path=os.path.join(shots, "tc4583-orphan-cards.png"))
+    token_hidden = (not TOKEN) or (TOKEN not in page.content())
+    page.locator('.board-decision-card[data-review-id="' + orphan_id + '"] button').click()
+    page.wait_for_selector(
+        '.board-decision-card[data-review-id="' + orphan_id + '"]',
+        state="detached",
+        timeout=15000,
+    )
+    page.wait_for_function(
+        """(id) => {
+          const badge = document.getElementById('board-badge');
+          return !!(badge && badge.textContent === '1'
+            && document.querySelector('.board-decision-card[data-review-id="' + id + '"]'));
+        }""",
+        arg=live_id,
+        timeout=15000,
+    )
+    after_count = page.evaluate("() => document.getElementById('board-badge').textContent")
+    after_orphan = page.locator(
+        '.board-decision-card[data-review-id="' + orphan_id + '"]'
+    ).count()
+    browser.close()
+    print(json.dumps({
+        "sessions_closed": sessions_closed,
+        "closed": closed,
+        "before": before,
+        "token_hidden": token_hidden,
+        "after_count": after_count,
+        "after_orphan": after_orphan,
+    }))
+"#;
+    let script = format!("{OPEN_BOARD_VIEW}\n{tail}");
+    let result = run_probe_for(
+        &python,
+        &chrome,
+        &script,
+        &[&url, live_id, orphan_id, &shots_arg],
+        Duration::from_secs(90),
+    );
+
+    let sessions_closed = &result["sessions_closed"];
+    assert_eq!(sessions_closed["sidebarOpen"], false, "{result}");
+    assert_eq!(sessions_closed["boardHidden"], true, "{result}");
+    assert_eq!(sessions_closed["hidden"], false, "{result}");
+    assert_eq!(sessions_closed["visible"], true, "{result}");
+    assert_eq!(sessions_closed["inToggle"], true, "{result}");
+    assert_eq!(sessions_closed["ariaHidden"], "true", "{result}");
+    assert_eq!(sessions_closed["count"], "2", "{result}");
+    assert_eq!(
+        sessions_closed["label"], "Sessions, 2 need decision",
+        "{result}"
+    );
+    assert_eq!(
+        sessions_closed["title"], "Sessions, 2 need decision",
+        "{result}"
+    );
+
+    let closed = &result["closed"];
+    assert_eq!(closed["boardHidden"], true, "{result}");
+    assert_eq!(closed["badgeHidden"], false, "{result}");
+    assert_eq!(closed["visible"], true, "{result}");
+    assert_eq!(closed["count"], "2", "{result}");
+    assert_eq!(closed["label"], "Board, 2 need decision", "{result}");
+    assert_eq!(closed["title"], "2 need decision", "{result}");
+
+    let before = &result["before"];
+    assert_eq!(before["orphanBadge"], "Orphaned", "{result}");
+    assert_eq!(before["liveHasOrphan"], false, "{result}");
+    assert_eq!(before["count"], "2", "{result}");
+    assert_eq!(before["empty"], false, "{result}");
+    assert_eq!(before["links"], 1, "{result}");
+    let live_text = before["liveText"].as_str().unwrap_or("");
+    assert!(live_text.contains("Live pending spec"), "{result}");
+    assert!(live_text.contains("Spec review"), "{result}");
+    assert!(live_text.contains("round 1"), "{result}");
+    assert!(live_text.contains("other-ws"), "{result}");
+    let reason = before["reason"].as_str().unwrap_or("");
+    assert!(reason.contains("owner process exited"), "{result}");
+    assert_eq!(
+        before["dismissTitle"], "The run is gone; approving would not restart it",
+        "{result}"
+    );
+    let live_buttons: Vec<&str> = before["liveButtons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert_eq!(
+        live_buttons,
+        ["Approve spec", "Request changes", "Reject spec"],
+        "{result}"
+    );
+    assert!(!live_buttons.contains(&"Dismiss"), "{result}");
+    assert_eq!(
+        before["liveCardId"].as_str().unwrap_or(""),
+        format!("board-spec-review-card-{live_id}"),
+        "{result}"
+    );
+    let orphan_buttons: Vec<&str> = before["orphanButtons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert_eq!(orphan_buttons, ["Dismiss"], "{result}");
+    assert_eq!(result["token_hidden"], true, "{result}");
+    assert_eq!(result["after_count"], "1", "{result}");
+    assert_eq!(result["after_orphan"], 0, "{result}");
+    assert!(shots.join("tc4583-orphan-cards.png").is_file());
+
+    let saved = store.load(orphan_id).expect("orphan record");
+    assert_eq!(
+        saved.status,
+        dmuxai::graph::spec_review::ReviewStatus::Cancelled
+    );
+    assert_eq!(saved.by.as_deref(), Some("owner"));
+    let still = store.load(live_id).expect("live record");
+    assert_eq!(
+        still.status,
+        dmuxai::graph::spec_review::ReviewStatus::Pending
+    );
+}
+
+// SPEC-spec-review-gate FR-4603, UX-4601 / TC-4605: Request changes on a Board
+// spec-review card opens Chat, uses the composer chip, and posts the text.
+#[test]
+#[ignore = "needs Chrome and playwright; run with --ignored"]
+fn tc_4605_spec_change_request_uses_chat_composer() {
+    let Some((chrome, python)) = prepare() else {
+        return;
+    };
+    let env = setup_env();
+    let review_id = "live-tc-4605";
+    let digest = "digest-4605";
+    let store = dmuxai::graph::spec_review::SpecReviewStore::new(&env.state);
+    let now = dmuxai::graph::spec_review::unix_now_ms();
+    store
+        .create(&dmuxai::graph::spec_review::SpecReviewRecord {
+            review_id: review_id.to_owned(),
+            graph_id: review_id.to_owned(),
+            run_id: "run-tc-4605".to_owned(),
+            workspace: env.workspace.to_string_lossy().into_owned(),
+            prompt_summary: "Spec change e2e".to_owned(),
+            spec_paths: vec!["docs/specs/SPEC-sample.md".to_owned()],
+            spec_digest: digest.to_owned(),
+            round: 1,
+            max_rounds: 5,
+            status: dmuxai::graph::spec_review::ReviewStatus::Pending,
+            created_ms: now,
+            updated_ms: now,
+            board_item_id: None,
+            verdict: None,
+            by: None,
+            feedback: None,
+            decided_ms: None,
+            owner_pid: None,
+            owner_pid_start_time: None,
+        })
+        .expect("seed spec review");
+
+    let (_guard, url) = start_web(&env, &[]);
+    let tail = r##"
+review_id = sys.argv[3]
+from urllib.parse import urlparse, parse_qs
+
+def url_token(u):
+    parts = urlparse(u)
+    for blob in (parts.query, parts.fragment):
+        vals = parse_qs(blob).get("token")
+        if vals:
+            return vals[0]
+    return ""
+
+TOKEN = url_token(url)
+
+def review_status(page, rid):
+    return page.evaluate("""async (id) => {
+      const tok = sessionStorage.getItem('dmuxai.token') || '';
+      const headers = { 'X-Dmuxai-Client': '1' };
+      if (tok) { headers.Authorization = 'Bearer ' + tok; }
+      const res = await fetch('/api/spec-reviews?scope=all', { headers: headers, cache: 'no-store' });
+      const body = await res.json();
+      const rec = (body.reviews || []).find((r) => r && r.review_id === id);
+      return rec ? rec.status : 'missing';
+    }""", rid)
+
+with sync_playwright() as p:
+    browser = p.chromium.launch(executable_path=chrome, headless=True, args=["--no-sandbox"])
+    page = browser.new_page(viewport={"width": 1280, "height": 800})
+    open_board_view(page)
+    card = '.board-decision-card[data-review-id="' + review_id + '"]'
+    page.wait_for_selector(card, timeout=20000)
+    no_card_textarea = page.evaluate(
+        """(sel) => {
+          const node = document.querySelector(sel);
+          return !!node && !node.querySelector('textarea');
+        }""",
+        card,
+    )
+    page.evaluate("""() => {
+      const input = document.querySelector('textarea.session-input');
+      if (input) { input.value = 'saved-draft-4605'; }
+    }""")
+    page.locator(card).get_by_role("button", name="Request changes").click()
+    page.wait_for_function(
+        """() => {
+          const board = document.getElementById('board');
+          const chat = document.getElementById('chat-toggle');
+          const session = document.getElementById('session');
+          const input = document.querySelector('textarea.session-input');
+          const chip = document.querySelector('.session-spec-change-chip');
+          const label = chip ? (chip.querySelector('.session-spec-change-label') || {}).textContent || '' : '';
+          return !!(board && board.hidden && session && !session.hidden
+            && chat && chat.getAttribute('aria-pressed') === 'true'
+            && input && input.placeholder === 'Describe what to change in the spec...'
+            && chip && !chip.hidden
+            && label.indexOf('Spec change e2e') >= 0
+            && label.indexOf('round 1') >= 0);
+        }""",
+        timeout=15000,
+    )
+    chip_label = page.locator(".session-spec-change-label").inner_text()
+    placeholder = page.locator("textarea.session-input").get_attribute("placeholder")
+    entered_input = page.locator("textarea.session-input").input_value()
+    if not page.locator("#sessions-sidebar.open").count():
+        page.click("#sessions-toggle")
+        page.wait_for_selector("#sessions-sidebar.open", timeout=5000)
+    page.click("#sessions-new")
+    page.wait_for_function(
+        """() => {
+          const chip = document.querySelector('.session-spec-change-chip');
+          const input = document.querySelector('textarea.session-input');
+          return !!(chip && chip.hidden && input
+            && input.value !== 'saved-draft-4605'
+            && input.placeholder !== 'Describe what to change in the spec...');
+        }""",
+        timeout=10000,
+    )
+    switched_input = page.locator("textarea.session-input").input_value()
+    switched_placeholder = page.locator("textarea.session-input").get_attribute("placeholder")
+    page.click("#board-toggle")
+    page.wait_for_selector("#board:not([hidden])", timeout=10000)
+    page.locator(card).get_by_role("button", name="Request changes").click()
+    page.wait_for_selector(".session-spec-change-chip:not([hidden])", timeout=10000)
+    page.locator('button[aria-label="Cancel spec change request"]').click()
+    page.wait_for_function(
+        """() => {
+          const chip = document.querySelector('.session-spec-change-chip');
+          const input = document.querySelector('textarea.session-input');
+          return !!(chip && chip.hidden && input
+            && input.placeholder !== 'Describe what to change in the spec...');
+        }""",
+        timeout=5000,
+    )
+    cancelled_placeholder = page.locator("textarea.session-input").get_attribute("placeholder")
+    if not page.locator("#sessions-sidebar.open").count():
+        page.click("#sessions-toggle")
+        page.wait_for_selector("#sessions-sidebar.open", timeout=5000)
+    page.click("#board-toggle")
+    page.wait_for_selector("#board:not([hidden])", timeout=10000)
+    page.locator(card).get_by_role("button", name="Request changes").click()
+    page.wait_for_selector(".session-spec-change-chip:not([hidden])", timeout=10000)
+    page.locator("textarea.session-input").click()
+    page.keyboard.press("Control+k")
+    page.wait_for_function(
+        """() => {
+          const notice = document.querySelector('.session-notice');
+          const chip = document.querySelector('.session-spec-change-chip');
+          const overlay = document.querySelector('.session-overlay');
+          return !!(notice && (notice.textContent || '').includes('Finish or cancel the spec change request first.')
+            && chip && !chip.hidden && !overlay);
+        }""",
+        timeout=5000,
+    )
+    palette_notice = page.locator(".session-notice").inner_text()
+    palette_chip = page.evaluate(
+        "() => { const chip = document.querySelector('.session-spec-change-chip'); return !!(chip && !chip.hidden); }"
+    )
+    palette_open = page.locator(".session-overlay").count() > 0
+    page.locator('[data-parity="prompt-send"]').click()
+    page.wait_for_function(
+        """() => (document.querySelector('.session-notice')?.textContent || '').includes('Request changes needs feedback.')""",
+        timeout=5000,
+    )
+    empty_notice = page.locator(".session-notice").inner_text()
+    chip_after_empty = page.evaluate(
+        "() => { const chip = document.querySelector('.session-spec-change-chip'); return !!(chip && !chip.hidden); }"
+    )
+    empty_status = review_status(page, review_id)
+    page.locator("textarea.session-input").click()
+    page.keyboard.type("Add a failure case")
+    page.keyboard.press("Shift+Enter")
+    page.keyboard.type("Cover the empty input.")
+    typed = page.locator("textarea.session-input").input_value()
+    page.locator('[data-parity="prompt-send"]').click()
+    page.wait_for_function(
+        """() => {
+          const note = document.querySelector('.spec-change-note .msg-text');
+          const chip = document.querySelector('.session-spec-change-chip');
+          const input = document.querySelector('textarea.session-input');
+          return !!(note && note.textContent === 'Requested spec changes (round 1). Waiting for the revised spec.'
+            && chip && chip.hidden && input && input.value === '');
+        }""",
+        timeout=15000,
+    )
+    confirmation = page.locator(".spec-change-note .msg-text").inner_text()
+    token_hidden = (not TOKEN) or (TOKEN not in page.content())
+    browser.close()
+    print(json.dumps({
+        "no_card_textarea": no_card_textarea,
+        "chip_label": chip_label,
+        "placeholder": placeholder,
+        "entered_input": entered_input,
+        "switched_input": switched_input,
+        "switched_placeholder": switched_placeholder,
+        "palette_notice": palette_notice,
+        "palette_chip": palette_chip,
+        "palette_open": palette_open,
+        "cancelled_placeholder": cancelled_placeholder,
+        "empty_notice": empty_notice,
+        "chip_after_empty": chip_after_empty,
+        "empty_status": empty_status,
+        "typed": typed,
+        "confirmation": confirmation,
+        "token_hidden": token_hidden,
+    }))
+"##;
+    let script = format!("{OPEN_BOARD_VIEW}\n{tail}");
+    let result = run_probe_for(
+        &python,
+        &chrome,
+        &script,
+        &[&url, review_id],
+        Duration::from_secs(120),
+    );
+    assert_eq!(result["no_card_textarea"], true, "{result}");
+    assert_eq!(
+        result["placeholder"], "Describe what to change in the spec...",
+        "{result}"
+    );
+    let chip_label = result["chip_label"].as_str().unwrap_or("");
+    assert!(chip_label.contains("Spec change e2e"), "{result}");
+    assert!(chip_label.contains("round 1"), "{result}");
+    assert_eq!(result["entered_input"], "", "{result}");
+    assert_ne!(
+        result["switched_input"]
+            .as_str()
+            .unwrap_or("saved-draft-4605"),
+        "saved-draft-4605",
+        "{result}"
+    );
+    assert_eq!(result["switched_input"], "", "{result}");
+    assert_ne!(
+        result["switched_placeholder"].as_str().unwrap_or(""),
+        "Describe what to change in the spec...",
+        "{result}"
+    );
+    assert_eq!(
+        result["palette_notice"], "Finish or cancel the spec change request first.",
+        "{result}"
+    );
+    assert_eq!(result["palette_chip"], true, "{result}");
+    assert_eq!(result["palette_open"], false, "{result}");
+    assert_ne!(
+        result["cancelled_placeholder"].as_str().unwrap_or(""),
+        "Describe what to change in the spec...",
+        "{result}"
+    );
+    assert_eq!(
+        result["empty_notice"], "Request changes needs feedback.",
+        "{result}"
+    );
+    assert_eq!(result["chip_after_empty"], true, "{result}");
+    assert_eq!(result["empty_status"], "pending", "{result}");
+    let typed = result["typed"].as_str().unwrap_or("");
+    assert!(typed.contains('\n'), "{result}");
+    assert!(typed.contains("Add a failure case"), "{result}");
+    assert!(typed.contains("Cover the empty input."), "{result}");
+    assert_eq!(
+        result["confirmation"], "Requested spec changes (round 1). Waiting for the revised spec.",
+        "{result}"
+    );
+    assert_eq!(result["token_hidden"], true, "{result}");
+
+    let saved = store.load(review_id).expect("decided record");
+    assert_eq!(
+        saved.status,
+        dmuxai::graph::spec_review::ReviewStatus::ChangesRequested
+    );
+    assert_eq!(saved.feedback.as_deref(), Some(typed));
+    assert_eq!(
+        saved.verdict,
+        Some(dmuxai::graph::spec_review::Verdict::RequestChanges)
+    );
 }

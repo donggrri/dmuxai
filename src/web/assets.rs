@@ -2038,7 +2038,11 @@ mod tests {
         let sessions = &INDEX_HTML[sessions_at..sessions_end];
         assert!(sessions.contains("aria-label=\"Sidebar\""), "{sessions}");
         assert!(sessions.contains("aria-expanded=\"false\""), "{sessions}");
-        assert!(sessions.ends_with('☰'), "{sessions}");
+        assert!(sessions.contains('☰'), "{sessions}");
+        assert!(
+            sessions.contains("id=\"sessions-toggle-badge\""),
+            "{sessions}"
+        );
 
         let sidebar = INDEX_HTML
             .find("<nav id=\"sessions-sidebar\"")
@@ -3611,5 +3615,132 @@ mod tests {
                 "parity control {control}"
             );
         }
+    }
+
+    // TC-4603 / UX-4600: Board lists pending spec reviews, including orphans.
+    #[test]
+    fn tc_4603_board_orphan_spec_review_assets() {
+        assert!(BOARD_JS.contains("'/api/spec-reviews?scope=all'"));
+        assert!(BOARD_JS.contains("'/api/spec-reviews/'"));
+        assert!(BOARD_JS.contains("'Orphaned'"));
+        assert!(BOARD_JS.contains("'Dismiss'"));
+        assert!(BOARD_JS.contains("The run is gone; approving would not restart it"));
+        assert!(BOARD_JS.contains("No items need your decision"));
+        let render = BOARD_JS
+            .split("function boardRenderMyDecisions")
+            .nth(1)
+            .expect("my decisions");
+        let reviews_at = render.find("boardPendingSpecReviews").expect("reviews");
+        let empty_at = render
+            .find("No items need your decision")
+            .expect("empty state");
+        assert!(reviews_at < empty_at);
+        assert!(render.contains("if (!any)"));
+        assert!(BOARD_CSS.contains(".board-review-badge-orphaned"));
+        assert!(BOARD_JS.contains("var BOARD_SPEC_POLL_MS = 15000;"));
+        assert!(BOARD_JS.contains("document.hidden"));
+        assert!(BOARD_JS.contains("setInterval(boardPollSpecReviews, BOARD_SPEC_POLL_MS)"));
+        assert!(BOARD_JS.contains("data-review-id"));
+        assert!(BOARD_JS.contains("board-spec-review-card-"));
+        assert!(RUNS_JS.contains("Open in Board"));
+        assert!(RUNS_JS.contains("Waiting for spec review"));
+        assert!(INDEX_HTML.contains(
+            "id=\"sessions-toggle-badge\" class=\"board-badge view-indicator\" aria-hidden=\"true\" hidden"
+        ));
+        assert!(BOARD_JS.contains("getElementById('sessions-toggle-badge')"));
+        assert!(BOARD_JS.contains("'Sessions, '"));
+        let sig = BOARD_JS
+            .split("function boardSpecReviewSig")
+            .nth(1)
+            .expect("review sig");
+        let sig_fn = sig
+            .split("function boardPollSpecReviews")
+            .next()
+            .expect("poll");
+        assert!(sig_fn.contains("rec.orphaned"), "{sig_fn}");
+        assert!(BOARD_JS.contains(".board-decision-card[data-item-id]"));
+        assert!(BOARD_JS.contains("rec.board_item_id"));
+        assert!(RUNS_JS.contains("dmuxaiQueueSpecReviewFocus(rec.review_id, rec.board_item_id)"));
+    }
+
+    // TC-4604 / FR-4603, UX-4601: Request changes opens Chat and uses the composer.
+    #[test]
+    fn tc_4604_spec_change_request_uses_composer() {
+        assert!(SESSION_JS.contains("window.dmuxaiSpecChangeRequest"));
+        assert!(BOARD_JS.contains("window.dmuxaiSpecChangeRequest"));
+        assert!(APP_JS.contains("window.dmuxaiShowChat"));
+        assert!(SESSION_JS.contains("dmuxaiShowChat"));
+        assert!(SESSION_JS.contains("Cancel spec change request"));
+        assert!(SESSION_JS.contains("Describe what to change in the spec..."));
+        assert!(SESSION_JS.contains("Requested spec changes (round "));
+        assert!(SESSION_JS.contains("Waiting for the revised spec."));
+        assert!(SESSION_JS.contains("Request changes needs feedback."));
+        assert!(SESSION_JS.contains("session-spec-change-chip"));
+        assert!(SESSION_CSS.contains(".session-spec-change-chip"));
+        assert!(SESSION_CSS.contains(".session-spec-change-chip[hidden]"));
+        assert!(SESSION_JS.contains("verdict: 'request_changes'"));
+        assert!(SESSION_JS.contains("?scope=all"));
+        assert!(SESSION_JS.contains("'X-Dmuxai-Human': '1'"));
+        assert!(SESSION_JS.contains("e.key === 'Enter' && !e.shiftKey"));
+        assert!(!SESSION_JS.contains("chat-aux-spec-feedback"));
+        assert!(!BOARD_JS.contains("board-spec-card-feedback"));
+        assert!(BOARD_JS.contains("id = 'board-spec-feedback'"));
+        let card = BOARD_JS
+            .split("function boardSpecReviewCardDecide")
+            .nth(1)
+            .expect("card decide");
+        let card_fn = card
+            .split("function boardAppendSpecReviewCard")
+            .next()
+            .expect("card fn");
+        assert!(card_fn.contains("scope_all: true"));
+        assert!(!card_fn.contains("textarea"), "{card_fn}");
+        let row = SESSION_JS
+            .split("function specReviewRow")
+            .nth(1)
+            .expect("spec review row");
+        let row_fn = row.split("function approvalRow").next().expect("row fn");
+        assert!(row_fn.contains("window.dmuxaiSpecChangeRequest"));
+        assert!(row_fn.contains("scope_all: false"));
+        assert!(row_fn.contains("Reject the spec?"));
+        assert!(!row_fn.contains("textarea"), "{row_fn}");
+        assert!(!row_fn.contains("chat-aux-spec-feedback"));
+        assert!(SESSION_JS.contains("Finish or cancel the spec change request first."));
+        assert!(
+            SESSION_JS
+                .contains("specChangeMode === mode && specChangeMode.review_id === sentReview")
+        );
+        assert!(SESSION_JS.matches("refusePromptDuringSpecChange()").count() >= 3);
+        let action = SESSION_JS
+            .split("function specReviewAction")
+            .nth(1)
+            .expect("specReviewAction");
+        let action_fn = action
+            .split("function specReviewRow")
+            .next()
+            .expect("action fn");
+        assert!(action_fn.contains("specChangeMode.review_id === record.review_id"));
+        assert!(action_fn.contains("exitSpecChangeMode(true)"));
+        let transcript = SESSION_JS
+            .split("function renderTranscript()")
+            .nth(1)
+            .expect("transcript");
+        let transcript_fn = transcript
+            .split("function openSessionsAndFocusFilter")
+            .next()
+            .expect("transcript fn");
+        assert!(
+            transcript_fn.contains("conversationChanged || boundToOther"),
+            "{transcript_fn}"
+        );
+        assert!(transcript_fn.contains("specChangeMode.savedText = ''"));
+        assert!(transcript_fn.contains("exitSpecChangeMode(false)"));
+        assert!(!transcript_fn.contains("exitSpecChangeMode(true)"));
+        let palette = SESSION_JS
+            .split("function openPalette")
+            .nth(1)
+            .expect("palette");
+        let palette_fn = palette.split("function ask(").next().expect("palette fn");
+        assert!(palette_fn.contains("refusePromptDuringSpecChange()"));
     }
 }

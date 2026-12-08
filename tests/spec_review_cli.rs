@@ -59,6 +59,8 @@ impl Env {
             by: None,
             feedback: None,
             decided_ms: None,
+            owner_pid: None,
+            owner_pid_start_time: None,
         };
         self.store().create(&record).expect("create record");
     }

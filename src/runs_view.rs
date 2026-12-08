@@ -127,6 +127,12 @@ fn proc_alive(pid: u32) -> bool {
     Path::new(&format!("/proc/{pid}")).exists()
 }
 
+/// `true` when a running manifest's pid is gone or reused (Linux).
+/// Inactive manifests and unknown liveness are `false` (FR-4600).
+pub fn manifest_process_dead(manifest: &RunManifest) -> bool {
+    run_process_liveness(manifest) == ProcessLiveness::Dead
+}
+
 fn run_process_liveness(manifest: &RunManifest) -> ProcessLiveness {
     if !is_run_active(&manifest.status) {
         return ProcessLiveness::Unknown;
