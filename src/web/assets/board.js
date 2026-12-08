@@ -1857,6 +1857,13 @@ function boardRenderDrawer(item) {
   reviseBtn.hidden = !boardLaunchAllowed;
   chatActions.appendChild(reviseBtn);
 
+  var makePlanBtn = boardEl('button', 'btn btn-small btn-primary', '계획 세우기 (Make plan)');
+  makePlanBtn.type = 'button';
+  makePlanBtn.id = 'board-make-plan';
+  makePlanBtn.title = 'Draft a plan from the card title and description. No typed text is required.';
+  makePlanBtn.hidden = !(boardLaunchAllowed && !item.plan);
+  chatActions.appendChild(makePlanBtn);
+
   var noteLabel = boardEl('label', 'board-chat-note-only');
   noteLabel.hidden = !boardLaunchAllowed;
   var noteChk = document.createElement('input');
@@ -1872,6 +1879,7 @@ function boardRenderDrawer(item) {
   if (isBusy) {
     send.disabled = true;
     reviseBtn.disabled = true;
+    makePlanBtn.disabled = true;
   } else if (!item.plan) {
     reviseBtn.disabled = true;
   }
@@ -1903,6 +1911,7 @@ function boardRenderDrawer(item) {
 
   send.addEventListener('click', function () { boardSendChat(item.id); });
   reviseBtn.addEventListener('click', function () { boardAskPlanner(item.id, true); });
+  makePlanBtn.addEventListener('click', function () { boardAskPlanner(item.id, false, true); });
   ta.addEventListener('keydown', function (e) {
     if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
       e.preventDefault();
@@ -1920,12 +1929,12 @@ function boardRenderDrawer(item) {
   }
 }
 
-function boardAskPlanner(id, revise) {
+function boardAskPlanner(id, revise, draft) {
   if (!boardLaunchAllowed) { return; }
   if (boardAskPending[id] && !boardAskPending[id].error) { return; }
   var ta = document.getElementById('board-chat-input');
-  if (!ta || !ta.value.trim()) { return; }
-  var text = ta.value.trim();
+  var text = ta && ta.value ? ta.value.trim() : '';
+  if (!draft && !text) { return; }
   var item = boardFindItem(id);
   var baselineCount = boardCountPlannerMessages(item);
   boardAskPending[id] = {
@@ -1936,15 +1945,17 @@ function boardAskPlanner(id, revise) {
   var busy = document.getElementById('board-ask-busy');
   var sendBtn = document.getElementById('board-chat-send');
   var reviseBtn = document.getElementById('board-ask-revise');
+  var makeBtn = document.getElementById('board-make-plan');
   if (sendBtn) { sendBtn.disabled = true; }
   if (reviseBtn) { reviseBtn.disabled = true; }
+  if (makeBtn) { makeBtn.disabled = true; }
   if (busy) {
     busy.classList.remove('board-ask-error');
     busy.hidden = false;
     busy.textContent = 'Asking planner\u2026';
   }
   boardStartAskPoll(id);
-  var askBody = { text: text, revise: !!revise };
+  var askBody = draft ? { draft: true } : { text: text, revise: !!revise };
   var agentSel = document.getElementById('board-chat-agent');
   var modelInput = document.getElementById('board-chat-model');
   var chosenAgent = agentSel && !agentSel.hidden ? agentSel.value : '';
@@ -1955,7 +1966,7 @@ function boardAskPlanner(id, revise) {
   }
   if (item) { boardSaveAskAgent(item, chosenAgent, chosenModel); }
   var resumeSel = document.getElementById('board-chat-resume');
-  if (!revise && resumeSel && !resumeSel.hidden) { askBody.resume = resumeSel.value; }
+  if (!draft && !revise && resumeSel && !resumeSel.hidden) { askBody.resume = resumeSel.value; }
   boardFetchJson('POST', '/api/board/' + encodeURIComponent(id) + '/ask', askBody).then(function () {
     var curTa = document.getElementById('board-chat-input');
     if (curTa) { curTa.value = ''; }
@@ -1973,10 +1984,15 @@ function boardAskPlanner(id, revise) {
     var curBusy = document.getElementById('board-ask-busy');
     var curSend = document.getElementById('board-chat-send');
     var curRevise = document.getElementById('board-ask-revise');
+    var curMake = document.getElementById('board-make-plan');
+    var curItem = boardFindItem(id);
     if (curSend) { curSend.disabled = false; }
     if (curRevise) {
-      var curItem = boardFindItem(id);
       curRevise.disabled = !(curItem && curItem.plan);
+    }
+    if (curMake) {
+      curMake.disabled = false;
+      curMake.hidden = !(curItem && !curItem.plan);
     }
     if (curBusy) {
       curBusy.classList.add('board-ask-error');

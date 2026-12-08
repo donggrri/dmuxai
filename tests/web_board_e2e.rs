@@ -1790,6 +1790,237 @@ print(json.dumps(result))
     );
 }
 
+// TC-4573 / TC-4574 (SPEC-board-make-plan FR-4573, FR-4574): `#board-make-plan`
+// is shown only for a planless card on a launch-capable dashboard, hidden when
+// the card has a plan and on view-only `serve`. The click posts `{draft:true}`
+// with no typed text, disables the button while the ask is pending, and the
+// fake graph child attaches a plan so the button goes away.
+#[test]
+#[ignore = "needs Chrome and playwright; run with --ignored"]
+fn tc_4573_4574_make_plan_button_for_planless_card() {
+    let Some((chrome, python)) = prepare() else {
+        return;
+    };
+    let env = setup_env();
+    let planless = board_add(&env, "Planless card", "Needs a plan", "needs_decision");
+    let planned = board_add(&env, "Planned card", "Already planned", "needs_decision");
+    let serve_item = board_add(&env, "Serve planless", "View only", "needs_decision");
+    let planless_id = planless["id"].as_str().expect("id").to_owned();
+    let planned_id = planned["id"].as_str().expect("id").to_owned();
+    let serve_id = serve_item["id"].as_str().expect("id").to_owned();
+    board_plan_edit(&env, &planned_id, "ship it", BOARD_PLAN_JSON);
+    let (_, hash) = dmuxai::board::edit_plan_from_json(
+        &env.workspace,
+        &env.state,
+        "draft prompt",
+        BOARD_PLAN_JSON,
+        None,
+    )
+    .expect("pending plan");
+    let child = env.fake_bin.join("draft-plan.sh");
+    write_executable(
+        &child,
+        &format!(
+            r#"#!/bin/sh
+if [ -n "${{FAKE_ARGV_LOG:-}}" ]; then
+  printf '%s\n' "$*" >> "${{FAKE_ARGV_LOG}}"
+fi
+cat > /dev/null
+if [ -n "${{FAKE_GRAPH_SLEEP:-}}" ]; then sleep "${{FAKE_GRAPH_SLEEP}}"; fi
+printf '{{"ok":false,"exit_code":7,"plan_hash":"{hash}"}}\n'
+exit 7
+"#,
+        ),
+    );
+    let child_bin = child.to_string_lossy().into_owned();
+
+    let script = format!(
+        r##"{OPEN_BOARD}
+planned_id = sys.argv[4]
+result = {{}}
+stage = 'launch'
+with sync_playwright() as p:
+    browser = p.chromium.launch(
+        executable_path=chrome, headless=True, args=["--no-sandbox"])
+    try:
+        page = browser.new_page(viewport={{"width": 1280, "height": 800}})
+        stage = 'open_planless'
+        open_board(page)
+        open_item(page)
+        stage = 'planless_button'
+        result.update(page.evaluate("""() => {{
+          const b = document.getElementById('board-make-plan');
+          const revise = document.getElementById('board-ask-revise');
+          const send = document.getElementById('board-chat-send');
+          return {{
+            shown: !!(b && !b.hidden),
+            text: b ? b.textContent : '',
+            title: b ? (b.getAttribute('title') || '') : '',
+            class_name: b ? b.className : '',
+            revise_text: revise ? revise.textContent : '',
+            revise_disabled: !!(revise && revise.disabled && !revise.hidden),
+            has_send: !!send,
+          }};
+        }}"""))
+        stage = 'close_for_planned'
+        page.locator('#board-modal-close').click(force=True)
+        page.wait_for_function(
+            "() => !document.getElementById('board-drawer-wrap').classList.contains('open')",
+            timeout=10000)
+        stage = 'open_planned'
+        page.evaluate("""(id) => {{
+          const dec = document.querySelector(
+            '.board-decision-card[data-item-id="' + id + '"] .board-decision-title');
+          if (dec) {{ dec.click(); return; }}
+          const card = document.querySelector(
+            '.board-card[data-item-id="' + id + '"] .board-card-title');
+          if (card) card.click();
+        }}""", planned_id)
+        page.wait_for_function("""() => {{
+          const title = document.getElementById('board-drawer-title');
+          const b = document.getElementById('board-make-plan');
+          return !!(title && title.textContent.includes('Planned card') && (!b || b.hidden));
+        }}""", timeout=20000)
+        result['planned_hidden'] = True
+        stage = 'reopen_planless'
+        page.locator('#board-modal-close').click(force=True)
+        page.wait_for_function(
+            "() => !document.getElementById('board-drawer-wrap').classList.contains('open')",
+            timeout=10000)
+        open_item(page)
+        page.wait_for_selector('#board-make-plan:not([hidden])', timeout=10000)
+        stage = 'click'
+        page.fill('#board-chat-input', 'typed but unused')
+        with page.expect_request('**/api/board/**/ask') as req:
+            page.locator('#board-make-plan').click(force=True)
+        body = json.loads(req.value.post_data or '{{}}')
+        result['draft'] = body.get('draft') is True
+        result['no_text'] = 'text' not in body
+        result['no_revise'] = 'revise' not in body
+        result['no_file'] = 'file' not in body
+        result['no_mode'] = 'mode' not in body
+        pending = page.evaluate("""() => {{
+          const b = document.getElementById('board-make-plan');
+          const send = document.getElementById('board-chat-send');
+          const busy = document.getElementById('board-ask-busy');
+          return {{
+            make_disabled: !!(b && b.disabled),
+            send_disabled: !!(send && send.disabled),
+            busy: busy ? (busy.textContent || '') : '',
+          }};
+        }}""")
+        result.update(pending)
+        stage = 'plan_attached'
+        page.wait_for_function("""() => {{
+          const b = document.getElementById('board-make-plan');
+          const plan = document.getElementById('board-plan-steps');
+          return (!b || b.hidden) && !!plan;
+        }}""", timeout=20000)
+        result['button_gone'] = True
+        stage = 'done'
+    except Exception as e:
+        result['error'] = stage + ': ' + repr(e)
+    finally:
+        try:
+            browser.close()
+        except Exception:
+            pass
+print(json.dumps(result))
+"##
+    );
+    let result = {
+        let (_guard, url) = start_web(
+            &env,
+            &[
+                ("DMUXAI_BOARD_CHILD_BIN", child_bin.as_str()),
+                ("FAKE_GRAPH_SLEEP", "2"),
+            ],
+        );
+        run_probe_for(
+            &python,
+            &chrome,
+            &script,
+            &[&url, &planless_id, &planned_id],
+            Duration::from_secs(90),
+        )
+    };
+    assert!(result.get("error").is_none(), "probe failed: {result}");
+    assert_eq!(result["shown"], true, "{result}");
+    assert_eq!(result["text"], "계획 세우기 (Make plan)", "{result}");
+    assert_eq!(
+        result["title"],
+        "Draft a plan from the card title and description. No typed text is required.",
+        "{result}"
+    );
+    assert_eq!(
+        result["class_name"], "btn btn-small btn-primary",
+        "{result}"
+    );
+    assert_eq!(result["revise_text"], "Ask & revise plan", "{result}");
+    assert_eq!(result["revise_disabled"], true, "{result}");
+    assert_eq!(result["has_send"], true, "{result}");
+    assert_eq!(result["planned_hidden"], true, "{result}");
+    assert_eq!(result["draft"], true, "{result}");
+    assert_eq!(result["no_text"], true, "{result}");
+    assert_eq!(result["no_revise"], true, "{result}");
+    assert_eq!(result["no_file"], true, "{result}");
+    assert_eq!(result["no_mode"], true, "{result}");
+    assert_eq!(result["make_disabled"], true, "{result}");
+    assert_eq!(result["send_disabled"], true, "{result}");
+    let busy = result["busy"].as_str().unwrap_or("");
+    assert!(busy.contains("Asking planner"), "{result}");
+    assert_eq!(result["button_gone"], true, "{result}");
+    let shown = board_show(&env, &planless_id);
+    assert_eq!(shown["plan"]["hash"], hash);
+    assert_eq!(shown["lane"], "needs_decision");
+    assert!(shown["decision"].is_null(), "{shown}");
+
+    let serve_script = format!(
+        r##"{OPEN_BOARD}
+result = {{}}
+stage = 'launch'
+with sync_playwright() as p:
+    browser = p.chromium.launch(
+        executable_path=chrome, headless=True, args=["--no-sandbox"])
+    try:
+        page = browser.new_page(viewport={{"width": 1280, "height": 800}})
+        stage = 'open'
+        open_board(page)
+        open_item(page)
+        stage = 'controls'
+        result.update(page.evaluate("""() => {{
+          const b = document.getElementById('board-make-plan');
+          const revise = document.getElementById('board-ask-revise');
+          return {{
+            make_hidden: !b || b.hidden,
+            revise_hidden: !revise || revise.hidden,
+          }};
+        }}"""))
+        stage = 'done'
+    except Exception as e:
+        result['error'] = stage + ': ' + repr(e)
+    finally:
+        try:
+            browser.close()
+        except Exception:
+            pass
+print(json.dumps(result))
+"##
+    );
+    let serve_result = {
+        let (_guard, url) = start_serve(&env, &[]);
+        run_probe(&python, &chrome, &serve_script, &[&url, &serve_id])
+    };
+    assert!(
+        serve_result.get("error").is_none(),
+        "serve probe failed: {serve_result}"
+    );
+    assert_eq!(serve_result["make_hidden"], true, "{serve_result}");
+    assert_eq!(serve_result["revise_hidden"], true, "{serve_result}");
+    let serve_shown = board_show(&env, &serve_id);
+    assert!(serve_shown["plan"].is_null(), "{serve_shown}");
+}
+
 // --- SPEC-spec-review-gate FR-3714, FR-3715 (real board child) ---
 
 /// Fake cursor-agent for real board runs: the spec step writes

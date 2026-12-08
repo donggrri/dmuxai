@@ -2871,7 +2871,7 @@ mod tests {
         );
         assert!(BOARD_JS.contains("link.kind === 'run' && !!link.conversation_id"));
         assert!(BOARD_JS.contains(
-            "if (!revise && resumeSel && !resumeSel.hidden) { askBody.resume = resumeSel.value; }"
+            "if (!draft && !revise && resumeSel && !resumeSel.hidden) { askBody.resume = resumeSel.value; }"
         ));
         assert!(BOARD_JS.contains("(native|summary) resume"));
         assert!(BOARD_JS.contains("'board-chat-mode'"));
