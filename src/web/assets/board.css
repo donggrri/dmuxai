@@ -253,9 +253,11 @@ body.board-modal-open #board.center-view.open {
 
 .board-modal-header {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
+  flex-wrap: nowrap;
   gap: 0.75rem;
+  min-width: 0;
 }
 
 .board-modal-close {
@@ -277,18 +279,21 @@ body.board-modal-open #board.center-view.open {
 
 .board-drawer-heading .board-drawer-title {
   min-width: 0;
+  flex: 0 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
-.btn-link {
-  border: 0;
-  padding: 0;
-  background: none;
-  font: inherit;
-  font-size: 0.8rem;
-  color: var(--accent);
-  text-decoration: underline;
-  cursor: pointer;
-  flex-shrink: 0;
+/* FR-4606: large primary Open in Chat beside the title. */
+.board-drawer-heading .board-open-chat-btn {
+  flex: 0 0 auto;
+  font-size: 1rem;
+  font-weight: 600;
+  line-height: 1.2;
+  padding: 0.55rem 1.1rem;
+  min-height: 40px;
+  white-space: nowrap;
 }
 
 .board-drawer-actions {

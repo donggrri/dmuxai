@@ -1717,7 +1717,7 @@ function boardRenderDrawer(item) {
   titleEl.id = 'board-drawer-title';
   heading.appendChild(titleEl);
   if (item.lane !== 'done' && item.lane !== 'rejected') {
-    var dChat = boardEl('button', 'btn-link', 'Open in Chat');
+    var dChat = boardEl('button', 'btn btn-primary board-open-chat-btn', 'Open in Chat');
     dChat.type = 'button';
     dChat.id = 'board-drawer-open-chat';
     dChat.addEventListener('click', function () {

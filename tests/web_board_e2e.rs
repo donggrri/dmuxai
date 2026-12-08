@@ -2027,8 +2027,8 @@ print(json.dumps(result))
 }
 
 // TC-4606 / TC-4607 (SPEC-board-make-plan FR-4606, FR-4607): the card modal
-// keeps Approve plus a ⋯ menu (Request changes, Reject, lane), a link-style
-// Open in Chat beside the title, one adaptive composer button, and a closed
+// keeps Approve plus a ⋯ menu (Request changes, Reject, lane), a large
+// primary Open in Chat beside the title, one adaptive composer button, and a closed
 // 옵션 disclosure. The open menu is hit-testable, and Escape closes only the
 // menu.
 #[test]
@@ -2092,6 +2092,28 @@ with sync_playwright() as p:
           const actions = document.getElementById('board-drawer-actions');
           const chat = document.getElementById('board-drawer-open-chat');
           const header = document.querySelector('.board-modal-header');
+          const title = document.getElementById('board-drawer-title');
+          const close = document.getElementById('board-modal-close');
+          const modal = document.getElementById('board-drawer');
+          function box(el) {{
+            if (!el) return null;
+            const r = el.getBoundingClientRect();
+            return {{
+              top: r.top, left: r.left, right: r.right, bottom: r.bottom,
+              width: r.width, height: r.height
+            }};
+          }}
+          const cr = box(chat);
+          const ar = box(approve);
+          const tr = box(title);
+          const xr = box(close);
+          const mr = box(modal);
+          const hr = box(header);
+          const style = chat ? getComputedStyle(chat) : null;
+          const mid = (r) => r.top + r.height / 2;
+          const inside = (inner, outer) => !!(inner && outer
+            && inner.top >= outer.top - 1 && inner.bottom <= outer.bottom + 1
+            && inner.left >= outer.left - 1 && inner.right <= outer.right + 1);
           return {{
             more_after_approve: !!(approve && more && approve.nextElementSibling === more),
             more_in_actions: !!(actions && more && actions.contains(more)),
@@ -2102,6 +2124,16 @@ with sync_playwright() as p:
             chat_class: chat ? chat.className : '',
             chat_text: chat ? chat.textContent : '',
             chat_in_actions: !!(actions && chat && actions.contains(chat)),
+            chat_visible: !!(chat && style && !chat.hidden
+              && style.display !== 'none' && style.visibility !== 'hidden'
+              && cr && cr.width > 1 && cr.height > 1),
+            chat_h: cr ? cr.height : 0,
+            approve_h: ar ? ar.height : 0,
+            chat_taller: !!(cr && ar && cr.height > ar.height),
+            centers_close: !!(cr && tr && Math.abs(mid(cr) - mid(tr)) <= 20),
+            chat_in_header_rect: inside(cr, hr),
+            close_inside_right: !!(xr && mr && cr && inside(xr, mr)
+              && xr.left > cr.right && xr.right > mr.left + mr.width * 0.6),
           }};
         }}""")
         stage = 'open_menu'
@@ -2227,9 +2259,16 @@ print(json.dumps(result))
             .as_str()
             .unwrap_or("")
             .split_whitespace()
-            .any(|c| c == "btn-link"),
+            .any(|c| c == "btn-primary"),
         "{result}"
     );
+    assert_eq!(result["chrome"]["chat_visible"], true, "{result}");
+    let chat_h = result["chrome"]["chat_h"].as_f64().unwrap_or(0.0);
+    assert!(chat_h >= 36.0, "{result}");
+    assert_eq!(result["chrome"]["chat_taller"], true, "{result}");
+    assert_eq!(result["chrome"]["chat_in_header_rect"], true, "{result}");
+    assert_eq!(result["chrome"]["centers_close"], true, "{result}");
+    assert_eq!(result["chrome"]["close_inside_right"], true, "{result}");
     assert_eq!(result["chrome"]["chat_in_actions"], false, "{result}");
     assert_eq!(result["open"]["expanded"], "true", "{result}");
     assert_eq!(result["open"]["role"], "menu", "{result}");
