@@ -1194,3 +1194,103 @@ fn tc_3932_closed_stdout_pipe_is_quiet() {
         );
     }
 }
+
+// TC-4701 / FR-4701: a later headless run does not adopt an interview left by
+// an earlier process. It starts its own grill for the new prompt.
+#[test]
+fn tc_4701_second_headless_run_does_not_adopt_interview() {
+    let sandbox = Sandbox::new();
+    let (id, first) = sandbox.start();
+    assert_eq!(first["ok"], false, "{first}");
+    assert_eq!(sandbox.record(&id)["status"], "awaiting_interview");
+    let prompt = "ship the export as json instead";
+    let out = sandbox.run(
+        &["run", "--graph", "--plan-only", "--json", "-"],
+        prompt,
+        None,
+    );
+    let json = stdout_json(&out);
+    assert_eq!(out.status.code(), Some(8), "{}", describe(&out));
+    assert_eq!(json["ok"], false, "{json}");
+    assert_ne!(json["graph_id"], serde_json::Value::Null, "{json}");
+    let new_id = json["interview_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("new interview id: {json}"))
+        .to_owned();
+    assert_ne!(new_id, id, "{json}");
+    assert!(
+        !json["messages"]
+            .as_array()
+            .unwrap_or(&Vec::new())
+            .iter()
+            .all(|message| message["content"]
+                .as_str()
+                .unwrap_or("")
+                .contains("A grill interview is open")),
+        "must not be a busy no-op: {json}"
+    );
+    assert_eq!(sandbox.record(&id)["status"], "awaiting_interview");
+    assert_eq!(sandbox.record(&new_id)["prompt"], prompt);
+}
+
+// TC-4702 / FR-4702: a runner that exits during the interview turn is an agent
+// failure (exit 1). The record is not left awaiting_interview, and a retry
+// invokes the runner again.
+#[test]
+fn tc_4702_failed_interview_turn_exits_1_and_closes() {
+    let sandbox = Sandbox::new();
+    let counter = sandbox.root.join("fail-count");
+    let script = sandbox.root.join("fake-runner.sh");
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nn=$(cat '{counter}' 2>/dev/null || echo 0)\nn=$((n+1))\necho \"$n\" > '{counter}'\necho boom >&2\nexit 3\n",
+            counter = counter.display(),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    for _ in 0..2 {
+        let out = sandbox.run(
+            &["run", "--graph", "--plan-only", "--json", "-"],
+            PROMPT,
+            None,
+        );
+        let json = stdout_json(&out);
+        assert_eq!(out.status.code(), Some(1), "{}", describe(&out));
+        assert_eq!(json["ok"], false, "{json}");
+        assert_eq!(json["error_kind"], "process_exit", "{json}");
+        let error = json["error"].as_str().unwrap_or("");
+        assert!(error.contains("boom"), "{json}");
+        assert_ne!(json["error_kind"], "interview_required", "{json}");
+        assert!(!error.contains("grill interview paused"), "{json}");
+    }
+    let count: u32 = fs::read_to_string(&counter)
+        .unwrap_or_else(|_| "0".into())
+        .trim()
+        .parse()
+        .unwrap_or(0);
+    assert!(
+        count >= 2,
+        "retry must invoke the runner again, count={count}"
+    );
+
+    let dir = sandbox.root.join("state/dmuxai/graph-interview");
+    let mut records = Vec::new();
+    for entry in fs::read_dir(&dir).expect("interview dir") {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        records.push(serde_json::from_slice::<Value>(&fs::read(&path).unwrap()).unwrap());
+    }
+    assert!(
+        !records.is_empty(),
+        "a failed turn must leave a closed record"
+    );
+    for record in &records {
+        assert_ne!(record["status"], "awaiting_interview", "{record}");
+        assert_eq!(record["status"], "cancelled", "{record}");
+    }
+}
