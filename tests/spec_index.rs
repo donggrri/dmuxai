@@ -31,6 +31,8 @@
 //   -> `tc_3857_api_docs_runs_and_events`.
 // FR-3846 / TC-3846: SPEC-board-ux-042 FR-3420 carries the SPEC-md-viewer-chat
 //   amendment note -> `tc_3846_fr3420_amended`.
+// FR-4577 / TC-4577: waiting_decision docs in README, API.md, and CHANGELOG
+//   -> `tc_4577_waiting_decision_docs`.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -1256,6 +1258,59 @@ fn tc_3857_api_docs_runs_and_events() {
     for name in ["board_pending", "board_wait", "runs_show"] {
         assert!(manager.contains(name), "Manager bot loop mentions {name}");
     }
+}
+
+#[test]
+fn tc_4577_waiting_decision_docs() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let readme = fs::read_to_string(root.join("README.md")).unwrap();
+    let board = readme
+        .split("### Decision board")
+        .nth(1)
+        .expect("README Decision board section");
+    let board = board.split("### ").next().unwrap();
+    for needle in [
+        "waiting_alert_minutes",
+        "waiting_decision",
+        "dmuxai.board.event.v1",
+        "notify_webhook_url",
+        "notify_command",
+        "human-only",
+        "pending spec review",
+    ] {
+        assert!(board.contains(needle), "Decision board lacks {needle}");
+    }
+    assert!(!board.contains("?token="), "{board}");
+
+    let api = fs::read_to_string(root.join("docs/API.md")).unwrap();
+    let api_board = doc_section(&api, "Decision board");
+    assert!(api_board.contains("waiting_decision"));
+    assert!(api_board.contains("| `waiting_decision` |"));
+    let row = api_board
+        .lines()
+        .find(|line| line.starts_with("| `waiting_decision` |"))
+        .expect("API event row");
+    assert!(!row.contains("?token="), "{row}");
+    assert!(
+        row.contains("pending spec review"),
+        "API row lacks pending spec review: {row}"
+    );
+    assert!(row.contains("spec_review"), "{row}");
+
+    let changelog = fs::read_to_string(root.join("CHANGELOG.md")).unwrap();
+    let unreleased = changelog
+        .split("## Unreleased")
+        .nth(1)
+        .expect("Unreleased")
+        .split("\n## ")
+        .next()
+        .unwrap();
+    assert!(unreleased.contains("waiting_decision"));
+    assert!(
+        unreleased.contains("pending spec review"),
+        "CHANGELOG lacks pending spec review"
+    );
+    assert!(!unreleased.contains("?token="));
 }
 
 #[test]

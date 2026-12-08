@@ -669,7 +669,7 @@ auto_run_on_approve = true
 notify_command = ["notify-send", "dmuxai-board"]
 notify_webhook_url = "https://hooks.example.test/board"
 notify_webhook_secret_env = "DMUXAI_BOARD_SECRET"
-notify_events = ["needs_decision", "decision", "message", "run_finished", "run_started", "awaiting_approval", "spec_review_requested", "interview_requested", "interview_confirmed"]
+notify_events = ["needs_decision", "decision", "message", "run_finished", "run_started", "awaiting_approval", "spec_review_requested", "interview_requested", "interview_confirmed", "waiting_decision"]
 ```
 
 Board event kinds (`board events`, `board wait --any`, MCP `board_wait`, SSE
@@ -683,6 +683,7 @@ deliver all of them):
 | `interview_requested` | A board intake (or a run linked to the item) waits on a grill interview round or confirmation; once per round. The item's `planning` holds `state: "interviewing"`, `interview_id`, `interview_round` and `interview_questions`, and a `grill_interview` thread message carries the hint | `interview_id`, `round`, `hint`, `questions` (≤20; `{n, title, body, recommended}`, each masked and at most 300 characters) |
 | `interview_confirmed` | The owner confirmed and the SPEC+PLAN were written; the docs are linked on the item (`planning.interview_docs`, ask session `md_paths`) | `interview_id`, `round`, `spec_paths` |
 | `spec_review_requested` | A run paused for a human spec review (`awaiting_spec_review`): the gate calls `board::notify_spec_review_requested` once each time a review becomes pending (each round), for the `in_progress` item named by the review's board item id / `DMUXAI_BOARD_ITEM_ID` (agent children do not inherit it) or for a run listed in the item's `run_ids`; a `spec_review` thread message is added next to the `planner` "Spec review requested" message. It is the only notification for a pending review; the older name `spec_review` in `notify_events` selects it | `review_id`, `spec_paths` (≤20, workspace-relative) |
+| `waiting_decision` | `dmuxai --web` only. About once a minute, after `[board] waiting_alert_minutes` (user config; default 10; `0` off; max 10080), a `needs_decision` item with no decision, a grill round still waiting for an answer, or a pending spec review, is sent once per item version, interview round, or spec-review round. It only informs; decisions stay human-only. `notify_command` gets one JSON object on stdin and `notify_webhook_url` gets one POST | `waited_minutes`, `excerpt` (masked, ≤240), `dashboard_path` (`/api/board/<item_id>` when linked), for an interview round `interview_id` and `round`, and for a pending spec review `review_id`, `round`, `kind` `spec_review`, `spec_paths` (≤20, workspace-relative), `item_id` (the review's `board_item_id`, or empty), and `lane` when that item loads. Feedback text is not included |
 
 `wait_for any` wakes on these kinds (even when written by another bot); the
 `decision` and `message` filters ignore them, and a waiter never wakes on its own

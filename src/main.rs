@@ -912,6 +912,7 @@ async fn run_serve(options: WebOptions) -> Result<(), Box<dyn Error>> {
         token_required,
         trust_wsl_host: settings.web_theme.trust_wsl_host,
         discovery_mode: "serve".to_owned(),
+        waiting_alert_loop: false,
         max_workspaces: settings.web_theme.max_workspaces,
         peer_source: None,
         services,
@@ -1473,7 +1474,7 @@ async fn attach_web_dashboard(
     let (closer_tx, closer_rx) =
         tokio::sync::mpsc::channel::<dmuxai::web::directory::CloseRequest>(4);
 
-    let config = ServerConfig {
+    let mut config = ServerConfig {
         bind: options.bind,
         port: options.port,
         allow_remote: options.allow_remote,
@@ -1482,12 +1483,14 @@ async fn attach_web_dashboard(
         token_required,
         trust_wsl_host: settings.web_theme.trust_wsl_host,
         discovery_mode: "web".to_owned(),
+        waiting_alert_loop: false,
         max_workspaces: settings.web_theme.max_workspaces,
         peer_source: None,
         services: parts.services,
         workspace_opener: Some(opener_tx),
         workspace_closer: Some(closer_tx),
     };
+    config.enable_waiting_alert_loop();
 
     match start_server(config, parts.hub.clone()).await {
         Ok(server) => {
