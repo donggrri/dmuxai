@@ -73,6 +73,8 @@
     validateSeq: 0,
     pollTimer: null
   };
+  // FR-4582: full path is hidden until Alt+W or #ws-path-toggle. Not stored.
+  var pathRevealed = false;
 
   function $(id) {
     return document.getElementById(id);
@@ -123,12 +125,61 @@
     });
   }
 
-  function updateHeaderButton() {
+  function workspaceLeaf(fullPath) {
+    var p = String(fullPath || '').replace(/[\\/]+$/, '');
+    if (!p || p === '-' || p === '\u2013') { return '\u2013'; }
+    var slash = Math.max(p.lastIndexOf('/'), p.lastIndexOf('\\'));
+    var name = slash >= 0 ? p.slice(slash + 1) : p;
+    return name || '\u2013';
+  }
+
+  function isTypingTarget(node) {
+    var el = node;
+    if (el && el.nodeType === 3) { el = el.parentNode; }
+    if (!el || !el.closest) { return false; }
+    if (el.closest('input, textarea, select')) { return true; }
+    if (el.isContentEditable) { return true; }
+    return false;
+  }
+
+  // FR-4582: folder name only, with no path in title, until the path is revealed.
+  function paintWorkspaceButton(fullPath) {
     var btn = $('workspace-button');
     if (!btn) { return; }
+    if (typeof fullPath === 'string' && fullPath && fullPath !== '-' && fullPath !== '\u2013') {
+      state.current = fullPath;
+    }
     var full = state.current || '';
-    btn.title = full;
-    btn.textContent = formatWorkspaceLabel(full, state.homeDir);
+    if (pathRevealed && full) {
+      btn.title = full;
+      btn.textContent = full;
+    } else {
+      btn.title = '';
+      btn.textContent = workspaceLeaf(full);
+    }
+    var pathBtn = $('ws-path-toggle');
+    if (pathBtn) {
+      pathBtn.setAttribute('aria-pressed', pathRevealed ? 'true' : 'false');
+      pathBtn.textContent = pathRevealed ? 'Hide path' : 'Show path';
+    }
+  }
+
+  window.dmuxaiPaintWorkspaceButton = paintWorkspaceButton;
+
+  function updateHeaderButton() {
+    paintWorkspaceButton();
+  }
+
+  function togglePathReveal() {
+    pathRevealed = !pathRevealed;
+    // Revealing the path also opens the collapsed status block. Hiding leaves it.
+    if (pathRevealed) {
+      var panel = $('ws-info');
+      var infoToggle = $('ws-info-toggle');
+      if (panel) { panel.hidden = false; }
+      if (infoToggle) { infoToggle.setAttribute('aria-expanded', 'true'); }
+    }
+    paintWorkspaceButton();
   }
 
   function updateSwitchButton() {
@@ -554,6 +605,22 @@
     if (btn) {
       btn.addEventListener('click', openDialog);
     }
+    var infoToggle = $('ws-info-toggle');
+    if (infoToggle) {
+      infoToggle.addEventListener('click', function () {
+        var panel = $('ws-info');
+        if (!panel) { return; }
+        var open = !!panel.hidden;
+        panel.hidden = !open;
+        infoToggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+      });
+    }
+    var pathToggle = $('ws-path-toggle');
+    if (pathToggle) {
+      pathToggle.addEventListener('click', function () {
+        togglePathReveal();
+      });
+    }
     var closeBtn = $('workspace-close');
     if (closeBtn) {
       closeBtn.addEventListener('click', closeDialog);
@@ -607,6 +674,15 @@
           e.preventDefault();
           closeDialog();
         }
+        return;
+      }
+      // FR-4582: Alt+W toggles the workspace path. Ctrl/Cmd+K, F3 and Esc stay free.
+      if (e.code === 'KeyW' && e.altKey && !e.ctrlKey && !e.metaKey && !e.repeat) {
+        if (isTypingTarget(e.target)) { return; }
+        var openDlg = $('workspace-dialog');
+        if (openDlg && !openDlg.hidden) { return; }
+        e.preventDefault();
+        togglePathReveal();
       }
     });
 

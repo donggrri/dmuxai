@@ -4616,13 +4616,9 @@ function render(nowMs) {
   var snap = snapshot;
   if (!snap || typeof snap.revision !== 'number') { return; }
 
-  var wsEl = $('workspace-button') || $('workspace');
-  if (wsEl) {
-    var rawWs = String(snap.workspace || '-');
-    wsEl.title = snap.workspace ? String(snap.workspace) : '';
-    wsEl.textContent = typeof window.dmuxaiFormatWorkspacePath === 'function'
-      ? window.dmuxaiFormatWorkspacePath(rawWs)
-      : rawWs;
+  // FR-4582: workspace.js owns the folder-name / full-path display.
+  if (typeof window.dmuxaiPaintWorkspaceButton === 'function') {
+    window.dmuxaiPaintWorkspaceButton(String(snap.workspace || ''));
   }
   $('source').textContent = String(snap.source || '-');
   $('revision').textContent = String(snap.revision);

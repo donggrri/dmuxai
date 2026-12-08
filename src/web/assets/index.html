@@ -24,14 +24,6 @@
   <nav class="top-views" aria-label="Dashboard controls">
     <button id="sessions-toggle" type="button" class="btn sidebar-toggle sessions-toggle" aria-controls="sessions-sidebar" aria-expanded="false" aria-label="Sidebar" title="Open the navigation sidebar">☰</button>
     <button id="workspace-toggle" type="button" class="btn sidebar-toggle" aria-controls="sidebar" aria-expanded="false" title="Toggle workspace sidebar" aria-label="Workspace, 0 open to-dos">Workspace <span id="todos-count" class="todos-count" aria-hidden="true">0</span></button>
-    <button id="settings-toggle" type="button" class="btn sidebar-toggle view-toggle" data-view="settings" aria-controls="settings" aria-expanded="false" aria-pressed="false" title="Settings (Esc closes)">Settings</button>
-  </nav>
-  <nav id="status" class="status" aria-label="dashboard status">
-    <span id="run-status" class="run-status run-status-idle" role="status" aria-live="polite">Idle</span>
-    <span class="stat"><span class="stat-k">workspace</span><button id="workspace-button" type="button" class="btn stat-v workspace-button" aria-haspopup="dialog" title="">&ndash;</button></span>
-    <span class="stat"><span class="stat-k">source</span><span id="source" class="stat-v">&ndash;</span></span>
-    <span class="stat"><span class="stat-k">rev</span><span id="revision" class="stat-v">&ndash;</span></span>
-    <span id="conn" class="conn conn-connecting" aria-live="polite">connecting</span>
   </nav>
 </header>
 
@@ -354,6 +346,18 @@
     View-only: start <code>dmuxai --web</code> to switch or start sessions.
   </p>
   <ul id="sessions-list" class="sessions-list"></ul>
+  <div class="sidebar-footer">
+    <button id="settings-toggle" type="button" class="btn sidebar-toggle view-toggle" data-view="settings" aria-controls="settings" aria-expanded="false" aria-pressed="false" title="Settings (Esc closes)">Settings</button>
+    <button id="ws-info-toggle" type="button" class="btn ws-info-toggle" aria-expanded="false" aria-controls="ws-info" title="Workspace status (Alt+W shows the path)">
+      <span id="run-status" class="run-status run-status-idle" role="status" aria-live="polite">Idle</span>
+    </button>
+    <div id="ws-info" class="ws-info" hidden>
+      <span class="stat"><span class="stat-k">workspace</span><button id="workspace-button" type="button" class="btn stat-v workspace-button" aria-haspopup="dialog" title="">&ndash;</button></span>
+      <span class="stat"><span class="stat-k">source</span><span id="source" class="stat-v">&ndash;</span></span>
+      <span class="stat"><span class="stat-k">rev</span><span id="revision" class="stat-v">&ndash;</span></span>
+      <span class="stat ws-info-conn"><span id="conn" class="conn conn-connecting" aria-live="polite">connecting</span><button id="ws-path-toggle" type="button" class="btn ws-path-toggle" aria-pressed="false" title="Show or hide the workspace path (Alt+W)">Show path</button></span>
+    </div>
+  </div>
   <div id="sessions-resize" class="sidebar-resize-handle" role="separator" aria-orientation="vertical" aria-controls="sessions-sidebar" aria-label="Resize sessions sidebar" tabindex="0" aria-valuenow="320" aria-valuemin="180" aria-valuemax="320"></div>
 </nav>
 <div id="sessions-backdrop" class="sidebar-backdrop sessions-backdrop"></div>

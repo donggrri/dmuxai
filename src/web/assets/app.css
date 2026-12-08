@@ -312,7 +312,7 @@ h1.brand {
   max-width: 16em;
 }
 
-/* Top bar: sidebar toggle, Workspace, Settings (SPEC-dashboard-settings-sidebar FR-4320). */
+/* Top bar: sidebar toggle and Workspace (FR-4580). Settings and status sit in the sidebar footer. */
 
 .top-views {
   display: inline-flex;

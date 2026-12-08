@@ -912,7 +912,10 @@ body.sidebar-resizing .sidebar-resize-handle.is-dragging::after {
 .sidebar-nav {
   display: flex;
   flex-direction: column;
+  flex: 0 1 auto;
   gap: 2px;
+  min-height: 0;
+  overflow-y: auto;
   padding: 8px;
   border-bottom: 1px solid var(--line);
 }
@@ -998,10 +1001,83 @@ body.sidebar-resizing .sidebar-resize-handle.is-dragging::after {
 
 .sessions-list {
   flex: 1 1 auto;
+  min-height: 0;
   overflow-y: auto;
   margin: 0;
   padding: 6px 12px 12px;
   list-style: none;
+}
+
+/* FR-4580 / FR-4581: Settings and workspace status stay visible under the list. */
+.sidebar-footer {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  padding: 8px;
+  border-top: 1px solid var(--line);
+  background: var(--bg-panel);
+}
+
+.sidebar-footer > .btn {
+  width: 100%;
+  text-align: left;
+}
+
+.ws-info-toggle {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  overflow: hidden;
+  padding: 4px 8px;
+}
+
+.ws-info-toggle::after {
+  content: "\25BE";
+  margin-left: auto;
+  padding-left: 8px;
+  opacity: 0.7;
+}
+
+.ws-info-toggle[aria-expanded="true"]::after {
+  content: "\25B4";
+}
+
+.ws-info-toggle .run-status {
+  max-width: 100%;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.ws-info {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.ws-info[hidden] {
+  display: none;
+}
+
+.ws-info .stat {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.ws-info .stat-v,
+.ws-info .workspace-button {
+  max-width: 100%;
+  min-width: 0;
+}
+
+.ws-info .ws-path-toggle {
+  margin-left: auto;
 }
 
 .sessions-row {

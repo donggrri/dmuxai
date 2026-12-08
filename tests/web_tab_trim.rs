@@ -1,5 +1,5 @@
 //! Browser tests for SPEC-dashboard-tab-trim (FR-2822, FR-2824, FR-2825, FR-2828),
-//! SPEC-dashboard-settings-sidebar (FR-4320–FR-4324, FR-4326) and
+//! SPEC-dashboard-settings-sidebar (FR-4320–FR-4324, FR-4326, FR-4580–FR-4584) and
 //! SPEC-chat-toolbar-move (FR-4330, FR-4331, FR-4333).
 //! Needs Chrome/Chromium (and python Playwright for the TC-433x tests), so the
 //! tests are `#[ignore]`d. Every wait is bounded.
@@ -67,6 +67,16 @@ struct ServeFixture {
 
 impl ServeFixture {
     fn new_with_config(config: &str) -> Self {
+        Self::launch(config, false)
+    }
+
+    /// Writable `dmuxai --web`. TC-4581 needs it: view-only `serve` never opens
+    /// the command palette, so Ctrl+K cannot be checked there.
+    fn web() -> Self {
+        Self::launch("", true)
+    }
+
+    fn launch(config: &str, web: bool) -> Self {
         let workspace = tempfile::tempdir().expect("temp workspace");
         let root = workspace.path();
         let data_home = root.join("data");
@@ -85,9 +95,15 @@ impl ServeFixture {
             fs::write(ws_path.join("dmuxai.toml"), config).expect("dmuxai.toml");
         }
 
-        let mut child = Command::new(env!("CARGO_BIN_EXE_dmuxai"))
-            .args(["serve", "--port", "0"])
-            .current_dir(&ws_path)
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_dmuxai"));
+        if web {
+            cmd.args(["--web", "-C"])
+                .arg(&ws_path)
+                .args(["--port", "0"]);
+        } else {
+            cmd.args(["serve", "--port", "0"]).current_dir(&ws_path);
+        }
+        let mut child = cmd
             .env_remove("DMUXAI_WORKSPACE")
             .env("XDG_DATA_HOME", &data_home)
             .env("XDG_STATE_HOME", &state_home)
@@ -95,9 +111,9 @@ impl ServeFixture {
             .env("HOME", &home)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::null())
             .spawn()
-            .expect("spawn dmuxai serve");
+            .expect("spawn dmuxai");
 
         let stdout = child.stdout.take().expect("stdout piped");
         let (tx, rx) = mpsc::channel();
@@ -536,7 +552,8 @@ fn tc_2825_reset_layout() {
     // Reset layout lives in Settings > General (FR-4324).
     click_until_truthy(
         &mut session,
-        "(() => { const s = document.getElementById('settings'); if (s && s.hidden) document.getElementById('settings-toggle').click(); \
+        "(() => { if (!document.body.classList.contains('left-sidebar-open')) document.getElementById('sessions-toggle').click(); \
+           const s = document.getElementById('settings'); if (s && s.hidden) document.getElementById('settings-toggle').click(); \
            const g = document.getElementById('settings-tab-general'); if (g) g.click(); })()",
         "(() => { const b = document.getElementById('accent-reset'); return !!b && b.offsetParent !== null; })()",
         "Settings General with Reset layout",
@@ -1071,8 +1088,8 @@ fn open_settings_view(session: &mut ChromeSession) {
     );
 }
 
-// TC-4320 / FR-4320: the top bar holds exactly the sidebar toggle, Workspace
-// and Settings; the More menu is gone and the status strip stays.
+// TC-4320 / FR-4320 amended by FR-4580: the top bar holds the brand, the
+// sidebar toggle and Workspace. Settings and the status strip are not in it.
 #[test]
 #[ignore]
 fn tc_4320_top_bar_has_sidebar_workspace_settings() {
@@ -1094,21 +1111,27 @@ fn tc_4320_top_bar_has_sidebar_workspace_settings() {
     let top = eval_json(
         &mut session,
         "(() => { const q = id => document.getElementById(id); \
-           const s = q('sessions-toggle'), w = q('workspace-toggle'), st = q('settings-toggle'); \
+           const header = document.querySelector('header.top'); \
+           const s = q('sessions-toggle'), w = q('workspace-toggle'); \
+           const brand = header.querySelector('h1.brand'); \
            return { \
-             ids: [...document.querySelectorAll('header.top nav.top-views > *')].map(e => e.id), \
+             ids: [...header.querySelectorAll('nav.top-views > *')].map(e => e.id), \
+             brand: brand ? brand.textContent.replace(/\\s+/g, ' ').trim() : '', \
              sidebar_text: s.textContent.trim(), sidebar_label: s.getAttribute('aria-label'), \
              sidebar_expanded: s.getAttribute('aria-expanded'), \
              workspace_label: w.getAttribute('aria-label'), \
-             settings_text: st.textContent.trim(), settings_controls: st.getAttribute('aria-controls'), \
-             settings_pressed: st.getAttribute('aria-pressed'), \
-             more: !!q('more-toggle') || !!q('more-menu'), \
-             status: !!document.querySelector('header.top > nav#status #run-status') \
+             settings_in_header: !!header.querySelector('#settings-toggle'), \
+             status_in_header: !!header.querySelector('#status') || !!header.querySelector('#run-status'), \
+             more: !!q('more-toggle') || !!q('more-menu') \
            }; })()",
     );
     assert_eq!(
         top["ids"],
-        serde_json::json!(["sessions-toggle", "workspace-toggle", "settings-toggle"]),
+        serde_json::json!(["sessions-toggle", "workspace-toggle"]),
+        "{top}"
+    );
+    assert!(
+        top["brand"].as_str().unwrap_or("").starts_with("DmuxAI"),
         "{top}"
     );
     assert_eq!(top["sidebar_text"], "☰", "{top}");
@@ -1121,18 +1144,9 @@ fn tc_4320_top_bar_has_sidebar_workspace_settings() {
             .starts_with("Workspace, "),
         "{top}"
     );
-    assert_eq!(top["settings_text"], "Settings", "{top}");
-    assert_eq!(top["settings_controls"], "settings", "{top}");
-    assert_eq!(top["settings_pressed"], "false", "{top}");
+    assert_eq!(top["settings_in_header"], false, "{top}");
+    assert_eq!(top["status_in_header"], false, "{top}");
     assert_eq!(top["more"], false, "{top}");
-    assert_eq!(top["status"], true, "{top}");
-
-    open_settings_view(&mut session);
-    let pressed = eval_json(
-        &mut session,
-        "document.getElementById('settings-toggle').getAttribute('aria-pressed')",
-    );
-    assert_eq!(pressed, "true");
 }
 
 // TC-4321 / FR-4321: the navigation sidebar lists Chat, Board, Graph, Runs,
@@ -1261,7 +1275,7 @@ fn tc_4322_sidebar_default_open_on_wide_viewport() {
     wait_for_truthy(&mut wide, open, "sidebar open at 1280px", 10);
     let stored = eval_json(
         &mut wide,
-        "Object.keys(localStorage).filter(k => k.startsWith('dmuxai.sessions.open.')).length",
+        "Object.keys(localStorage).filter(k => k.startsWith('dmuxai.sessions.pin.')).length",
     );
     assert_eq!(stored, 0, "default open stores nothing");
 
@@ -1536,6 +1550,597 @@ fn tc_4326_agent_picks_list_and_clear() {
         .expect("clear other");
     let cleared = eval_json(&mut session, rows_js);
     assert_eq!(cleared["text"], "No saved agent picks.", "{cleared}");
+}
+
+const SIDEBAR_OPEN: &str = "document.body.classList.contains('left-sidebar-open') \
+    && document.getElementById('sessions-sidebar').classList.contains('open') \
+    && document.getElementById('sessions-toggle').getAttribute('aria-expanded') === 'true'";
+
+const SIDEBAR_CLOSED: &str = "!document.body.classList.contains('left-sidebar-open') \
+    && !document.getElementById('sessions-sidebar').classList.contains('open') \
+    && document.getElementById('sessions-toggle').getAttribute('aria-expanded') === 'false'";
+
+fn dashboard_ready(session: &mut ChromeSession) {
+    wait_for_truthy(
+        session,
+        "typeof applySnapshot === 'function' && snapshot !== null",
+        "dashboard ready",
+        15,
+    );
+}
+
+fn wait_sidebar_settled(session: &mut ChromeSession) {
+    wait_for_truthy(
+        session,
+        "(() => { const s = document.getElementById('sessions-sidebar'); \
+           if (!s || !s.classList.contains('open')) return false; \
+           const r = s.getBoundingClientRect(); \
+           return r.width > 200 && r.left > -2 && r.left < 30 \
+             && r.bottom > window.innerHeight - 8; })()",
+        "sidebar settled open",
+        10,
+    );
+}
+
+fn controls_hit(session: &mut ChromeSession) -> serde_json::Value {
+    eval_json(
+        session,
+        r#"(() => {
+          const hit = (id) => {
+            const b = document.getElementById(id);
+            if (!b) return false;
+            const r = b.getBoundingClientRect();
+            if (r.width < 2 || r.height < 2) return false;
+            const x = r.left + r.width / 2;
+            const y = r.top + r.height / 2;
+            if (x < 0 || y < 0 || x >= window.innerWidth || y >= window.innerHeight) return false;
+            const el = document.elementFromPoint(x, y);
+            return !!(el && (el === b || b.contains(el)));
+          };
+          return {
+            sessions: hit('sessions-toggle'),
+            workspace: hit('workspace-toggle'),
+            settings: hit('settings-toggle'),
+            status: hit('ws-info-toggle')
+          };
+        })()"#,
+    )
+}
+
+fn assert_controls_hit(session: &mut ChromeSession) {
+    let hit = controls_hit(session);
+    assert_eq!(
+        hit["sessions"], true,
+        "header sidebar toggle covered: {hit}"
+    );
+    assert_eq!(hit["workspace"], true, "header Workspace covered: {hit}");
+    assert_eq!(hit["settings"], true, "sidebar Settings covered: {hit}");
+    assert_eq!(hit["status"], true, "sidebar status button covered: {hit}");
+}
+
+fn open_layout_card(session: &mut ChromeSession) {
+    pointer_click(session, "board-toggle");
+    wait_for_truthy(
+        session,
+        &format!(
+            "(() => {{ const b = document.getElementById('board'); \
+               return !!b && !b.hidden && ({SIDEBAR_OPEN}); }})()"
+        ),
+        "Board open and sidebar pinned",
+        10,
+    );
+    click_until_truthy(
+        session,
+        "(() => { const t = document.querySelector('.board-card .board-card-title'); if (t) t.click(); })()",
+        "(() => { const t = document.getElementById('board-drawer-title'); \
+           const w = document.getElementById('board-drawer-wrap'); \
+           return !!t && t.getBoundingClientRect().width > 0 && !!w && !w.hidden \
+             && w.classList.contains('open'); })()",
+        "board card modal",
+        15,
+    );
+}
+
+fn modal_above_sidebar(session: &mut ChromeSession) -> serde_json::Value {
+    eval_json(
+        session,
+        r#"(() => {
+          const side = document.getElementById('sessions-sidebar').getBoundingClientRect();
+          const title = document.getElementById('board-drawer-title');
+          const tr = title.getBoundingClientRect();
+          const hit = document.elementFromPoint(tr.left + tr.width / 2, tr.top + tr.height / 2);
+          const inModal = !!(hit && hit.closest && hit.closest('#board-drawer'));
+          return {
+            inModal,
+            overlap: tr.left < side.right - 4,
+            sidebar: document.body.classList.contains('left-sidebar-open'),
+            hit: hit ? (hit.id || hit.className || hit.tagName) : null
+          };
+        })()"#,
+    )
+}
+
+fn add_layout_card(fixture: &ServeFixture) {
+    let out = Command::new(env!("CARGO_BIN_EXE_dmuxai"))
+        .args([
+            "board",
+            "add",
+            "--title",
+            "Pin sidebar card",
+            "--summary",
+            "layout",
+            "--kind",
+            "feature",
+            "--lane",
+            "in_progress",
+            "--json",
+        ])
+        .current_dir(&fixture.workspace)
+        .env_remove("DMUXAI_WORKSPACE")
+        .env("XDG_DATA_HOME", &fixture.data_home)
+        .env("XDG_STATE_HOME", fixture.workspace.join("state"))
+        .env("XDG_CONFIG_HOME", fixture.workspace.join("cfg"))
+        .env("HOME", fixture.workspace.join("home"))
+        .output()
+        .expect("board add");
+    assert!(
+        out.status.success(),
+        "board add failed: {}{}",
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+// TC-4580 / FR-4580, FR-4581, FR-4584: Settings and the run status live in the
+// sidebar footer. View-only `serve` uses the same layout and adds no write control.
+#[test]
+#[ignore]
+fn tc_4580_settings_and_status_live_in_sidebar_footer() {
+    if find_chrome_binary().is_none() {
+        println!(
+            "skipping tc_4580_settings_and_status_live_in_sidebar_footer: chrome binary not found"
+        );
+        return;
+    }
+    let fixture = ServeFixture::new_with_config("");
+    let mut session =
+        open_dashboard_in_chrome_sized(&fixture.dashboard_url, 1280, 800).expect("open chrome");
+    dashboard_ready(&mut session);
+    wait_for_truthy(&mut session, SIDEBAR_OPEN, "sidebar open at 1280", 10);
+    wait_sidebar_settled(&mut session);
+
+    let layout = eval_json(
+        &mut session,
+        r#"(() => {
+          const header = document.querySelector('header.top');
+          const footer = document.querySelector('#sessions-sidebar .sidebar-footer');
+          const info = document.getElementById('ws-info');
+          const toggle = document.getElementById('ws-info-toggle');
+          const pill = document.getElementById('run-status');
+          const list = document.getElementById('sessions-list');
+          return {
+            settings_in_header: !!header.querySelector('#settings-toggle'),
+            status_nav: !!header.querySelector('#status'),
+            settings_text: document.getElementById('settings-toggle').textContent.trim(),
+            settings_controls: document.getElementById('settings-toggle').getAttribute('aria-controls'),
+            settings_in_footer: footer.contains(document.getElementById('settings-toggle')),
+            toggle_in_footer: footer.contains(toggle),
+            info_hidden: info.hidden,
+            expanded: toggle.getAttribute('aria-expanded'),
+            pill_inside: toggle.contains(pill),
+            pill_text: pill.textContent.trim(),
+            toggle_shows_pill: toggle.textContent.indexOf(pill.textContent.trim()) >= 0,
+            pill_class: pill.className,
+            list_before_footer: !!(list.compareDocumentPosition(footer) & Node.DOCUMENT_POSITION_FOLLOWING),
+            buttons: [...footer.querySelectorAll('button')].map(b => b.id)
+          };
+        })()"#,
+    );
+    assert_eq!(layout["settings_in_header"], false, "{layout}");
+    assert_eq!(layout["status_nav"], false, "{layout}");
+    assert_eq!(layout["settings_text"], "Settings", "{layout}");
+    assert_eq!(layout["settings_controls"], "settings", "{layout}");
+    assert_eq!(layout["settings_in_footer"], true, "{layout}");
+    assert_eq!(layout["toggle_in_footer"], true, "{layout}");
+    assert_eq!(layout["info_hidden"], true, "{layout}");
+    assert_eq!(layout["expanded"], "false", "{layout}");
+    assert_eq!(layout["pill_inside"], true, "{layout}");
+    assert_eq!(layout["toggle_shows_pill"], true, "{layout}");
+    assert!(
+        layout["pill_class"]
+            .as_str()
+            .unwrap_or("")
+            .contains("run-status-"),
+        "{layout}"
+    );
+    assert_eq!(layout["list_before_footer"], true, "{layout}");
+    assert_eq!(
+        layout["buttons"],
+        serde_json::json!([
+            "settings-toggle",
+            "ws-info-toggle",
+            "workspace-button",
+            "ws-path-toggle"
+        ]),
+        "footer adds no write control: {layout}"
+    );
+
+    pointer_click(&mut session, "settings-toggle");
+    wait_for_truthy(
+        &mut session,
+        "(() => { const s = document.getElementById('settings'); \
+           return !!s && !s.hidden && s.classList.contains('open') \
+             && document.getElementById('settings-toggle').getAttribute('aria-pressed') === 'true'; })()",
+        "Settings opens from the footer",
+        10,
+    );
+    pointer_click(&mut session, "settings-toggle");
+    wait_for_truthy(
+        &mut session,
+        "(() => { const s = document.getElementById('settings'); \
+           return !!s && s.hidden \
+             && document.getElementById('settings-toggle').getAttribute('aria-pressed') === 'false'; })()",
+        "Settings closes from the footer",
+        10,
+    );
+
+    pointer_click(&mut session, "ws-info-toggle");
+    wait_for_truthy(
+        &mut session,
+        "(() => { const info = document.getElementById('ws-info'); \
+           const ids = ['workspace-button', 'source', 'revision', 'conn', 'ws-path-toggle']; \
+           return !info.hidden \
+             && document.getElementById('ws-info-toggle').getAttribute('aria-expanded') === 'true' \
+             && ids.every(id => info.contains(document.getElementById(id))) \
+             && document.getElementById('ws-info-toggle').contains(document.getElementById('run-status')); })()",
+        "workspace info expands under the status button",
+        10,
+    );
+}
+
+fn path_state(session: &mut ChromeSession) -> serde_json::Value {
+    eval_json(
+        session,
+        r#"(() => {
+          const b = document.getElementById('workspace-button');
+          const full = String((snapshot && snapshot.workspace) || '');
+          const title = b.getAttribute('title') || '';
+          const text = (b.textContent || '').trim();
+          const leaf = full.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || '';
+          return {
+            full, text, title, leaf,
+            hidden: !!full && full !== leaf && text === leaf && title === '',
+            shown: !!full && text === full && title === full
+          };
+        })()"#,
+    )
+}
+
+fn dispatch_alt_w(session: &mut ChromeSession, on_prompt: bool) {
+    let expr = if on_prompt {
+        r#"(() => { const t = document.querySelector('#session textarea.session-input');
+          t.dispatchEvent(new KeyboardEvent('keydown', { code: 'KeyW', key: 'w', altKey: true, bubbles: true, cancelable: true }));
+          return true; })()"#
+    } else {
+        r#"(() => { document.dispatchEvent(new KeyboardEvent('keydown', { code: 'KeyW', key: 'w', altKey: true, bubbles: true, cancelable: true }));
+          return true; })()"#
+    };
+    session.cdp.eval(expr).expect("Alt+W");
+}
+
+// TC-4581 / FR-4582: the workspace path stays hidden until Alt+W or the path button.
+#[test]
+#[ignore]
+fn tc_4581_workspace_path_hidden_until_shortcut() {
+    if find_chrome_binary().is_none() {
+        println!("skipping tc_4581_workspace_path_hidden_until_shortcut: chrome binary not found");
+        return;
+    }
+    let fixture = ServeFixture::web();
+    let mut session = open_dashboard_in_chrome(&fixture.dashboard_url).expect("open chrome");
+    dashboard_ready(&mut session);
+    wait_for_truthy(&mut session, SIDEBAR_OPEN, "sidebar open", 10);
+    wait_for_truthy(
+        &mut session,
+        "(() => { const b = document.getElementById('workspace-button'); \
+           const full = String((snapshot && snapshot.workspace) || ''); \
+           const leaf = full.replace(/[\\\\/]+$/, '').split(/[\\\\/]/).pop() || ''; \
+           return full.length > 1 && full !== leaf && !!b \
+             && (b.textContent || '').trim() === leaf \
+             && (b.getAttribute('title') || '') === ''; })()",
+        "workspace folder name painted",
+        10,
+    );
+
+    let hidden = path_state(&mut session);
+    assert_eq!(hidden["hidden"], true, "path hidden on load: {hidden}");
+    let full = hidden["full"].as_str().unwrap_or("").to_string();
+    assert!(
+        !hidden["text"].as_str().unwrap_or("").contains(&full),
+        "{hidden}"
+    );
+    assert!(
+        !hidden["title"].as_str().unwrap_or("").contains(&full),
+        "{hidden}"
+    );
+
+    dispatch_alt_w(&mut session, false);
+    let shown = path_state(&mut session);
+    assert_eq!(shown["shown"], true, "Alt+W reveals the path: {shown}");
+    let info_open = eval_json(
+        &mut session,
+        r#"(() => {
+          const info = document.getElementById('ws-info');
+          const b = document.getElementById('workspace-button');
+          return {
+            hidden: info.hidden,
+            expanded: document.getElementById('ws-info-toggle').getAttribute('aria-expanded'),
+            text: (b.textContent || '').trim()
+          };
+        })()"#,
+    );
+    assert_eq!(
+        info_open["hidden"], false,
+        "Alt+W shows #ws-info: {info_open}"
+    );
+    assert_eq!(info_open["expanded"], "true", "{info_open}");
+    assert_eq!(
+        info_open["text"], shown["full"],
+        "Alt+W shows the full path: {info_open} {shown}"
+    );
+    dispatch_alt_w(&mut session, false);
+    let again = path_state(&mut session);
+    assert_eq!(again["hidden"], true, "Alt+W hides the path: {again}");
+
+    // Hiding the path leaves #ws-info open, so do not toggle it shut.
+    wait_for_truthy(
+        &mut session,
+        "!document.getElementById('ws-info').hidden \
+           && document.getElementById('ws-info-toggle').getAttribute('aria-expanded') === 'true'",
+        "workspace info stays open after hiding the path",
+        5,
+    );
+    pointer_click(&mut session, "ws-path-toggle");
+    let by_button = path_state(&mut session);
+    assert_eq!(
+        by_button["shown"], true,
+        "#ws-path-toggle reveals: {by_button}"
+    );
+    pointer_click(&mut session, "ws-path-toggle");
+    let hidden_again = path_state(&mut session);
+    assert_eq!(
+        hidden_again["hidden"], true,
+        "#ws-path-toggle hides: {hidden_again}"
+    );
+
+    let titles = eval_json(
+        &mut session,
+        r#"(() => ({
+          info: document.getElementById('ws-info-toggle').getAttribute('title') || '',
+          path: document.getElementById('ws-path-toggle').getAttribute('title') || ''
+        }))()"#,
+    );
+    assert!(
+        titles["info"].as_str().unwrap_or("").contains("Alt+W"),
+        "{titles}"
+    );
+    assert!(
+        titles["path"].as_str().unwrap_or("").contains("Alt+W"),
+        "{titles}"
+    );
+
+    dispatch_alt_w(&mut session, true);
+    let typed = path_state(&mut session);
+    assert_eq!(
+        typed["hidden"], true,
+        "Alt+W in the prompt does nothing: {typed}"
+    );
+
+    session
+        .cdp
+        .eval(
+            "document.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true, cancelable: true }))",
+        )
+        .expect("Ctrl+K");
+    wait_for_truthy(
+        &mut session,
+        "!!document.querySelector('.session-overlay')",
+        "Ctrl+K still opens the command palette",
+        5,
+    );
+}
+
+// TC-4582 / FR-4583: the navigation sidebar stays open on a wide screen, Esc and
+// navigation do not close it, and the board modal paints above it.
+#[test]
+#[ignore]
+fn tc_4582_sidebar_pinned_open_by_default() {
+    if find_chrome_binary().is_none() {
+        println!("skipping tc_4582_sidebar_pinned_open_by_default: chrome binary not found");
+        return;
+    }
+    let fixture = ServeFixture::new_with_config("");
+    add_layout_card(&fixture);
+
+    let mut wide =
+        open_dashboard_in_chrome_sized(&fixture.dashboard_url, 1280, 800).expect("open chrome");
+    dashboard_ready(&mut wide);
+    wait_for_truthy(&mut wide, SIDEBAR_OPEN, "sidebar open at 1280", 10);
+    wait_sidebar_settled(&mut wide);
+    assert_controls_hit(&mut wide);
+
+    for (toggle, panel) in [
+        ("board-toggle", "board"),
+        ("graph-toggle", "graph"),
+        ("runs-toggle", "runs"),
+    ] {
+        pointer_click(&mut wide, toggle);
+        wait_for_truthy(
+            &mut wide,
+            &format!(
+                "(() => {{ const p = document.getElementById('{panel}'); \
+                   return !!p && !p.hidden && ({SIDEBAR_OPEN}); }})()"
+            ),
+            &format!("{toggle} leaves the sidebar open"),
+            10,
+        );
+    }
+    wide.cdp
+        .eval("document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))")
+        .expect("esc");
+    wait_for_truthy(&mut wide, SIDEBAR_OPEN, "Esc leaves the sidebar open", 5);
+
+    open_layout_card(&mut wide);
+    wait_for_truthy(
+        &mut wide,
+        SIDEBAR_OPEN,
+        "opening a card leaves the sidebar open",
+        5,
+    );
+    let modal = modal_above_sidebar(&mut wide);
+    assert_eq!(modal["sidebar"], true, "{modal}");
+    assert_eq!(
+        modal["overlap"], true,
+        "modal title overlaps the sidebar: {modal}"
+    );
+    assert_eq!(
+        modal["inModal"], true,
+        "modal title is not under the sidebar: {modal}"
+    );
+
+    wide.cdp
+        .eval("document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))")
+        .expect("esc modal");
+    wait_for_truthy(
+        &mut wide,
+        SIDEBAR_OPEN,
+        "Esc closes the modal and leaves the sidebar open",
+        5,
+    );
+
+    click_until_truthy(
+        &mut wide,
+        "document.getElementById('sessions-close').click()",
+        SIDEBAR_CLOSED,
+        "close button shuts the sidebar",
+        10,
+    );
+    let stored = eval_json(
+        &mut wide,
+        r#"(() => {
+          const ws = snapshot.workspace;
+          const key = 'dmuxai.sessions.pin.' + ws;
+          return {
+            key,
+            value: localStorage.getItem(key),
+            legacy: localStorage.getItem('dmuxai.sessions.open.' + ws)
+          };
+        })()"#,
+    );
+    assert_eq!(stored["value"], "0", "{stored}");
+    assert!(
+        stored["legacy"].is_null(),
+        "close does not write the legacy key: {stored}"
+    );
+    wide.cdp.eval("location.reload()").expect("reload");
+    std::thread::sleep(Duration::from_millis(500));
+    dashboard_ready(&mut wide);
+    wait_for_truthy(
+        &mut wide,
+        SIDEBAR_CLOSED,
+        "pinned closed survives reload",
+        10,
+    );
+
+    wide.cdp
+        .eval(
+            r#"(() => {
+              const ws = snapshot.workspace;
+              localStorage.removeItem('dmuxai.sessions.pin.' + ws);
+              localStorage.setItem('dmuxai.sessions.open.' + ws, '0');
+              location.reload();
+            })()"#,
+        )
+        .expect("plant legacy key");
+    std::thread::sleep(Duration::from_millis(500));
+    dashboard_ready(&mut wide);
+    wait_for_truthy(
+        &mut wide,
+        SIDEBAR_OPEN,
+        "legacy sessions-open key is ignored",
+        10,
+    );
+    let ignored = eval_json(
+        &mut wide,
+        "localStorage.getItem('dmuxai.sessions.pin.' + snapshot.workspace)",
+    );
+    assert!(
+        ignored.is_null(),
+        "legacy key must not be copied: {ignored}"
+    );
+    drop(wide);
+
+    let mut hd =
+        open_dashboard_in_chrome_sized(&fixture.dashboard_url, 1920, 1080).expect("open chrome");
+    dashboard_ready(&mut hd);
+    wait_for_truthy(&mut hd, SIDEBAR_OPEN, "sidebar open at 1920", 10);
+    wait_sidebar_settled(&mut hd);
+    assert_controls_hit(&mut hd);
+    open_layout_card(&mut hd);
+    let hd_modal = modal_above_sidebar(&mut hd);
+    assert_eq!(hd_modal["sidebar"], true, "{hd_modal}");
+    assert_eq!(hd_modal["overlap"], true, "{hd_modal}");
+    assert_eq!(hd_modal["inModal"], true, "{hd_modal}");
+    drop(hd);
+
+    let mut narrow =
+        open_dashboard_in_chrome_sized(&fixture.dashboard_url, 800, 800).expect("open chrome");
+    dashboard_ready(&mut narrow);
+    wait_for_truthy(
+        &mut narrow,
+        SIDEBAR_CLOSED,
+        "overlay sidebar starts closed",
+        10,
+    );
+    click_until_truthy(
+        &mut narrow,
+        "document.getElementById('sessions-toggle').click()",
+        SIDEBAR_OPEN,
+        "overlay sidebar opens",
+        10,
+    );
+    wait_sidebar_settled(&mut narrow);
+    let footer = controls_hit(&mut narrow);
+    assert_eq!(
+        footer["settings"], true,
+        "footer Settings reachable: {footer}"
+    );
+    assert_eq!(footer["status"], true, "footer status reachable: {footer}");
+
+    let pin_before = eval_json(
+        &mut narrow,
+        "localStorage.getItem('dmuxai.sessions.pin.' + snapshot.workspace)",
+    );
+    pointer_click(&mut narrow, "settings-toggle");
+    wait_for_truthy(
+        &mut narrow,
+        &format!(
+            "(() => {{ const s = document.getElementById('settings'); \
+               return !!s && !s.hidden && s.classList.contains('open') \
+                 && document.getElementById('settings-toggle').getAttribute('aria-pressed') === 'true' \
+                 && ({SIDEBAR_CLOSED}); }})()"
+        ),
+        "Settings at 800px closes the overlay and opens",
+        10,
+    );
+    let pin_after = eval_json(
+        &mut narrow,
+        "localStorage.getItem('dmuxai.sessions.pin.' + snapshot.workspace)",
+    );
+    assert_eq!(
+        pin_after, pin_before,
+        "overlay close keeps the stored pin: before {pin_before} after {pin_after}"
+    );
 }
 
 #[cfg(unix)]
