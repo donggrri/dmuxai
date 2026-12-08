@@ -814,10 +814,10 @@ pub fn build_ask_prompt(item: &BoardItem, question: &str) -> String {
 }
 
 /// Owner thread text when a draft ask is sent with no message
-/// (SPEC-board-make-plan FR-4570).
+/// (SPEC-board-make-plan FR-4600).
 const DRAFT_PLAN_TEXT: &str = "Draft a plan for this card.";
 
-/// Prompt for drafting a plan on a card that has none (FR-4570). Title,
+/// Prompt for drafting a plan on a card that has none (FR-4600). Title,
 /// summary and the recent thread match [`build_ask_prompt`] /
 /// [`format_recent_thread`]; the instruction asks for an implementation plan.
 fn build_draft_prompt(item: &BoardItem) -> String {
@@ -893,7 +893,7 @@ pub struct AskExtra {
     pub edit: bool,
     /// Home folder for the FR-3415 home rule.
     pub home: Option<PathBuf>,
-    /// Draft a plan for a planless card (SPEC-board-make-plan FR-4570).
+    /// Draft a plan for a planless card (SPEC-board-make-plan FR-4600).
     /// Default false so [`AskExtra::new`] and [`Default`] stay source-compatible.
     pub draft: bool,
 }
@@ -917,7 +917,7 @@ pub struct PreparedAsk {
     pub resume: Option<AskResumePlan>,
     pub file: Option<crate::docs::md_view::MdFileContext>,
     pub edit: bool,
-    /// Plan draft for a planless card (FR-4570). Not an [`AskParams`] field.
+    /// Plan draft for a planless card (FR-4600). Not an [`AskParams`] field.
     pub draft: bool,
 }
 
@@ -1545,7 +1545,7 @@ pub fn ask_item_execute_report(
         .map(|item| AskAnswer::new(item, None))
 }
 
-/// Draft a plan for a planless card (SPEC-board-make-plan FR-4570, FR-4575).
+/// Draft a plan for a planless card (SPEC-board-make-plan FR-4600, FR-4605).
 /// Same child as revise (`run --graph --json -` plus [`revise_child_env`]),
 /// then [`BoardStore::attach_plan`]. Does not decide, approve, or start a run.
 fn execute_draft_plan(
@@ -3145,11 +3145,11 @@ exit 1
         }
     }
 
-    // TC-4570 / FR-4570: a draft ask on a planless card runs the revise child
+    // TC-4600 / FR-4600: a draft ask on a planless card runs the revise child
     // (`run --graph --json -`) and attaches the exit-7 plan. A non-7 exit
     // posts the failure message and leaves the plan unset.
     #[test]
-    fn tc_4570_draft_ask_attaches_plan_with_fake_runner() {
+    fn tc_4600_draft_ask_attaches_plan_with_fake_runner() {
         let _guard = crate::state_path::test_env_lock();
         let dir = tempdir().unwrap();
         let (store, state, workspace, item) =
@@ -3354,11 +3354,11 @@ exit 7
         unsafe { std::env::remove_var("DMUXAI_BOARD_CHILD_BIN") };
     }
 
-    // TC-4571 / FR-4571: draft is refused, with no thread write and no child,
+    // TC-4601 / FR-4601: draft is refused, with no thread write and no child,
     // when a plan exists, when combined with edit/file/revise, or while a run
     // or ask is in progress.
     #[test]
-    fn tc_4571_draft_refused_when_plan_exists_or_combined_or_run_active() {
+    fn tc_4601_draft_refused_when_plan_exists_or_combined_or_run_active() {
         let _guard = crate::state_path::test_env_lock();
         let dir = tempdir().unwrap();
         let (store, state, workspace, item) = planless_card(dir.path(), "Refuse", "Still none");
@@ -3501,10 +3501,10 @@ exit 7
         unsafe { std::env::remove_var("DMUXAI_BOARD_CHILD_BIN") };
     }
 
-    // TC-4575 / FR-4575: a successful draft does not record a decision, move
+    // TC-4605 / FR-4605: a successful draft does not record a decision, move
     // the lane, or start a run.
     #[test]
-    fn tc_4575_draft_does_not_record_decision_or_move_lane() {
+    fn tc_4605_draft_does_not_record_decision_or_move_lane() {
         let _guard = crate::state_path::test_env_lock();
         let dir = tempdir().unwrap();
         let (store, state, workspace, item) = planless_card(dir.path(), "Stay put", "No decision");

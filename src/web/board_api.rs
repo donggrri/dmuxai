@@ -793,7 +793,7 @@ fn validate_board_ask_agent_and_model(
 
 #[derive(Deserialize)]
 struct AskBody {
-    /// Omitted or blank on a draft ask (SPEC-board-make-plan FR-4570).
+    /// Omitted or blank on a draft ask (SPEC-board-make-plan FR-4600).
     #[serde(default)]
     text: String,
     #[serde(default)]
@@ -812,7 +812,7 @@ struct AskBody {
     /// `ask` (default) or `edit` (FR-3842; human browser headers required).
     #[serde(default)]
     mode: Option<String>,
-    /// Draft a plan for a planless card (SPEC-board-make-plan FR-4570).
+    /// Draft a plan for a planless card (SPEC-board-make-plan FR-4600).
     #[serde(default)]
     draft: bool,
 }
@@ -836,7 +836,7 @@ async fn board_ask(
         Some(_) => return error_json(StatusCode::BAD_REQUEST, "mode must be ask or edit"),
     };
     // Draft is not an edit turn and must not require human-browser headers
-    // (FR-4570, FR-4572). A draft combined with edit is a usage error from
+    // (FR-4600, FR-4602). A draft combined with edit is a usage error from
     // ask_item_prepare_with, not a 403.
     if edit
         && !body.draft
@@ -3751,12 +3751,12 @@ mod tests {
         assert!(store.get(&item.id).unwrap().thread.is_empty());
     }
 
-    // TC-4572 / FR-4572: view-only serve refuses a draft ask with the same 403
+    // TC-4602 / FR-4602: view-only serve refuses a draft ask with the same 403
     // as any ask. A launch-capable dashboard accepts `{"draft":true}` without
     // human-browser headers (202, not the human-browser 403).
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
-    async fn tc_4572_view_only_dashboard_cannot_draft() {
+    async fn tc_4602_view_only_dashboard_cannot_draft() {
         let _guard = crate::state_path::test_env_lock();
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path().join("state");

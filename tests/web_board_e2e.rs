@@ -1791,7 +1791,7 @@ print(json.dumps(result))
     );
 }
 
-// TC-4573 / TC-4574 (SPEC-board-make-plan FR-4573, FR-4574): a planless card
+// TC-4603 / TC-4604 (SPEC-board-make-plan FR-4603, FR-4604): a planless card
 // on a launch-capable dashboard shows `#board-chat-send` as `계획 세우기` /
 // `draft`. A card with a plan is not `draft`. View-only `serve` stays
 // `보내기` / `send`. The draft click posts `{draft:true}` with no typed text,
@@ -1800,7 +1800,7 @@ print(json.dumps(result))
 // `#board-make-plan` element.
 #[test]
 #[ignore = "needs Chrome and playwright; run with --ignored"]
-fn tc_4573_4574_make_plan_button_for_planless_card() {
+fn tc_4603_4604_make_plan_button_for_planless_card() {
     let Some((chrome, python)) = prepare() else {
         return;
     };
@@ -2026,14 +2026,14 @@ print(json.dumps(result))
     assert!(serve_shown["plan"].is_null(), "{serve_shown}");
 }
 
-// TC-4576 / TC-4577 (SPEC-board-make-plan FR-4576, FR-4577): the card modal
+// TC-4606 / TC-4607 (SPEC-board-make-plan FR-4606, FR-4607): the card modal
 // keeps Approve plus a ⋯ menu (Request changes, Reject, lane), a link-style
 // Open in Chat beside the title, one adaptive composer button, and a closed
 // 옵션 disclosure. The open menu is hit-testable, and Escape closes only the
 // menu.
 #[test]
 #[ignore = "needs Chrome and playwright; run with --ignored"]
-fn tc_4576_4577_simplified_modal() {
+fn tc_4606_4607_simplified_modal() {
     let Some((chrome, python)) = prepare() else {
         return;
     };
@@ -2342,12 +2342,12 @@ print(json.dumps(result))
     );
 }
 
-// TC-4578 (SPEC-board-make-plan FR-4578): Request changes opens an inline box
+// TC-4608 (SPEC-board-make-plan FR-4608): Request changes opens an inline box
 // instead of window.prompt. Empty send and a rejected decision do not record
 // a verdict; Escape and 취소 close only the box.
 #[test]
 #[ignore = "needs Chrome and playwright; run with --ignored"]
-fn tc_4578_request_changes_inline_box() {
+fn tc_4608_request_changes_inline_box() {
     let Some((chrome, python)) = prepare() else {
         return;
     };
