@@ -184,12 +184,14 @@ workspace, prompt); it is hidden in view-only `dmuxai serve`. When the planner
 was unavailable, the attached fallback plan is marked
 `planner unavailable — fallback plan`.
 
-In `dmuxai --web`, pressing **Send** (or Ctrl/Cmd+Enter) in the item chat posts
-your message and asks the planner read-only, posting the answer in the thread
-(or use **Ask & revise plan** to generate a revised plan). Check **Note only
-(no planner answer)** to leave a store-only message for a waiting bot
-(`dmuxai board wait`) without running an agent; in view-only `dmuxai serve`,
-**Send** is always store-only.
+In `dmuxai --web`, pressing **보내기** (Send, or Ctrl/Cmd+Enter) in the item chat
+posts your message and asks the planner read-only, posting the answer in the
+thread. With an empty box on a card that has no plan, the same button reads
+**계획 세우기** (Make plan) and drafts a plan from the card title and description;
+on a card with a plan, type feedback and use **계획 수정** (Ask & revise plan) to
+generate a revised plan. Under **옵션**, check **Note only (no planner answer)**
+to leave a store-only message for a waiting bot (`dmuxai board wait`) without
+running an agent; in view-only `dmuxai serve`, **보내기** is always store-only.
 
 In `dmuxai --web`, a Markdown file opened from the item popup (summary, thread
 or Work session links) shows a chat beside the viewer with the item's messages
