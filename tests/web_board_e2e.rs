@@ -717,6 +717,7 @@ with sync_playwright() as p:
     open_board(page)
     open_item(page)
     page.fill("#board-chat-input", "store this note only")
+    page.locator("#board-chat-options").evaluate("el => el.open = true")
     page.check("#board-chat-note-only")
     page.locator('#board-chat-send').click(force=True)
     page.wait_for_function(
@@ -1790,11 +1791,13 @@ print(json.dumps(result))
     );
 }
 
-// TC-4573 / TC-4574 (SPEC-board-make-plan FR-4573, FR-4574): `#board-make-plan`
-// is shown only for a planless card on a launch-capable dashboard, hidden when
-// the card has a plan and on view-only `serve`. The click posts `{draft:true}`
-// with no typed text, disables the button while the ask is pending, and the
-// fake graph child attaches a plan so the button goes away.
+// TC-4573 / TC-4574 (SPEC-board-make-plan FR-4573, FR-4574): a planless card
+// on a launch-capable dashboard shows `#board-chat-send` as `계획 세우기` /
+// `draft`. A card with a plan is not `draft`. View-only `serve` stays
+// `보내기` / `send`. The draft click posts `{draft:true}` with no typed text,
+// disables the button while the ask is pending, and the fake graph child
+// attaches a plan so the button leaves `draft` mode. There is no
+// `#board-make-plan` element.
 #[test]
 #[ignore = "needs Chrome and playwright; run with --ignored"]
 fn tc_4573_4574_make_plan_button_for_planless_card() {
@@ -1849,16 +1852,16 @@ with sync_playwright() as p:
         open_item(page)
         stage = 'planless_button'
         result.update(page.evaluate("""() => {{
-          const b = document.getElementById('board-make-plan');
-          const revise = document.getElementById('board-ask-revise');
           const send = document.getElementById('board-chat-send');
+          const revise = document.getElementById('board-ask-revise');
+          const make = document.getElementById('board-make-plan');
           return {{
-            shown: !!(b && !b.hidden),
-            text: b ? b.textContent : '',
-            title: b ? (b.getAttribute('title') || '') : '',
-            class_name: b ? b.className : '',
-            revise_text: revise ? revise.textContent : '',
-            revise_disabled: !!(revise && revise.disabled && !revise.hidden),
+            shown: !!(send && send.getAttribute('data-mode') === 'draft' && !send.disabled),
+            text: send ? send.textContent : '',
+            mode: send ? (send.getAttribute('data-mode') || '') : '',
+            class_name: send ? send.className : '',
+            make_absent: !make,
+            revise_hidden: !revise || revise.hidden,
             has_send: !!send,
           }};
         }}"""))
@@ -1878,8 +1881,10 @@ with sync_playwright() as p:
         }}""", planned_id)
         page.wait_for_function("""() => {{
           const title = document.getElementById('board-drawer-title');
-          const b = document.getElementById('board-make-plan');
-          return !!(title && title.textContent.includes('Planned card') && (!b || b.hidden));
+          const send = document.getElementById('board-chat-send');
+          const make = document.getElementById('board-make-plan');
+          return !!(title && title.textContent.includes('Planned card') && !make
+            && send && send.getAttribute('data-mode') === 'send');
         }}""", timeout=20000)
         result['planned_hidden'] = True
         stage = 'reopen_planless'
@@ -1888,11 +1893,12 @@ with sync_playwright() as p:
             "() => !document.getElementById('board-drawer-wrap').classList.contains('open')",
             timeout=10000)
         open_item(page)
-        page.wait_for_selector('#board-make-plan:not([hidden])', timeout=10000)
+        page.wait_for_function(
+            """() => document.getElementById('board-chat-send')?.getAttribute('data-mode') === 'draft'""",
+            timeout=10000)
         stage = 'click'
-        page.fill('#board-chat-input', 'typed but unused')
         with page.expect_request('**/api/board/**/ask') as req:
-            page.locator('#board-make-plan').click(force=True)
+            page.locator('#board-chat-send').click(force=True)
         body = json.loads(req.value.post_data or '{{}}')
         result['draft'] = body.get('draft') is True
         result['no_text'] = 'text' not in body
@@ -1900,11 +1906,9 @@ with sync_playwright() as p:
         result['no_file'] = 'file' not in body
         result['no_mode'] = 'mode' not in body
         pending = page.evaluate("""() => {{
-          const b = document.getElementById('board-make-plan');
           const send = document.getElementById('board-chat-send');
           const busy = document.getElementById('board-ask-busy');
           return {{
-            make_disabled: !!(b && b.disabled),
             send_disabled: !!(send && send.disabled),
             busy: busy ? (busy.textContent || '') : '',
           }};
@@ -1912,9 +1916,10 @@ with sync_playwright() as p:
         result.update(pending)
         stage = 'plan_attached'
         page.wait_for_function("""() => {{
-          const b = document.getElementById('board-make-plan');
+          const send = document.getElementById('board-chat-send');
           const plan = document.getElementById('board-plan-steps');
-          return (!b || b.hidden) && !!plan;
+          const make = document.getElementById('board-make-plan');
+          return !make && !!plan && !!send && send.getAttribute('data-mode') !== 'draft';
         }}""", timeout=20000)
         result['button_gone'] = True
         stage = 'done'
@@ -1946,18 +1951,14 @@ print(json.dumps(result))
     };
     assert!(result.get("error").is_none(), "probe failed: {result}");
     assert_eq!(result["shown"], true, "{result}");
-    assert_eq!(result["text"], "계획 세우기 (Make plan)", "{result}");
-    assert_eq!(
-        result["title"],
-        "Draft a plan from the card title and description. No typed text is required.",
-        "{result}"
-    );
+    assert_eq!(result["text"], "계획 세우기", "{result}");
+    assert_eq!(result["mode"], "draft", "{result}");
     assert_eq!(
         result["class_name"], "btn btn-small btn-primary",
         "{result}"
     );
-    assert_eq!(result["revise_text"], "Ask & revise plan", "{result}");
-    assert_eq!(result["revise_disabled"], true, "{result}");
+    assert_eq!(result["make_absent"], true, "{result}");
+    assert_eq!(result["revise_hidden"], true, "{result}");
     assert_eq!(result["has_send"], true, "{result}");
     assert_eq!(result["planned_hidden"], true, "{result}");
     assert_eq!(result["draft"], true, "{result}");
@@ -1965,7 +1966,6 @@ print(json.dumps(result))
     assert_eq!(result["no_revise"], true, "{result}");
     assert_eq!(result["no_file"], true, "{result}");
     assert_eq!(result["no_mode"], true, "{result}");
-    assert_eq!(result["make_disabled"], true, "{result}");
     assert_eq!(result["send_disabled"], true, "{result}");
     let busy = result["busy"].as_str().unwrap_or("");
     assert!(busy.contains("Asking planner"), "{result}");
@@ -1989,10 +1989,13 @@ with sync_playwright() as p:
         open_item(page)
         stage = 'controls'
         result.update(page.evaluate("""() => {{
-          const b = document.getElementById('board-make-plan');
+          const send = document.getElementById('board-chat-send');
           const revise = document.getElementById('board-ask-revise');
+          const make = document.getElementById('board-make-plan');
           return {{
-            make_hidden: !b || b.hidden,
+            mode: send ? (send.getAttribute('data-mode') || '') : '',
+            text: send ? send.textContent : '',
+            make_absent: !make,
             revise_hidden: !revise || revise.hidden,
           }};
         }}"""))
@@ -2015,10 +2018,328 @@ print(json.dumps(result))
         serve_result.get("error").is_none(),
         "serve probe failed: {serve_result}"
     );
-    assert_eq!(serve_result["make_hidden"], true, "{serve_result}");
+    assert_eq!(serve_result["mode"], "send", "{serve_result}");
+    assert_eq!(serve_result["text"], "보내기", "{serve_result}");
+    assert_eq!(serve_result["make_absent"], true, "{serve_result}");
     assert_eq!(serve_result["revise_hidden"], true, "{serve_result}");
     let serve_shown = board_show(&env, &serve_id);
     assert!(serve_shown["plan"].is_null(), "{serve_shown}");
+}
+
+// TC-4576 / TC-4577 (SPEC-board-make-plan FR-4576, FR-4577): the card modal
+// keeps Approve plus a ⋯ menu (Request changes, Reject, lane), a link-style
+// Open in Chat beside the title, one adaptive composer button, and a closed
+// 옵션 disclosure. The open menu is hit-testable, and Escape closes only the
+// menu.
+#[test]
+#[ignore = "needs Chrome and playwright; run with --ignored"]
+fn tc_4576_4577_simplified_modal() {
+    let Some((chrome, python)) = prepare() else {
+        return;
+    };
+    let env = setup_env();
+    let planless = board_add(&env, "Menu planless", "Needs a plan", "needs_decision");
+    let planned = board_add(&env, "Menu planned", "Has a plan", "needs_decision");
+    let serve_item = board_add(&env, "Menu serve", "View only", "needs_decision");
+    let planless_id = planless["id"].as_str().expect("id").to_owned();
+    let planned_id = planned["id"].as_str().expect("id").to_owned();
+    let serve_id = serve_item["id"].as_str().expect("id").to_owned();
+    board_plan_edit(&env, &planned_id, "ship it", BOARD_PLAN_JSON);
+
+    let script = format!(
+        r##"{OPEN_BOARD}
+planned_id = sys.argv[4]
+result = {{}}
+stage = 'launch'
+
+def primary():
+    return page.evaluate("""() => {{
+      const send = document.getElementById('board-chat-send');
+      const revise = document.getElementById('board-ask-revise');
+      const opts = document.getElementById('board-chat-options');
+      const agent = document.getElementById('board-chat-agent');
+      return {{
+        text: send ? send.textContent : '',
+        mode: send ? (send.getAttribute('data-mode') || '') : '',
+        disabled: !!(send && send.disabled),
+        revise_hidden: !revise || revise.hidden,
+        revise_text: revise ? revise.textContent : '',
+        options_closed: !!(opts && opts.open === false),
+        agent_inside: !!(opts && agent && opts.contains(agent)),
+        make_absent: !document.getElementById('board-make-plan'),
+      }};
+    }}""")
+
+with sync_playwright() as p:
+    browser = p.chromium.launch(
+        executable_path=chrome, headless=True, args=["--no-sandbox"])
+    try:
+        page = browser.new_page(viewport={{"width": 1280, "height": 800}})
+        stage = 'open_planless'
+        open_board(page)
+        open_item(page)
+        stage = 'empty'
+        result['empty'] = primary()
+        stage = 'typed'
+        page.fill('#board-chat-input', 'hello plan')
+        result['typed'] = primary()
+        page.fill('#board-chat-input', '')
+        result['cleared'] = primary()
+        stage = 'chrome'
+        result['chrome'] = page.evaluate("""() => {{
+          const approve = document.getElementById('board-drawer-approve');
+          const more = document.getElementById('board-drawer-more');
+          const actions = document.getElementById('board-drawer-actions');
+          const chat = document.getElementById('board-drawer-open-chat');
+          const header = document.querySelector('.board-modal-header');
+          return {{
+            more_after_approve: !!(approve && more && approve.nextElementSibling === more),
+            more_in_actions: !!(actions && more && actions.contains(more)),
+            label: more ? (more.getAttribute('aria-label') || '') : '',
+            haspopup: more ? (more.getAttribute('aria-haspopup') || '') : '',
+            expanded: more ? (more.getAttribute('aria-expanded') || '') : '',
+            chat_in_header: !!(header && chat && header.contains(chat)),
+            chat_class: chat ? chat.className : '',
+            chat_text: chat ? chat.textContent : '',
+            chat_in_actions: !!(actions && chat && actions.contains(chat)),
+          }};
+        }}""")
+        stage = 'open_menu'
+        page.locator('#board-drawer-more').click()
+        result['open'] = page.evaluate("""() => {{
+          function hit(el) {{
+            if (!el) return false;
+            const r = el.getBoundingClientRect();
+            if (r.width < 2 || r.height < 2) return false;
+            const node = document.elementFromPoint(
+              r.left + r.width / 2, r.top + r.height / 2);
+            return !!(node && el.contains(node));
+          }}
+          const more = document.getElementById('board-drawer-more');
+          const menu = document.getElementById('board-drawer-menu');
+          const changes = document.getElementById('board-drawer-request-changes');
+          const reject = document.getElementById('board-drawer-reject');
+          const lane = document.getElementById('board-drawer-lane');
+          return {{
+            expanded: more ? (more.getAttribute('aria-expanded') || '') : '',
+            role: menu ? (menu.getAttribute('role') || '') : '',
+            changes_in: !!(menu && changes && menu.contains(changes)),
+            reject_in: !!(menu && reject && menu.contains(reject)),
+            lane_in: !!(menu && lane && menu.contains(lane)),
+            hit_changes: hit(changes),
+            hit_reject: hit(reject),
+            hit_lane: hit(lane),
+          }};
+        }}""")
+        stage = 'escape'
+        page.keyboard.press('Escape')
+        result['escape'] = page.evaluate("""() => {{
+          const more = document.getElementById('board-drawer-more');
+          const wrap = document.getElementById('board-drawer-wrap');
+          return {{
+            expanded: more ? (more.getAttribute('aria-expanded') || '') : '',
+            modal_open: !!(wrap && !wrap.hidden && wrap.classList.contains('open')),
+          }};
+        }}""")
+        stage = 'outside'
+        page.locator('#board-drawer-more').click()
+        page.locator('.board-drawer-summary').click()
+        result['outside'] = page.evaluate("""() => {{
+          const more = document.getElementById('board-drawer-more');
+          const wrap = document.getElementById('board-drawer-wrap');
+          return {{
+            expanded: more ? (more.getAttribute('aria-expanded') || '') : '',
+            modal_open: !!(wrap && !wrap.hidden && wrap.classList.contains('open')),
+          }};
+        }}""")
+        stage = 'open_planned'
+        page.locator('#board-modal-close').click(force=True)
+        page.wait_for_function(
+            "() => !document.getElementById('board-drawer-wrap').classList.contains('open')",
+            timeout=10000)
+        page.evaluate("""(id) => {{
+          const dec = document.querySelector(
+            '.board-decision-card[data-item-id="' + id + '"] .board-decision-title');
+          if (dec) {{ dec.click(); return; }}
+          const card = document.querySelector(
+            '.board-card[data-item-id="' + id + '"] .board-card-title');
+          if (card) card.click();
+        }}""", planned_id)
+        page.wait_for_function("""() => {{
+          const title = document.getElementById('board-drawer-title');
+          return !!(title && title.textContent.includes('Menu planned'));
+        }}""", timeout=20000)
+        stage = 'plan_empty'
+        result['plan_empty'] = primary()
+        result['plan_review'] = page.evaluate("""() => {{
+          return {{
+            approve: !!document.getElementById('board-drawer-approve'),
+            reject: !!document.getElementById('board-drawer-reject'),
+            changes: !!document.getElementById('board-drawer-request-changes'),
+            lane: !!document.getElementById('board-drawer-lane'),
+          }};
+        }}""")
+        stage = 'plan_text'
+        page.fill('#board-chat-input', 'revise this')
+        result['plan_text'] = primary()
+        stage = 'done'
+    except Exception as e:
+        result['error'] = stage + ': ' + repr(e)
+    finally:
+        try:
+            browser.close()
+        except Exception:
+            pass
+print(json.dumps(result))
+"##
+    );
+    let result = {
+        let (_guard, url) = start_web(&env, &[]);
+        run_probe(
+            &python,
+            &chrome,
+            &script,
+            &[&url, &planless_id, &planned_id],
+        )
+    };
+    assert!(result.get("error").is_none(), "probe failed: {result}");
+    assert_eq!(result["empty"]["text"], "계획 세우기", "{result}");
+    assert_eq!(result["empty"]["mode"], "draft", "{result}");
+    assert_eq!(result["empty"]["disabled"], false, "{result}");
+    assert_eq!(result["empty"]["revise_hidden"], true, "{result}");
+    assert_eq!(result["empty"]["options_closed"], true, "{result}");
+    assert_eq!(result["empty"]["agent_inside"], true, "{result}");
+    assert_eq!(result["empty"]["make_absent"], true, "{result}");
+    assert_eq!(result["typed"]["text"], "보내기", "{result}");
+    assert_eq!(result["typed"]["mode"], "send", "{result}");
+    assert_eq!(result["typed"]["disabled"], false, "{result}");
+    assert_eq!(result["typed"]["revise_hidden"], true, "{result}");
+    assert_eq!(result["cleared"]["mode"], "draft", "{result}");
+    assert_eq!(result["chrome"]["more_after_approve"], true, "{result}");
+    assert_eq!(result["chrome"]["more_in_actions"], true, "{result}");
+    assert_eq!(result["chrome"]["label"], "More actions", "{result}");
+    assert_eq!(result["chrome"]["haspopup"], "menu", "{result}");
+    assert_eq!(result["chrome"]["expanded"], "false", "{result}");
+    assert_eq!(result["chrome"]["chat_in_header"], true, "{result}");
+    assert_eq!(result["chrome"]["chat_text"], "Open in Chat", "{result}");
+    assert!(
+        result["chrome"]["chat_class"]
+            .as_str()
+            .unwrap_or("")
+            .split_whitespace()
+            .any(|c| c == "btn-link"),
+        "{result}"
+    );
+    assert_eq!(result["chrome"]["chat_in_actions"], false, "{result}");
+    assert_eq!(result["open"]["expanded"], "true", "{result}");
+    assert_eq!(result["open"]["role"], "menu", "{result}");
+    assert_eq!(result["open"]["changes_in"], true, "{result}");
+    assert_eq!(result["open"]["reject_in"], true, "{result}");
+    assert_eq!(result["open"]["lane_in"], true, "{result}");
+    assert_eq!(result["open"]["hit_changes"], true, "{result}");
+    assert_eq!(result["open"]["hit_reject"], true, "{result}");
+    assert_eq!(result["open"]["hit_lane"], true, "{result}");
+    assert_eq!(result["escape"]["expanded"], "false", "{result}");
+    assert_eq!(result["escape"]["modal_open"], true, "{result}");
+    assert_eq!(result["outside"]["expanded"], "false", "{result}");
+    assert_eq!(result["outside"]["modal_open"], true, "{result}");
+    assert_eq!(result["plan_empty"]["text"], "보내기", "{result}");
+    assert_eq!(result["plan_empty"]["mode"], "send", "{result}");
+    assert_eq!(result["plan_empty"]["disabled"], true, "{result}");
+    assert_eq!(result["plan_empty"]["revise_hidden"], true, "{result}");
+    assert_eq!(result["plan_review"]["approve"], false, "{result}");
+    assert_eq!(result["plan_review"]["reject"], false, "{result}");
+    assert_eq!(result["plan_review"]["changes"], true, "{result}");
+    assert_eq!(result["plan_review"]["lane"], true, "{result}");
+    assert_eq!(result["plan_text"]["text"], "보내기", "{result}");
+    assert_eq!(result["plan_text"]["mode"], "send", "{result}");
+    assert_eq!(result["plan_text"]["disabled"], false, "{result}");
+    assert_eq!(result["plan_text"]["revise_hidden"], false, "{result}");
+    assert_eq!(result["plan_text"]["revise_text"], "계획 수정", "{result}");
+
+    let serve_script = format!(
+        r##"{OPEN_BOARD}
+result = {{}}
+stage = 'launch'
+with sync_playwright() as p:
+    browser = p.chromium.launch(
+        executable_path=chrome, headless=True, args=["--no-sandbox"])
+    try:
+        page = browser.new_page(viewport={{"width": 1280, "height": 800}})
+        stage = 'open'
+        open_board(page)
+        open_item(page)
+        stage = 'empty'
+        result['empty'] = page.evaluate("""() => {{
+          const send = document.getElementById('board-chat-send');
+          const revise = document.getElementById('board-ask-revise');
+          const opts = document.getElementById('board-chat-options');
+          const agent = document.getElementById('board-chat-agent');
+          return {{
+            text: send ? send.textContent : '',
+            mode: send ? (send.getAttribute('data-mode') || '') : '',
+            disabled: !!(send && send.disabled),
+            revise_hidden: !revise || revise.hidden,
+            options_closed: !!(opts && opts.open === false),
+            agent_inside: !!(opts && agent && opts.contains(agent)),
+            agent_hidden: !agent || agent.hidden,
+          }};
+        }}""")
+        stage = 'typed'
+        page.fill('#board-chat-input', 'note in serve')
+        result['typed'] = page.evaluate("""() => {{
+          const send = document.getElementById('board-chat-send');
+          const revise = document.getElementById('board-ask-revise');
+          return {{
+            text: send ? send.textContent : '',
+            mode: send ? (send.getAttribute('data-mode') || '') : '',
+            revise_hidden: !revise || revise.hidden,
+          }};
+        }}""")
+        stage = 'done'
+    except Exception as e:
+        result['error'] = stage + ': ' + repr(e)
+    finally:
+        try:
+            browser.close()
+        except Exception:
+            pass
+print(json.dumps(result))
+"##
+    );
+    let serve_result = {
+        let (_guard, url) = start_serve(&env, &[]);
+        run_probe(&python, &chrome, &serve_script, &[&url, &serve_id])
+    };
+    assert!(
+        serve_result.get("error").is_none(),
+        "serve probe failed: {serve_result}"
+    );
+    assert_eq!(serve_result["empty"]["text"], "보내기", "{serve_result}");
+    assert_eq!(serve_result["empty"]["mode"], "send", "{serve_result}");
+    assert_eq!(serve_result["empty"]["disabled"], false, "{serve_result}");
+    assert_eq!(
+        serve_result["empty"]["revise_hidden"], true,
+        "{serve_result}"
+    );
+    assert_eq!(
+        serve_result["empty"]["options_closed"], true,
+        "{serve_result}"
+    );
+    assert_eq!(
+        serve_result["empty"]["agent_inside"], true,
+        "{serve_result}"
+    );
+    assert_eq!(
+        serve_result["empty"]["agent_hidden"], true,
+        "{serve_result}"
+    );
+    assert_eq!(serve_result["typed"]["text"], "보내기", "{serve_result}");
+    assert_eq!(serve_result["typed"]["mode"], "send", "{serve_result}");
+    assert_eq!(
+        serve_result["typed"]["revise_hidden"], true,
+        "{serve_result}"
+    );
 }
 
 // --- SPEC-spec-review-gate FR-3714, FR-3715 (real board child) ---
@@ -3249,6 +3570,7 @@ with sync_playwright() as p:
       return {{ hidden: s.hidden, value: s.value,
                options: [...s.options].map(o => [o.value, o.textContent]) }};
     }}""")
+    page.locator("#board-chat-options").evaluate("el => el.open = true")
     page.select_option('#board-chat-resume', 'fresh')
     page.fill("#board-chat-input", "what changed?")
     page.locator('#board-chat-send').click(force=True)
