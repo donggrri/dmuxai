@@ -2386,6 +2386,7 @@ def snap():
       const text = document.getElementById('board-request-text');
       const notice = document.getElementById('board-request-notice');
       const send = document.getElementById('board-request-send');
+      const cancel = document.getElementById('board-request-cancel');
       const more = document.getElementById('board-drawer-more');
       const actions = document.getElementById('board-drawer-actions');
       const wrap = document.getElementById('board-drawer-wrap');
@@ -2404,6 +2405,8 @@ def snap():
         notice_hidden: !notice || !!notice.hidden,
         value: text ? text.value : '',
         send_disabled: !!(send && send.disabled),
+        send_top: send ? send.getBoundingClientRect().top : null,
+        cancel_top: cancel ? cancel.getBoundingClientRect().top : null,
         modal_open: !!(wrap && !wrap.hidden && wrap.classList.contains('open')),
         box_count: document.querySelectorAll('#board-request-box').length,
       }};
@@ -2441,6 +2444,9 @@ with sync_playwright() as p:
         page.locator('#board-request-send').click()
         result['empty'] = snap()
         result['show_empty'] = show_item()
+        stage = 'type'
+        page.fill('#board-request-text', 'a')
+        result['typed'] = snap()
         stage = 'cancel'
         page.locator('#board-request-cancel').click()
         result['cancel'] = snap()
@@ -2518,6 +2524,13 @@ print(json.dumps(result))
         "{result}"
     );
     assert_eq!(result["empty"]["notice_hidden"], false, "{result}");
+    let send_top = result["opened"]["send_top"].as_f64().expect("send top");
+    let cancel_top = result["opened"]["cancel_top"].as_f64().expect("cancel top");
+    assert!(
+        (send_top - cancel_top).abs() <= 4.0,
+        "request buttons not on one row ({send_top} vs {cancel_top}): {result}"
+    );
+    assert_eq!(result["typed"]["notice_hidden"], true, "{result}");
     assert!(result["show_empty"]["decision"].is_null(), "{result}");
     assert_eq!(result["show_empty"]["lane"], "needs_decision", "{result}");
     assert_eq!(result["cancel"]["box_count"], 0, "{result}");

@@ -302,6 +302,30 @@ body.board-modal-open #board.center-view.open {
   margin: 0.4rem 0;
 }
 
+.board-request-actions {
+  display: flex;
+  gap: 0.4rem;
+  align-items: center;
+  justify-content: flex-start;
+}
+
+.board-request-actions > .btn {
+  width: auto;
+  flex: none;
+}
+
+.board-request-feedback {
+  font: inherit;
+  padding: 0.4rem 0.5rem;
+  resize: vertical;
+}
+
+#board-request-notice {
+  color: var(--muted);
+  font-size: 0.85rem;
+  margin: 0;
+}
+
 .board-drawer-menu {
   position: fixed;
   inset: auto;
