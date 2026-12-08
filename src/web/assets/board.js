@@ -21,6 +21,11 @@ var BOARD_LANE_LABELS = {
 
 var boardItems = [];
 var boardSpecReviews = [];
+var BOARD_SPEC_POLL_MS = 15000;
+var boardSpecPollTimer = null;
+var boardSpecPollBusy = false;
+var boardFocusReviewId = '';
+var boardFocusReviewTimer = null;
 var boardSelectedId = null;
 var boardSelectedItem = null;
 var boardStream = null;
@@ -460,13 +465,75 @@ function boardUpdateBadge() {
   if (count > 0) {
     badge.hidden = false;
     badge.textContent = String(count);
+    badge.title = count + ' need decision';
     toggle.setAttribute('aria-label', 'Board, ' + count + ' need decision');
   } else {
     badge.hidden = true;
     badge.textContent = '';
+    badge.removeAttribute('title');
     toggle.setAttribute('aria-label', 'Board');
   }
 }
+
+function boardSpecReviewSig(reviews) {
+  var parts = [];
+  var list = reviews || [];
+  for (var i = 0; i < list.length; i++) {
+    var rec = list[i];
+    if (!rec || !rec.review_id) { continue; }
+    parts.push(String(rec.review_id) + ':' + String(rec.status || ''));
+  }
+  parts.sort();
+  return parts.join('\n');
+}
+
+/* UX-4580: one poll so the nav badge updates while the Board view is closed. */
+function boardPollSpecReviews() {
+  if (document.hidden || boardSpecPollBusy) { return; }
+  boardSpecPollBusy = true;
+  var prev = boardSpecReviewSig(boardSpecReviews);
+  boardFetchJson('GET', '/api/spec-reviews?scope=all').then(function (data) {
+    var next = (data && data.reviews) ? data.reviews : [];
+    var changed = boardSpecReviewSig(next) !== prev;
+    boardSpecReviews = next;
+    boardUpdateBadge();
+    if (boardUiOpen && changed) { boardRenderList(); }
+  }).catch(function () {
+    /* ignore */
+  }).then(function () {
+    boardSpecPollBusy = false;
+  });
+}
+
+function boardStartSpecPoll() {
+  if (boardSpecPollTimer !== null) { return; }
+  document.addEventListener('visibilitychange', function () {
+    if (!document.hidden) { boardPollSpecReviews(); }
+  });
+  boardPollSpecReviews();
+  boardSpecPollTimer = window.setInterval(boardPollSpecReviews, BOARD_SPEC_POLL_MS);
+}
+
+function boardFocusQueuedReview() {
+  if (!boardFocusReviewId || !boardUiOpen) { return; }
+  var card = document.getElementById('board-spec-review-card-' + boardFocusReviewId);
+  if (!card) { return; }
+  try { card.scrollIntoView({ block: 'center' }); } catch (err) { /* ignore */ }
+  try { card.focus(); } catch (err2) { /* ignore */ }
+}
+
+window.dmuxaiPendingSpecReviews = function () {
+  return (boardSpecReviews || []).slice();
+};
+
+window.dmuxaiQueueSpecReviewFocus = function (reviewId) {
+  boardFocusReviewId = reviewId ? String(reviewId) : '';
+  if (boardFocusReviewTimer !== null) { window.clearTimeout(boardFocusReviewTimer); }
+  boardFocusReviewTimer = window.setTimeout(function () {
+    boardFocusReviewId = '';
+    boardFocusReviewTimer = null;
+  }, 5000);
+};
 
 function boardIsVerdictOption(label) {
   var norm = String(label || '').trim().toLowerCase().replace(/_/g, ' ');
@@ -574,6 +641,8 @@ function boardSpecReviewCardDecide(card, record, verdict) {
 function boardAppendSpecReviewCard(row, record) {
   var card = boardEl('div', 'board-decision-card');
   card.setAttribute('data-review-id', record.review_id);
+  card.setAttribute('id', 'board-spec-review-card-' + record.review_id);
+  card.setAttribute('tabindex', '0');
   card.appendChild(boardEl('div', 'board-decision-title', record.prompt_summary || record.review_id));
   var badges = boardEl('div', 'board-review-badges');
   badges.appendChild(boardEl('span', 'board-review-badge board-review-badge-spec', 'Spec review'));
@@ -925,6 +994,7 @@ function boardRenderList() {
   boardRenderMyDecisions(my, items);
   boardRenderKanban(root, items);
   boardUpdateBadge();
+  boardFocusQueuedReview();
 }
 
 function boardRefreshList() {
@@ -983,6 +1053,7 @@ function boardSyncViewState() {
     boardRefreshList();
     boardOpenStream();
   } else {
+    boardFocusReviewId = '';
     boardCloseStream();
     boardCloseDrawer();
   }
@@ -2361,6 +2432,7 @@ function boardInit() {
     boardSyncViewState();
   });
   window.setTimeout(boardSyncViewState, 0);
+  boardStartSpecPoll();
 }
 
 if (document.readyState === 'loading') {

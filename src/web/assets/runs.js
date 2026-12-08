@@ -615,6 +615,43 @@ function runsLoadDetail(id, reopenStream) {
   }).catch(function () { /* keep prior detail */ });
 }
 
+function runsAppendSpecReviewLine(header, run) {
+  var runId = run && run.run_id ? String(run.run_id) : '';
+  if (!runId) { return; }
+  function match(list) {
+    for (var i = 0; i < (list || []).length; i++) {
+      var rec = list[i];
+      if (rec && rec.status === 'pending' && String(rec.run_id) === runId) { return rec; }
+    }
+    return null;
+  }
+  function paint(rec) {
+    if (!rec || !header.isConnected || header.getAttribute('data-run-id') !== runId) { return; }
+    if (header.querySelector('.runs-spec-review-line')) { return; }
+    var line = runsEl('div', 'runs-detail-line runs-spec-review-line');
+    line.appendChild(document.createTextNode('Waiting for spec review '));
+    var btn = runsEl('button', 'btn btn-small', 'Open in Board');
+    btn.type = 'button';
+    btn.addEventListener('click', function () {
+      if (typeof window.dmuxaiQueueSpecReviewFocus === 'function') {
+        window.dmuxaiQueueSpecReviewFocus(rec.review_id);
+      }
+      if (typeof window.dmuxaiSetCenterView === 'function') {
+        window.dmuxaiSetCenterView('board', { focus: false });
+      }
+    });
+    line.appendChild(btn);
+    header.appendChild(line);
+  }
+  var cached = (typeof window.dmuxaiPendingSpecReviews === 'function')
+    ? window.dmuxaiPendingSpecReviews() : [];
+  var hit = match(cached);
+  if (hit) { paint(hit); return; }
+  runsFetchJson('/api/spec-reviews?scope=all').then(function (data) {
+    paint(match(data && data.reviews));
+  }).catch(function () { /* ignore */ });
+}
+
 function runsRenderDetailHeader(data) {
   var header = document.getElementById('runs-detail-header');
   if (!header) { return; }
@@ -647,6 +684,7 @@ function runsRenderDetailHeader(data) {
   });
   header.appendChild(meta);
   header.setAttribute('data-run-id', run.run_id || '');
+  runsAppendSpecReviewLine(header, run);
 }
 
 function runsUpdateDetailMeta() {

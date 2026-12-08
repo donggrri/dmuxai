@@ -3633,5 +3633,12 @@ mod tests {
         assert!(reviews_at < empty_at);
         assert!(render.contains("if (!any)"));
         assert!(BOARD_CSS.contains(".board-review-badge-orphaned"));
+        assert!(BOARD_JS.contains("var BOARD_SPEC_POLL_MS = 15000;"));
+        assert!(BOARD_JS.contains("document.hidden"));
+        assert!(BOARD_JS.contains("setInterval(boardPollSpecReviews, BOARD_SPEC_POLL_MS)"));
+        assert!(BOARD_JS.contains("data-review-id"));
+        assert!(BOARD_JS.contains("board-spec-review-card-"));
+        assert!(RUNS_JS.contains("Open in Board"));
+        assert!(RUNS_JS.contains("Waiting for spec review"));
     }
 }

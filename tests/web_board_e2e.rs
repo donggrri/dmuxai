@@ -4311,6 +4311,7 @@ with sync_playwright() as p:
 
 // SPEC-spec-review-gate UX-4580 / TC-4583: Board lists a live and an orphaned
 // spec review from another workspace, and Dismiss cancels the orphan.
+// The nav badge counts a live review while the Board view stays closed.
 #[test]
 #[ignore = "needs Chrome and playwright; run with --ignored"]
 fn tc_4583_board_lists_orphan_spec_reviews() {
@@ -4396,6 +4397,38 @@ TOKEN = url_token(url)
 with sync_playwright() as p:
     browser = p.chromium.launch(executable_path=chrome, headless=True, args=["--no-sandbox"])
     page = browser.new_page(viewport={"width": 1280, "height": 800})
+    page.goto(url, wait_until="domcontentloaded", timeout=20000)
+    page.wait_for_selector('#board-toggle', state="attached", timeout=20000)
+    if not page.locator('#sessions-sidebar.open').count():
+        page.click('#sessions-toggle')
+        page.wait_for_selector('#sessions-sidebar.open', timeout=5000)
+    page.wait_for_function(
+        """() => {
+          const board = document.getElementById('board');
+          const badge = document.getElementById('board-badge');
+          const toggle = document.getElementById('board-toggle');
+          if (!board || !board.hidden || !badge || badge.hidden || !toggle) { return false; }
+          return badge.textContent === '2'
+            && toggle.getAttribute('aria-label') === 'Board, 2 need decision';
+        }""",
+        timeout=20000,
+    )
+    page.wait_for_selector('#board-badge', state="visible", timeout=5000)
+    closed = page.evaluate(
+        """() => {
+          const badge = document.getElementById('board-badge');
+          const board = document.getElementById('board');
+          const toggle = document.getElementById('board-toggle');
+          return {
+            count: badge ? badge.textContent : '',
+            badgeHidden: !!(badge && badge.hidden),
+            boardHidden: !!(board && board.hidden),
+            label: toggle ? (toggle.getAttribute('aria-label') || '') : '',
+            title: badge ? (badge.getAttribute('title') || '') : '',
+          };
+        }"""
+    )
+    closed["visible"] = page.locator('#board-badge').is_visible()
     open_board_view(page)
     page.wait_for_selector('.board-decision-card[data-review-id="' + live_id + '"]', timeout=20000)
     page.wait_for_selector(
@@ -4428,6 +4461,7 @@ with sync_playwright() as p:
             reason: orphan ? orphan.innerText : '',
             dismissTitle: dismiss ? (dismiss.getAttribute('title') || '') : '',
             links: live ? live.querySelectorAll('a.md-path-link').length : 0,
+            liveCardId: live ? live.id : '',
           };
         }""",
         {"live": live_id, "orphan": orphan_id},
@@ -4456,6 +4490,7 @@ with sync_playwright() as p:
     ).count()
     browser.close()
     print(json.dumps({
+        "closed": closed,
         "before": before,
         "token_hidden": token_hidden,
         "after_count": after_count,
@@ -4468,8 +4503,16 @@ with sync_playwright() as p:
         &chrome,
         &script,
         &[&url, live_id, orphan_id, &shots_arg],
-        Duration::from_secs(60),
+        Duration::from_secs(90),
     );
+
+    let closed = &result["closed"];
+    assert_eq!(closed["boardHidden"], true, "{result}");
+    assert_eq!(closed["badgeHidden"], false, "{result}");
+    assert_eq!(closed["visible"], true, "{result}");
+    assert_eq!(closed["count"], "2", "{result}");
+    assert_eq!(closed["label"], "Board, 2 need decision", "{result}");
+    assert_eq!(closed["title"], "2 need decision", "{result}");
 
     let before = &result["before"];
     assert_eq!(before["orphanBadge"], "Orphaned", "{result}");
@@ -4497,6 +4540,12 @@ with sync_playwright() as p:
     assert_eq!(
         live_buttons,
         ["Approve spec", "Request changes", "Reject spec"],
+        "{result}"
+    );
+    assert!(!live_buttons.contains(&"Dismiss"), "{result}");
+    assert_eq!(
+        before["liveCardId"].as_str().unwrap_or(""),
+        format!("board-spec-review-card-{live_id}"),
         "{result}"
     );
     let orphan_buttons: Vec<&str> = before["orphanButtons"]
