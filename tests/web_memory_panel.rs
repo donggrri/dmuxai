@@ -52,8 +52,9 @@ chrome, url = sys.argv[1], sys.argv[2]
 def open_memory(page):
     page.goto(url, wait_until='domcontentloaded', timeout=20000)
     page.wait_for_selector('#settings-toggle', timeout=20000)
-    if page.locator('#sessions-sidebar.open').count():
-        page.click('#sessions-close')
+    if not page.locator('#sessions-sidebar.open').count():
+        page.click('#sessions-toggle')
+        page.wait_for_selector('#sessions-sidebar.open', timeout=5000)
     page.click('#settings-toggle')
     page.click('#memory-toggle')
     page.wait_for_selector('#memory-popover:not([hidden])', timeout=10000)

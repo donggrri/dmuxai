@@ -14,7 +14,8 @@
   ];
   var SHARE_TARGETS = ['codex', 'cursor-agent', 'agy'];
 
-  var SESSIONS_OPEN_PREFIX = 'dmuxai.sessions.open.';
+  // FR-4583: pin choice per workspace. The previous sessions-open key is not read.
+  var SESSIONS_PIN_PREFIX = 'dmuxai.sessions.pin.';
   var SIDEBAR_WIDE_MIN = 1024;
 
   function storageGet(key) {
@@ -99,7 +100,7 @@
   var pendingSessionsOpen = null;
 
   function sessionsStorageKey() {
-    return SESSIONS_OPEN_PREFIX + (workspaceKey || 'default');
+    return SESSIONS_PIN_PREFIX + (workspaceKey || 'default');
   }
 
   function syncSessionsBackdrop() {
@@ -150,7 +151,7 @@
     } else if (saved === '0') {
       setSessionsOpen(false, false);
     } else {
-      // SPEC-dashboard-settings-sidebar FR-4322: open by default on wide screens.
+      // FR-4322 / FR-4583: open by default at >=1024px. A stored pin wins.
       setSessionsOpen(window.innerWidth >= SIDEBAR_WIDE_MIN, false);
     }
   }
@@ -840,13 +841,6 @@
       if (e.key === 'F3') {
         e.preventDefault();
         openSessionsAndFocusFilter();
-        return;
-      }
-      if (e.key === 'Escape' && sessionsOpen && !palette) {
-        var tag = (e.target && e.target.tagName) ? e.target.tagName.toLowerCase() : '';
-        if (e.target === ui.sessionsFilter || (tag !== 'input' && tag !== 'textarea' && tag !== 'select')) {
-          setSessionsOpen(false, true);
-        }
       }
     });
   }

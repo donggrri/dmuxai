@@ -1242,7 +1242,9 @@ mod tests {
         assert!(!SESSION_CSS.contains("minmax(0, 1fr) 240px"));
 
         // Sidebar wiring, persistence, and reduced-motion spinner.
-        assert!(SESSION_JS.contains("dmuxai.sessions.open."));
+        // FR-4583: the pin prefix replaced the old sessions-open key.
+        assert!(SESSION_JS.contains("dmuxai.sessions.pin."));
+        assert!(!SESSION_JS.contains("dmuxai.sessions.open."));
         assert!(SESSION_JS.contains("left-sidebar-open"));
         assert!(SESSION_JS.contains("aria-current"));
         assert!(SESSION_JS.contains("load_conversation"));
@@ -1878,12 +1880,19 @@ mod tests {
         assert!(graph_tag.contains("data-view=\"graph\""), "{graph_tag}");
         assert!(graph_tag.contains("aria-controls=\"graph\""), "{graph_tag}");
         assert!(graph_tag.contains("aria-label=\"Graph\""), "{graph_tag}");
-        // FR-4320: top bar order sidebar toggle | Workspace | Settings.
-        let sessions = INDEX_HTML.find("id=\"sessions-toggle\"").unwrap();
-        let workspace = INDEX_HTML.find("id=\"workspace-toggle\"").unwrap();
-        let settings = INDEX_HTML.find("id=\"settings-toggle\"").unwrap();
-        let status = INDEX_HTML.find("<nav id=\"status\"").unwrap();
-        assert!(sessions < workspace && workspace < settings && settings < status);
+        // FR-4580: top bar is the sidebar toggle then Workspace. Settings and
+        // the status strip live in the sidebar footer.
+        let header_end = INDEX_HTML.find("</header>").expect("header");
+        let header = &INDEX_HTML[..header_end];
+        let sessions = header
+            .find("id=\"sessions-toggle\"")
+            .expect("sessions toggle");
+        let workspace = header
+            .find("id=\"workspace-toggle\"")
+            .expect("workspace toggle");
+        assert!(sessions < workspace);
+        assert!(!header.contains("id=\"settings-toggle\""));
+        assert!(!header.contains("id=\"status\""));
         // FR-4321: sidebar nav order Chat | Board | Graph | Runs | Diff | All projects.
         let nav = INDEX_HTML.find("<nav class=\"sidebar-nav\"").unwrap();
         let order: Vec<usize> = [
@@ -2043,10 +2052,86 @@ mod tests {
         assert!(APP_JS.contains("'dmuxai.askAgent.'"));
         assert!(APP_JS.contains("'No saved agent picks.'"));
         assert!(SESSION_JS.contains("var SIDEBAR_WIDE_MIN = 1024;"));
+        assert!(SESSION_JS.contains("dmuxai.sessions.pin."));
         for js in [MEMORY_JS, RUNNERS_JS, SKILLS_JS, AGENT_PROMPTS_JS] {
             assert!(js.contains("'dmuxai:settings-tab'"));
             assert!(!js.contains("'Escape'"));
         }
+    }
+
+    // TC-4583 / FR-4580, FR-4581, FR-4582, FR-4583: header keeps brand, sidebar
+    // toggle and Workspace; Settings and status live in the sidebar footer.
+    #[test]
+    fn tc_4583_header_sidebar_layout_markup() {
+        let header_end = INDEX_HTML.find("</header>").expect("header");
+        let header = &INDEX_HTML[..header_end];
+        assert!(header.contains("class=\"brand\""));
+        assert!(header.contains("id=\"sessions-toggle\""));
+        assert!(header.contains("id=\"workspace-toggle\""));
+        assert!(!header.contains("id=\"settings-toggle\""));
+        assert!(!header.contains("id=\"ws-info-toggle\""));
+        assert!(!header.contains("id=\"status\""));
+        assert!(!header.contains("id=\"run-status\""));
+
+        let sidebar_at = INDEX_HTML
+            .find("<nav id=\"sessions-sidebar\"")
+            .expect("sessions sidebar");
+        let backdrop_at = INDEX_HTML
+            .find("id=\"sessions-backdrop\"")
+            .expect("sessions backdrop");
+        let side = &INDEX_HTML[sidebar_at..backdrop_at];
+        let list_at = side.find("id=\"sessions-list\"").expect("sessions list");
+        let footer_at = side
+            .find("class=\"sidebar-footer\"")
+            .expect("sidebar footer");
+        assert!(
+            list_at < footer_at,
+            "the Sessions list sits above the footer"
+        );
+        let footer = &side[footer_at..];
+        assert!(footer.contains("id=\"settings-toggle\""));
+        assert!(footer.contains(">Settings</button>"));
+        assert!(footer.contains("aria-controls=\"settings\""));
+        assert!(footer.contains("aria-pressed=\"false\""));
+
+        let toggle_at = footer
+            .find("<button id=\"ws-info-toggle\"")
+            .expect("ws-info toggle");
+        let toggle_end = footer[toggle_at..]
+            .find("</button>")
+            .expect("ws-info toggle end")
+            + toggle_at;
+        let toggle = &footer[toggle_at..toggle_end];
+        assert!(toggle.contains("aria-expanded=\"false\""));
+        assert!(toggle.contains("aria-controls=\"ws-info\""));
+        assert!(toggle.contains("Alt+W"));
+        assert!(toggle.contains("id=\"run-status\""));
+
+        assert!(footer.contains("<div id=\"ws-info\" class=\"ws-info\" hidden>"));
+        let info_at = footer.find("id=\"ws-info\"").unwrap();
+        let info = &footer[info_at..];
+        for id in [
+            "workspace-button",
+            "source",
+            "revision",
+            "conn",
+            "ws-path-toggle",
+        ] {
+            assert!(
+                info.contains(&format!("id=\"{id}\"")),
+                "{id} inside #ws-info"
+            );
+        }
+        assert!(info.contains("Alt+W"));
+        assert!(info.contains("title=\"\""));
+
+        assert!(SESSION_JS.contains("dmuxai.sessions.pin."));
+        assert!(!SESSION_JS.contains("dmuxai.sessions.open."));
+        assert!(!SESSION_JS.contains("e.key === 'Escape' && sessionsOpen"));
+        assert!(WORKSPACE_JS.contains("e.code === 'KeyW'"));
+        assert!(WORKSPACE_JS.contains("e.altKey && !e.ctrlKey && !e.metaKey"));
+        assert!(DOCS_CSS.contains(".sidebar-footer"));
+        assert!(DOCS_CSS.contains(".ws-info[hidden]"));
     }
 
     // TC-1212 (SPEC-dashboard-fullwidth FR-1217, FR-1218, FR-1219, FR-1220,

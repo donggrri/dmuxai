@@ -1,6 +1,7 @@
 //! TC-874, TC-876 (SPEC-workspace-dir FR-871, FR-872, FR-874):
-//! - `workspace_dialog_renders_in_headless_chrome` (TC-874): header workspace
-//!   button shows abbreviated path with full path in `title`; clicking opens the
+//! - `workspace_dialog_renders_in_headless_chrome` (TC-874): the workspace
+//!   button shows the folder name until the path is revealed, then the full
+//!   path in the label and `title`; clicking opens the
 //!   dialog listing recent paths and subdirectories (no files, no dotdirs);
 //!   entering an invalid path (`/`) shows the validation reason inline and
 //!   disables Switch; captures a screenshot.
@@ -167,12 +168,31 @@ try:
         b = p.chromium.launch(executable_path=chrome_bin, args=["--no-sandbox"])
         pg = b.new_page(viewport={"width": 1280, "height": 800}, bypass_csp=True)
         pg.goto(dash_url)
+        pg.wait_for_selector("#sessions-sidebar.open", timeout=15000)
+        pg.click("#ws-info-toggle")
+        leaf = os.path.basename(workspace_dir)
         pg.wait_for_function(
-            "document.getElementById('workspace-button')?.getAttribute('title') === " + json.dumps(workspace_dir),
+            """(leaf) => {
+              const b = document.getElementById('workspace-button');
+              if (!b) return false;
+              return (b.textContent || '').trim() === leaf && (b.getAttribute('title') || '') === '';
+            }""",
+            arg=leaf,
+            timeout=15000,
+        )
+        out["leaf_text"] = (pg.text_content("#workspace-button") or "").strip()
+        out["leaf_title"] = pg.get_attribute("#workspace-button", "title") or ""
+        pg.click("#ws-path-toggle")
+        pg.wait_for_function(
+            """(full) => {
+              const b = document.getElementById('workspace-button');
+              return !!b && (b.textContent || '').trim() === full && b.getAttribute('title') === full;
+            }""",
+            arg=workspace_dir,
             timeout=15000,
         )
         out["header_title"] = pg.get_attribute("#workspace-button", "title")
-        out["header_text"] = pg.text_content("#workspace-button")
+        out["header_text"] = (pg.text_content("#workspace-button") or "").strip()
 
         pg.click("#workspace-button")
         pg.wait_for_function(
@@ -259,11 +279,16 @@ print(json.dumps(out))
         .unwrap_or_else(|| panic!("no JSON output from playwright: {stdout_str}"));
     let parsed: serde_json::Value = serde_json::from_str(last_line).expect("parse JSON");
 
+    assert_eq!(parsed["leaf_text"].as_str(), Some("proj-alpha"));
+    assert_eq!(parsed["leaf_title"].as_str(), Some(""));
     assert_eq!(
         parsed["header_title"].as_str(),
         Some(ws_a.to_string_lossy().as_ref())
     );
-    assert_eq!(parsed["header_text"].as_str(), Some("~/proj-alpha"));
+    assert_eq!(
+        parsed["header_text"].as_str(),
+        Some(ws_a.to_string_lossy().as_ref())
+    );
     let dirs: Vec<&str> = parsed["dirs"]
         .as_array()
         .unwrap()
@@ -544,6 +569,8 @@ with sync_playwright() as p:
         executable_path=chrome, headless=True, args=["--no-sandbox"])
     page = browser.new_page(viewport={"width": 1400, "height": 900})
     page.goto(url, wait_until='domcontentloaded', timeout=20000)
+    page.wait_for_selector('#sessions-sidebar.open', timeout=20000)
+    page.click('#ws-info-toggle')
     page.wait_for_selector('#workspace-button', timeout=20000)
     page.click('#workspace-button')
     page.wait_for_selector('#workspace-dialog:not([hidden])', timeout=10000)
