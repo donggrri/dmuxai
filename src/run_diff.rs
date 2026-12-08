@@ -1010,71 +1010,132 @@ fn unescape_git_c_quoted(inner: &[u8]) -> Vec<u8> {
     out
 }
 
-fn take_git_token(input: &str) -> Option<(String, &str)> {
+/// Next C-quoted git token (`"..."`), decoded. Unquoted text is not a token:
+/// paths may contain spaces, so callers must not split a `diff --git` line on
+/// whitespace.
+fn take_quoted_git_token(input: &str) -> Option<(String, &str)> {
     let s = input.trim_start();
-    if s.is_empty() {
-        return None;
-    }
     let bytes = s.as_bytes();
-    if bytes[0] == b'"' {
-        let mut i = 1usize;
-        while i < bytes.len() {
-            if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                i += 2;
-                continue;
-            }
-            if bytes[i] == b'"' {
-                let decoded =
-                    String::from_utf8_lossy(&unescape_git_c_quoted(&bytes[1..i])).into_owned();
-                return Some((decoded, s[i + 1..].trim_start()));
-            }
-            i += 1;
-        }
+    if bytes.first().copied() != Some(b'"') {
         return None;
     }
-    let end = s.find(char::is_whitespace).unwrap_or(s.len());
-    Some((s[..end].to_owned(), s[end..].trim_start()))
+    let mut i = 1usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'"' {
+            let decoded =
+                String::from_utf8_lossy(&unescape_git_c_quoted(&bytes[1..i])).into_owned();
+            return Some((decoded, s[i + 1..].trim_start()));
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Unquoted `diff --git a/X b/X` (`--no-renames` prints the same path twice).
+/// The remainder after `diff --git a/` has length `2 * len(X) + 3`; X is the
+/// middle split that reproduces `a/` + X + ` b/` + X.
+fn identical_unquoted_git_path(rest: &str) -> Option<String> {
+    let body = rest.strip_prefix("a/")?;
+    let len = body.len();
+    if len < 3 || (len - 3) % 2 != 0 {
+        return None;
+    }
+    let mid = (len - 3) / 2;
+    if !body.is_char_boundary(mid) || !body.is_char_boundary(mid + 3) {
+        return None;
+    }
+    let (left, after) = body.split_at(mid);
+    let (sep, right) = after.split_at(3);
+    if sep == " b/" && left == right {
+        Some(left.to_owned())
+    } else {
+        None
+    }
 }
 
 pub(crate) fn diff_header_paths(line: &str) -> Option<(String, String)> {
     let line = line.trim_end_matches(['\n', '\r']);
     let rest = line.strip_prefix("diff --git ")?;
-    let (left, rest) = take_git_token(rest)?;
-    let (right, _) = take_git_token(rest)?;
-    Some((strip_diff_prefix(&left), strip_diff_prefix(&right)))
+    if rest.starts_with('"') {
+        let (left, rest) = take_quoted_git_token(rest)?;
+        let (right, _) = take_quoted_git_token(rest)?;
+        return Some((strip_diff_prefix(&left), strip_diff_prefix(&right)));
+    }
+    let path = identical_unquoted_git_path(rest)?;
+    Some((path.clone(), path))
 }
 
+/// Path from a `--- a/<path>` or `+++ b/<path>` line. The path is the rest of
+/// the line after the `a/` or `b/` prefix (git appends a tab when the path
+/// contains a space). A value that starts with `"` is C-quoted. `/dev/null`
+/// means this side has no path.
 fn diff_ab_path(line: &str) -> Option<String> {
     let line = line.trim_end_matches(['\n', '\r']);
     let rest = line
         .strip_prefix("--- ")
         .or_else(|| line.strip_prefix("+++ "))?;
-    let (token, _) = take_git_token(rest)?;
-    if token == "/dev/null" {
+    let rest = rest.strip_suffix('\t').unwrap_or(rest);
+    if rest.starts_with('"') {
+        let (decoded, _) = take_quoted_git_token(rest)?;
+        if decoded == "/dev/null" {
+            return None;
+        }
+        let path = strip_diff_prefix(&decoded);
+        return if path.is_empty() { None } else { Some(path) };
+    }
+    if rest == "/dev/null" {
         return None;
     }
-    let path = strip_diff_prefix(&token);
-    if path.is_empty() { None } else { Some(path) }
+    let path = rest
+        .strip_prefix("a/")
+        .or_else(|| rest.strip_prefix("b/"))?;
+    if path.is_empty() {
+        None
+    } else {
+        Some(path.to_owned())
+    }
 }
 
-fn section_mentions_path(section: &str, path: &str) -> bool {
-    if path.is_empty() {
-        return false;
-    }
+/// Paths that identify this section. `---` / `+++` lines before the first hunk
+/// win; a header is used only when the section has neither (binary, mode-only,
+/// empty file). Match is exact equality, never a whitespace token.
+fn section_paths(section: &str) -> Vec<String> {
+    let mut ab_paths = Vec::new();
+    let mut saw_ab = false;
+    let mut header = None;
     for line in section.lines() {
-        if let Some((left, right)) = diff_header_paths(line)
-            && (left == path || right == path)
-        {
-            return true;
-        }
-        if diff_ab_path(line).as_deref() == Some(path) {
-            return true;
-        }
         if line.starts_with("@@") {
             break;
         }
+        if line.starts_with("--- ") || line.starts_with("+++ ") {
+            saw_ab = true;
+            if let Some(path) = diff_ab_path(line) {
+                ab_paths.push(path);
+            }
+            continue;
+        }
+        if header.is_none()
+            && let Some(paths) = diff_header_paths(line)
+        {
+            header = Some(paths);
+        }
     }
-    false
+    if saw_ab {
+        return ab_paths;
+    }
+    match header {
+        Some((left, right)) if left == right => vec![left],
+        Some((left, right)) => vec![left, right],
+        None => Vec::new(),
+    }
+}
+
+fn section_mentions_path(section: &str, path: &str) -> bool {
+    !path.is_empty() && section_paths(section).iter().any(|found| found == path)
 }
 
 fn visit_diff_sections(patch: &str, mut visit: impl FnMut(&str) -> bool) {
@@ -1115,8 +1176,9 @@ fn strip_binary_sections(patch: &str, binary_paths: &HashSet<String>) -> String 
 }
 
 /// The `diff --git` section for `path`, from its header through the line before
-/// the next file header (FR-4803). Header paths are C-unquoted, and `---` / `+++`
-/// lines are matched the same way.
+/// the next file header (FR-4803). The section path is taken from `---` / `+++`
+/// lines when present, otherwise from an identical `a/X b/X` header, and matched
+/// by exact equality (paths may contain spaces).
 pub(crate) fn patch_file_section(patch: &str, path: &str) -> Option<String> {
     if patch.is_empty() || path.is_empty() {
         return None;
@@ -1227,6 +1289,14 @@ mod tests {
         )
     }
 
+    // `git status` rewrites the index stat cache without changing staged
+    // content. Read the index bytes after that refresh so the comparison does
+    // not blame the snapshot for it (FR-4800).
+    fn index_and_status(dir: &Path) -> (Vec<u8>, (String, String)) {
+        let state = head_and_status(dir);
+        (index_bytes(dir), state)
+    }
+
     // TC-4800 / FR-4800, FR-4801: turn counts exclude a pre-existing edit,
     // include an untracked file, and leave the real index, HEAD and status alone.
     #[test]
@@ -1242,16 +1312,14 @@ mod tests {
         fs::write(root.join("pre.txt"), "old\n").unwrap();
         commit_all(root, "init");
         fs::write(root.join("pre.txt"), "old\nextra\n").unwrap();
-        let index_at_start = index_bytes(root);
-        let state_at_start = head_and_status(root);
+        let (index_at_start, state_at_start) = index_and_status(root);
         let start = turn_snapshot_tree(root).expect("start snapshot");
         assert_eq!(index_bytes(root), index_at_start);
         assert_eq!(head_and_status(root), state_at_start);
 
         fs::write(root.join("tracked.txt"), "two\nthree\n").unwrap();
         fs::write(root.join("notes.md"), "a\nb\nc\n").unwrap();
-        let index_before = index_bytes(root);
-        let state_before = head_and_status(root);
+        let (index_before, state_before) = index_and_status(root);
         let end = turn_snapshot_tree(root).expect("end snapshot");
         let diff = turn_diff(root, &start, &end).expect("turn diff");
         assert_eq!(index_bytes(root), index_before, "real index bytes changed");
@@ -1528,5 +1596,117 @@ mod tests {
             );
         }
         assert!(patch_file_section(&diff.patch, "not-in-turn.txt").is_none());
+    }
+
+    // FR-4803: an unquoted path containing spaces must not be split on
+    // whitespace, or the slice attaches to the last token (`bar.txt`).
+    #[test]
+    fn tc_4800_spaced_path_slices_stay_on_their_file() {
+        // `foo bar.txt` comes first and its hunk deletes a line `-- a/bar.txt`
+        // (rendered as `--- a/bar.txt`). That must not steal the `bar.txt` slice.
+        let patch = "\
+diff --git a/foo bar.txt b/foo bar.txt
+index 333..444 100644
+--- a/foo bar.txt\t
++++ b/foo bar.txt\t
+@@ -1,2 +1,2 @@
+--- a/bar.txt
++new foo
+diff --git a/bar.txt b/bar.txt
+index 111..222 100644
+--- a/bar.txt
++++ b/bar.txt
+@@ -1 +1 @@
+-old bar
++new bar
+diff --git a/foo b/bar b/foo b/bar
+new file mode 100644
+index 0000000..e69de29
+diff --git a/foo bar.bin b/foo bar.bin
+index 555..666 100644
+Binary files a/foo bar.bin and b/foo bar.bin differ
+";
+        let bar = patch_file_section(patch, "bar.txt").expect("bar");
+        let spaced = patch_file_section(patch, "foo bar.txt").expect("spaced");
+        let tricky = patch_file_section(patch, "foo b/bar").expect("tricky");
+        assert!(bar.contains("+new bar"), "{bar}");
+        assert!(!bar.contains("foo bar.txt"), "{bar}");
+        assert!(!bar.contains("+new foo"), "{bar}");
+        assert!(spaced.contains("+new foo"), "{spaced}");
+        assert!(
+            spaced.contains("\n--- a/bar.txt\n"),
+            "hunk line must stay inside its own section:\n{spaced}"
+        );
+        assert!(!spaced.contains("+new bar"), "{spaced}");
+        assert!(
+            tricky.starts_with("diff --git a/foo b/bar b/foo b/bar\n"),
+            "{tricky}"
+        );
+        assert!(!tricky.contains("bar.txt"), "{tricky}");
+        assert!(patch_file_section(patch, "foo").is_none());
+        assert!(patch_file_section(patch, "bar").is_none());
+        assert!(patch_file_section(patch, "b/bar").is_none());
+        assert!(patch_file_section(patch, "bar.bin").is_none());
+        assert_eq!(
+            diff_header_paths("diff --git a/foo bar.txt b/foo bar.txt")
+                .as_ref()
+                .map(|(left, right)| (left.as_str(), right.as_str())),
+            Some(("foo bar.txt", "foo bar.txt"))
+        );
+        assert_eq!(
+            diff_header_paths("diff --git a/foo b/bar b/foo b/bar")
+                .as_ref()
+                .map(|(left, right)| (left.as_str(), right.as_str())),
+            Some(("foo b/bar", "foo b/bar"))
+        );
+        assert_eq!(
+            diff_ab_path("--- a/foo bar.txt\t").as_deref(),
+            Some("foo bar.txt")
+        );
+        assert_eq!(
+            diff_ab_path("+++ b/foo bar.txt\t").as_deref(),
+            Some("foo bar.txt")
+        );
+        assert_eq!(diff_ab_path("--- /dev/null"), None);
+        assert_eq!(diff_ab_path("+++ /dev/null"), None);
+
+        let stripped = strip_binary_sections(patch, &HashSet::from(["foo bar.bin".to_owned()]));
+        assert!(stripped.contains("diff --git a/bar.txt"), "{stripped}");
+        assert!(stripped.contains("+new foo"), "{stripped}");
+        assert!(!stripped.contains("foo bar.bin"), "{stripped}");
+
+        if !git_ok() {
+            println!("SKIP: git not available for live spaced-path diff");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_repo(root);
+        fs::write(root.join("bar.txt"), "old\n").unwrap();
+        fs::write(root.join("foo bar.txt"), "old\n").unwrap();
+        commit_all(root, "init");
+        let start = turn_snapshot_tree(root).expect("start");
+        fs::write(root.join("bar.txt"), "new bar\n").unwrap();
+        fs::write(root.join("foo bar.txt"), "new foo\n").unwrap();
+        fs::create_dir(root.join("foo b")).unwrap();
+        fs::write(root.join("foo b").join("bar"), "").unwrap();
+        let end = turn_snapshot_tree(root).expect("end");
+        let diff = turn_diff(root, &start, &end).expect("diff");
+        let bar = patch_file_section(&diff.patch, "bar.txt").expect(&diff.patch);
+        let spaced = patch_file_section(&diff.patch, "foo bar.txt").expect(&diff.patch);
+        let tricky = patch_file_section(&diff.patch, "foo b/bar").expect(&diff.patch);
+        assert!(bar.contains("+new bar"), "{bar}");
+        assert!(!bar.contains("foo bar.txt"), "{bar}");
+        assert!(!bar.contains("foo b/bar"), "{bar}");
+        assert!(spaced.contains("+new foo"), "{spaced}");
+        assert!(spaced.contains("foo bar.txt"), "{spaced}");
+        assert!(!spaced.contains("+new bar"), "{spaced}");
+        assert!(
+            tricky.contains("diff --git a/foo b/bar b/foo b/bar"),
+            "{tricky}"
+        );
+        assert!(!tricky.contains("bar.txt"), "{tricky}");
+        assert!(patch_file_section(&diff.patch, "bar").is_none());
+        assert!(patch_file_section(&diff.patch, "b/bar").is_none());
     }
 }

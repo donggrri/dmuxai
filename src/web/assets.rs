@@ -2216,6 +2216,18 @@ mod tests {
         assert!(css.contains("overflow-x: auto"));
         assert!(css.contains("max-height: 400px"));
         assert!(css.contains("white-space: pre"));
+        // FR-4805: `---` / `+++` are muted only before the first hunk of a section.
+        // Inside a hunk, `----x` is a removed line (red) and `+++x` is added (green).
+        let color_js = js_between(DOCS_JS, "function turnDiffLineClass", "function docCard");
+        assert!(color_js.contains("turnDiffLineClass(line, inHunk)"));
+        assert!(
+            color_js
+                .contains("!inHunk && (line.indexOf('---') === 0 || line.indexOf('+++') === 0)")
+        );
+        assert!(color_js.contains("if (line.indexOf('diff --git') === 0) { inHunk = false; }"));
+        assert!(color_js.contains("else if (line.indexOf('@@') === 0) { inHunk = true; }"));
+        assert!(color_js.contains("msg-diff-del"));
+        assert!(color_js.contains("msg-diff-add"));
     }
 
     // TC-1219 (SPEC-dashboard-fullwidth FR-1223, FR-1224): one run row per

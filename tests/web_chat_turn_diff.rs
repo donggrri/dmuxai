@@ -169,7 +169,7 @@ TURNS = {"turns": [
 ], "working_tree": []}
 PATCHES = {
     "src/a.rs": {"path": "src/a.rs", "truncated": False, "binary": False, "patch":
-        "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1,2 +1,3 @@\n ctx\n-old line\n+new one\n+new two\n"},
+        "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1,2 +1,3 @@\n ctx\n-old line\n----x\n+new one\n+new two\n"},
     "pic.bin": {"path": "pic.bin", "truncated": False, "binary": True, "patch": ""},
     "huge.txt": {"path": "huge.txt", "truncated": True, "binary": False, "patch":
         "diff --git a/huge.txt b/huge.txt\n--- a/huge.txt\n+++ b/huge.txt\n@@ -1 +1 @@\n-old\n+kept\n"},
@@ -252,12 +252,22 @@ with sync_playwright() as p:
         const del = card.querySelector('.msg-turn-diff .msg-diff-del');
         const hunk = card.querySelector('.msg-turn-diff .msg-diff-hunk');
         const toggle = card.querySelector('.msg-doc-card-diff-toggle[aria-label="Show diff for src/a.rs"]');
+        const spans = [...card.querySelectorAll('.msg-turn-diff span')];
+        const dash = spans.find(n => n.textContent === '----x');
+        const meta = spans.find(n => n.textContent.indexOf('--- ') === 0);
+        const rgb = (el) => {
+            if (!el) return null;
+            const m = getComputedStyle(el).color.match(/rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)/);
+            return m ? {r: +m[1], g: +m[2], b: +m[3], className: el.className} : {className: el.className};
+        };
         return {
             expanded: toggle.getAttribute('aria-expanded'),
             add: add.textContent,
             del: del.textContent,
             hunk: hunk ? hunk.textContent : '',
             hidden: card.querySelector('.msg-doc-card-diff').hidden,
+            dash: rgb(dash),
+            metaClass: meta ? meta.className : '',
         };
     }""")
     out["line_add"] = rgb_of(pg, 'li.msg[data-msg-id="c1:1"] .msg-turn-diff .msg-diff-add')
@@ -353,6 +363,12 @@ with sync_playwright() as p:
     assert!(v["open"]["add"].as_str().unwrap().starts_with('+'), "{v}");
     assert!(v["open"]["del"].as_str().unwrap().starts_with('-'), "{v}");
     assert!(v["open"]["hunk"].as_str().unwrap().starts_with("@@"), "{v}");
+    assert_eq!(v["open"]["dash"]["className"], "msg-diff-del", "{v}");
+    assert!(
+        channel(&v["open"]["dash"], "r") > channel(&v["open"]["dash"], "g"),
+        "----x should be red: {v}"
+    );
+    assert_eq!(v["open"]["metaClass"], "msg-diff-meta", "{v}");
     assert_eq!(v["reopen_hidden"].as_bool(), Some(false), "{v}");
     assert_eq!(v["collapsed"]["expanded"], "false", "{v}");
     assert_eq!(v["collapsed"]["hidden"].as_bool(), Some(true), "{v}");

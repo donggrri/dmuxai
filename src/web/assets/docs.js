@@ -1307,11 +1307,14 @@
     return !!file && typeof file.insertions === 'number' && typeof file.deletions === 'number';
   }
 
-  // FR-4805: '+' (not '+++') green, '-' (not '---') red, hunk and file headers muted.
-  function turnDiffLineClass(line) {
+  // FR-4805: per-file headers are muted. After the first @@ of a section, a line
+  // starting with '+' is green and '-' is red, including '+++' / '---'.
+  function turnDiffLineClass(line, inHunk) {
+    if (line.indexOf('diff --git') === 0 || line.indexOf('index ') === 0) {
+      return 'msg-diff-meta';
+    }
     if (line.indexOf('@@') === 0) { return 'msg-diff-hunk'; }
-    if (line.indexOf('diff ') === 0 || line.indexOf('index ') === 0 ||
-        line.indexOf('---') === 0 || line.indexOf('+++') === 0) {
+    if (!inHunk && (line.indexOf('---') === 0 || line.indexOf('+++') === 0)) {
       return 'msg-diff-meta';
     }
     if (line.charAt(0) === '+') { return 'msg-diff-add'; }
@@ -1330,11 +1333,15 @@
       var pre = el('pre', 'msg-turn-diff');
       var lines = text.split('\n');
       if (lines.length > 0 && lines[lines.length - 1] === '') { lines.pop(); }
+      var inHunk = false;
       for (var i = 0; i < lines.length; i++) {
+        var line = lines[i];
         var span = document.createElement('span');
-        span.className = turnDiffLineClass(lines[i]);
-        span.appendChild(document.createTextNode(lines[i]));
+        span.className = turnDiffLineClass(line, inHunk);
+        span.appendChild(document.createTextNode(line));
         pre.appendChild(span);
+        if (line.indexOf('diff --git') === 0) { inHunk = false; }
+        else if (line.indexOf('@@') === 0) { inHunk = true; }
       }
       wrap.appendChild(pre);
     }
