@@ -52,6 +52,8 @@ var BOARD_ASK_FAILED_RE = /ask failed|error:/i;
 var BOARD_ASK_QUOTA_HINT = 'Agent unavailable (quota or login). Pick another agent and send again.';
 var boardAskRunners = null;
 var boardAskRunnersFetched = false;
+var boardRequestFlight = 0;
+var boardRequestInFlightId = null;
 var BOARD_SPEC_VERDICT_LABELS = {
   approved: 'Spec approved',
   changes_requested: 'Changes requested',
@@ -1204,6 +1206,8 @@ function boardCloseDrawer() {
   boardSelectedId = null;
   boardSelectedItem = null;
   boardPlanConflictId = null;
+  boardRequestFlight += 1;
+  boardRequestInFlightId = null;
   boardAskRunnersFetched = false;
   boardAskRunners = null;
   if (focusTarget && focusTarget.isConnected && typeof focusTarget.focus === 'function') {
@@ -1516,6 +1520,95 @@ function boardToggleDrawerMenu() {
   else { boardOpenDrawerMenu(); }
 }
 
+function boardRemoveRequestBox() {
+  var box = document.getElementById('board-request-box');
+  if (box && box.parentNode) { box.parentNode.removeChild(box); }
+}
+
+function boardDismissRequestBox() {
+  boardRequestFlight += 1;
+  boardRequestInFlightId = null;
+  boardRemoveRequestBox();
+}
+
+function boardShowRequestNotice(message) {
+  var notice = document.getElementById('board-request-notice');
+  if (!notice) { return; }
+  notice.textContent = message ? String(message) : '';
+  notice.hidden = !message;
+}
+
+function boardBuildRequestBox(item, text, noticeText, sendDisabled) {
+  var box = boardEl('div', 'board-request-box');
+  box.id = 'board-request-box';
+  var area = document.createElement('textarea');
+  area.id = 'board-request-text';
+  area.className = 'board-spec-feedback board-request-feedback';
+  area.rows = 3;
+  area.placeholder = '무엇을 바꿀지 적어줘 (Request changes)';
+  area.setAttribute('aria-label', 'Change request');
+  area.value = text || '';
+  box.appendChild(area);
+  var send = boardEl('button', 'btn btn-small btn-primary', '요청 보내기');
+  send.type = 'button';
+  send.id = 'board-request-send';
+  send.disabled = !!sendDisabled;
+  send.addEventListener('click', function () { boardSubmitRequestChanges(item); });
+  box.appendChild(send);
+  var cancel = boardEl('button', 'btn btn-small', '취소');
+  cancel.type = 'button';
+  cancel.id = 'board-request-cancel';
+  cancel.addEventListener('click', function () { boardDismissRequestBox(); });
+  box.appendChild(cancel);
+  var notice = boardEl('p', '', noticeText || '');
+  notice.id = 'board-request-notice';
+  notice.setAttribute('role', 'status');
+  notice.setAttribute('aria-live', 'polite');
+  notice.hidden = !noticeText;
+  box.appendChild(notice);
+  return box;
+}
+
+function boardSubmitRequestChanges(item) {
+  var area = document.getElementById('board-request-text');
+  var raw = area && area.value ? area.value : '';
+  var text = raw.trim();
+  if (!text) {
+    boardShowRequestNotice('변경 요청 내용을 적어줘.');
+    return;
+  }
+  var send = document.getElementById('board-request-send');
+  if (send) { send.disabled = true; }
+  var flight = ++boardRequestFlight;
+  boardRequestInFlightId = item.id;
+  boardDecide(item.id, 'request_changes', { text: text }).then(function () {
+    if (flight !== boardRequestFlight) { return; }
+    boardRequestInFlightId = null;
+    boardRemoveRequestBox();
+  }).catch(function (err) {
+    if (flight !== boardRequestFlight) { return; }
+    boardRequestInFlightId = null;
+    var btn = document.getElementById('board-request-send');
+    if (btn) { btn.disabled = false; }
+    boardShowRequestNotice((err && err.message) ? err.message : 'Request failed');
+  });
+}
+
+function boardOpenRequestBox(item, anchor) {
+  boardCloseDrawerMenu();
+  var area = document.getElementById('board-request-text');
+  if (area) {
+    try { area.focus(); } catch (err) { /* ignore */ }
+    return;
+  }
+  if (!anchor) { return; }
+  anchor.insertAdjacentElement('afterend', boardBuildRequestBox(item, '', '', false));
+  var opened = document.getElementById('board-request-text');
+  if (opened) {
+    try { opened.focus(); } catch (err) { /* ignore */ }
+  }
+}
+
 function boardSyncChatPrimary(item) {
   var send = document.getElementById('board-chat-send');
   if (!send || !item) { return; }
@@ -1562,6 +1655,24 @@ function boardRenderDrawer(item) {
   var existingResume = document.getElementById('board-chat-resume');
   var draftResume = preserveDraft && existingResume ? existingResume.value : 'auto';
   var focusWasInput = preserveDraft && document.activeElement === existingInput;
+  var existingRequest = document.getElementById('board-request-box');
+  if (prevItemId && prevItemId !== item.id) {
+    boardRequestFlight += 1;
+    boardRequestInFlightId = null;
+  }
+  var preserveRequest = !!(existingRequest && prevItemId === item.id);
+  var requestDraft = '';
+  var requestNotice = '';
+  var focusWasRequest = false;
+  if (preserveRequest) {
+    var existingRequestText = document.getElementById('board-request-text');
+    var existingRequestNotice = document.getElementById('board-request-notice');
+    requestDraft = existingRequestText ? existingRequestText.value : '';
+    if (existingRequestNotice && !existingRequestNotice.hidden) {
+      requestNotice = existingRequestNotice.textContent || '';
+    }
+    focusWasRequest = existingRequest.contains(document.activeElement);
+  }
   var existingSpecFeedback = document.getElementById('board-spec-feedback');
   var specDraft = existingSpecFeedback && prevItemId === item.id ? existingSpecFeedback.value : '';
 
@@ -1802,9 +1913,7 @@ function boardRenderDrawer(item) {
     dChanges.type = 'button';
     dChanges.id = 'board-drawer-request-changes';
     dChanges.addEventListener('click', function () {
-      boardCloseDrawerMenu();
-      var note = window.prompt('What should change?');
-      if (note && note.trim()) { boardDecide(item.id, 'request_changes', { text: note.trim() }); }
+      boardOpenRequestBox(item, drawerActions);
     });
     dMenu.appendChild(dChanges);
     if (!planReview) {
@@ -1853,6 +1962,17 @@ function boardRenderDrawer(item) {
     dMenu.appendChild(laneSel);
     drawerActions.appendChild(dMenu);
     drawer.appendChild(drawerActions);
+    if (preserveRequest) {
+      drawerActions.insertAdjacentElement(
+        'afterend',
+        boardBuildRequestBox(
+          item,
+          requestDraft,
+          requestNotice,
+          boardRequestInFlightId === item.id
+        )
+      );
+    }
   }
   if ((item.lane === 'done' || item.lane === 'unknown') && !item.checked) {
     var checkWrap = boardEl('div', 'board-check-actions');
@@ -2047,6 +2167,11 @@ function boardRenderDrawer(item) {
     }
   } else if (focusWasInput) {
     try { ta.focus(); } catch (err) { /* ignore */ }
+  } else if (focusWasRequest) {
+    var keptRequest = document.getElementById('board-request-text');
+    if (keptRequest) {
+      try { keptRequest.focus(); } catch (err) { /* ignore */ }
+    }
   }
 }
 
@@ -2305,7 +2430,7 @@ function boardDecide(id, verdict, extra) {
   if (src && src.plan && src.plan.hash) {
     body.plan_hash = src.plan.hash;
   }
-  return boardFetchJson('POST', '/api/board/' + encodeURIComponent(id) + '/decision', body, true)
+  var pending = boardFetchJson('POST', '/api/board/' + encodeURIComponent(id) + '/decision', body, true)
     .then(function (data) {
       if (boardPlanConflictId === id) {
         boardPlanConflictId = null;
@@ -2314,16 +2439,17 @@ function boardDecide(id, verdict, extra) {
         boardShowDecisionNotice(data && data.auto_run);
       }
       boardRefreshList();
-    })
-    .catch(function (err) {
-      if (err.status === 409) {
-        /* FR-3814: reload the item in the modal and keep the notice until a
-           new decision, closing the modal, or opening another item. */
-        boardPlanConflictId = id;
-        boardOpenDrawer(id, boardSelectedId === id);
-        boardRefreshList();
-      }
     });
+  pending.catch(function (err) {
+    if (err.status === 409) {
+      /* FR-3814: reload the item in the modal and keep the notice until a
+         new decision, closing the modal, or opening another item. */
+      boardPlanConflictId = id;
+      boardOpenDrawer(id, boardSelectedId === id);
+      boardRefreshList();
+    }
+  });
+  return pending;
 }
 
 function boardBindToolbar() {
@@ -2600,10 +2726,23 @@ function boardInit() {
     if (e.key !== 'Escape') { return; }
     var mdBackdrop = document.getElementById('md-viewer-backdrop');
     if (mdBackdrop && !mdBackdrop.hidden) { return; }
+    var requestBox = document.getElementById('board-request-box');
+    if (requestBox && requestBox.contains(document.activeElement)) {
+      e.preventDefault();
+      e.stopPropagation();
+      boardDismissRequestBox();
+      return;
+    }
     if (boardDrawerMenuOpen()) {
       e.preventDefault();
       e.stopPropagation();
       boardCloseDrawerMenu();
+      return;
+    }
+    if (requestBox) {
+      e.preventDefault();
+      e.stopPropagation();
+      boardDismissRequestBox();
       return;
     }
     var wrap = document.getElementById('board-drawer-wrap');

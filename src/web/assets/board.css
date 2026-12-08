@@ -295,6 +295,13 @@ body.board-modal-open #board.center-view.open {
   position: relative;
 }
 
+.board-request-box {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  margin: 0.4rem 0;
+}
+
 .board-drawer-menu {
   position: fixed;
   inset: auto;

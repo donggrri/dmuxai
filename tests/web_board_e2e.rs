@@ -2342,6 +2342,200 @@ print(json.dumps(result))
     );
 }
 
+// TC-4578 (SPEC-board-make-plan FR-4578): Request changes opens an inline box
+// instead of window.prompt. Empty send and a rejected decision do not record
+// a verdict; Escape and 취소 close only the box.
+#[test]
+#[ignore = "needs Chrome and playwright; run with --ignored"]
+fn tc_4578_request_changes_inline_box() {
+    let Some((chrome, python)) = prepare() else {
+        return;
+    };
+    let env = setup_env();
+    let item = board_add(
+        &env,
+        "Request changes box",
+        "Needs a note",
+        "needs_decision",
+    );
+    let id = item["id"].as_str().expect("id").to_owned();
+    let bin = env!("CARGO_BIN_EXE_dmuxai");
+    let script = format!(
+        r##"{OPEN_BOARD}
+import os, subprocess
+bin_path, workspace, state_dir, config_dir, home_dir = sys.argv[4:9]
+
+def show_item():
+    env = os.environ.copy()
+    env['DMUXAI_STATE_DIR'] = state_dir
+    env['XDG_STATE_HOME'] = state_dir
+    env['XDG_CONFIG_HOME'] = config_dir
+    env['HOME'] = home_dir
+    env.pop('DMUXAI_WEB_TOKEN', None)
+    env.pop('DMUXAI_WEB_REQUIRE_TOKEN', None)
+    env.pop('DMUXAI_WEB_TOKEN_REQUIRED', None)
+    raw = subprocess.check_output(
+        [bin_path, '-C', workspace, 'board', 'show', item_id, '--json'],
+        env=env,
+    )
+    return json.loads(raw)
+
+def snap():
+    return page.evaluate("""() => {{
+      const box = document.getElementById('board-request-box');
+      const text = document.getElementById('board-request-text');
+      const notice = document.getElementById('board-request-notice');
+      const send = document.getElementById('board-request-send');
+      const more = document.getElementById('board-drawer-more');
+      const actions = document.getElementById('board-drawer-actions');
+      const wrap = document.getElementById('board-drawer-wrap');
+      function shown(el) {{
+        if (!el || el.hidden) return false;
+        const r = el.getBoundingClientRect();
+        return r.width > 1 && r.height > 1;
+      }}
+      return {{
+        box: shown(box),
+        textarea: shown(text),
+        focused: !!(text && document.activeElement === text),
+        after_actions: !!(box && actions && actions.nextElementSibling === box),
+        menu_closed: !!(more && more.getAttribute('aria-expanded') === 'false'),
+        notice: notice ? (notice.textContent || '') : '',
+        notice_hidden: !notice || !!notice.hidden,
+        value: text ? text.value : '',
+        send_disabled: !!(send && send.disabled),
+        modal_open: !!(wrap && !wrap.hidden && wrap.classList.contains('open')),
+        box_count: document.querySelectorAll('#board-request-box').length,
+      }};
+    }}""")
+
+def open_changes():
+    page.locator('#board-drawer-more').click()
+    page.locator('#board-drawer-request-changes').click()
+    page.wait_for_selector('#board-request-text', state='visible', timeout=5000)
+
+result = {{}}
+stage = 'launch'
+dialogs = []
+
+def on_dialog(dialog):
+    dialogs.append(dialog.message)
+    dialog.dismiss()
+
+with sync_playwright() as p:
+    browser = p.chromium.launch(
+        executable_path=chrome, headless=True, args=['--no-sandbox'])
+    try:
+        page = browser.new_page(viewport={{'width': 1280, 'height': 800}})
+        page.on('dialog', on_dialog)
+        stage = 'open'
+        open_board(page)
+        open_item(page)
+        stage = 'changes'
+        open_changes()
+        result['opened'] = snap()
+        stage = 'again'
+        open_changes()
+        result['again'] = snap()
+        stage = 'empty'
+        page.locator('#board-request-send').click()
+        result['empty'] = snap()
+        result['show_empty'] = show_item()
+        stage = 'cancel'
+        page.locator('#board-request-cancel').click()
+        result['cancel'] = snap()
+        stage = 'escape'
+        open_changes()
+        page.keyboard.press('Escape')
+        result['escape'] = snap()
+        stage = 'fail'
+        open_changes()
+        page.fill('#board-request-text', '  add a test  ')
+        def fail_decision(route):
+            route.fulfill(
+                status=400,
+                content_type='application/json',
+                body='{{"error":"nope"}}')
+        page.route('**/api/board/*/decision', fail_decision)
+        page.locator('#board-request-send').click()
+        page.wait_for_function(
+            "() => {{ const n = document.getElementById('board-request-notice'); return !!(n && !n.hidden && n.textContent === 'nope'); }}",
+            timeout=10000)
+        result['failed'] = snap()
+        result['show_failed'] = show_item()
+        page.unroute('**/api/board/*/decision', fail_decision)
+        stage = 'send'
+        page.locator('#board-request-send').click()
+        page.wait_for_function(
+            "() => !document.getElementById('board-request-box')",
+            timeout=10000)
+        result['sent'] = snap()
+        result['dialogs'] = dialogs
+        stage = 'done'
+    except Exception as e:
+        result['error'] = stage + ': ' + repr(e)
+        result['dialogs'] = dialogs
+    finally:
+        try:
+            browser.close()
+        except Exception:
+            pass
+print(json.dumps(result))
+"##
+    );
+    let result = {
+        let (_guard, url) = start_web(&env, &[]);
+        run_probe(
+            &python,
+            &chrome,
+            &script,
+            &[
+                &url,
+                &id,
+                bin,
+                env.workspace.to_str().expect("workspace"),
+                env.state.to_str().expect("state"),
+                env.config.to_str().expect("config"),
+                env.home.to_str().expect("home"),
+            ],
+        )
+    };
+    assert!(result.get("error").is_none(), "probe failed: {result}");
+    assert_eq!(
+        result["dialogs"].as_array().map(|d| d.len()),
+        Some(0),
+        "{result}"
+    );
+    assert_eq!(result["opened"]["box"], true, "{result}");
+    assert_eq!(result["opened"]["textarea"], true, "{result}");
+    assert_eq!(result["opened"]["focused"], true, "{result}");
+    assert_eq!(result["opened"]["after_actions"], true, "{result}");
+    assert_eq!(result["opened"]["menu_closed"], true, "{result}");
+    assert_eq!(result["again"]["box_count"], 1, "{result}");
+    assert_eq!(result["again"]["focused"], true, "{result}");
+    assert_eq!(
+        result["empty"]["notice"], "변경 요청 내용을 적어줘.",
+        "{result}"
+    );
+    assert_eq!(result["empty"]["notice_hidden"], false, "{result}");
+    assert!(result["show_empty"]["decision"].is_null(), "{result}");
+    assert_eq!(result["show_empty"]["lane"], "needs_decision", "{result}");
+    assert_eq!(result["cancel"]["box_count"], 0, "{result}");
+    assert_eq!(result["cancel"]["modal_open"], true, "{result}");
+    assert_eq!(result["escape"]["box_count"], 0, "{result}");
+    assert_eq!(result["escape"]["modal_open"], true, "{result}");
+    assert_eq!(result["failed"]["box"], true, "{result}");
+    assert_eq!(result["failed"]["value"], "  add a test  ", "{result}");
+    assert_eq!(result["failed"]["notice"], "nope", "{result}");
+    assert_eq!(result["failed"]["send_disabled"], false, "{result}");
+    assert!(result["show_failed"]["decision"].is_null(), "{result}");
+    assert_eq!(result["sent"]["box_count"], 0, "{result}");
+    let shown = board_show(&env, &id);
+    assert_eq!(shown["decision"]["verdict"], "request_changes", "{shown}");
+    assert_eq!(shown["decision"]["text"], "add a test", "{shown}");
+    assert_eq!(shown["lane"], "needs_decision", "{shown}");
+}
+
 // --- SPEC-spec-review-gate FR-3714, FR-3715 (real board child) ---
 
 /// Fake cursor-agent for real board runs: the spec step writes
