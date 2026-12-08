@@ -78,10 +78,11 @@ use dmuxai::{
         cap_plan_response_excerpt, cap_replan_step_summary, cap_revision_raw, changed_spec_paths,
         check_marker_gate, check_spec_gate_with_refs, diff_plan_steps, diff_plan_tasks,
         ensure_spec_dir, fallback_plan, graph_plan_from_revision_steps, heuristic_route,
-        is_question_prompt, is_trivial_prompt, judge_line_text, judging_line_text, lite_directive,
-        next_plan_change_rev, node_turn_policy, parse_add_nodes_marker, parse_plan, parse_replan,
-        parse_replan_marker, parse_verdict, pin_graph_plan_runners, plan_json_for_edit,
-        plan_spec_references, replan_allowed, replan_revision_steps, revision_needs_approval,
+        is_question_prompt, is_read_intent_prompt, is_trivial_prompt, judge_line_text,
+        judging_line_text, lite_directive, next_plan_change_rev, node_turn_policy,
+        parse_add_nodes_marker, parse_plan, parse_replan, parse_replan_marker, parse_verdict,
+        pin_graph_plan_runners, plan_json_for_edit, plan_spec_references, prompt_has_write_verb,
+        replan_allowed, replan_revision_steps, revision_needs_approval,
         run_test_command_with_heartbeat, save_run, spec_snapshot_in, strip_add_nodes_marker,
         strip_replan_marker, task_counter_text, three_step_plan, validate_add_nodes,
         validate_plan_with_limit, write_tasks_file_if_enabled,
@@ -10056,9 +10057,12 @@ impl App {
         self.settings.workflow.spec_first
     }
 
-    /// FR-3507: write runs that keep the legacy single-step behavior.
+    /// FR-3507 / FR-4681: write runs that keep the legacy single-step behavior.
     /// `/debug` sets `debug_spec_first_exempt` so this plan stays one node
     /// (FR-4662): the debug template replaces spec-first, full and lite.
+    /// Read-intent prompts and greetings are exempt for every triage source.
+    /// A trivial write prompt stays exempt only on the heuristic short-prompt
+    /// path, so `--agent implement x` remains a three-step graph (D-4684).
     fn spec_first_exempt(&self, prompt: &str, source: TriageSource, reason: &str) -> bool {
         if self.debug_spec_first_exempt.is_some() {
             return true;
@@ -10072,10 +10076,16 @@ impl App {
         if self.in_fanout_run && !self.fanout_write_mode {
             return true;
         }
-        if is_question_prompt(prompt) {
+        if is_read_intent_prompt(prompt) {
             return true;
         }
-        source == TriageSource::Heuristic && reason == "short prompt" && is_trivial_prompt(prompt)
+        if is_trivial_prompt(prompt) && heuristic_route(prompt) == Route::Simple {
+            let heuristic_short = source == TriageSource::Heuristic && reason == "short prompt";
+            if heuristic_short || !prompt_has_write_verb(prompt) {
+                return true;
+            }
+        }
+        false
     }
 
     fn attach_workflow_snapshot(&self, plan: &mut GraphPlan, lite: bool) {
@@ -46760,8 +46770,13 @@ out3
         h.app.settings.workflow.spec_first = SpecFirstMode::Full;
         h.app.settings.workflow.spec_review = Some(false);
         h.app.settings.workflow.test_command = "true".to_owned();
-        h.app
-            .submit_direct_run("feature".into(), Agent::Codex, OverrideKind::Direct);
+        // "feature" is a trivial prompt with no write verb, so FR-4681 keeps it
+        // one plain turn. A write prompt still inserts the spec step (FR-4683).
+        h.app.submit_direct_run(
+            "implement feature".into(),
+            Agent::Codex,
+            OverrideKind::Direct,
+        );
         let prompt = h.sent.lock().unwrap()[0].1.prompt.clone();
         assert!(prompt.contains("GRILL-BODY"));
     }
@@ -46812,6 +46827,186 @@ out3
             )
             .expect("run");
         assert_eq!(run.plan.nodes.len(), 1);
+    }
+
+    fn headless_agent_request(prompt: &str) -> HeadlessRequest {
+        HeadlessRequest {
+            prompt: prompt.to_owned(),
+            agent: Some("codex".to_owned()),
+            mode: None,
+            graph: false,
+            approve_plan: false,
+            approve_plan_id: None,
+            allow_sensitive: false,
+            todo_id: None,
+            model: None,
+            no_spec_first: false,
+            no_spec_review: false,
+            plan_only: false,
+            no_grill: false,
+            interview_id: None,
+        }
+    }
+
+    // TC-4681 / FR-4681: `--agent` greetings stay one plain turn, no spec/test steps.
+    #[test]
+    fn tc_4681_override_greeting_is_one_plain_turn() {
+        for prompt in ["hi", "안녕하세요", "thanks!"] {
+            let (mut app, sent) = test_app();
+            app.settings.workflow.spec_first = SpecFirstMode::Full;
+            app.settings.workflow.spec_review = Some(false);
+            for source in [
+                TriageSource::Override,
+                TriageSource::Heuristic,
+                TriageSource::Judge,
+                TriageSource::Fallback,
+            ] {
+                assert!(
+                    app.spec_first_exempt(prompt, source, "override"),
+                    "{prompt} {source:?}"
+                );
+            }
+            let run = app
+                .build_one_node_run(
+                    prompt,
+                    Agent::Codex,
+                    Route::Simple,
+                    "override".into(),
+                    TriageSource::Override,
+                    None,
+                    Some(OverrideKind::Agent),
+                    format!("greet-{prompt}"),
+                    0,
+                    0,
+                )
+                .expect("run");
+            assert_eq!(run.plan.nodes.len(), 1, "{prompt}");
+            assert_eq!(run.plan.nodes[0].role, NodeRole::Implement);
+            assert!(
+                run.plan
+                    .nodes
+                    .iter()
+                    .all(|node| { !matches!(node.role, NodeRole::Spec | NodeRole::Test) })
+            );
+
+            app.headless_submit_prompt(&headless_agent_request(prompt))
+                .expect("plain turn");
+            assert!(
+                app.graph_session.is_none(),
+                "{prompt} must not start a spec-first graph"
+            );
+            let requests = sent.lock().unwrap();
+            assert_eq!(requests.len(), 1, "{prompt}");
+            assert!(requests[0].1.prompt.contains(prompt), "{prompt}");
+            assert!(
+                !requests[0].1.prompt.contains("Write or update the spec"),
+                "{prompt}"
+            );
+        }
+
+        let prompt = "summarize how the add function works";
+        let (mut app, sent) = test_app();
+        app.settings.workflow.spec_first = SpecFirstMode::Full;
+        app.settings.workflow.spec_review = Some(false);
+        app.headless_submit_prompt(&headless_agent_request(prompt))
+            .expect("plain turn");
+        assert!(
+            app.graph_session.is_none(),
+            "{prompt} must not start a spec-first graph"
+        );
+        let requests = sent.lock().unwrap();
+        assert_eq!(requests.len(), 1, "{prompt}");
+        assert!(requests[0].1.prompt.contains(prompt), "{prompt}");
+        assert!(
+            !requests[0].1.prompt.contains("Write or update the spec"),
+            "{prompt}"
+        );
+    }
+
+    // TC-4682 / FR-4682: a judge-simple read request stays one implement turn.
+    #[test]
+    fn tc_4682_judge_simple_read_request_is_one_turn() {
+        let mut harness = plan_gate_test_app();
+        harness.app.settings.workflow.spec_first = SpecFirstMode::Full;
+        harness.app.settings.workflow.spec_review = Some(false);
+        harness.app.settings.workflow.test_command = "true".to_owned();
+        harness.app.input = "summarize how the add function works".to_owned();
+        harness.app.submit_prompt();
+        let judge = harness.sent.lock().unwrap()[0].1.clone();
+        assert!(
+            judge.turn_id.as_str().starts_with("judge-"),
+            "a non-trivial read request still goes to the judge"
+        );
+        let simple = "{\"route\":\"simple\",\"reason\":\"one question\"}";
+        assert!(harness.app.apply_agent_output(triage_output(
+            Agent::Codex,
+            &judge,
+            AgentEvent::TextDelta(simple.to_owned()),
+        )));
+        assert!(harness.app.apply_agent_output(triage_output(
+            Agent::Codex,
+            &judge,
+            AgentEvent::Completed,
+        )));
+        let nodes = &harness
+            .app
+            .graph_session
+            .as_ref()
+            .expect("one-node run")
+            .run()
+            .plan
+            .nodes;
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].role, NodeRole::Implement);
+        assert!(
+            nodes
+                .iter()
+                .all(|node| { !matches!(node.role, NodeRole::Spec | NodeRole::Test) })
+        );
+        assert_ne!(harness.app.pending_turn_policy, Some(TurnPolicy::ReadOnly));
+    }
+
+    // TC-4683 / FR-4683: `--agent` write prompts stay spec → implement → test.
+    #[test]
+    fn tc_4683_override_write_prompt_stays_three_steps() {
+        let (mut app, _) = test_app();
+        app.skip_judge_for_tests = false;
+        app.settings.workflow.spec_first = SpecFirstMode::Full;
+        app.settings.workflow.spec_review = Some(false);
+        app.settings.workflow.test_command = "true".to_owned();
+        assert!(!app.spec_first_exempt("implement x", TriageSource::Override, "override"));
+        assert!(!app.spec_first_exempt("add function foo", TriageSource::Override, "override"));
+        assert!(!app.spec_first_exempt("build it", TriageSource::Override, "override"));
+        app.submit_direct_run("implement x".into(), Agent::Codex, OverrideKind::Agent);
+        let ids: Vec<_> = app
+            .graph_session
+            .as_ref()
+            .expect("graph")
+            .run()
+            .plan
+            .nodes
+            .iter()
+            .map(|node| node.id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["spec-1", "step-1", "test-1"]);
+
+        assert!(app.spec_first_exempt("fix the typo", TriageSource::Heuristic, "short prompt"));
+        let run = app
+            .build_one_node_run(
+                "fix the typo",
+                Agent::Codex,
+                Route::Simple,
+                "short prompt".into(),
+                TriageSource::Heuristic,
+                None,
+                None,
+                "fix-typo".into(),
+                0,
+                0,
+            )
+            .expect("run");
+        assert_eq!(run.plan.nodes.len(), 1);
+        assert_eq!(run.plan.nodes[0].role, NodeRole::Implement);
     }
 
     #[test]
