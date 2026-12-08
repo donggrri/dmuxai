@@ -2588,6 +2588,209 @@ print(json.dumps(result))
     assert_eq!(shown["lane"], "needs_decision", "{shown}");
 }
 
+// TC-4609 (SPEC-board-make-plan FR-4609): a pending bot question hides
+// Request changes. A typed request draft moves into the empty chat composer
+// when the question arrives, and Request changes returns after the owner replies.
+// `board say --from owner` is refused off a TTY, so the reply uses the composer.
+#[test]
+#[ignore = "needs Chrome and playwright; run with --ignored"]
+fn tc_4609_request_changes_hidden_while_question_pending() {
+    let Some((chrome, python)) = prepare() else {
+        return;
+    };
+    let env = setup_env();
+    let pending = board_add(
+        &env,
+        "Bot question",
+        "Waiting on the owner",
+        "needs_decision",
+    );
+    let pending_id = pending["id"].as_str().expect("id").to_owned();
+    let said = board_cli(
+        &env,
+        &[
+            "board",
+            "say",
+            &pending_id,
+            "--text",
+            "what should change?",
+            "--from",
+            "bot:test",
+            "--json",
+        ],
+    );
+    assert!(
+        said.status.success(),
+        "bot say failed: {}",
+        String::from_utf8_lossy(&said.stderr)
+    );
+    let clear = board_add(
+        &env,
+        "No question",
+        "Request changes stays",
+        "needs_decision",
+    );
+    let clear_id = clear["id"].as_str().expect("id").to_owned();
+    let bin = env!("CARGO_BIN_EXE_dmuxai");
+    let script = OPEN_BOARD.to_string()
+        + r#"
+import os, subprocess
+pending_id = item_id
+clear_id, bin_path, workspace, state_dir, config_dir, home_dir = sys.argv[4:10]
+DRAFT = 'keep this draft'
+
+def cli_env():
+    env = os.environ.copy()
+    env['DMUXAI_STATE_DIR'] = state_dir
+    env['XDG_STATE_HOME'] = state_dir
+    env['XDG_CONFIG_HOME'] = config_dir
+    env['HOME'] = home_dir
+    for key in ('DMUXAI_WEB_TOKEN', 'DMUXAI_WEB_REQUIRE_TOKEN', 'DMUXAI_WEB_TOKEN_REQUIRED'):
+        env.pop(key, None)
+    return env
+
+def say(card, sender, text):
+    subprocess.check_call(
+        [bin_path, '-C', workspace, 'board', 'say', card, '--text', text, '--from', sender, '--json'],
+        env=cli_env(),
+        stdout=subprocess.DEVNULL,
+    )
+
+def open_card(page, card_id, title):
+    page.evaluate("""(id) => {
+      const dec = document.querySelector('.board-decision-card[data-item-id="' + id + '"] .board-decision-title');
+      if (dec) { dec.click(); return; }
+      const card = document.querySelector('.board-card[data-item-id="' + id + '"] .board-card-title');
+      if (card) { card.click(); }
+    }""", card_id)
+    page.wait_for_function(
+        "(title) => document.getElementById('board-drawer-title') && document.getElementById('board-drawer-title').textContent === title",
+        arg=title,
+        timeout=10000,
+    )
+    page.wait_for_selector('#board-chat-input', timeout=10000)
+
+def menu_state(page):
+    page.locator('#board-drawer-more').click()
+    page.wait_for_function(
+        "() => document.getElementById('board-drawer-more') && document.getElementById('board-drawer-more').getAttribute('aria-expanded') === 'true'",
+        timeout=5000,
+    )
+    return page.evaluate("""() => {
+      const changes = document.getElementById('board-drawer-request-changes');
+      const reject = document.getElementById('board-drawer-reject');
+      function shown(el) {
+        if (!el || el.hidden) return false;
+        const r = el.getBoundingClientRect();
+        return r.width > 1 && r.height > 1;
+      }
+      return {
+        changes_absent: !changes,
+        changes_hidden: !!(changes && (changes.hidden || !shown(changes))),
+        changes_shown: shown(changes),
+        reject_shown: shown(reject),
+      };
+    }""")
+
+result = {}
+stage = 'launch'
+with sync_playwright() as p:
+    browser = p.chromium.launch(
+        executable_path=chrome, headless=True, args=['--no-sandbox'])
+    try:
+        page = browser.new_page(viewport={'width': 1280, 'height': 800})
+        stage = 'open'
+        open_board(page)
+        open_item(page)
+        stage = 'pending'
+        result['pending'] = menu_state(page)
+        page.keyboard.press('Escape')
+        stage = 'clear'
+        open_card(page, clear_id, 'No question')
+        result['chat_before'] = page.locator('#board-chat-input').input_value()
+        result['clear'] = menu_state(page)
+        stage = 'type'
+        page.locator('#board-drawer-request-changes').click()
+        page.wait_for_selector('#board-request-text', state='visible', timeout=5000)
+        page.fill('#board-request-text', DRAFT)
+        stage = 'bot'
+        say(clear_id, 'bot:test', 'need a decision')
+        page.wait_for_function(
+            """(draft) => {
+              const box = document.getElementById('board-request-box');
+              const chat = document.getElementById('board-chat-input');
+              return !box && !!chat && chat.value === draft;
+            }""",
+            arg=DRAFT,
+            timeout=10000,
+        )
+        result['moved'] = page.evaluate(
+            """(draft) => ({
+              box_count: document.querySelectorAll('#board-request-box').length,
+              chat: (document.getElementById('board-chat-input') || {}).value || '',
+            })""",
+            DRAFT,
+        )
+        stage = 'owner'
+        page.evaluate("""() => {
+          const note = document.getElementById('board-chat-note-only');
+          if (note) note.checked = true;
+          const send = document.getElementById('board-chat-send');
+          if (send) send.click();
+        }""")
+        page.wait_for_function(
+            """(draft) => {
+              const thread = document.getElementById('board-chat-thread');
+              return !!(thread && (thread.innerText || '').includes(draft));
+            }""",
+            arg=DRAFT,
+            timeout=10000,
+        )
+        result['after_owner'] = menu_state(page)
+        stage = 'done'
+    except Exception as e:
+        result['error'] = stage + ': ' + repr(e)
+    finally:
+        try:
+            browser.close()
+        except Exception:
+            pass
+print(json.dumps(result))
+"#;
+    let result = {
+        let (_guard, url) = start_web(&env, &[]);
+        run_probe(
+            &python,
+            &chrome,
+            &script,
+            &[
+                &url,
+                &pending_id,
+                &clear_id,
+                bin,
+                env.workspace.to_str().expect("workspace"),
+                env.state.to_str().expect("state"),
+                env.config.to_str().expect("config"),
+                env.home.to_str().expect("home"),
+            ],
+        )
+    };
+    assert!(result.get("error").is_none(), "probe failed: {result}");
+    let pending_menu = &result["pending"];
+    assert!(
+        pending_menu["changes_absent"].as_bool() == Some(true)
+            || pending_menu["changes_hidden"].as_bool() == Some(true),
+        "{result}"
+    );
+    assert_eq!(pending_menu["changes_shown"], false, "{result}");
+    assert_eq!(pending_menu["reject_shown"], true, "{result}");
+    assert_eq!(result["chat_before"], "", "{result}");
+    assert_eq!(result["clear"]["changes_shown"], true, "{result}");
+    assert_eq!(result["moved"]["box_count"], 0, "{result}");
+    assert_eq!(result["moved"]["chat"], "keep this draft", "{result}");
+    assert_eq!(result["after_owner"]["changes_shown"], true, "{result}");
+}
+
 // --- SPEC-spec-review-gate FR-3714, FR-3715 (real board child) ---
 
 /// Fake cursor-agent for real board runs: the spec step writes

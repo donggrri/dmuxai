@@ -54,6 +54,8 @@ var boardAskRunners = null;
 var boardAskRunnersFetched = false;
 var boardRequestFlight = 0;
 var boardRequestInFlightId = null;
+var boardRequestHeldDraft = {};
+var boardInterviewMovedDraft = {};
 var BOARD_SPEC_VERDICT_LABELS = {
   approved: 'Spec approved',
   changes_requested: 'Changes requested',
@@ -314,6 +316,10 @@ function boardRenderInterview(drawer, item) {
   drawer.appendChild(section);
   function say(text) { notice.textContent = text; notice.hidden = false; }
   function render(record) {
+    var previousAnswer = document.getElementById('board-interview-answer');
+    if (previousAnswer && item && item.id) {
+      boardRememberInterviewAnswer(item.id, previousAnswer.value);
+    }
     body.textContent = '';
     var nextEnum = window.DMUXAI_INTERVIEW_NEXT || {
       ANSWERS: 'answers', CONFIRM: 'confirm', WRITE_DOCS: 'write_docs', DONE: 'done', CANCELLED: 'cancelled'
@@ -349,6 +355,10 @@ function boardRenderInterview(drawer, item) {
       ta.rows = 2;
       ta.placeholder = '1 yes, 2 the second option, 3 no, because \u2026';
       ta.setAttribute('aria-label', 'Interview answers');
+      boardApplyInterviewAnswerDraft(ta, item);
+      ta.addEventListener('input', function () {
+        if (item && item.id) { boardRememberInterviewAnswer(item.id, ta.value); }
+      });
       body.appendChild(ta);
     }
     var actions = boardEl('div', 'board-spec-review-actions');
@@ -1597,7 +1607,71 @@ function boardSubmitRequestChanges(item) {
   });
 }
 
+/* FR-4609: the only pending-question rule. (a) grill interview is open.
+   (b) the latest thread entry is from the planner or a bot, so the owner
+   has not replied yet. */
+function boardPendingAnswerId(item) {
+  if (!item) { return ''; }
+  var planning = item.planning;
+  if (planning && planning.state === 'interviewing' && planning.interview_id) {
+    return 'board-interview-answer';
+  }
+  if (!Array.isArray(item.thread) || item.thread.length === 0) { return ''; }
+  var last = item.thread[item.thread.length - 1];
+  var from = last && typeof last.from === 'string' ? last.from : '';
+  if (from === 'planner' || from.indexOf('bot:') === 0) {
+    return 'board-chat-input';
+  }
+  return '';
+}
+
+function boardItemHasPendingQuestion(item) {
+  return boardPendingAnswerId(item) !== '';
+}
+
+function boardRememberInterviewAnswer(id, value) {
+  if (!id) { return; }
+  if (value) {
+    boardInterviewMovedDraft[id] = value;
+  } else {
+    delete boardInterviewMovedDraft[id];
+  }
+}
+
+function boardApplyInterviewAnswerDraft(ta, item) {
+  if (!ta || ta.value !== '' || !item || !item.id) { return; }
+  if (boardInterviewMovedDraft[item.id]) {
+    ta.value = boardInterviewMovedDraft[item.id];
+    return;
+  }
+  if (boardPendingAnswerId(item) === 'board-interview-answer' && boardRequestHeldDraft[item.id]) {
+    ta.value = boardRequestHeldDraft[item.id];
+    boardInterviewMovedDraft[item.id] = ta.value;
+    delete boardRequestHeldDraft[item.id];
+  }
+}
+
+function boardParkRequestDraft(item, requestText, chatDraft) {
+  if (!item || !item.id || requestText === '') { return chatDraft; }
+  var answerId = boardPendingAnswerId(item);
+  var answer = answerId ? document.getElementById(answerId) : null;
+  if (answer && answer.value === '') {
+    delete boardRequestHeldDraft[item.id];
+    if (answerId === 'board-interview-answer') {
+      boardInterviewMovedDraft[item.id] = requestText;
+      return chatDraft;
+    }
+    return requestText;
+  }
+  boardRequestHeldDraft[item.id] = requestText;
+  return chatDraft;
+}
+
 function boardOpenRequestBox(item, anchor) {
+  if (boardItemHasPendingQuestion(item)) {
+    boardCloseDrawerMenu();
+    return;
+  }
   boardCloseDrawerMenu();
   var area = document.getElementById('board-request-text');
   if (area) {
@@ -1605,7 +1679,12 @@ function boardOpenRequestBox(item, anchor) {
     return;
   }
   if (!anchor) { return; }
-  anchor.insertAdjacentElement('afterend', boardBuildRequestBox(item, '', '', false));
+  var seeded = '';
+  if (item && item.id && boardRequestHeldDraft[item.id]) {
+    seeded = boardRequestHeldDraft[item.id];
+    delete boardRequestHeldDraft[item.id];
+  }
+  anchor.insertAdjacentElement('afterend', boardBuildRequestBox(item, seeded, '', false));
   var opened = document.getElementById('board-request-text');
   if (opened) {
     try { opened.focus(); } catch (err) { /* ignore */ }
@@ -1709,6 +1788,15 @@ function boardRenderDrawer(item) {
     } else if (boardUiOpen && boardSelectedId === item.id && boardAskPollId !== item.id) {
       boardStartAskPoll(item.id);
     }
+  }
+  var existingInterview = document.getElementById('board-interview-answer');
+  if (prevItemId === item.id && existingInterview && item.id) {
+    boardRememberInterviewAnswer(item.id, existingInterview.value);
+  }
+  if (preserveRequest && prevItemId === item.id && boardItemHasPendingQuestion(item)) {
+    draftText = boardParkRequestDraft(item, requestDraft, draftText);
+    preserveRequest = false;
+    focusWasRequest = false;
   }
   drawer.textContent = '';
   var header = boardEl('div', 'board-modal-header');
@@ -1912,13 +2000,15 @@ function boardRenderDrawer(item) {
     dMenu.setAttribute('role', 'menu');
     dMenu.setAttribute('popover', 'manual');
     dMenu.hidden = true;
-    var dChanges = boardEl('button', 'btn btn-small', 'Request changes');
-    dChanges.type = 'button';
-    dChanges.id = 'board-drawer-request-changes';
-    dChanges.addEventListener('click', function () {
-      boardOpenRequestBox(item, drawerActions);
-    });
-    dMenu.appendChild(dChanges);
+    if (!boardItemHasPendingQuestion(item)) {
+      var dChanges = boardEl('button', 'btn btn-small', 'Request changes');
+      dChanges.type = 'button';
+      dChanges.id = 'board-drawer-request-changes';
+      dChanges.addEventListener('click', function () {
+        boardOpenRequestBox(item, drawerActions);
+      });
+      dMenu.appendChild(dChanges);
+    }
     if (!planReview) {
       var dReject = boardEl('button', 'btn btn-small btn-danger', 'Reject');
       dReject.type = 'button';
@@ -1963,6 +2053,11 @@ function boardRenderDrawer(item) {
         .catch(function () { /* ignore */ });
     });
     dMenu.appendChild(laneSel);
+    var menuShown = false;
+    for (var mvi = 0; mvi < dMenu.children.length; mvi++) {
+      if (!dMenu.children[mvi].hidden) { menuShown = true; break; }
+    }
+    if (!menuShown) { dMore.hidden = true; }
     drawerActions.appendChild(dMenu);
     drawer.appendChild(drawerActions);
     if (preserveRequest) {
