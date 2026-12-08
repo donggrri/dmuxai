@@ -3662,4 +3662,85 @@ mod tests {
         assert!(BOARD_JS.contains("rec.board_item_id"));
         assert!(RUNS_JS.contains("dmuxaiQueueSpecReviewFocus(rec.review_id, rec.board_item_id)"));
     }
+
+    // TC-4604 / FR-4603, UX-4601: Request changes opens Chat and uses the composer.
+    #[test]
+    fn tc_4604_spec_change_request_uses_composer() {
+        assert!(SESSION_JS.contains("window.dmuxaiSpecChangeRequest"));
+        assert!(BOARD_JS.contains("window.dmuxaiSpecChangeRequest"));
+        assert!(APP_JS.contains("window.dmuxaiShowChat"));
+        assert!(SESSION_JS.contains("dmuxaiShowChat"));
+        assert!(SESSION_JS.contains("Cancel spec change request"));
+        assert!(SESSION_JS.contains("Describe what to change in the spec..."));
+        assert!(SESSION_JS.contains("Requested spec changes (round "));
+        assert!(SESSION_JS.contains("Waiting for the revised spec."));
+        assert!(SESSION_JS.contains("Request changes needs feedback."));
+        assert!(SESSION_JS.contains("session-spec-change-chip"));
+        assert!(SESSION_CSS.contains(".session-spec-change-chip"));
+        assert!(SESSION_CSS.contains(".session-spec-change-chip[hidden]"));
+        assert!(SESSION_JS.contains("verdict: 'request_changes'"));
+        assert!(SESSION_JS.contains("?scope=all"));
+        assert!(SESSION_JS.contains("'X-Dmuxai-Human': '1'"));
+        assert!(SESSION_JS.contains("e.key === 'Enter' && !e.shiftKey"));
+        assert!(!SESSION_JS.contains("chat-aux-spec-feedback"));
+        assert!(!BOARD_JS.contains("board-spec-card-feedback"));
+        assert!(BOARD_JS.contains("id = 'board-spec-feedback'"));
+        let card = BOARD_JS
+            .split("function boardSpecReviewCardDecide")
+            .nth(1)
+            .expect("card decide");
+        let card_fn = card
+            .split("function boardAppendSpecReviewCard")
+            .next()
+            .expect("card fn");
+        assert!(card_fn.contains("scope_all: true"));
+        assert!(!card_fn.contains("textarea"), "{card_fn}");
+        let row = SESSION_JS
+            .split("function specReviewRow")
+            .nth(1)
+            .expect("spec review row");
+        let row_fn = row.split("function approvalRow").next().expect("row fn");
+        assert!(row_fn.contains("window.dmuxaiSpecChangeRequest"));
+        assert!(row_fn.contains("scope_all: false"));
+        assert!(row_fn.contains("Reject the spec?"));
+        assert!(!row_fn.contains("textarea"), "{row_fn}");
+        assert!(!row_fn.contains("chat-aux-spec-feedback"));
+        assert!(SESSION_JS.contains("Finish or cancel the spec change request first."));
+        assert!(
+            SESSION_JS
+                .contains("specChangeMode === mode && specChangeMode.review_id === sentReview")
+        );
+        assert!(SESSION_JS.matches("refusePromptDuringSpecChange()").count() >= 3);
+        let action = SESSION_JS
+            .split("function specReviewAction")
+            .nth(1)
+            .expect("specReviewAction");
+        let action_fn = action
+            .split("function specReviewRow")
+            .next()
+            .expect("action fn");
+        assert!(action_fn.contains("specChangeMode.review_id === record.review_id"));
+        assert!(action_fn.contains("exitSpecChangeMode(true)"));
+        let transcript = SESSION_JS
+            .split("function renderTranscript()")
+            .nth(1)
+            .expect("transcript");
+        let transcript_fn = transcript
+            .split("function openSessionsAndFocusFilter")
+            .next()
+            .expect("transcript fn");
+        assert!(
+            transcript_fn.contains("conversationChanged || boundToOther"),
+            "{transcript_fn}"
+        );
+        assert!(transcript_fn.contains("specChangeMode.savedText = ''"));
+        assert!(transcript_fn.contains("exitSpecChangeMode(false)"));
+        assert!(!transcript_fn.contains("exitSpecChangeMode(true)"));
+        let palette = SESSION_JS
+            .split("function openPalette")
+            .nth(1)
+            .expect("palette");
+        let palette_fn = palette.split("function ask(").next().expect("palette fn");
+        assert!(palette_fn.contains("refusePromptDuringSpecChange()"));
+    }
 }

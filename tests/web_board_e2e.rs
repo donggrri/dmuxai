@@ -4626,3 +4626,276 @@ with sync_playwright() as p:
         dmuxai::graph::spec_review::ReviewStatus::Pending
     );
 }
+
+// SPEC-spec-review-gate FR-4603, UX-4601 / TC-4605: Request changes on a Board
+// spec-review card opens Chat, uses the composer chip, and posts the text.
+#[test]
+#[ignore = "needs Chrome and playwright; run with --ignored"]
+fn tc_4605_spec_change_request_uses_chat_composer() {
+    let Some((chrome, python)) = prepare() else {
+        return;
+    };
+    let env = setup_env();
+    let review_id = "live-tc-4605";
+    let digest = "digest-4605";
+    let store = dmuxai::graph::spec_review::SpecReviewStore::new(&env.state);
+    let now = dmuxai::graph::spec_review::unix_now_ms();
+    store
+        .create(&dmuxai::graph::spec_review::SpecReviewRecord {
+            review_id: review_id.to_owned(),
+            graph_id: review_id.to_owned(),
+            run_id: "run-tc-4605".to_owned(),
+            workspace: env.workspace.to_string_lossy().into_owned(),
+            prompt_summary: "Spec change e2e".to_owned(),
+            spec_paths: vec!["docs/specs/SPEC-sample.md".to_owned()],
+            spec_digest: digest.to_owned(),
+            round: 1,
+            max_rounds: 5,
+            status: dmuxai::graph::spec_review::ReviewStatus::Pending,
+            created_ms: now,
+            updated_ms: now,
+            board_item_id: None,
+            verdict: None,
+            by: None,
+            feedback: None,
+            decided_ms: None,
+            owner_pid: None,
+            owner_pid_start_time: None,
+        })
+        .expect("seed spec review");
+
+    let (_guard, url) = start_web(&env, &[]);
+    let tail = r##"
+review_id = sys.argv[3]
+from urllib.parse import urlparse, parse_qs
+
+def url_token(u):
+    parts = urlparse(u)
+    for blob in (parts.query, parts.fragment):
+        vals = parse_qs(blob).get("token")
+        if vals:
+            return vals[0]
+    return ""
+
+TOKEN = url_token(url)
+
+def review_status(page, rid):
+    return page.evaluate("""async (id) => {
+      const tok = sessionStorage.getItem('dmuxai.token') || '';
+      const headers = { 'X-Dmuxai-Client': '1' };
+      if (tok) { headers.Authorization = 'Bearer ' + tok; }
+      const res = await fetch('/api/spec-reviews?scope=all', { headers: headers, cache: 'no-store' });
+      const body = await res.json();
+      const rec = (body.reviews || []).find((r) => r && r.review_id === id);
+      return rec ? rec.status : 'missing';
+    }""", rid)
+
+with sync_playwright() as p:
+    browser = p.chromium.launch(executable_path=chrome, headless=True, args=["--no-sandbox"])
+    page = browser.new_page(viewport={"width": 1280, "height": 800})
+    open_board_view(page)
+    card = '.board-decision-card[data-review-id="' + review_id + '"]'
+    page.wait_for_selector(card, timeout=20000)
+    no_card_textarea = page.evaluate(
+        """(sel) => {
+          const node = document.querySelector(sel);
+          return !!node && !node.querySelector('textarea');
+        }""",
+        card,
+    )
+    page.evaluate("""() => {
+      const input = document.querySelector('textarea.session-input');
+      if (input) { input.value = 'saved-draft-4605'; }
+    }""")
+    page.locator(card).get_by_role("button", name="Request changes").click()
+    page.wait_for_function(
+        """() => {
+          const board = document.getElementById('board');
+          const chat = document.getElementById('chat-toggle');
+          const session = document.getElementById('session');
+          const input = document.querySelector('textarea.session-input');
+          const chip = document.querySelector('.session-spec-change-chip');
+          const label = chip ? (chip.querySelector('.session-spec-change-label') || {}).textContent || '' : '';
+          return !!(board && board.hidden && session && !session.hidden
+            && chat && chat.getAttribute('aria-pressed') === 'true'
+            && input && input.placeholder === 'Describe what to change in the spec...'
+            && chip && !chip.hidden
+            && label.indexOf('Spec change e2e') >= 0
+            && label.indexOf('round 1') >= 0);
+        }""",
+        timeout=15000,
+    )
+    chip_label = page.locator(".session-spec-change-label").inner_text()
+    placeholder = page.locator("textarea.session-input").get_attribute("placeholder")
+    entered_input = page.locator("textarea.session-input").input_value()
+    if not page.locator("#sessions-sidebar.open").count():
+        page.click("#sessions-toggle")
+        page.wait_for_selector("#sessions-sidebar.open", timeout=5000)
+    page.click("#sessions-new")
+    page.wait_for_function(
+        """() => {
+          const chip = document.querySelector('.session-spec-change-chip');
+          const input = document.querySelector('textarea.session-input');
+          return !!(chip && chip.hidden && input
+            && input.value !== 'saved-draft-4605'
+            && input.placeholder !== 'Describe what to change in the spec...');
+        }""",
+        timeout=10000,
+    )
+    switched_input = page.locator("textarea.session-input").input_value()
+    switched_placeholder = page.locator("textarea.session-input").get_attribute("placeholder")
+    page.click("#board-toggle")
+    page.wait_for_selector("#board:not([hidden])", timeout=10000)
+    page.locator(card).get_by_role("button", name="Request changes").click()
+    page.wait_for_selector(".session-spec-change-chip:not([hidden])", timeout=10000)
+    page.locator('button[aria-label="Cancel spec change request"]').click()
+    page.wait_for_function(
+        """() => {
+          const chip = document.querySelector('.session-spec-change-chip');
+          const input = document.querySelector('textarea.session-input');
+          return !!(chip && chip.hidden && input
+            && input.placeholder !== 'Describe what to change in the spec...');
+        }""",
+        timeout=5000,
+    )
+    cancelled_placeholder = page.locator("textarea.session-input").get_attribute("placeholder")
+    if not page.locator("#sessions-sidebar.open").count():
+        page.click("#sessions-toggle")
+        page.wait_for_selector("#sessions-sidebar.open", timeout=5000)
+    page.click("#board-toggle")
+    page.wait_for_selector("#board:not([hidden])", timeout=10000)
+    page.locator(card).get_by_role("button", name="Request changes").click()
+    page.wait_for_selector(".session-spec-change-chip:not([hidden])", timeout=10000)
+    page.locator("textarea.session-input").click()
+    page.keyboard.press("Control+k")
+    page.wait_for_function(
+        """() => {
+          const notice = document.querySelector('.session-notice');
+          const chip = document.querySelector('.session-spec-change-chip');
+          const overlay = document.querySelector('.session-overlay');
+          return !!(notice && (notice.textContent || '').includes('Finish or cancel the spec change request first.')
+            && chip && !chip.hidden && !overlay);
+        }""",
+        timeout=5000,
+    )
+    palette_notice = page.locator(".session-notice").inner_text()
+    palette_chip = page.evaluate(
+        "() => { const chip = document.querySelector('.session-spec-change-chip'); return !!(chip && !chip.hidden); }"
+    )
+    palette_open = page.locator(".session-overlay").count() > 0
+    page.locator('[data-parity="prompt-send"]').click()
+    page.wait_for_function(
+        """() => (document.querySelector('.session-notice')?.textContent || '').includes('Request changes needs feedback.')""",
+        timeout=5000,
+    )
+    empty_notice = page.locator(".session-notice").inner_text()
+    chip_after_empty = page.evaluate(
+        "() => { const chip = document.querySelector('.session-spec-change-chip'); return !!(chip && !chip.hidden); }"
+    )
+    empty_status = review_status(page, review_id)
+    page.locator("textarea.session-input").click()
+    page.keyboard.type("Add a failure case")
+    page.keyboard.press("Shift+Enter")
+    page.keyboard.type("Cover the empty input.")
+    typed = page.locator("textarea.session-input").input_value()
+    page.locator('[data-parity="prompt-send"]').click()
+    page.wait_for_function(
+        """() => {
+          const note = document.querySelector('.spec-change-note .msg-text');
+          const chip = document.querySelector('.session-spec-change-chip');
+          const input = document.querySelector('textarea.session-input');
+          return !!(note && note.textContent === 'Requested spec changes (round 1). Waiting for the revised spec.'
+            && chip && chip.hidden && input && input.value === '');
+        }""",
+        timeout=15000,
+    )
+    confirmation = page.locator(".spec-change-note .msg-text").inner_text()
+    token_hidden = (not TOKEN) or (TOKEN not in page.content())
+    browser.close()
+    print(json.dumps({
+        "no_card_textarea": no_card_textarea,
+        "chip_label": chip_label,
+        "placeholder": placeholder,
+        "entered_input": entered_input,
+        "switched_input": switched_input,
+        "switched_placeholder": switched_placeholder,
+        "palette_notice": palette_notice,
+        "palette_chip": palette_chip,
+        "palette_open": palette_open,
+        "cancelled_placeholder": cancelled_placeholder,
+        "empty_notice": empty_notice,
+        "chip_after_empty": chip_after_empty,
+        "empty_status": empty_status,
+        "typed": typed,
+        "confirmation": confirmation,
+        "token_hidden": token_hidden,
+    }))
+"##;
+    let script = format!("{OPEN_BOARD_VIEW}\n{tail}");
+    let result = run_probe_for(
+        &python,
+        &chrome,
+        &script,
+        &[&url, review_id],
+        Duration::from_secs(120),
+    );
+    assert_eq!(result["no_card_textarea"], true, "{result}");
+    assert_eq!(
+        result["placeholder"], "Describe what to change in the spec...",
+        "{result}"
+    );
+    let chip_label = result["chip_label"].as_str().unwrap_or("");
+    assert!(chip_label.contains("Spec change e2e"), "{result}");
+    assert!(chip_label.contains("round 1"), "{result}");
+    assert_eq!(result["entered_input"], "", "{result}");
+    assert_ne!(
+        result["switched_input"]
+            .as_str()
+            .unwrap_or("saved-draft-4605"),
+        "saved-draft-4605",
+        "{result}"
+    );
+    assert_eq!(result["switched_input"], "", "{result}");
+    assert_ne!(
+        result["switched_placeholder"].as_str().unwrap_or(""),
+        "Describe what to change in the spec...",
+        "{result}"
+    );
+    assert_eq!(
+        result["palette_notice"], "Finish or cancel the spec change request first.",
+        "{result}"
+    );
+    assert_eq!(result["palette_chip"], true, "{result}");
+    assert_eq!(result["palette_open"], false, "{result}");
+    assert_ne!(
+        result["cancelled_placeholder"].as_str().unwrap_or(""),
+        "Describe what to change in the spec...",
+        "{result}"
+    );
+    assert_eq!(
+        result["empty_notice"], "Request changes needs feedback.",
+        "{result}"
+    );
+    assert_eq!(result["chip_after_empty"], true, "{result}");
+    assert_eq!(result["empty_status"], "pending", "{result}");
+    let typed = result["typed"].as_str().unwrap_or("");
+    assert!(typed.contains('\n'), "{result}");
+    assert!(typed.contains("Add a failure case"), "{result}");
+    assert!(typed.contains("Cover the empty input."), "{result}");
+    assert_eq!(
+        result["confirmation"], "Requested spec changes (round 1). Waiting for the revised spec.",
+        "{result}"
+    );
+    assert_eq!(result["token_hidden"], true, "{result}");
+
+    let saved = store.load(review_id).expect("decided record");
+    assert_eq!(
+        saved.status,
+        dmuxai::graph::spec_review::ReviewStatus::ChangesRequested
+    );
+    assert_eq!(saved.feedback.as_deref(), Some(typed));
+    assert_eq!(
+        saved.verdict,
+        Some(dmuxai::graph::spec_review::Verdict::RequestChanges)
+    );
+}

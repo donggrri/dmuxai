@@ -58,6 +58,11 @@
   // command replies from overwriting newer live state.
   var snapshotSeq = 0;
   var INPUT_PLACEHOLDER = 'Message the selected agent. Enter sends, Shift+Enter adds a line, / opens commands.';
+  // FR-4603, UX-4601: Request changes uses the main composer, not a card textarea.
+  var SPEC_CHANGE_PLACEHOLDER = 'Describe what to change in the spec...';
+  var specChangeMode = null;
+  var specChangeNotes = [];
+  var specChangeNoteSeq = 0;
   var conversationShown = null;
   var promptInFlight = false;
   // Optimistic copies of sent prompts, oldest first. Each is replaced by its
@@ -334,7 +339,16 @@
     }
   };
 
+  // Ctrl+K, the command palette, and any other /api/prompt path stay closed
+  // while a spec change request owns the composer. The mode itself stays.
+  function refusePromptDuringSpecChange() {
+    if (!specChangeMode) { return false; }
+    notify('Finish or cancel the spec change request first.', true);
+    return true;
+  }
+
   function sendPrompt(text, names) {
+    if (refusePromptDuringSpecChange()) { return Promise.resolve(false); }
     if (viewOnly || !text.trim()) { return Promise.resolve(false); }
     notify('');
     var body = { text: text };
@@ -768,7 +782,7 @@
     ui.input.setAttribute('aria-label', 'Prompt');
     ui.input.addEventListener('keydown', onPromptKey);
     ui.input.addEventListener('input', function () {
-      if (ui.input.value === '/') {
+      if (ui.input.value === '/' && !specChangeMode) {
         ui.input.value = '';
         openPalette('', true);
       }
@@ -789,6 +803,19 @@
       }
     });
 
+    ui.specChangeChip = el('div', 'session-spec-change-chip');
+    ui.specChangeChip.hidden = true;
+    ui.specChangeLabel = el('span', 'session-spec-change-label');
+    ui.specChangeCancel = el('button', 'session-spec-change-cancel', '\u00D7');
+    ui.specChangeCancel.type = 'button';
+    ui.specChangeCancel.setAttribute('aria-label', 'Cancel spec change request');
+    ui.specChangeCancel.addEventListener('click', function () {
+      exitSpecChangeMode(true);
+      if (ui.input) { try { ui.input.focus(); } catch (err) { /* ignore */ } }
+    });
+    ui.specChangeChip.appendChild(ui.specChangeLabel);
+    ui.specChangeChip.appendChild(ui.specChangeCancel);
+    composerTop.appendChild(ui.specChangeChip);
     composerTop.appendChild(ui.input);
     form.appendChild(composerTop);
     var sendCol = el('div', 'session-send-col');
@@ -847,6 +874,7 @@
     document.addEventListener('keydown', function (e) {
       if ((e.ctrlKey || e.metaKey) && (e.key === 'k' || e.key === 'K')) {
         e.preventDefault();
+        if (refusePromptDuringSpecChange()) { return; }
         openPalette('');
         return;
       }
@@ -1206,6 +1234,10 @@
 
   function syncComposerPlaceholder() {
     if (!ui.input) { return; }
+    if (specChangeMode) {
+      ui.input.placeholder = SPEC_CHANGE_PLACEHOLDER;
+      return;
+    }
     var graph = lastSnap && lastSnap.graph;
     var active = graph && (graph.phase === 'interviewing' || graph.phase === 'awaiting_interview');
     var record = active && interviewCache.runId === graph.id ? interviewCache.record : null;
@@ -1324,7 +1356,211 @@
 
   // SPEC-spec-review-gate UX-4340, UX-4343: inline spec review card in Chat when a graph
   // run pauses in `awaiting_spec_review`.
-  var specReviewCache = { runId: null, record: null, fetchedMs: 0, inFlight: false, drafts: {}, focused: false };
+  var specReviewCache = { runId: null, record: null, fetchedMs: 0, inFlight: false };
+
+  function specChangeLabel(opts, round) {
+    var name = opts && opts.label ? String(opts.label) : '';
+    if (!name) {
+      name = String((opts && (opts.review_id || opts.run_id || opts.graph_id)) || 'Spec review');
+    }
+    if (name.indexOf('round ') < 0) { name = name + ' \u00b7 round ' + round; }
+    return name;
+  }
+
+  function renderSpecChangeChip() {
+    if (!ui.specChangeChip) { return; }
+    if (!specChangeMode) {
+      ui.specChangeChip.hidden = true;
+      if (ui.specChangeLabel) { ui.specChangeLabel.textContent = ''; }
+      return;
+    }
+    ui.specChangeChip.hidden = false;
+    if (ui.specChangeLabel) { ui.specChangeLabel.textContent = specChangeMode.label || ''; }
+  }
+
+  function exitSpecChangeMode(restore) {
+    if (!specChangeMode) {
+      renderSpecChangeChip();
+      return;
+    }
+    var saved = specChangeMode.savedText || '';
+    specChangeMode = null;
+    renderSpecChangeChip();
+    syncComposerPlaceholder();
+    if (restore && ui.input) {
+      ui.input.value = saved;
+      autoGrowInput();
+    }
+  }
+
+  function notifySpecChangeUnavailable() {
+    var text = 'Chat is not ready for a spec change request.';
+    if (ui && ui.notice) { notify(text, true); return; }
+    var host = document.getElementById('session') || document.body;
+    if (!host) { return; }
+    var note = host.querySelector('.session-spec-change-unready');
+    if (!note) {
+      note = document.createElement('p');
+      note.className = 'session-notice session-notice-error session-spec-change-unready';
+      note.setAttribute('role', 'status');
+      host.appendChild(note);
+    }
+    note.textContent = text;
+    note.hidden = false;
+  }
+
+  // FR-4603: Board and chat spec-review cards call this instead of an inline textarea.
+  window.dmuxaiSpecChangeRequest = function (opts) {
+    opts = opts || {};
+    if (!ui.input || !ui.specChangeChip) {
+      notifySpecChangeUnavailable();
+      return;
+    }
+    var reviewId = String(opts.review_id || '');
+    if (!reviewId) {
+      notify('Spec review is missing an id.', true);
+      return;
+    }
+    var round = Number(opts.round) || 1;
+    var saved = specChangeMode ? specChangeMode.savedText : ui.input.value;
+    specChangeMode = {
+      review_id: reviewId,
+      round: round,
+      spec_digest: String(opts.spec_digest || ''),
+      label: specChangeLabel(opts, round),
+      scope_all: !!opts.scope_all,
+      savedText: saved,
+      sessionId: session && session.conversation_id ? session.conversation_id : null
+    };
+    ui.input.value = '';
+    autoGrowInput();
+    renderSpecChangeChip();
+    syncComposerPlaceholder();
+    if (typeof window.dmuxaiShowChat === 'function') { window.dmuxaiShowChat(); }
+    try { ui.input.focus(); } catch (err) { /* ignore */ }
+  };
+
+  // A full pending list (Board poll / refresh). A graph-scoped fetch must not use this.
+  window.dmuxaiSpecChangeReviewSync = function (list) {
+    if (!specChangeMode || !Array.isArray(list)) { return; }
+    var id = specChangeMode.review_id;
+    var found = null;
+    for (var i = 0; i < list.length; i++) {
+      if (list[i] && list[i].review_id === id) { found = list[i]; break; }
+    }
+    if (!found || found.status !== 'pending') { exitSpecChangeMode(true); }
+  };
+
+  function appendSpecChangeNotes() {
+    if (!ui.transcript) { return; }
+    var sid = session && session.conversation_id;
+    specChangeNotes.forEach(function (note) {
+      if (sid && note.sessionId && note.sessionId !== sid) { return; }
+      if (ui.transcript.querySelector('li[data-spec-change-note="' + note.id + '"]')) { return; }
+      var li = el('li', 'msg msg-system spec-change-note');
+      li.setAttribute('data-spec-change-note', note.id);
+      li.appendChild(el('span', 'msg-who', 'system'));
+      li.appendChild(el('div', 'msg-text', note.text));
+      ui.transcript.appendChild(li);
+    });
+    if (specChangeNotes.length) {
+      var empty = ui.transcript.querySelector(':scope > li.session-empty');
+      if (empty && empty.parentNode) { empty.parentNode.removeChild(empty); }
+    }
+  }
+
+  function specChangeConfirm(round) {
+    return 'Requested spec changes (round ' + round + '). Waiting for the revised spec.';
+  }
+
+  function submitSpecChangeRequest() {
+    if (promptInFlight) { return; }
+    var mode = specChangeMode;
+    if (!mode || !ui.input) { return; }
+    if (viewOnly) {
+      notify('View-only: start dmuxai --web to decide from the browser.', true);
+      return;
+    }
+    var text = String(ui.input.value || '').trim();
+    if (!text) {
+      notify('Request changes needs feedback.', true);
+      try { ui.input.focus(); } catch (err) { /* ignore */ }
+      return;
+    }
+    promptInFlight = true;
+    if (ui.send) { ui.send.disabled = true; }
+    var headers = authHeaders({ 'Content-Type': 'application/json', 'X-Dmuxai-Human': '1' });
+    var path = '/api/spec-reviews/' + encodeURIComponent(mode.review_id);
+    if (mode.scope_all) { path += '?scope=all'; }
+    var sentSession = session && session.conversation_id;
+    var sentReview = mode.review_id;
+    var round = mode.round || 1;
+    var scopeAll = !!mode.scope_all;
+    fetch(apiUrl(path), {
+      method: 'POST',
+      headers: headers,
+      body: JSON.stringify({ verdict: 'request_changes', spec_digest: mode.spec_digest, text: text }),
+      cache: 'no-store'
+    }).then(function (res) {
+      return res.json().catch(function () { return {}; }).then(function (data) {
+        if (!res.ok) {
+          var msg = (data && data.error) || ('HTTP ' + res.status);
+          if (res.status === 403) {
+            msg = 'Refused (403): decide with a click in the dashboard.';
+          } else if (res.status === 409) {
+            if (scopeAll && /spec changed/i.test(String(msg))) {
+              msg = 'The spec changed since it was shown \u2014 reload to review the new version.';
+            } else if (!scopeAll) {
+              msg = (data && data.error) || 'Spec review changed; reload.';
+            }
+          }
+          notify(msg, true);
+          return;
+        }
+        var sameSession = !sentSession || !session || session.conversation_id === sentSession;
+        // Identity, not only review_id: cancel (X) or a newer mode for another
+        // review must keep its draft. The sent review still confirms below.
+        var sameRequest = specChangeMode === mode && specChangeMode.review_id === sentReview;
+        if (sameRequest) {
+          exitSpecChangeMode(false);
+          if (ui.input) {
+            ui.input.value = '';
+            autoGrowInput();
+          }
+        }
+        if (sameSession) {
+          specChangeNoteSeq += 1;
+          specChangeNotes.push({
+            id: 'spec-change-' + specChangeNoteSeq,
+            text: specChangeConfirm(round),
+            sessionId: sentSession || null
+          });
+          appendSpecChangeNotes();
+          stickToBottom = true;
+          scrollTranscriptToEnd();
+          notify('');
+        }
+        if (typeof boardRefreshList === 'function') { boardRefreshList(); }
+        var graph = lastSnap && lastSnap.graph;
+        if (data && graph && (data.graph_id === graph.id || data.review_id === graph.id)) {
+          specReviewCache.runId = graph.id;
+          specReviewCache.record = data;
+          specReviewCache.fetchedMs = Date.now();
+          renderChatAux();
+        } else {
+          specReviewCache.fetchedMs = 0;
+          if (graph && graph.phase === 'awaiting_spec_review') { refreshSpecReview(graph); }
+        }
+      });
+    }).catch(function (err) {
+      notify(String(err && err.message || err), true);
+    }).then(function () {
+      promptInFlight = false;
+      if (ui.send) { ui.send.disabled = viewOnly; }
+      if (specChangeMode && ui.input) { try { ui.input.focus(); } catch (err2) { /* ignore */ } }
+    });
+  }
+
   function refreshSpecReview(graph) {
     var now = Date.now();
     if (specReviewCache.inFlight) { return; }
@@ -1334,17 +1570,29 @@
     fetch(apiUrl(url), { headers: authHeaders(), cache: 'no-store' })
       .then(function (res) { return res.ok ? res.json() : null; })
       .then(function (body) {
-        var list = (body && Array.isArray(body.reviews)) ? body.reviews : [];
+        if (!body) { return; }
+        var list = Array.isArray(body.reviews) ? body.reviews : [];
         var found = null;
         list.forEach(function (r) {
           if (!found && r && (r.graph_id === graph.id || r.review_id === graph.id)) { found = r; }
         });
         if (!found && list.length === 1) { found = list[0]; }
+        var previous = specReviewCache.record;
         var changed = specReviewCache.runId !== graph.id
           || JSON.stringify(found) !== JSON.stringify(specReviewCache.record);
         specReviewCache.runId = graph.id;
         specReviewCache.record = found;
         specReviewCache.fetchedMs = Date.now();
+        if (specChangeMode) {
+          var id = specChangeMode.review_id;
+          var match = found && found.review_id === id ? found : null;
+          if (match && match.status !== 'pending') {
+            exitSpecChangeMode(true);
+          } else if (!match && previous && previous.review_id === id && previous.status === 'pending'
+              && id === graph.id) {
+            exitSpecChangeMode(true);
+          }
+        }
         if (changed) { renderChatAux(); }
       })
       .catch(function () { /* the next snapshot retries */ })
@@ -1378,6 +1626,9 @@
           else if (res.status === 409) { msg = (data && data.error) || 'Spec review changed; reload.'; }
           notify(msg, true);
           return;
+        }
+        if (specChangeMode && record && specChangeMode.review_id === record.review_id) {
+          exitSpecChangeMode(true);
         }
         specReviewCache.runId = record.graph_id || specReviewCache.runId;
         specReviewCache.record = data;
@@ -1422,24 +1673,6 @@
       li.appendChild(list);
     }
     if (record.status !== 'pending') { return li; }
-    var ta = document.createElement('textarea');
-    ta.className = 'chat-aux-spec-feedback';
-    ta.rows = 2;
-    ta.placeholder = 'Feedback (required for Request changes)';
-    ta.setAttribute('aria-label', 'Spec review feedback');
-    ta.disabled = viewOnly;
-    var draftKey = record.review_id + ':' + round;
-    ta.value = specReviewCache.drafts[draftKey] || '';
-    ta.addEventListener('input', function () { specReviewCache.drafts[draftKey] = ta.value; });
-    if (specReviewCache.focused) {
-      setTimeout(function () {
-        if (document.body.contains(ta)) {
-          ta.focus();
-          ta.selectionStart = ta.selectionEnd = ta.value.length;
-        }
-      }, 0);
-    }
-    li.appendChild(ta);
     var actions = el('div', 'chat-aux-actions');
     [
       ['Approve', 'approve', 'btn-primary'],
@@ -1450,15 +1683,20 @@
       b.type = 'button';
       b.disabled = viewOnly;
       b.addEventListener('click', function () {
-        var text = ta ? ta.value.trim() : '';
         if (spec[1] === 'request_changes') {
-          if (!text) { notify('Type feedback first for Request changes.', true); return; }
-          specReviewAction(record, 'request_changes', text);
+          var name = record.prompt_summary || record.run_id || record.graph_id || record.review_id;
+          window.dmuxaiSpecChangeRequest({
+            review_id: record.review_id,
+            round: round,
+            spec_digest: record.spec_digest || '',
+            label: String(name) + ' \u00b7 round ' + round,
+            scope_all: false
+          });
         } else if (spec[1] === 'reject') {
           if (!window.confirm('Reject the spec? The run will stop without implementing.')) { return; }
-          specReviewAction(record, 'reject', text);
+          specReviewAction(record, 'reject');
         } else {
-          specReviewAction(record, 'approve', text);
+          specReviewAction(record, 'approve');
         }
       });
       actions.appendChild(b);
@@ -1646,7 +1884,6 @@
     var active = document.activeElement;
     var focusKey = active && active.closest && t.contains(active) && active.getAttribute('data-aux-key');
     interviewCache.focused = !!(active && active.classList && active.classList.contains('chat-aux-interview-answer'));
-    specReviewCache.focused = !!(active && active.classList && active.classList.contains('chat-aux-spec-feedback'));
     Array.prototype.slice.call(t.querySelectorAll(':scope > li.chat-aux')).forEach(function (n) { t.removeChild(n); });
     Array.prototype.slice.call(t.querySelectorAll(':scope > li.msg-activity-grouped')).forEach(function (n) {
       n.hidden = false;
@@ -1725,6 +1962,7 @@
     }
     suppressStick = false;
     syncComposerPlaceholder();
+    appendSpecChangeNotes();
     if (focusKey) {
       var again = t.querySelector('button[data-aux-key="' + String(focusKey).replace(/["\\]/g, '\\$&') + '"]');
       if (again) { again.focus(); }
@@ -2393,6 +2631,10 @@
   }
 
   function submitPrompt() {
+    if (specChangeMode) {
+      submitSpecChangeRequest();
+      return;
+    }
     if (promptInFlight || viewOnly) { return; }
     var text = ui.input.value;
     if (!text.trim()) { return; }
@@ -2735,6 +2977,25 @@
 
   function renderTranscript() {
     reconcilePendingEchoes();
+    if (specChangeMode && session && session.conversation_id) {
+      var nextConversation = session.conversation_id;
+      var conversationChanged = conversationShown !== null && conversationShown !== nextConversation;
+      var boundToOther = !!specChangeMode.sessionId && specChangeMode.sessionId !== nextConversation;
+      // Also when sessionId was never set: a shown conversation change still ends the mode.
+      if (conversationChanged || boundToOther) {
+        specChangeMode.savedText = '';
+        exitSpecChangeMode(false);
+        if (ui.input) {
+          ui.input.value = '';
+          autoGrowInput();
+        }
+        specChangeNotes = specChangeNotes.filter(function (n) {
+          return n.sessionId === nextConversation;
+        });
+      } else if (!specChangeMode.sessionId) {
+        specChangeMode.sessionId = nextConversation;
+      }
+    }
     if (conversationShown !== session.conversation_id) {
       conversationShown = session.conversation_id;
       ui.transcript.textContent = '';
@@ -3463,6 +3724,7 @@
       return { value: c.name, label: c.name, hint: c.description, parity: PARITY_IDS[c.name] };
     });
     showOverlay('Commands', entries, function (v, args) {
+      if (refusePromptDuringSpecChange()) { return; }
       if (fromSlash && args) {
         sendPrompt(v + ' ' + args);
         return;

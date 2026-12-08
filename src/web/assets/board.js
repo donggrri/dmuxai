@@ -516,6 +516,9 @@ function boardPollSpecReviews() {
     var next = (data && data.reviews) ? data.reviews : [];
     var changed = boardSpecReviewSig(next) !== prev;
     boardSpecReviews = next;
+    if (typeof window.dmuxaiSpecChangeReviewSync === 'function') {
+      window.dmuxaiSpecChangeReviewSync(boardSpecReviews);
+    }
     boardUpdateBadge();
     if (boardUiOpen && changed) { boardRenderList(); }
   }).catch(function () {
@@ -652,26 +655,19 @@ function boardShowReviewCardNotice(card, text) {
 function boardSpecReviewCardDecide(card, record, verdict) {
   var body = { verdict: verdict, spec_digest: record.spec_digest || '' };
   if (verdict === 'request_changes') {
-    var input = card.querySelector('.board-spec-card-feedback');
-    if (!input) {
-      input = document.createElement('textarea');
-      input.className = 'board-spec-feedback board-spec-card-feedback';
-      input.rows = 2;
-      input.placeholder = 'Feedback (required for Request changes)';
-      input.setAttribute('aria-label', 'Spec review feedback');
-      var actions = card.querySelector('.board-decision-actions');
-      if (actions) { card.insertBefore(input, actions); }
-      else { card.appendChild(input); }
-      try { input.focus(); } catch (err) { /* ignore */ }
+    if (typeof window.dmuxaiSpecChangeRequest !== 'function') {
+      boardShowReviewCardNotice(card, 'Chat is not ready for a spec change request.');
       return;
     }
-    var text = input.value.trim();
-    if (!text) {
-      boardShowReviewCardNotice(card, 'Request changes needs feedback.');
-      try { input.focus(); } catch (err2) { /* ignore */ }
-      return;
-    }
-    body.text = text;
+    var name = record.prompt_summary || record.run_id || record.graph_id || record.review_id;
+    window.dmuxaiSpecChangeRequest({
+      review_id: record.review_id,
+      round: record.round || 1,
+      spec_digest: record.spec_digest || '',
+      label: String(name) + ' \u00b7 round ' + (record.round || 1),
+      scope_all: true
+    });
+    return;
   }
   boardFetchJson(
     'POST',
@@ -1053,6 +1049,9 @@ function boardRenderList() {
 function boardRefreshList() {
   var reviewsReady = boardFetchJson('GET', '/api/spec-reviews?scope=all').then(function (data) {
     boardSpecReviews = (data && data.reviews) ? data.reviews : [];
+    if (typeof window.dmuxaiSpecChangeReviewSync === 'function') {
+      window.dmuxaiSpecChangeReviewSync(boardSpecReviews);
+    }
   }).catch(function () {
     /* A failed review list must not blank the board. */
   });

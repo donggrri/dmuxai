@@ -1475,6 +1475,8 @@ mod tests {
             by: None,
             feedback: None,
             decided_ms: None,
+            owner_pid: None,
+            owner_pid_start_time: None,
         }
     }
 
