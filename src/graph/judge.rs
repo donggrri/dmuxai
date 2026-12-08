@@ -96,6 +96,113 @@ pub fn is_trivial_prompt(text: &str) -> bool {
     trimmed.split_whitespace().count() <= 3 && trimmed.chars().count() <= 40
 }
 
+/// True when the user text is a question or a read-only request with no write
+/// verb (FR-4680, parent FR-3507). A question stays read intent even when it
+/// mentions a write verb (D-4681). This does not change turn policy.
+pub fn is_read_intent_prompt(text: &str) -> bool {
+    if is_question_prompt(text) {
+        return true;
+    }
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    read_intent_opener(&lower, trimmed) && !prompt_has_write_verb(&lower)
+}
+
+fn read_intent_opener(lower: &str, trimmed: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "can you explain",
+        "could you explain",
+        "show me",
+        "tell me",
+        "explain",
+        "summarize",
+        "summarise",
+        "describe",
+        "what's",
+        "list",
+        "can ",
+        "could ",
+        "do ",
+        "did ",
+        "should ",
+    ];
+    if PREFIXES.iter().any(|prefix| lower.starts_with(prefix)) {
+        return true;
+    }
+    const KOREAN: &[&str] = &[
+        "설명",
+        "요약",
+        "알려",
+        "뭐야",
+        "뭐지",
+        "무엇",
+        "어떻게",
+        "왜",
+    ];
+    KOREAN.iter().any(|needle| trimmed.contains(needle))
+}
+
+/// Case-insensitive write-verb check used by [`is_read_intent_prompt`] and the
+/// trivial-prompt spec-first exemption (D-4683). `add` is an ASCII whole word,
+/// and it does not count when followed by whitespace and `function`.
+pub fn prompt_has_write_verb(text: &str) -> bool {
+    let lower = text.trim().to_ascii_lowercase();
+    const VERBS: &[&str] = &[
+        "write",
+        "create",
+        "fix",
+        "implement",
+        "edit",
+        "change",
+        "update",
+        "refactor",
+        "delete",
+        "remove",
+        "rename",
+        "save",
+        "generate",
+        "수정",
+        "구현",
+        "추가",
+        "고쳐",
+        "고치",
+        "만들",
+        "삭제",
+        "저장",
+        "작성",
+        "바꿔",
+        "변경",
+    ];
+    VERBS.iter().any(|verb| lower.contains(verb)) || add_word_is_write_verb(&lower)
+}
+
+fn add_word_is_write_verb(lower: &str) -> bool {
+    let bytes = lower.as_bytes();
+    for (index, _) in lower.match_indices("add") {
+        let before_ok = index == 0 || !bytes[index - 1].is_ascii_alphabetic();
+        let after = index + 3;
+        let after_ok = after == bytes.len() || !bytes[after].is_ascii_alphabetic();
+        if !before_ok || !after_ok {
+            continue;
+        }
+        let rest = lower[after..].trim_start();
+        if let Some(tail) = rest.strip_prefix("function") {
+            let bounded = tail
+                .as_bytes()
+                .first()
+                .is_none_or(|byte| !byte.is_ascii_alphabetic());
+            if bounded {
+                continue;
+            }
+        }
+        return true;
+    }
+    false
+}
+
 /// Why the judge result was discarded and the heuristic ran.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -394,5 +501,60 @@ DATA-nonce1>>>>
         assert!(is_question_prompt("괜찮을까"));
         assert!(!is_question_prompt("fix the typo"));
         assert!(!is_question_prompt("implement the feature"));
+    }
+
+    // TC-4680 / FR-4680: read-intent prompts, including Korean, and write-verb negatives.
+    #[test]
+    fn tc_4680_read_intent_prompt_positives_and_negatives() {
+        for prompt in [
+            "What is this?",
+            "how does it work",
+            "이거 뭐야?",
+            "괜찮을까",
+            "why should I fix this?",
+            "explain calc.py",
+            "summarize this repo",
+            "summarise the diff",
+            "describe the module",
+            "show me the files",
+            "tell me about main",
+            "list the tests",
+            "what's going on",
+            "can you explain this",
+            "could you explain this",
+            "can this wait",
+            "could this wait",
+            "do we know",
+            "did it land",
+            "should we know",
+            "이 코드 설명해줘",
+            "핵심만 요약해줘",
+            "사용법 알려줘",
+            "이게 뭐야",
+            "이거 뭐지",
+            "이것은 무엇",
+            "어떻게 동작해",
+            "왜 그래",
+            "summarize how the add function works",
+            "explain the address",
+        ] {
+            assert!(is_read_intent_prompt(prompt), "{prompt}");
+        }
+
+        for prompt in [
+            "summarize this repo into docs/summary.md and save it",
+            "explain and fix the bug",
+            "list files then delete tmp",
+            "explain and add tests",
+            "implement x",
+            "fix the typo",
+            "hi",
+            "안녕하세요",
+            "",
+            "   ",
+            "요약하고 수정해",
+        ] {
+            assert!(!is_read_intent_prompt(prompt), "{prompt}");
+        }
     }
 }
