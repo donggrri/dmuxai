@@ -3663,6 +3663,7 @@
     '/compact': function () { askText('Focus (optional)', function (t) { sendPrompt(t ? '/compact ' + t : '/compact'); }); },
     '/plan': function () { askText('Prompt (plan first, then approve)', function (t) { if (t) { sendPrompt('/plan ' + t); } }, true); },
     '/direct': function () { askText('Prompt (runs without planning)', function (t) { if (t) { sendPrompt('/direct ' + t); } }, true); },
+    '/debug': function () { askText('Describe the bug (reproduce, root cause, fix, verify)', function (t) { if (t) { sendPrompt('/debug ' + t); } }, true); },
     '/share': function () { openShare(); },
     '/image': function () { askText('Image path in the workspace', function (t) { if (t) { sendPrompt('/image ' + t); } }, true); },
     '/details': function () { command({ command: 'toggle_details' }); },
@@ -3695,7 +3696,7 @@
   var PARITY_IDS = {
     '/agent': 'agent', '/mode': 'mode', '/effort': 'effort', '/status': 'status', '/quit': 'quit',
     '/new': 'new', '/conversations': 'conversations', '/resume': 'resume', '/summarize': 'summarize',
-    '/compact': 'compact', '/plan': 'route', '/direct': 'route', '/share': 'share', '/image': 'image', '/details': 'details', '/graph': 'graph',
+    '/compact': 'compact', '/plan': 'route', '/direct': 'route', '/debug': 'debug', '/share': 'share', '/image': 'image', '/details': 'details', '/graph': 'graph',
     '/remember': 'remember', '/memory': 'memory', '/skills': 'skills'
   };
 
