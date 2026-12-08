@@ -3617,9 +3617,9 @@ mod tests {
         }
     }
 
-    // TC-4583 / UX-4580: Board lists pending spec reviews, including orphans.
+    // TC-4603 / UX-4600: Board lists pending spec reviews, including orphans.
     #[test]
-    fn tc_4583_board_orphan_spec_review_assets() {
+    fn tc_4603_board_orphan_spec_review_assets() {
         assert!(BOARD_JS.contains("'/api/spec-reviews?scope=all'"));
         assert!(BOARD_JS.contains("'/api/spec-reviews/'"));
         assert!(BOARD_JS.contains("'Orphaned'"));

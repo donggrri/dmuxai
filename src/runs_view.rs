@@ -128,7 +128,7 @@ fn proc_alive(pid: u32) -> bool {
 }
 
 /// `true` when a running manifest's pid is gone or reused (Linux).
-/// Inactive manifests and unknown liveness are `false` (FR-4580).
+/// Inactive manifests and unknown liveness are `false` (FR-4600).
 pub fn manifest_process_dead(manifest: &RunManifest) -> bool {
     run_process_liveness(manifest) == ProcessLiveness::Dead
 }

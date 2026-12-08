@@ -4309,12 +4309,12 @@ with sync_playwright() as p:
     assert_eq!(conf["hasHint"].as_bool(), Some(false), "{result}");
 }
 
-// SPEC-spec-review-gate UX-4580 / TC-4583: Board lists a live and an orphaned
+// SPEC-spec-review-gate UX-4600 / TC-4603: Board lists a live and an orphaned
 // spec review from another workspace, and Dismiss cancels the orphan.
 // The nav badge counts a live review while the Board view stays closed.
 #[test]
 #[ignore = "needs Chrome and playwright; run with --ignored"]
-fn tc_4583_board_lists_orphan_spec_reviews() {
+fn tc_4603_board_lists_orphan_spec_reviews() {
     let Some((chrome, python)) = prepare() else {
         return;
     };

@@ -143,10 +143,10 @@ pub struct SpecReviewRecord {
     pub feedback: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decided_ms: Option<u64>,
-    /// Process that opened this pending review (FR-4580). Absent on older records.
+    /// Process that opened this pending review (FR-4600). Absent on older records.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_pid: Option<u32>,
-    /// Linux `/proc/<pid>/stat` start time of [`Self::owner_pid`] (FR-4580).
+    /// Linux `/proc/<pid>/stat` start time of [`Self::owner_pid`] (FR-4600).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_pid_start_time: Option<u64>,
 }
@@ -588,7 +588,7 @@ impl SpecReviewStore {
         })
     }
 
-    /// Cancels a pending review whose run is gone (FR-4582). `by` must be `owner`.
+    /// Cancels a pending review whose run is gone (FR-4602). `by` must be `owner`.
     /// A review that may still be live is left pending.
     pub fn dismiss(&self, id: &str, by: &str) -> Result<SpecReviewRecord, ReviewError> {
         self.record_path(id)?;
@@ -626,7 +626,7 @@ enum JournalOrphan {
     Gone(String),
 }
 
-/// Why a pending review's run is gone (FR-4580). `None` means treat it as live.
+/// Why a pending review's run is gone (FR-4600). `None` means treat it as live.
 /// Readers never write the record. Only `pending` records can be orphaned.
 pub fn orphan_reason(record: &SpecReviewRecord) -> Option<String> {
     let runs_dir = crate::run_journal::repo_runs_dir(Path::new(&record.workspace)).ok();
@@ -2438,9 +2438,9 @@ mod tests {
         super::save_run(workspace, &run).unwrap();
     }
 
-    // TC-4580 / FR-4580: a live owner process is not an orphan.
+    // TC-4600 / FR-4600: a live owner process is not an orphan.
     #[test]
-    fn tc_4580_orphan_reason_own_pid_matching_start_is_live() {
+    fn tc_4600_orphan_reason_own_pid_matching_start_is_live() {
         let (pid, start) = own_start();
         let mut record = sample_review("live-owner");
         record.owner_pid = Some(pid);
@@ -2448,9 +2448,9 @@ mod tests {
         assert_eq!(orphan_reason(&record), None);
     }
 
-    // TC-4580 / FR-4580: a reused pid (start time differs) is gone.
+    // TC-4600 / FR-4600: a reused pid (start time differs) is gone.
     #[test]
-    fn tc_4580_orphan_reason_own_pid_wrong_start_time() {
+    fn tc_4600_orphan_reason_own_pid_wrong_start_time() {
         let (pid, start) = own_start();
         let mut record = sample_review("stale-owner");
         record.owner_pid = Some(pid);
@@ -2461,9 +2461,9 @@ mod tests {
         );
     }
 
-    // TC-4580 / FR-4580: no owner, terminal journal manifest.
+    // TC-4600 / FR-4600: no owner, terminal journal manifest.
     #[test]
-    fn tc_4580_orphan_reason_terminal_journal_manifest() {
+    fn tc_4600_orphan_reason_terminal_journal_manifest() {
         let dir = tempfile::tempdir().unwrap();
         let id = "0123456789abcdef";
         let manifest = journal_manifest(id, "completed", None, None);
@@ -2478,9 +2478,9 @@ mod tests {
         );
     }
 
-    // TC-4580 / FR-4580: no owner, active manifest whose pid is dead.
+    // TC-4600 / FR-4600: no owner, active manifest whose pid is dead.
     #[test]
-    fn tc_4580_orphan_reason_active_manifest_dead_pid() {
+    fn tc_4600_orphan_reason_active_manifest_dead_pid() {
         let dir = tempfile::tempdir().unwrap();
         let id = "abcdef0123456789";
         let manifest = journal_manifest(id, "running", Some(exited_pid()), Some(u64::MAX));
@@ -2495,9 +2495,9 @@ mod tests {
         );
     }
 
-    // TC-4580 / FR-4580: nothing proves the run is gone.
+    // TC-4600 / FR-4600: nothing proves the run is gone.
     #[test]
-    fn tc_4580_orphan_reason_no_signal() {
+    fn tc_4600_orphan_reason_no_signal() {
         let ws = tempfile::tempdir().unwrap();
         let mut record = sample_review("no-signal");
         record.workspace = ws.path().to_string_lossy().into_owned();
@@ -2505,9 +2505,9 @@ mod tests {
         assert_eq!(orphan_reason(&record), None);
     }
 
-    // TC-4580 / FR-4580: a stored graph in a terminal phase, with no owner or journal.
+    // TC-4600 / FR-4600: a stored graph in a terminal phase, with no owner or journal.
     #[test]
-    fn tc_4580_orphan_reason_graph_cancelled() {
+    fn tc_4600_orphan_reason_graph_cancelled() {
         let ws = tempfile::tempdir().unwrap();
         let id = "g-cancelled";
         write_graph(ws.path(), id, GraphRunPhase::Cancelled);
@@ -2520,9 +2520,9 @@ mod tests {
         );
     }
 
-    // TC-4580 / FR-4580: a graph still waiting for review is live.
+    // TC-4600 / FR-4600: a graph still waiting for review is live.
     #[test]
-    fn tc_4580_orphan_reason_graph_awaiting_spec_review() {
+    fn tc_4600_orphan_reason_graph_awaiting_spec_review() {
         let ws = tempfile::tempdir().unwrap();
         let id = "g-waiting";
         write_graph(ws.path(), id, GraphRunPhase::AwaitingSpecReview);
@@ -2532,9 +2532,9 @@ mod tests {
         assert_eq!(orphan_reason(&record), None);
     }
 
-    // TC-4580 / FR-4580: decided records are never orphans, even with a dead owner.
+    // TC-4600 / FR-4600: decided records are never orphans, even with a dead owner.
     #[test]
-    fn tc_4580_orphan_reason_non_pending() {
+    fn tc_4600_orphan_reason_non_pending() {
         let (pid, start) = own_start();
         let mut record = sample_review("already-approved");
         record.status = ReviewStatus::Approved;
@@ -2543,9 +2543,9 @@ mod tests {
         assert_eq!(orphan_reason(&record), None);
     }
 
-    // TC-4580 / FR-4582: dismiss cancels an orphan and leaves a live review pending.
+    // TC-4600 / FR-4602: dismiss cancels an orphan and leaves a live review pending.
     #[test]
-    fn tc_4580_dismiss_orphan_cancels_and_live_conflicts() {
+    fn tc_4600_dismiss_orphan_cancels_and_live_conflicts() {
         let dir = tempfile::tempdir().unwrap();
         let store = SpecReviewStore::new(dir.path());
         let (pid, start) = own_start();
@@ -2581,9 +2581,9 @@ mod tests {
         assert!(stored.verdict.is_none());
     }
 
-    // TC-4580 / FR-4582: only the owner actor may dismiss.
+    // TC-4600 / FR-4602: only the owner actor may dismiss.
     #[test]
-    fn tc_4580_dismiss_non_owner_forbidden() {
+    fn tc_4600_dismiss_non_owner_forbidden() {
         let dir = tempfile::tempdir().unwrap();
         let store = SpecReviewStore::new(dir.path());
         let (pid, start) = own_start();

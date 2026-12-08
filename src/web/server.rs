@@ -11340,10 +11340,10 @@ esac
         }
     }
 
-    // TC-4581 / FR-4581, FR-4342: default list stays workspace-scoped; scope=all
+    // TC-4601 / FR-4601, FR-4342: default list stays workspace-scoped; scope=all
     // lists every pending review and flags orphans, without spec file content.
     #[tokio::test]
-    async fn tc_4581_spec_reviews_scope_all_lists_orphans() {
+    async fn tc_4601_spec_reviews_scope_all_lists_orphans() {
         use crate::graph::spec_review::SpecReviewStore;
 
         let tmp = tempfile::tempdir().unwrap();
@@ -11440,10 +11440,10 @@ esac
         assert!(orphan_row.get("content").is_none());
     }
 
-    // TC-4582 / FR-4582, FR-3708: scope=all decides another workspace; orphans
+    // TC-4602 / FR-4602, FR-3708: scope=all decides another workspace; orphans
     // cannot be approved, dismiss cancels them, reject still works.
     #[tokio::test]
-    async fn tc_4582_spec_review_scope_all_decide_and_dismiss() {
+    async fn tc_4602_spec_review_scope_all_decide_and_dismiss() {
         use crate::board::{AddItemRequest, BoardSpecReview, BoardStore, Kind, Lane};
         use crate::graph::spec_review::{ReviewStatus, SpecReviewStore};
 

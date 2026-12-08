@@ -507,7 +507,7 @@ function boardSpecReviewSig(reviews) {
   return parts.join('\n');
 }
 
-/* UX-4580: one poll so the nav badge updates while the Board view is closed. */
+/* UX-4600: one poll so the nav badge updates while the Board view is closed. */
 function boardPollSpecReviews() {
   if (document.hidden || boardSpecPollBusy) { return; }
   boardSpecPollBusy = true;
@@ -820,7 +820,7 @@ function boardRenderMyDecisions(container, items) {
     card.appendChild(actions);
     row.appendChild(card);
   }
-  /* UX-4580: empty only when there is no board decision and no review card. */
+  /* UX-4600: empty only when there is no board decision and no review card. */
   var pendingReviews = boardPendingSpecReviews(items);
   for (var ri = 0; ri < pendingReviews.length; ri++) {
     any = true;
