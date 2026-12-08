@@ -114,6 +114,10 @@ pub struct ServerConfig {
     pub token_required: bool,
     pub trust_wsl_host: bool,
     pub discovery_mode: String,
+    /// Opt-in for the waiting-decision scan (FR-4572). Default false.
+    /// Only the real `dmuxai --web` launch sets this. Tests and `serve` leave
+    /// it false so `start_server` does not read the process user config.
+    pub waiting_alert_loop: bool,
     pub max_workspaces: usize,
     pub peer_source: Option<Arc<dyn LocalPeerSource>>,
     pub services: DashboardServices,
@@ -132,12 +136,19 @@ impl ServerConfig {
             token_required: true,
             trust_wsl_host: false,
             discovery_mode: "web".to_owned(),
+            waiting_alert_loop: false,
             max_workspaces: crate::web::directory::DEFAULT_MAX_WORKSPACES,
             peer_source: None,
             services,
             workspace_opener: None,
             workspace_closer: None,
         }
+    }
+
+    /// Opt in to the waiting-decision scan. Only the real `dmuxai --web`
+    /// launch (`attach_web_dashboard`) calls this.
+    pub fn enable_waiting_alert_loop(&mut self) {
+        self.waiting_alert_loop = true;
     }
 }
 
@@ -177,6 +188,7 @@ pub struct DashboardServer {
     pub warning: Option<String>,
     workspaces: Arc<WorkspaceDirectory>,
     handle: tokio::task::JoinHandle<()>,
+    waiting_alert: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl DashboardServer {
@@ -184,13 +196,24 @@ impl DashboardServer {
         self.workspaces.clone()
     }
 
+    /// True when this server spawned the waiting-decision loop (FR-4572).
+    pub fn waiting_alert_loop_started(&self) -> bool {
+        self.waiting_alert.is_some()
+    }
+
     pub fn abort(&self) {
         self.handle.abort();
+        if let Some(task) = &self.waiting_alert {
+            task.abort();
+        }
     }
 
     pub async fn stop(self) {
-        self.handle.abort();
+        self.abort();
         let _ = self.handle.await;
+        if let Some(task) = self.waiting_alert {
+            let _ = task.await;
+        }
     }
 }
 
@@ -3153,6 +3176,12 @@ pub async fn start_server(
         });
     }
 
+    let waiting_alert = if config.waiting_alert_loop {
+        crate::board::waiting_alert::spawn_waiting_alert_loop(&config.discovery_mode)
+    } else {
+        None
+    };
+
     let handle = tokio::spawn(async move {
         if let Some((wsl_listener, wsl_make)) = wsl_listener {
             let wsl_serve = tokio::spawn(async move {
@@ -3172,6 +3201,7 @@ pub async fn start_server(
         warning,
         workspaces,
         handle,
+        waiting_alert,
     })
 }
 
@@ -3244,6 +3274,82 @@ mod tests {
         ));
     }
 
+    fn source_item<'a>(src: &'a str, signature: &str) -> &'a str {
+        let start = src
+            .find(signature)
+            .unwrap_or_else(|| panic!("missing {signature}"));
+        let rest = &src[start..];
+        let markers = [
+            "\nasync fn ",
+            "\nfn ",
+            "\nstruct ",
+            "\nenum ",
+            "\nimpl ",
+            "\ntrait ",
+        ];
+        let end = markers
+            .iter()
+            .filter_map(|marker| rest[1..].find(marker).map(|index| index + 1))
+            .min()
+            .unwrap_or(rest.len());
+        &rest[..end]
+    }
+
+    // TC-4572 / FR-4572: default start_server does not scan; only --web opts in.
+    #[tokio::test]
+    async fn tc_4572_default_start_server_does_not_spawn_waiting_alert_loop() {
+        let config = ServerConfig::for_tests(
+            IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            0,
+            "tok".to_owned(),
+            DashboardServices::default(),
+        );
+        assert_eq!(config.discovery_mode, "web");
+        assert!(!config.waiting_alert_loop);
+        let server = start_server(config, test_hub()).await.unwrap();
+        assert!(!server.waiting_alert_loop_started());
+        server.abort();
+    }
+
+    // TC-4572 / FR-4572: the real web launch enables the loop; serve does not.
+    #[tokio::test]
+    async fn tc_4572_web_launch_opt_in_spawns_waiting_alert_loop() {
+        let main = include_str!("../main.rs");
+        let web = source_item(main, "async fn attach_web_dashboard");
+        let serve = source_item(main, "async fn run_serve");
+        assert!(
+            web.contains("enable_waiting_alert_loop()"),
+            "dmuxai --web must opt in"
+        );
+        assert!(
+            !serve.contains("enable_waiting_alert_loop()"),
+            "serve must not opt in"
+        );
+
+        let mut config = ServerConfig::for_tests(
+            IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            0,
+            "tok".to_owned(),
+            DashboardServices::default(),
+        );
+        config.enable_waiting_alert_loop();
+        let server = start_server(config, test_hub()).await.unwrap();
+        assert!(server.waiting_alert_loop_started());
+
+        let mut serve_config = ServerConfig::for_tests(
+            IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            0,
+            "tok".to_owned(),
+            DashboardServices::default(),
+        );
+        serve_config.discovery_mode = "serve".to_owned();
+        serve_config.enable_waiting_alert_loop();
+        let serve_server = start_server(serve_config, test_hub()).await.unwrap();
+        assert!(!serve_server.waiting_alert_loop_started());
+        server.abort();
+        serve_server.abort();
+    }
+
     // TC-2960 / FR-2960 (listener plan from mocked /proc data, no bind)
     #[test]
     fn tc_2960_wsl_extra_listener_access_from_mocked_nat_source() {
@@ -3304,6 +3410,7 @@ mod tests {
             token_required: false,
             trust_wsl_host: true,
             discovery_mode: "web".to_owned(),
+            waiting_alert_loop: false,
             max_workspaces: crate::web::directory::DEFAULT_MAX_WORKSPACES,
             peer_source: Some(mock.clone()),
             services: DashboardServices::default(),
@@ -3342,6 +3449,7 @@ mod tests {
             token_required: false,
             trust_wsl_host: true,
             discovery_mode: "web".to_owned(),
+            waiting_alert_loop: false,
             max_workspaces: crate::web::directory::DEFAULT_MAX_WORKSPACES,
             peer_source: Some(bind_mock),
             services: DashboardServices::default(),

@@ -8,6 +8,7 @@ mod rules;
 pub mod runner;
 pub mod session;
 mod store;
+pub mod waiting_alert;
 
 pub use mcp::invoke as mcp_invoke;
 pub use notify::{

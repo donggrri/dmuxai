@@ -106,6 +106,15 @@ pub struct BoardNotifyEvent {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub questions: Vec<serde_json::Value>,
     pub at_ms: u64,
+    /// FR-4575: whole minutes the item or round had already waited.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub waited_minutes: Option<u64>,
+    /// FR-4575: masked question or summary, at most 240 characters.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub excerpt: Option<String>,
+    /// FR-4575: dashboard-relative path, never a URL or token.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dashboard_path: Option<String>,
 }
 
 impl BoardNotifyEvent {
@@ -145,6 +154,9 @@ impl BoardNotifyEvent {
             hint: None,
             questions: Vec::new(),
             at_ms,
+            waited_minutes: None,
+            excerpt: None,
+            dashboard_path: None,
         }
     }
 
@@ -338,7 +350,10 @@ pub fn notify_interview_event(
 
 pub const SPEC_PATHS_MAX: usize = 20;
 
-fn workspace_relative_spec_paths(workspace: &Path, spec_paths: &[String]) -> Vec<String> {
+pub(crate) fn workspace_relative_spec_paths(
+    workspace: &Path,
+    spec_paths: &[String],
+) -> Vec<String> {
     let root = std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
     let mut out: Vec<String> = Vec::new();
     for raw in spec_paths {
@@ -476,6 +491,19 @@ fn spawn_notify_delivery(
                 }
             });
         });
+}
+
+/// Deliver one `waiting_decision` payload on the board notify path (FR-4576).
+pub(crate) fn spawn_waiting_decision(
+    board_base: &Path,
+    item: &BoardItem,
+    payload: &BoardNotifyEvent,
+    settings: &BoardSettings,
+) {
+    if !settings.has_notify_target() || !settings.allows_event("waiting_decision") {
+        return;
+    }
+    spawn_notify_delivery(board_base, item, payload.at_ms, payload, settings);
 }
 
 #[cfg(test)]

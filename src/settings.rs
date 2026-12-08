@@ -138,7 +138,86 @@ pub const VALID_BOARD_NOTIFY_EVENTS: &[&str] = &[
     SPEC_REVIEW_NOTIFY_ALIAS,
     "interview_requested",
     "interview_confirmed",
+    "waiting_decision",
 ];
+
+/// Default `[board] waiting_alert_minutes` (SPEC-board-waiting-alert FR-4570).
+pub const WAITING_ALERT_MINUTES_DEFAULT: u64 = 10;
+/// Inclusive maximum, 7 days (FR-4570, OQ-4573).
+pub const WAITING_ALERT_MINUTES_MAX: u64 = 7 * 24 * 60;
+
+/// Raw `[board] waiting_alert_minutes` before default and clamp (FR-4570).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WaitingAlertMinutes {
+    #[default]
+    Unset,
+    Integer(i64),
+    Invalid,
+}
+
+impl<'de> Deserialize<'de> for WaitingAlertMinutes {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visit;
+        impl<'de> serde::de::Visitor<'de> for Visit {
+            type Value = WaitingAlertMinutes;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("an integer minute count")
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<Self::Value, E> {
+                Ok(WaitingAlertMinutes::Integer(value))
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Self::Value, E> {
+                if value > i64::MAX as u64 {
+                    Ok(WaitingAlertMinutes::Invalid)
+                } else {
+                    Ok(WaitingAlertMinutes::Integer(value as i64))
+                }
+            }
+
+            fn visit_bool<E: serde::de::Error>(self, _value: bool) -> Result<Self::Value, E> {
+                Ok(WaitingAlertMinutes::Invalid)
+            }
+
+            fn visit_f64<E: serde::de::Error>(self, _value: f64) -> Result<Self::Value, E> {
+                Ok(WaitingAlertMinutes::Invalid)
+            }
+
+            fn visit_str<E: serde::de::Error>(self, _value: &str) -> Result<Self::Value, E> {
+                Ok(WaitingAlertMinutes::Invalid)
+            }
+
+            fn visit_string<E: serde::de::Error>(self, _value: String) -> Result<Self::Value, E> {
+                Ok(WaitingAlertMinutes::Invalid)
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(WaitingAlertMinutes::Invalid)
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(WaitingAlertMinutes::Invalid)
+            }
+        }
+        deserializer.deserialize_any(Visit)
+    }
+}
 
 /// Former name of the pending spec review notification (SPEC-spec-review-gate
 /// FR-3711); still accepted in `[board] notify_events` and allows
@@ -180,6 +259,9 @@ pub struct BoardSettings {
     pub notify_events: Option<Vec<String>>,
     #[serde(default = "default_board_true")]
     pub auto_run_on_approve: bool,
+    /// Minutes a decision or interview answer may wait before `waiting_decision` (FR-4570).
+    #[serde(default)]
+    pub waiting_alert_minutes: WaitingAlertMinutes,
     #[serde(flatten)]
     pub extra: BTreeMap<String, UnknownBoardKey>,
 }
@@ -193,6 +275,7 @@ impl Default for BoardSettings {
             notify_webhook_secret_env: None,
             notify_events: None,
             auto_run_on_approve: true,
+            waiting_alert_minutes: WaitingAlertMinutes::Unset,
             extra: BTreeMap::new(),
         }
     }
@@ -314,7 +397,44 @@ impl BoardSettings {
                 }
             }
         }
+        if let Some(warning) = self.waiting_alert_warning() {
+            warnings.push(warning);
+        }
         warnings
+    }
+
+    /// Effective wait before a `waiting_decision` alert. `0` disables the scan (FR-4570).
+    pub fn resolved_waiting_alert_minutes(&self) -> u64 {
+        match self.waiting_alert_minutes {
+            WaitingAlertMinutes::Unset | WaitingAlertMinutes::Invalid => {
+                WAITING_ALERT_MINUTES_DEFAULT
+            }
+            WaitingAlertMinutes::Integer(0) => 0,
+            WaitingAlertMinutes::Integer(n) if n < 0 => WAITING_ALERT_MINUTES_DEFAULT,
+            WaitingAlertMinutes::Integer(n) => (n as u64).min(WAITING_ALERT_MINUTES_MAX),
+        }
+    }
+
+    fn waiting_alert_warning(&self) -> Option<String> {
+        match self.waiting_alert_minutes {
+            WaitingAlertMinutes::Unset => None,
+            WaitingAlertMinutes::Integer(n)
+                if (0..=WAITING_ALERT_MINUTES_MAX as i64).contains(&n) =>
+            {
+                None
+            }
+            WaitingAlertMinutes::Integer(n) if n > WAITING_ALERT_MINUTES_MAX as i64 => {
+                Some(format!(
+                    "waiting_alert_minutes {n} is above {WAITING_ALERT_MINUTES_MAX}; clamped to {WAITING_ALERT_MINUTES_MAX}"
+                ))
+            }
+            WaitingAlertMinutes::Integer(n) => Some(format!(
+                "waiting_alert_minutes {n} is invalid; using {WAITING_ALERT_MINUTES_DEFAULT}"
+            )),
+            WaitingAlertMinutes::Invalid => Some(format!(
+                "waiting_alert_minutes is invalid; using {WAITING_ALERT_MINUTES_DEFAULT}"
+            )),
+        }
     }
 
     pub fn planner_agent_and_model(&self) -> (Option<String>, Option<String>) {
@@ -7783,6 +7903,7 @@ notify_webhook_url = "ftp://bad"
             notify_webhook_secret_env: None,
             notify_events: Some(vec!["bogus".to_owned()]),
             auto_run_on_approve: true,
+            waiting_alert_minutes: WaitingAlertMinutes::Unset,
             extra: BTreeMap::new(),
         };
         let warnings = bad_board.validate();
@@ -7868,6 +7989,148 @@ notify_webhook_url = "ftp://bad"
         assert!(legacy.validate().is_empty());
         assert!(legacy.allows_event("spec_review_requested"));
         assert!(!legacy.allows_event("run_started"));
+    }
+
+    // TC-4570 / FR-4570, FR-4571: waiting_alert_minutes default, clamp, and
+    // waiting_decision in notify_events. Workspace [board] is ignored.
+    #[test]
+    fn tc_4570_waiting_alert_minutes_parse_default_and_clamp() {
+        let dir = tempfile::tempdir().unwrap();
+        let user_cfg = dir.path().join("user.toml");
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(
+            ws.join("dmuxai.toml"),
+            "[board]\nwaiting_alert_minutes = 99\nnotify_command = [\"workspace-must-not-win\"]\n",
+        )
+        .unwrap();
+
+        let load = |body: &str| {
+            std::fs::write(&user_cfg, body).unwrap();
+            let settings = DmuxSettings::load_with_user_config(&ws, Some(&user_cfg));
+            let only = BoardSettings::load_user_only_with_env(&RuntimeEnv {
+                config_path: Some(user_cfg.clone()),
+                ..RuntimeEnv::default()
+            });
+            assert_eq!(
+                settings.board.resolved_waiting_alert_minutes(),
+                only.resolved_waiting_alert_minutes()
+            );
+            assert_eq!(
+                settings.board.waiting_alert_minutes,
+                only.waiting_alert_minutes
+            );
+            settings
+        };
+
+        let unset = load("[board]\nnotify_command = [\"echo\"]\n");
+        assert_eq!(unset.board.resolved_waiting_alert_minutes(), 10);
+        assert!(unset.board.allows_event("waiting_decision"));
+        assert!(
+            !unset
+                .config_warnings
+                .iter()
+                .any(|w| w.contains("waiting_alert_minutes") || w.contains("unknown key")),
+            "warnings: {:?}",
+            unset.config_warnings
+        );
+        assert_eq!(
+            unset.board.notify_command.as_deref(),
+            Some(["echo".to_owned()].as_slice())
+        );
+
+        let zero = load("[board]\nwaiting_alert_minutes = 0\n");
+        assert_eq!(zero.board.resolved_waiting_alert_minutes(), 0);
+        assert!(
+            zero.board.validate().is_empty(),
+            "{:?}",
+            zero.board.validate()
+        );
+
+        let ten = load("[board]\nwaiting_alert_minutes = 10\n");
+        assert_eq!(ten.board.resolved_waiting_alert_minutes(), 10);
+        assert!(
+            ten.board.validate().is_empty(),
+            "{:?}",
+            ten.board.validate()
+        );
+
+        let max = load("[board]\nwaiting_alert_minutes = 10080\n");
+        assert_eq!(max.board.resolved_waiting_alert_minutes(), 10080);
+        assert!(
+            max.board.validate().is_empty(),
+            "{:?}",
+            max.board.validate()
+        );
+
+        let over = load("[board]\nwaiting_alert_minutes = 10081\n");
+        assert_eq!(over.board.resolved_waiting_alert_minutes(), 10080);
+        assert!(
+            over.config_warnings
+                .iter()
+                .any(|w| w.contains("waiting_alert_minutes")),
+            "warnings: {:?}",
+            over.config_warnings
+        );
+        assert!(over.board.validate()[0].contains("waiting_alert_minutes"));
+
+        let negative = load("[board]\nwaiting_alert_minutes = -1\n");
+        assert_eq!(negative.board.resolved_waiting_alert_minutes(), 10);
+        assert!(
+            negative
+                .config_warnings
+                .iter()
+                .any(|w| w.contains("waiting_alert_minutes"))
+        );
+
+        for nonsense in ["\"10\"", "true", "10.5", "[1]"] {
+            let kept = load(&format!(
+                "[board]\nwaiting_alert_minutes = {nonsense}\nnotify_command = [\"echo\", \"keep\"]\nnotify_webhook_url = \"https://example.test/hook\"\n"
+            ));
+            assert_eq!(
+                kept.board.resolved_waiting_alert_minutes(),
+                10,
+                "{nonsense}"
+            );
+            assert_eq!(
+                kept.board.notify_command,
+                Some(vec!["echo".to_owned(), "keep".to_owned()]),
+                "{nonsense} must not drop notify_command: {:?}",
+                kept.config_warnings
+            );
+            assert_eq!(
+                kept.board.notify_webhook_url.as_deref(),
+                Some("https://example.test/hook")
+            );
+            assert!(
+                kept.config_warnings
+                    .iter()
+                    .any(|w| w.contains("waiting_alert_minutes")),
+                "{nonsense} warnings: {:?}",
+                kept.config_warnings
+            );
+            assert!(
+                !kept
+                    .config_warnings
+                    .iter()
+                    .any(|w| w.contains("unknown key 'waiting_alert_minutes'")),
+                "{nonsense}"
+            );
+        }
+
+        let listed = load("[board]\nnotify_events = [\"waiting_decision\"]\n");
+        assert!(listed.board.allows_event("waiting_decision"));
+        assert!(!listed.board.allows_event("needs_decision"));
+        assert!(
+            listed.board.validate().is_empty(),
+            "{:?}",
+            listed.board.validate()
+        );
+
+        let omitted = load("[board]\nnotify_events = [\"needs_decision\"]\n");
+        assert!(!omitted.board.allows_event("waiting_decision"));
+        assert!(omitted.board.allows_event("needs_decision"));
+        assert!(VALID_BOARD_NOTIFY_EVENTS.contains(&"waiting_decision"));
     }
 
     // TC-3202 / FR-3202

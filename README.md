@@ -219,6 +219,29 @@ do **not** call `board run` again (it would fail with a conflict). Only call
 `board run` when `auto_run_on_approve = false` or `auto_run.started` is
 `false`. Details: [docs/API.md](docs/API.md#decision-board).
 
+While `dmuxai --web` is running, a wait that nobody has answered can notify the
+same `[board]` receivers. Set `waiting_alert_minutes` in the user config
+(default `10`; `0` turns the check off; the maximum is `10080`, seven days).
+After that many minutes, a `needs_decision` item with no decision, a grill
+interview round still waiting for an answer, or a pending spec review, sends
+one `waiting_decision` event. A new item version, a new interview round, or a
+new spec-review round can send another. The event
+only informs: approving, rejecting, and answering stay human-only. Point
+`notify_command` (one JSON object on stdin, not a shell) or `notify_webhook_url`
+(one POST) at the receiver. Leave `notify_events` unset to include this event,
+or list `waiting_decision` to allow it.
+
+```toml
+[board]
+waiting_alert_minutes = 10
+notify_command = ["notify-send", "dmuxai"]
+notify_webhook_url = "https://example.test/hooks/board"
+```
+
+```json
+{"schema":"dmuxai.board.event.v1","event":"waiting_decision","item_id":"b0123456789ab","title":"Ship the export","lane":"needs_decision","kind":"feature","bot":"coordinator","workspace_path":"/home/me/repo","by":"dmuxai","at_ms":1700000000000,"waited_minutes":10,"excerpt":"Which format should the export use?","dashboard_path":"/api/board/b0123456789ab"}
+```
+
 ### Themes and colors
 
 ![Dashboard in the light theme with a custom accent](docs/images/web-dashboard-light.png)
