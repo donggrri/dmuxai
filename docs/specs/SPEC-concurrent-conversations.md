@@ -54,3 +54,5 @@ see FR-1623).
 | TC-1672 | FR-1669 | Automated: `tc_1672_multi_turn_offscreen_activity_stays_per_turn`. Two turns in A each produce activity (turn 1 while displayed, turn 2 in the background); switch away and back twice. Expected: each turn's activity row sits between its own user prompt and its own assistant reply, exactly once. |
 
 Amendment (SPEC-dashboard-feature-coverage §6): TC-1622 is also automated by TC-3759 (`tests/web_session_sidebar.rs`); the light-theme screenshot stays manual.
+
+Amendment (SPEC-per-conversation-sessions §6, #476): the different-conversation refusal in FR-1623 is replaced by FR-4640 and FR-4644 (same agent may run in several conversations up to `[agents] max_sessions_per_agent`). The same-conversation follow-up rule stays.

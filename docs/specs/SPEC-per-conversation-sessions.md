@@ -1,0 +1,89 @@
+# SPEC: Per-conversation agent sessions
+
+Status: Implemented
+Owner: DmuxAI
+Created: 2026-12-08
+Baseline: `203108a`
+Related: GitHub issue #476; SPEC-concurrent-conversations FR-1620..FR-1625, FR-1669 (#122, #143); SPEC-chat-followup-queue
+
+## 1. Decision summary
+
+One dashboard (or TUI) process can run turns in several conversations at once (SPEC-concurrent-conversations), but only with *different* agents: one adapter per agent, and `active_turns` keyed by agent. A prompt for agent X in conversation B while X runs in conversation A is refused with `agent 'X' is running in another conversation (<title>); wait or pick another agent`.
+
+This change lets the same agent (cursor-agent, agy, codex, opencode, grok, any custom agent) run in several conversations at the same time. Each conversation that runs agent X gets its own adapter session (its own runtime loop and child process). Running-turn state is keyed by `(agent, conversation)`. A small, configurable cap limits how many conversations may run one agent at once. Extra sessions are stopped after they sit idle.
+
+This supersedes the "different conversation" refusal in FR-1623. Everything else in SPEC-concurrent-conversations stays.
+
+## 2. Scope
+
+### In scope
+
+- Dashboard prompt submission (`/api/prompt`, chat box) and the TUI submit path, which share `App`.
+- `App` running-turn state, output routing, cancel, activity rows, follow-up queue, busy/run state, and Sessions `running` flags, keyed by `(agent, conversation)` instead of agent.
+- A per-agent session pool inside `App`: the existing adapter stays the agent's primary session; extra sessions are spawned on demand for other conversations.
+- User/repo config key `[agents] max_sessions_per_agent`.
+- Idle cleanup of extra sessions.
+- README / CHANGELOG text for the key.
+
+### Out of scope / non-goals
+
+- Graph runs. A graph run still blocks other sends exactly as before (SPEC-concurrent-conversations scope). Graph nodes keep using the primary session.
+- Headless `dmuxai run`, board child runs, fan-out legs: they already run in their own process or their own adapter path and are unchanged.
+- Two running turns in the *same* conversation. The follow-up queue behaviour of FR-1623 is unchanged.
+- MCP tools and the MCP server. No MCP change.
+- Sharing one runner child process between conversations (multiplexing a session id over one process).
+- Persisting sessions across restart. Native resume still comes from the stored provider session id in `AgentRequest.resume_session`.
+- New dashboard UI. The cap message reuses the existing busy/409 notice.
+
+### Decisions
+
+| ID | Decision |
+| --- | --- |
+| OQ-4640 | The cap counts conversations with a *running* turn for that agent, including the primary session's conversation. An idle kept-alive session does not count. |
+| OQ-4641 | Default cap 3. Valid range 1..=8; values outside the range are clamped, and a non-integer value is a config error like other `[agents]` keys. `1` restores the old behaviour (one conversation per agent) but with the cap message below. |
+| OQ-4642 | Idle timeout for an extra session is a constant 600 s (not configurable). The primary session is never stopped by idle cleanup. |
+| OQ-4643 | The model and effort selected for agent X apply to every session of X. A new extra session receives the current selection before its first turn. Changing the selection updates the primary and every idle extra session; a running turn keeps the model it started with. |
+| OQ-4644 | Model catalog requests, status (`request_status`), prewarm and login checks go to the primary session only. |
+
+## 3. Terms
+
+| Term | Meaning |
+| --- | --- |
+| Primary session | The adapter `App` spawns for each agent at startup (today's only adapter). |
+| Extra session | An adapter spawned on demand for agent X when X is already busy in another conversation. Bound to one conversation. |
+| Session key | `(agent, conversation id)`. |
+| Running conversation count | Number of distinct conversations with a running turn for agent X. |
+
+## 4. Requirements
+
+| ID | Pri | Requirement |
+|---|---|---|
+| FR-4640 | Must | A prompt for agent X in conversation B starts immediately when X runs a turn in another conversation A and the running conversation count for X is below the cap. It is not queued, not refused, and A keeps running. B's turn runs on a session bound to B (an idle extra session already bound to B, else a free primary session, else a newly spawned extra session). |
+| FR-4641 | Must | Running-turn state is keyed by session key. Output events are routed by `(output.agent, output.conversation_id)` (and turn id) to the matching running turn; output of A's turn never lands in B's transcript, streaming message, tool rows, activity rows, usage or run state, and vice versa. |
+| FR-4642 | Must | Cancel in conversation B cancels only B's turn (B's session). A keeps running. Ending one turn (completed, cancelled, error, runner exit) clears only that session key's running state, so later prompts in the other conversation are not blocked or queued. |
+| FR-4643 | Must | Per-conversation behaviour that exists today keeps working per session key: the follow-up queue (a second prompt in a conversation whose turn is running is still queued), offscreen activity retention (FR-1669), Sessions `running` flags (FR-1624), `session.run_active` for the displayed conversation, busy-retry of a refused start, and runner fallback hand-over. |
+| FR-4644 | Must | When the running conversation count for X has reached the cap, a prompt for X in another conversation is refused with `409` (dashboard) / a notice (TUI) and the text `agent 'X' already runs in N conversations (limit N, [agents] max_sessions_per_agent); wait or pick another agent`. Nothing is queued, spawned or written to the transcript. |
+| FR-4645 | Must | `[agents] max_sessions_per_agent` (user or repo config, repo wins) sets the cap, default 3, clamped to 1..=8 (OQ-4641). |
+| FR-4646 | Must | An extra session that has had no running turn for 600 s is stopped (adapter dropped, worker task ended, child process gone). Starting a new conversation, deleting a conversation or quitting stops that conversation's extra session when it is idle; quitting stops all sessions. A later prompt in that conversation spawns a new session and resumes with the stored provider session id. |
+| FR-4647 | Must | A new extra session gets the agent's current model and effort selection before its first turn (OQ-4643); catalog, status and prewarm requests use only the primary session (OQ-4644). |
+| FR-4648 | Should | Spawning extra sessions goes through one factory on `App` (the same `spawn_*_adapter` functions used at startup, with a retained event sender), so unit tests can inject fake adapters. |
+| NFR-4640 | Must | No new dependency, no MCP change, no new HTTP route, no dashboard JS change beyond what the existing busy notice already shows. One process per running session; idle sessions above the primary do not live longer than the idle timeout plus one tick. |
+
+## 5. Acceptance scenarios and test design
+
+| TC | Covers | Test |
+|---|---|---|
+| TC-4640 | FR-4640, FR-4641 | Automated (`src/app.rs` unit, fake adapters): start agent X in conversation A, switch to B, send X. Expected: accepted, not queued; a second session for X exists; both turns run; each conversation's transcript holds only its own reply after both complete. |
+| TC-4641 | FR-4641 | Automated: interleave streaming text and activity events for X from A and B (each tagged with its conversation id). Expected: A's text/activity only in A (offscreen retention for the non-displayed one), B's only in B. |
+| TC-4642 | FR-4642 | Automated: two running X turns (A, B); cancel B. Expected: only B's session gets `cancel`; A completes normally; B's running state cleared; a new prompt in B starts. |
+| TC-4643 | FR-4643 | Automated: with X running in A and B, a second prompt in B is queued (follow-up queue) and starts when B's turn ends, while A still runs; Sessions `running` true for both, then each clears with its own turn. |
+| TC-4644 | FR-4644, FR-4645 | Automated: `max_sessions_per_agent = 2`, X running in A and B, send X in C. Expected: `RunTodoError::Busy` with the exact cap text; no session spawned; C transcript unchanged. With `1`, the second conversation is refused with the cap text. |
+| TC-4645 | FR-4645 | Automated (settings): missing key → 3; `0` → 1; `20` → 8; `2` → 2; string value → config error. |
+| TC-4646 | FR-4646, NFR-4640 | Automated: an extra session idle past the timeout (injected clock or test hook) is dropped on tick; the primary is never dropped; a later prompt in that conversation spawns a new session and passes `resume_session`. |
+| TC-4647 | FR-4647 | Automated: select model M for X, then start X in a second conversation. Expected: the new session receives `select_model(M)` before `send`; `request_models` / `request_status` are only sent to the primary. |
+| TC-4648 | FR-4640 | Web (`tests/web_*`, fake runner): two conversations run the same fake agent at once; both show the running spinner in Sessions and both replies arrive. |
+| TC-4649 | FR-4640, FR-4644, NFR-4640 | Manual (dashboard, fake runner): screenshots of two conversations running the same agent, and the cap-reached notice. |
+
+## 6. Amendment to SPEC-concurrent-conversations
+
+FR-1623: the sentence "A prompt for agent X while X runs in a *different* conversation is refused with `409` …" is replaced by FR-4640 and FR-4644 here. "At most one running turn per (conversation, agent)" and the same-conversation follow-up rule stay. TC-1623 (`tc_1623_same_agent_other_conversation_refused`) is updated to the cap case (limit 1) or replaced by TC-4640 / TC-4644. The scope line "running the same agent in two conversations at once" moves from out of scope to this spec.
