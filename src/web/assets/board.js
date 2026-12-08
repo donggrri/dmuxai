@@ -20,6 +20,7 @@ var BOARD_LANE_LABELS = {
 };
 
 var boardItems = [];
+var boardSpecReviews = [];
 var boardSelectedId = null;
 var boardSelectedItem = null;
 var boardStream = null;
@@ -438,10 +439,23 @@ function boardUpdateBadge() {
   var badge = document.getElementById('board-badge');
   if (!toggle || !badge) { return; }
   var count = 0;
+  var seenReviews = {};
   for (var i = 0; i < boardItems.length; i++) {
-    if (boardItems[i].lane === 'needs_decision' || boardSpecReviewPending(boardItems[i])) {
-      count += 1;
+    var item = boardItems[i];
+    if (item.lane !== 'needs_decision' && !boardSpecReviewPending(item)) { continue; }
+    count += 1;
+    if (boardSpecReviewPending(item) && item.spec_review.review_id) {
+      seenReviews[item.spec_review.review_id] = true;
     }
+  }
+  var reviews = boardSpecReviews || [];
+  for (var r = 0; r < reviews.length; r++) {
+    var rec = reviews[r];
+    if (!rec || rec.status !== 'pending' || !rec.review_id || seenReviews[rec.review_id]) {
+      continue;
+    }
+    seenReviews[rec.review_id] = true;
+    count += 1;
   }
   if (count > 0) {
     badge.hidden = false;
@@ -474,6 +488,146 @@ function boardFilteredItems() {
     out.push(item);
   }
   return out;
+}
+
+function boardReviewWorkspaceOk(workspace) {
+  if (!boardWorkspaceFilter) { return true; }
+  return String(workspace || '').indexOf(boardWorkspaceFilter) >= 0;
+}
+
+function boardSpecReviewRepresented(items, reviewId) {
+  if (!reviewId) { return false; }
+  for (var i = 0; i < items.length; i++) {
+    var item = items[i];
+    if (boardSpecReviewPending(item) && item.spec_review.review_id === reviewId) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function boardPendingSpecReviews(items) {
+  var out = [];
+  var seen = {};
+  var reviews = boardSpecReviews || [];
+  for (var i = 0; i < reviews.length; i++) {
+    var rec = reviews[i];
+    if (!rec || rec.status !== 'pending' || !rec.review_id || seen[rec.review_id]) { continue; }
+    if (boardSpecReviewRepresented(items, rec.review_id)) { continue; }
+    if (!boardReviewWorkspaceOk(rec.workspace)) { continue; }
+    seen[rec.review_id] = true;
+    out.push(rec);
+  }
+  return out;
+}
+
+function boardShowReviewCardNotice(card, text) {
+  if (!card) { return; }
+  var notice = card.querySelector('.board-review-card-notice');
+  if (!notice) { return; }
+  notice.textContent = text;
+  notice.hidden = false;
+}
+
+function boardSpecReviewCardDecide(card, record, verdict) {
+  var body = { verdict: verdict, spec_digest: record.spec_digest || '' };
+  if (verdict === 'request_changes') {
+    var input = card.querySelector('.board-spec-card-feedback');
+    if (!input) {
+      input = document.createElement('textarea');
+      input.className = 'board-spec-feedback board-spec-card-feedback';
+      input.rows = 2;
+      input.placeholder = 'Feedback (required for Request changes)';
+      input.setAttribute('aria-label', 'Spec review feedback');
+      var actions = card.querySelector('.board-decision-actions');
+      if (actions) { card.insertBefore(input, actions); }
+      else { card.appendChild(input); }
+      try { input.focus(); } catch (err) { /* ignore */ }
+      return;
+    }
+    var text = input.value.trim();
+    if (!text) {
+      boardShowReviewCardNotice(card, 'Request changes needs feedback.');
+      try { input.focus(); } catch (err2) { /* ignore */ }
+      return;
+    }
+    body.text = text;
+  }
+  boardFetchJson(
+    'POST',
+    '/api/spec-reviews/' + encodeURIComponent(record.review_id) + '?scope=all',
+    body,
+    true
+  ).then(function () {
+    boardRefreshList();
+  }).catch(function (err) {
+    var msg = (err && err.message) ? err.message : 'Spec review decision failed';
+    if (err && err.status === 409 && /spec changed/i.test(msg)) {
+      msg = 'The spec changed since it was shown \u2014 reload to review the new version.';
+    } else if (err && err.status === 403) {
+      msg = 'Refused (403): decide with a click in the dashboard.';
+    }
+    boardShowReviewCardNotice(card, msg);
+  });
+}
+
+function boardAppendSpecReviewCard(row, record) {
+  var card = boardEl('div', 'board-decision-card');
+  card.setAttribute('data-review-id', record.review_id);
+  card.appendChild(boardEl('div', 'board-decision-title', record.prompt_summary || record.review_id));
+  var badges = boardEl('div', 'board-review-badges');
+  badges.appendChild(boardEl('span', 'board-review-badge board-review-badge-spec', 'Spec review'));
+  if (record.orphaned) {
+    badges.appendChild(boardEl('span', 'board-review-badge board-review-badge-orphaned', 'Orphaned'));
+  }
+  card.appendChild(badges);
+  if (record.orphaned && record.orphan_reason) {
+    card.appendChild(boardEl('div', 'board-decision-meta', record.orphan_reason));
+  }
+  var meta = [
+    boardBasename(record.workspace),
+    'round ' + (record.round || 1),
+    boardAgeMs(record.created_ms)
+  ].filter(Boolean).join(' \u00b7 ');
+  card.appendChild(boardEl('div', 'board-decision-meta', meta));
+  var paths = record.spec_paths || [];
+  if (paths.length) {
+    var list = boardEl('ul', 'board-spec-paths');
+    var pathItem = { workspace: { path: record.workspace } };
+    for (var i = 0; i < paths.length; i++) {
+      var li = document.createElement('li');
+      var link = boardEl('a', 'md-path-link', paths[i]);
+      link.href = '#';
+      link.setAttribute('data-md-path', boardSpecPathTarget(pathItem, paths[i]));
+      li.appendChild(link);
+      list.appendChild(li);
+    }
+    card.appendChild(list);
+  }
+  var actions = boardEl('div', 'board-decision-actions');
+  var specs = record.orphaned
+    ? [{ label: 'Dismiss', verdict: 'dismiss', cls: 'btn btn-small', title: 'The run is gone; approving would not restart it' }]
+    : [
+      { label: 'Approve spec', verdict: 'approve', cls: 'btn btn-small btn-primary' },
+      { label: 'Request changes', verdict: 'request_changes', cls: 'btn btn-small' },
+      { label: 'Reject spec', verdict: 'reject', cls: 'btn btn-small btn-danger' }
+    ];
+  specs.forEach(function (spec) {
+    var btn = boardEl('button', spec.cls, spec.label);
+    btn.type = 'button';
+    if (spec.title) { btn.title = spec.title; }
+    btn.addEventListener('click', function (ev) {
+      ev.stopPropagation();
+      boardSpecReviewCardDecide(card, record, spec.verdict);
+    });
+    actions.appendChild(btn);
+  });
+  card.appendChild(actions);
+  var notice = boardEl('p', 'board-plan-notice board-review-card-notice');
+  notice.setAttribute('aria-live', 'polite');
+  notice.hidden = true;
+  card.appendChild(notice);
+  row.appendChild(card);
 }
 
 function boardRenderMyDecisions(container, items) {
@@ -543,6 +697,12 @@ function boardRenderMyDecisions(container, items) {
     actions.appendChild(reject);
     card.appendChild(actions);
     row.appendChild(card);
+  }
+  /* UX-4580: empty only when there is no board decision and no review card. */
+  var pendingReviews = boardPendingSpecReviews(items);
+  for (var ri = 0; ri < pendingReviews.length; ri++) {
+    any = true;
+    boardAppendSpecReviewCard(row, pendingReviews[ri]);
   }
   if (!any) {
     row.appendChild(boardEl('p', 'empty', 'No items need your decision'));
@@ -768,7 +928,16 @@ function boardRenderList() {
 }
 
 function boardRefreshList() {
-  return boardFetchJson('GET', '/api/board?all=1').then(function (data) {
+  var reviewsReady = boardFetchJson('GET', '/api/spec-reviews?scope=all').then(function (data) {
+    boardSpecReviews = (data && data.reviews) ? data.reviews : [];
+  }).catch(function () {
+    /* A failed review list must not blank the board. */
+  });
+  return Promise.all([
+    boardFetchJson('GET', '/api/board?all=1'),
+    reviewsReady
+  ]).then(function (results) {
+    var data = results[0];
     if (data && typeof data.launch_allowed === 'boolean') {
       boardLaunchAllowed = data.launch_allowed;
     }

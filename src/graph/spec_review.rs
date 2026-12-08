@@ -143,6 +143,12 @@ pub struct SpecReviewRecord {
     pub feedback: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decided_ms: Option<u64>,
+    /// Process that opened this pending review (FR-4580). Absent on older records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_pid: Option<u32>,
+    /// Linux `/proc/<pid>/stat` start time of [`Self::owner_pid`] (FR-4580).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_pid_start_time: Option<u64>,
 }
 
 fn default_max_rounds() -> u32 {
@@ -219,6 +225,11 @@ pub fn unix_now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+fn current_owner_process() -> (Option<u32>, Option<u64>) {
+    let pid = std::process::id();
+    (Some(pid), crate::run_journal::process_start_time(pid))
 }
 
 /// Masks secrets and cuts to `max_bytes` on a char boundary.
@@ -576,6 +587,158 @@ impl SpecReviewStore {
             Ok(())
         })
     }
+
+    /// Cancels a pending review whose run is gone (FR-4582). `by` must be `owner`.
+    /// A review that may still be live is left pending.
+    pub fn dismiss(&self, id: &str, by: &str) -> Result<SpecReviewRecord, ReviewError> {
+        self.record_path(id)?;
+        if by != "owner" {
+            return Err(ReviewError::Forbidden(
+                "spec review decisions need an interactive terminal or the dashboard".to_owned(),
+            ));
+        }
+        self.update(id, |record| {
+            if record.status != ReviewStatus::Pending {
+                return Err(ReviewError::Conflict(
+                    "spec review is not pending".to_owned(),
+                ));
+            }
+            if orphan_reason(record).is_none() {
+                return Err(ReviewError::Conflict(
+                    "run may still be active; reject it instead".to_owned(),
+                ));
+            }
+            record.status = ReviewStatus::Cancelled;
+            record.verdict = None;
+            record.by = Some("owner".to_owned());
+            record.feedback = None;
+            record.decided_ms = Some(unix_now_ms());
+            Ok(())
+        })
+    }
+}
+
+enum JournalOrphan {
+    /// No readable manifest. The graph file may still answer.
+    Unknown,
+    /// The journal shows a live run. Do not consult the graph file.
+    Live,
+    Gone(String),
+}
+
+/// Why a pending review's run is gone (FR-4580). `None` means treat it as live.
+/// Readers never write the record. Only `pending` records can be orphaned.
+pub fn orphan_reason(record: &SpecReviewRecord) -> Option<String> {
+    let runs_dir = crate::run_journal::repo_runs_dir(Path::new(&record.workspace)).ok();
+    orphan_reason_in(record, runs_dir.as_deref())
+}
+
+/// [`orphan_reason`] with an explicit runs directory so tests do not mutate
+/// `DMUXAI_DATA_DIR` (that variable is process-global).
+fn orphan_reason_in(record: &SpecReviewRecord, runs_dir: Option<&Path>) -> Option<String> {
+    if record.status != ReviewStatus::Pending {
+        return None;
+    }
+    if let Some(pid) = record.owner_pid {
+        return owner_pid_reason(pid, record.owner_pid_start_time);
+    }
+    if crate::run_journal::valid_run_id(&record.run_id) {
+        match journal_orphan(record, runs_dir) {
+            JournalOrphan::Unknown => {}
+            JournalOrphan::Live => return None,
+            JournalOrphan::Gone(reason) => return Some(reason),
+        }
+    }
+    graph_orphan(record)
+}
+
+fn owner_pid_reason(pid: u32, recorded_start: Option<u64>) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        if !Path::new(&format!("/proc/{pid}")).exists() {
+            return Some("owner process exited".to_owned());
+        }
+        if let Some(expected) = recorded_start {
+            match crate::run_journal::process_start_time(pid) {
+                Some(actual) if actual != expected => {
+                    return Some("owner process exited".to_owned());
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (pid, recorded_start);
+        None
+    }
+}
+
+fn journal_orphan(record: &SpecReviewRecord, runs_dir: Option<&Path>) -> JournalOrphan {
+    let Some(dir) = runs_dir else {
+        return JournalOrphan::Unknown;
+    };
+    let Ok(manifest) =
+        crate::run_journal::JournalStore::new(dir.to_path_buf()).load(&record.run_id)
+    else {
+        return JournalOrphan::Unknown;
+    };
+    if !crate::runs_view::is_run_active(&manifest.status) {
+        let status = manifest.status;
+        return JournalOrphan::Gone(format!("run ended ({status})"));
+    }
+    if crate::runs_view::manifest_process_dead(&manifest) {
+        return JournalOrphan::Gone("owner process exited".to_owned());
+    }
+    JournalOrphan::Live
+}
+
+fn graph_file_id_ok(id: &str) -> bool {
+    (1..=128).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn graph_phase_slug(phase: super::types::GraphRunPhase) -> &'static str {
+    use super::types::GraphRunPhase::{
+        Active, AwaitingApproval, AwaitingInterview, AwaitingSpecReview, Cancelled, Completed,
+        Failed, Interviewing, Planning, Rejected, Triage, WaitingGate,
+    };
+    match phase {
+        Active => "active",
+        WaitingGate => "waiting_gate",
+        Completed => "completed",
+        Failed => "failed",
+        Triage => "triage",
+        Planning => "planning",
+        AwaitingApproval => "awaiting_approval",
+        Rejected => "rejected",
+        Cancelled => "cancelled",
+        AwaitingSpecReview => "awaiting_spec_review",
+        Interviewing => "interviewing",
+        AwaitingInterview => "awaiting_interview",
+    }
+}
+
+fn graph_phase_terminal(phase: super::types::GraphRunPhase) -> bool {
+    use super::types::GraphRunPhase::{Cancelled, Completed, Failed, Rejected};
+    matches!(phase, Completed | Failed | Cancelled | Rejected)
+}
+
+fn graph_orphan(record: &SpecReviewRecord) -> Option<String> {
+    if !graph_file_id_ok(&record.graph_id) {
+        return None;
+    }
+    let Ok(run) = super::store::load_run(Path::new(&record.workspace), &record.graph_id) else {
+        return None;
+    };
+    if !graph_phase_terminal(run.phase) {
+        return None;
+    }
+    let phase = graph_phase_slug(run.phase);
+    Some(format!("graph run ended ({phase})"))
 }
 
 /// Polling, timeout and journal settings for one gate.
@@ -902,6 +1065,7 @@ impl SpecReviewGate {
         let digest = spec_digest(&self.workspace, &paths);
         let ms = unix_now_ms();
         let round = self.round + 1;
+        let (owner_pid, owner_pid_start_time) = current_owner_process();
         let record = if self.round == 0 {
             let record = SpecReviewRecord {
                 review_id: self.graph_id.clone(),
@@ -922,6 +1086,8 @@ impl SpecReviewGate {
                 by: None,
                 feedback: None,
                 decided_ms: None,
+                owner_pid,
+                owner_pid_start_time,
             };
             self.store.create(&record)?;
             record
@@ -935,6 +1101,8 @@ impl SpecReviewGate {
                 record.by = None;
                 record.feedback = None;
                 record.decided_ms = None;
+                record.owner_pid = owner_pid;
+                record.owner_pid_start_time = owner_pid_start_time;
                 Ok(())
             })?
         };
@@ -1487,6 +1655,11 @@ mod tests {
         assert_eq!(record.review_id, "run-abc");
         assert_eq!(record.graph_id, "run-abc");
         assert_eq!(record.run_id, "runid1");
+        assert_eq!(record.owner_pid, Some(std::process::id()));
+        assert_eq!(
+            record.owner_pid_start_time,
+            crate::run_journal::process_start_time(std::process::id())
+        );
         assert!(!record.workspace.is_empty());
         assert!(
             !record.prompt_summary.contains("abcdef123456789"),
@@ -1679,6 +1852,7 @@ mod tests {
         let record = h.store.load("run-abc").unwrap();
         assert_eq!(record.status, ReviewStatus::Pending);
         assert_eq!(record.round, 2);
+        assert_eq!(record.owner_pid, Some(std::process::id()));
         assert_ne!(record.spec_digest, digest1);
         assert!(record.verdict.is_none() && record.feedback.is_none());
         assert_eq!(h.gate.summary().unwrap().round, 2);
@@ -2177,6 +2351,256 @@ mod tests {
         assert_eq!(
             missing.session.run().phase,
             GraphRunPhase::AwaitingSpecReview
+        );
+    }
+
+    fn sample_review(id: &str) -> SpecReviewRecord {
+        SpecReviewRecord {
+            review_id: id.to_owned(),
+            graph_id: id.to_owned(),
+            run_id: String::new(),
+            workspace: "/tmp/synthetic-ws".to_owned(),
+            prompt_summary: "synthetic review".to_owned(),
+            spec_paths: vec!["docs/specs/SPEC-x.md".to_owned()],
+            spec_digest: "d".repeat(16),
+            round: 1,
+            max_rounds: 3,
+            status: ReviewStatus::Pending,
+            created_ms: 1,
+            updated_ms: 1,
+            board_item_id: None,
+            verdict: None,
+            by: None,
+            feedback: None,
+            decided_ms: None,
+            owner_pid: None,
+            owner_pid_start_time: None,
+        }
+    }
+
+    fn own_start() -> (u32, u64) {
+        let pid = std::process::id();
+        let start = crate::run_journal::process_start_time(pid).expect("linux start time");
+        (pid, start)
+    }
+
+    fn exited_pid() -> u32 {
+        let mut child = std::process::Command::new("true")
+            .spawn()
+            .expect("spawn true");
+        let pid = child.id();
+        let _ = child.wait();
+        pid
+    }
+
+    fn journal_manifest(
+        id: &str,
+        status: &str,
+        pid: Option<u32>,
+        start: Option<u64>,
+    ) -> crate::run_journal::RunManifest {
+        use crate::run_journal::{RunDiagnosticsRef, RunLinks, RunManifest};
+        RunManifest {
+            schema_version: 1,
+            run_id: id.to_owned(),
+            origin: "cli_headless".to_owned(),
+            status: status.to_owned(),
+            created_at_ms: 1,
+            completed_at_ms: None,
+            duration_ms: None,
+            requested_runner: None,
+            resolved_runner: None,
+            requested_model: None,
+            resolved_model: None,
+            dmuxai_version: None,
+            build_commit: None,
+            pid,
+            pid_start_time: start,
+            dmuxai_exit_code: None,
+            child_exit_code: None,
+            child_signal: None,
+            error_kind: None,
+            error_summary: None,
+            links: RunLinks::default(),
+            diagnostics: RunDiagnosticsRef::default(),
+            end_summary: None,
+            workspace_root: None,
+            diff: None,
+            requester: None,
+            request_note: None,
+        }
+    }
+
+    fn write_graph(workspace: &Path, id: &str, phase: GraphRunPhase) {
+        let mut run = GraphRun::default();
+        run.plan.id = id.to_owned();
+        run.phase = phase;
+        super::save_run(workspace, &run).unwrap();
+    }
+
+    // TC-4580 / FR-4580: a live owner process is not an orphan.
+    #[test]
+    fn tc_4580_orphan_reason_own_pid_matching_start_is_live() {
+        let (pid, start) = own_start();
+        let mut record = sample_review("live-owner");
+        record.owner_pid = Some(pid);
+        record.owner_pid_start_time = Some(start);
+        assert_eq!(orphan_reason(&record), None);
+    }
+
+    // TC-4580 / FR-4580: a reused pid (start time differs) is gone.
+    #[test]
+    fn tc_4580_orphan_reason_own_pid_wrong_start_time() {
+        let (pid, start) = own_start();
+        let mut record = sample_review("stale-owner");
+        record.owner_pid = Some(pid);
+        record.owner_pid_start_time = Some(start.wrapping_add(1));
+        assert_eq!(
+            orphan_reason(&record),
+            Some("owner process exited".to_owned())
+        );
+    }
+
+    // TC-4580 / FR-4580: no owner, terminal journal manifest.
+    #[test]
+    fn tc_4580_orphan_reason_terminal_journal_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = "0123456789abcdef";
+        let manifest = journal_manifest(id, "completed", None, None);
+        crate::run_journal::JournalStore::new(dir.path().to_path_buf())
+            .save_relaxed(&manifest)
+            .unwrap();
+        let mut record = sample_review("journal-done");
+        record.run_id = id.to_owned();
+        assert_eq!(
+            orphan_reason_in(&record, Some(dir.path())),
+            Some("run ended (completed)".to_owned())
+        );
+    }
+
+    // TC-4580 / FR-4580: no owner, active manifest whose pid is dead.
+    #[test]
+    fn tc_4580_orphan_reason_active_manifest_dead_pid() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = "abcdef0123456789";
+        let manifest = journal_manifest(id, "running", Some(exited_pid()), Some(u64::MAX));
+        crate::run_journal::JournalStore::new(dir.path().to_path_buf())
+            .save_relaxed(&manifest)
+            .unwrap();
+        let mut record = sample_review("journal-dead");
+        record.run_id = id.to_owned();
+        assert_eq!(
+            orphan_reason_in(&record, Some(dir.path())),
+            Some("owner process exited".to_owned())
+        );
+    }
+
+    // TC-4580 / FR-4580: nothing proves the run is gone.
+    #[test]
+    fn tc_4580_orphan_reason_no_signal() {
+        let ws = tempfile::tempdir().unwrap();
+        let mut record = sample_review("no-signal");
+        record.workspace = ws.path().to_string_lossy().into_owned();
+        record.run_id = "not-a-run-id".to_owned();
+        assert_eq!(orphan_reason(&record), None);
+    }
+
+    // TC-4580 / FR-4580: a stored graph in a terminal phase, with no owner or journal.
+    #[test]
+    fn tc_4580_orphan_reason_graph_cancelled() {
+        let ws = tempfile::tempdir().unwrap();
+        let id = "g-cancelled";
+        write_graph(ws.path(), id, GraphRunPhase::Cancelled);
+        let mut record = sample_review(id);
+        record.workspace = ws.path().to_string_lossy().into_owned();
+        record.graph_id = id.to_owned();
+        assert_eq!(
+            orphan_reason(&record),
+            Some("graph run ended (cancelled)".to_owned())
+        );
+    }
+
+    // TC-4580 / FR-4580: a graph still waiting for review is live.
+    #[test]
+    fn tc_4580_orphan_reason_graph_awaiting_spec_review() {
+        let ws = tempfile::tempdir().unwrap();
+        let id = "g-waiting";
+        write_graph(ws.path(), id, GraphRunPhase::AwaitingSpecReview);
+        let mut record = sample_review(id);
+        record.workspace = ws.path().to_string_lossy().into_owned();
+        record.graph_id = id.to_owned();
+        assert_eq!(orphan_reason(&record), None);
+    }
+
+    // TC-4580 / FR-4580: decided records are never orphans, even with a dead owner.
+    #[test]
+    fn tc_4580_orphan_reason_non_pending() {
+        let (pid, start) = own_start();
+        let mut record = sample_review("already-approved");
+        record.status = ReviewStatus::Approved;
+        record.owner_pid = Some(pid);
+        record.owner_pid_start_time = Some(start.wrapping_add(1));
+        assert_eq!(orphan_reason(&record), None);
+    }
+
+    // TC-4580 / FR-4582: dismiss cancels an orphan and leaves a live review pending.
+    #[test]
+    fn tc_4580_dismiss_orphan_cancels_and_live_conflicts() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SpecReviewStore::new(dir.path());
+        let (pid, start) = own_start();
+
+        let mut live = sample_review("rev-live");
+        live.owner_pid = Some(pid);
+        live.owner_pid_start_time = Some(start);
+        store.create(&live).unwrap();
+
+        let mut orphan = sample_review("rev-orphan");
+        orphan.owner_pid = Some(pid);
+        orphan.owner_pid_start_time = Some(start.wrapping_add(1));
+        store.create(&orphan).unwrap();
+
+        let err = store.dismiss("rev-live", "owner").unwrap_err();
+        assert_eq!(
+            err,
+            ReviewError::Conflict("run may still be active; reject it instead".to_owned())
+        );
+        assert_eq!(
+            store.load("rev-live").unwrap().status,
+            ReviewStatus::Pending
+        );
+
+        let decided = store.dismiss("rev-orphan", "owner").unwrap();
+        assert_eq!(decided.status, ReviewStatus::Cancelled);
+        assert_eq!(decided.by.as_deref(), Some("owner"));
+        assert!(decided.verdict.is_none());
+        assert!(decided.feedback.is_none());
+        assert!(decided.decided_ms.is_some());
+        let stored = store.load("rev-orphan").unwrap();
+        assert_eq!(stored.status, ReviewStatus::Cancelled);
+        assert!(stored.verdict.is_none());
+    }
+
+    // TC-4580 / FR-4582: only the owner actor may dismiss.
+    #[test]
+    fn tc_4580_dismiss_non_owner_forbidden() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SpecReviewStore::new(dir.path());
+        let (pid, start) = own_start();
+        let mut orphan = sample_review("rev-forbid");
+        orphan.owner_pid = Some(pid);
+        orphan.owner_pid_start_time = Some(start.wrapping_add(1));
+        store.create(&orphan).unwrap();
+        let err = store.dismiss("rev-forbid", "cli").unwrap_err();
+        assert_eq!(
+            err,
+            ReviewError::Forbidden(
+                "spec review decisions need an interactive terminal or the dashboard".to_owned()
+            )
+        );
+        assert_eq!(
+            store.load("rev-forbid").unwrap().status,
+            ReviewStatus::Pending
         );
     }
 }

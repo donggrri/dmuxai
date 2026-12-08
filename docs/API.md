@@ -415,6 +415,10 @@ Workspace: `<workspace>/.dmuxai/web.json`. User-level: `<state base>/web.json`
 | POST | `/api/todos/{id}/run` | `{mode: "agent"\|"graph", agent?}` | `202` `Todo` | 400, 401, 403, 404, 409, 500, 503, 504 |
 | GET | `/api/mcp/servers` | — | `200` `{servers, warnings}` | 401, 403, 503 |
 | POST | `/api/import` | `{server, query}` | `200` `{imported, updated}` | 400, 401, 403, 404, 502, 503 |
+| GET | `/api/spec-reviews` | `?graph_id=`, `?all=1`, `?scope=all` | `200` `{reviews}` | 401, 403 |
+| POST | `/api/spec-reviews/{review_id}` | `{verdict, text?, spec_digest?}`; `?scope=all` | `200` review record | 400, 401, 403, 404, 409 |
+
+`GET /api/spec-reviews` lists this workspace's pending reviews (`?graph_id=` or `?all=1` includes decided ones). `?scope=all` skips the workspace filter and adds `orphaned` (bool) and `orphan_reason` (string or null) on each review. It never returns spec file contents. `POST /api/spec-reviews/{review_id}` decides a pending review (`verdict`: `approve`, `request_changes`, `reject`, or `dismiss`) with the same human headers as board writes (`403` without them or on view-only `serve`). Without `?scope=all`, another workspace is `404`. `approve` and `request_changes` on an orphaned review are `409` (`run is no longer running; dismiss it`). `dismiss` sets `cancelled` (`by` = `owner`, `decided_ms` set, no verdict) only when the review is pending and orphaned; a review that may still be live is `409` (`run may still be active; reject it instead`). `reject` stays allowed for an orphan. A linked board item's `spec_review.status` is updated.
 
 `GET /api/mcp/servers` lists configured `[[mcp.servers]]` entries for the dashboard. Each entry returns `name`, `kind` (`"generic"` | `"jira"` | `"confluence"`), `transport` (`"stdio"` | `"http"`), `enabled`, and optional `warnings`. Secret headers/env values and the legacy `runners` field are not returned. DmuxAI does not pass MCP servers to agents; `[[mcp.servers]]` is only used by the dashboard (the server list and Jira/Confluence import). The `runners` key in `[[mcp.servers]]` and `{mcp_config}` in custom agent specs are deprecated and ignored with a warning.
 

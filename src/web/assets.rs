@@ -3612,4 +3612,26 @@ mod tests {
             );
         }
     }
+
+    // TC-4583 / UX-4580: Board lists pending spec reviews, including orphans.
+    #[test]
+    fn tc_4583_board_orphan_spec_review_assets() {
+        assert!(BOARD_JS.contains("'/api/spec-reviews?scope=all'"));
+        assert!(BOARD_JS.contains("'/api/spec-reviews/'"));
+        assert!(BOARD_JS.contains("'Orphaned'"));
+        assert!(BOARD_JS.contains("'Dismiss'"));
+        assert!(BOARD_JS.contains("The run is gone; approving would not restart it"));
+        assert!(BOARD_JS.contains("No items need your decision"));
+        let render = BOARD_JS
+            .split("function boardRenderMyDecisions")
+            .nth(1)
+            .expect("my decisions");
+        let reviews_at = render.find("boardPendingSpecReviews").expect("reviews");
+        let empty_at = render
+            .find("No items need your decision")
+            .expect("empty state");
+        assert!(reviews_at < empty_at);
+        assert!(render.contains("if (!any)"));
+        assert!(BOARD_CSS.contains(".board-review-badge-orphaned"));
+    }
 }

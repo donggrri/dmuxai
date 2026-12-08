@@ -303,6 +303,11 @@ body.board-modal-open #board.center-view.open {
   color: var(--warn);
 }
 
+.board-review-badge-orphaned {
+  border-color: var(--warn);
+  color: var(--warn);
+}
+
 .board-review-title {
   margin: 0;
   font-size: 0.9rem;

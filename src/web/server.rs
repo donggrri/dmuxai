@@ -554,6 +554,20 @@ struct SpecReviewsQuery {
     graph_id: Option<String>,
     #[serde(default)]
     all: Option<String>,
+    #[serde(default)]
+    scope: Option<String>,
+}
+
+fn spec_review_scope_all(scope: Option<&str>) -> bool {
+    matches!(scope.map(str::trim), Some("all"))
+}
+
+#[derive(serde::Serialize)]
+struct SpecReviewListItem {
+    #[serde(flatten)]
+    record: crate::graph::spec_review::SpecReviewRecord,
+    orphaned: bool,
+    orphan_reason: Option<String>,
 }
 
 /// SPEC-spec-review-gate FR-4340, FR-4342: list spec reviews for this workspace.
@@ -571,12 +585,27 @@ async fn get_spec_reviews(Ws(ws): Ws, Query(query): Query<SpecReviewsQuery>) -> 
             query.all.as_deref().map(str::trim),
             Some("1" | "true" | "yes")
         );
+    let scope_all = spec_review_scope_all(query.scope.as_deref());
     let reviews = crate::graph::spec_review::SpecReviewStore::new(&state_root)
         .list(include_all)
         .into_iter()
-        .filter(|rec| same_workspace_path(&workspace, &rec.workspace))
+        .filter(|rec| scope_all || same_workspace_path(&workspace, &rec.workspace))
         .filter(|rec| graph_id.is_none_or(|gid| rec.graph_id == gid || rec.review_id == gid))
         .collect::<Vec<_>>();
+    if scope_all {
+        let reviews = reviews
+            .into_iter()
+            .map(|record| {
+                let orphan_reason = crate::graph::spec_review::orphan_reason(&record);
+                SpecReviewListItem {
+                    orphaned: orphan_reason.is_some(),
+                    orphan_reason,
+                    record,
+                }
+            })
+            .collect::<Vec<_>>();
+        return json_ok(StatusCode::OK, &serde_json::json!({ "reviews": reviews }));
+    }
     json_ok(StatusCode::OK, &serde_json::json!({ "reviews": reviews }))
 }
 
@@ -609,6 +638,7 @@ async fn post_spec_review_decide(
     Ws(ws): Ws,
     headers: HeaderMap,
     Path(review_id): Path<String>,
+    Query(query): Query<SpecReviewsQuery>,
     ApiJson(body): ApiJson<SpecReviewDecisionBody>,
 ) -> Response {
     if !ws.services.web_attached {
@@ -617,14 +647,20 @@ async fn post_spec_review_decide(
     if let Some(resp) = human_approval_rejection(&state, &headers, &peer) {
         return resp;
     }
-    let Some(verdict) = crate::graph::spec_review::Verdict::parse(&body.verdict) else {
-        return error_json(StatusCode::BAD_REQUEST, "invalid verdict");
+    let dismiss = body.verdict.trim() == "dismiss";
+    let verdict = if dismiss {
+        None
+    } else {
+        match crate::graph::spec_review::Verdict::parse(&body.verdict) {
+            Some(verdict) => Some(verdict),
+            None => return error_json(StatusCode::BAD_REQUEST, "invalid verdict"),
+        }
     };
     let text = body
         .text
         .map(|t| t.trim().to_owned())
         .filter(|t| !t.is_empty());
-    if verdict == crate::graph::spec_review::Verdict::RequestChanges && text.is_none() {
+    if verdict == Some(crate::graph::spec_review::Verdict::RequestChanges) && text.is_none() {
         return error_json(
             StatusCode::BAD_REQUEST,
             "request changes needs non-empty feedback",
@@ -634,6 +670,7 @@ async fn post_spec_review_decide(
         Ok(actor) => actor,
         Err(error) => return error_json(StatusCode::FORBIDDEN, &error.to_string()),
     };
+    let scope_all = spec_review_scope_all(query.scope.as_deref());
     let workspace = ws.hub.snapshot().workspace;
     let state_root = crate::web::board_api::state_root_from_services(&ws.services);
     let board_base = crate::web::board_api::board_base_from_services(&ws.services);
@@ -643,23 +680,45 @@ async fn post_spec_review_decide(
             let existing = reviews
                 .load(&review_id)
                 .map_err(|e| Box::new(spec_review_err_response(e)))?;
-            if !same_workspace_path(&workspace, &existing.workspace) {
+            if !scope_all && !same_workspace_path(&workspace, &existing.workspace) {
                 return Err(Box::new(error_json(
                     StatusCode::NOT_FOUND,
                     "spec review not found in this workspace",
                 )));
             }
-            let record = reviews
-                .decide(
-                    &review_id,
-                    &crate::graph::spec_review::DecideRequest {
-                        verdict,
-                        text: text.as_deref(),
-                        spec_digest: body.spec_digest.as_deref(),
-                        by: &by,
-                    },
-                )
-                .map_err(|e| Box::new(spec_review_err_response(e)))?;
+            let record = if dismiss {
+                reviews
+                    .dismiss(&review_id, &by)
+                    .map_err(|e| Box::new(spec_review_err_response(e)))?
+            } else if let Some(verdict) = verdict {
+                if matches!(
+                    verdict,
+                    crate::graph::spec_review::Verdict::Approve
+                        | crate::graph::spec_review::Verdict::RequestChanges
+                ) && crate::graph::spec_review::orphan_reason(&existing).is_some()
+                {
+                    return Err(Box::new(error_json(
+                        StatusCode::CONFLICT,
+                        "run is no longer running; dismiss it",
+                    )));
+                }
+                reviews
+                    .decide(
+                        &review_id,
+                        &crate::graph::spec_review::DecideRequest {
+                            verdict,
+                            text: text.as_deref(),
+                            spec_digest: body.spec_digest.as_deref(),
+                            by: &by,
+                        },
+                    )
+                    .map_err(|e| Box::new(spec_review_err_response(e)))?
+            } else {
+                return Err(Box::new(error_json(
+                    StatusCode::BAD_REQUEST,
+                    "invalid verdict",
+                )));
+            };
             if let Some(item_id) = record.board_item_id.as_deref()
                 && let Ok(store) = crate::board::BoardStore::open(board_base)
                 && let Ok(item) = store.get(item_id)
@@ -11089,6 +11148,8 @@ esac
             by: None,
             feedback: None,
             decided_ms: None,
+            owner_pid: None,
+            owner_pid_start_time: None,
         };
         store.create(&record).unwrap();
 
@@ -11248,5 +11309,373 @@ esac
         let decided_reviews = decided_json["reviews"].as_array().unwrap();
         assert_eq!(decided_reviews.len(), 1);
         assert_eq!(decided_reviews[0]["status"], "approved");
+    }
+
+    fn http_spec_review(
+        id: &str,
+        workspace: &std::path::Path,
+        created_ms: u64,
+    ) -> crate::graph::spec_review::SpecReviewRecord {
+        use crate::graph::spec_review::{ReviewStatus, SpecReviewRecord};
+        SpecReviewRecord {
+            review_id: id.to_owned(),
+            graph_id: id.to_owned(),
+            run_id: "not-a-run-id".to_owned(),
+            workspace: workspace.to_string_lossy().into_owned(),
+            prompt_summary: format!("review {id}"),
+            spec_paths: vec!["docs/specs/SPEC-sample.md".to_owned()],
+            spec_digest: "digest-4580".to_owned(),
+            round: 1,
+            max_rounds: 5,
+            status: ReviewStatus::Pending,
+            created_ms,
+            updated_ms: created_ms,
+            board_item_id: None,
+            verdict: None,
+            by: None,
+            feedback: None,
+            decided_ms: None,
+            owner_pid: None,
+            owner_pid_start_time: None,
+        }
+    }
+
+    // TC-4581 / FR-4581, FR-4342: default list stays workspace-scoped; scope=all
+    // lists every pending review and flags orphans, without spec file content.
+    #[tokio::test]
+    async fn tc_4581_spec_reviews_scope_all_lists_orphans() {
+        use crate::graph::spec_review::SpecReviewStore;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_dir = tmp.path().join("ws");
+        let other_ws = tmp.path().join("other-ws");
+        let state_dir = tmp.path().join("state");
+        std::fs::create_dir_all(ws_dir.join("docs/specs")).unwrap();
+        std::fs::create_dir_all(other_ws.join("docs/specs")).unwrap();
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let marker = "SYNTHETIC_SPEC_BODY_4581";
+        std::fs::write(
+            other_ws.join("docs/specs/SPEC-sample.md"),
+            format!("# Sample\n\n{marker}\n"),
+        )
+        .unwrap();
+
+        let store = SpecReviewStore::new(&state_dir);
+        let mut local = http_spec_review("local-tc-4581", &ws_dir, 1);
+        local.prompt_summary = "Local pending spec".to_owned();
+        store.create(&local).unwrap();
+
+        let pid = std::process::id();
+        let start = crate::run_journal::process_start_time(pid);
+        let mut live = http_spec_review("live-tc-4581", &other_ws, 2);
+        live.prompt_summary = "Live pending spec".to_owned();
+        live.owner_pid = Some(pid);
+        live.owner_pid_start_time = start;
+        store.create(&live).unwrap();
+
+        let mut child = std::process::Command::new("true")
+            .spawn()
+            .expect("spawn true");
+        let dead = child.id();
+        let _ = child.wait();
+        let mut orphan = http_spec_review("orphan-tc-4581", &other_ws, 3);
+        orphan.prompt_summary = "Orphan pending spec".to_owned();
+        orphan.owner_pid = Some(dead);
+        orphan.owner_pid_start_time = Some(u64::MAX);
+        store.create(&orphan).unwrap();
+
+        let token = "tok-spec-4581";
+        let services = DashboardServices {
+            web_attached: true,
+            trust_env: Some(crate::runtime_env::RuntimeEnv {
+                dmuxai_state_dir: Some(state_dir.clone()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let hub = DashboardHub::new(SnapshotSource::Tui, ws_dir.to_string_lossy().into_owned());
+        let router = build_router_with(hub, token.to_owned(), allowed_localhost(), services);
+
+        let resp = router
+            .clone()
+            .oneshot(json_request("GET", "/api/spec-reviews", token, ""))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let default_body = read_body(resp).await;
+        assert!(!default_body.contains(marker), "{default_body}");
+        let default_json: serde_json::Value = serde_json::from_str(&default_body).unwrap();
+        let default_reviews = default_json["reviews"].as_array().unwrap();
+        assert_eq!(default_reviews.len(), 1);
+        assert_eq!(default_reviews[0]["review_id"], "local-tc-4581");
+        assert!(default_reviews[0].get("orphaned").is_none());
+        assert!(default_reviews[0].get("orphan_reason").is_none());
+
+        let resp = router
+            .oneshot(json_request(
+                "GET",
+                "/api/spec-reviews?scope=all",
+                token,
+                "",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let all_body = read_body(resp).await;
+        assert!(!all_body.contains(marker), "{all_body}");
+        let all_json: serde_json::Value = serde_json::from_str(&all_body).unwrap();
+        let reviews = all_json["reviews"].as_array().unwrap();
+        assert_eq!(reviews.len(), 3);
+        let find = |id: &str| reviews.iter().find(|r| r["review_id"] == id).unwrap();
+        let local_row = find("local-tc-4581");
+        let live_row = find("live-tc-4581");
+        let orphan_row = find("orphan-tc-4581");
+        assert_eq!(local_row["orphaned"], false);
+        assert!(local_row["orphan_reason"].is_null());
+        assert_eq!(live_row["orphaned"], false);
+        assert!(live_row["orphan_reason"].is_null());
+        assert_eq!(orphan_row["orphaned"], true);
+        assert_eq!(orphan_row["orphan_reason"], "owner process exited");
+        assert_eq!(orphan_row["prompt_summary"], "Orphan pending spec");
+        assert!(orphan_row.get("content").is_none());
+    }
+
+    // TC-4582 / FR-4582, FR-3708: scope=all decides another workspace; orphans
+    // cannot be approved, dismiss cancels them, reject still works.
+    #[tokio::test]
+    async fn tc_4582_spec_review_scope_all_decide_and_dismiss() {
+        use crate::board::{AddItemRequest, BoardSpecReview, BoardStore, Kind, Lane};
+        use crate::graph::spec_review::{ReviewStatus, SpecReviewStore};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_dir = tmp.path().join("ws");
+        let other_ws = tmp.path().join("other-ws");
+        let state_dir = tmp.path().join("state");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        std::fs::create_dir_all(&other_ws).unwrap();
+        std::fs::create_dir_all(&state_dir).unwrap();
+
+        let board_base = state_dir.join("board");
+        let board = BoardStore::open(board_base.clone()).unwrap();
+        let item = board
+            .add(AddItemRequest {
+                title: "Linked spec review".to_owned(),
+                summary: String::new(),
+                kind: Kind::Feature,
+                grade: None,
+                lane: Some(Lane::InProgress),
+                source_bot: Some("bot".to_owned()),
+                source_channel: None,
+                source_ref: None,
+                workspace: Some(other_ws.clone()),
+                recommendation: None,
+                options: vec![],
+                plan_hash: None,
+                key: None,
+                by: "bot:test".to_owned(),
+                state_root: state_dir.clone(),
+            })
+            .unwrap();
+
+        let store = SpecReviewStore::new(&state_dir);
+        let pid = std::process::id();
+        let start = crate::run_journal::process_start_time(pid);
+        let mut child = std::process::Command::new("true")
+            .spawn()
+            .expect("spawn true");
+        let dead = child.id();
+        let _ = child.wait();
+
+        let mut live = http_spec_review("live-tc-4582", &other_ws, 1);
+        live.owner_pid = Some(pid);
+        live.owner_pid_start_time = start;
+        store.create(&live).unwrap();
+
+        let mut orphan = http_spec_review("orphan-tc-4582", &other_ws, 2);
+        orphan.owner_pid = Some(dead);
+        orphan.owner_pid_start_time = Some(u64::MAX);
+        orphan.board_item_id = Some(item.id.clone());
+        store.create(&orphan).unwrap();
+        board
+            .set_spec_review(
+                &item.id,
+                BoardSpecReview {
+                    review_id: orphan.review_id.clone(),
+                    status: ReviewStatus::Pending,
+                    round: 1,
+                    spec_paths: orphan.spec_paths.clone(),
+                    spec_digest: orphan.spec_digest.clone(),
+                },
+                None,
+            )
+            .unwrap();
+
+        let mut reject_orphan = http_spec_review("reject-tc-4582", &other_ws, 3);
+        reject_orphan.owner_pid = Some(dead);
+        reject_orphan.owner_pid_start_time = Some(u64::MAX);
+        store.create(&reject_orphan).unwrap();
+
+        let token = "tok-spec-4582";
+        let services = |web_attached: bool| DashboardServices {
+            web_attached,
+            trust_env: Some(crate::runtime_env::RuntimeEnv {
+                dmuxai_state_dir: Some(state_dir.clone()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let hub = DashboardHub::new(SnapshotSource::Tui, ws_dir.to_string_lossy().into_owned());
+        let router = build_router_with(hub, token.to_owned(), allowed_localhost(), services(true));
+
+        let live_uri = "/api/spec-reviews/live-tc-4582";
+        let orphan_uri = "/api/spec-reviews/orphan-tc-4582";
+        let reject_uri = "/api/spec-reviews/reject-tc-4582";
+        let approve = r#"{"verdict":"approve","spec_digest":"digest-4580"}"#;
+        let changes =
+            r#"{"verdict":"request_changes","text":"add a case","spec_digest":"digest-4580"}"#;
+        let dismiss = r#"{"verdict":"dismiss"}"#;
+        let reject = r#"{"verdict":"reject","spec_digest":"digest-4580"}"#;
+
+        let resp = router
+            .clone()
+            .oneshot(human_json_request("POST", live_uri, token, approve))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            store.load("live-tc-4582").unwrap().status,
+            ReviewStatus::Pending
+        );
+
+        let resp = router
+            .clone()
+            .oneshot(json_request(
+                "POST",
+                &format!("{orphan_uri}?scope=all"),
+                token,
+                approve,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        let view_hub =
+            DashboardHub::new(SnapshotSource::Tui, ws_dir.to_string_lossy().into_owned());
+        let view_router = build_router_with(
+            view_hub,
+            token.to_owned(),
+            allowed_localhost(),
+            services(false),
+        );
+        let resp = view_router
+            .oneshot(human_json_request(
+                "POST",
+                &format!("{orphan_uri}?scope=all"),
+                token,
+                approve,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        let resp = router
+            .clone()
+            .oneshot(human_json_request(
+                "POST",
+                &format!("{orphan_uri}?scope=all"),
+                token,
+                approve,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        let approve_body = read_body(resp).await;
+        assert!(
+            approve_body.contains("run is no longer running; dismiss it"),
+            "{approve_body}"
+        );
+        assert_eq!(
+            store.load("orphan-tc-4582").unwrap().status,
+            ReviewStatus::Pending
+        );
+
+        let resp = router
+            .clone()
+            .oneshot(human_json_request(
+                "POST",
+                &format!("{orphan_uri}?scope=all"),
+                token,
+                changes,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        let changes_body = read_body(resp).await;
+        assert!(
+            changes_body.contains("run is no longer running; dismiss it"),
+            "{changes_body}"
+        );
+
+        let resp = router
+            .clone()
+            .oneshot(human_json_request(
+                "POST",
+                &format!("{live_uri}?scope=all"),
+                token,
+                dismiss,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        let live_body = read_body(resp).await;
+        assert!(
+            live_body.contains("run may still be active; reject it instead"),
+            "{live_body}"
+        );
+        assert_eq!(
+            store.load("live-tc-4582").unwrap().status,
+            ReviewStatus::Pending
+        );
+
+        let resp = router
+            .clone()
+            .oneshot(human_json_request(
+                "POST",
+                &format!("{reject_uri}?scope=all"),
+                token,
+                reject,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let rejected = store.load("reject-tc-4582").unwrap();
+        assert_eq!(rejected.status, ReviewStatus::Rejected);
+
+        let resp = router
+            .oneshot(human_json_request(
+                "POST",
+                &format!("{orphan_uri}?scope=all"),
+                token,
+                dismiss,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let dismissed_json: serde_json::Value =
+            serde_json::from_str(&read_body(resp).await).unwrap();
+        assert_eq!(dismissed_json["status"], "cancelled");
+        assert_eq!(dismissed_json["by"], "owner");
+        assert!(dismissed_json.get("verdict").is_none() || dismissed_json["verdict"].is_null());
+        assert!(dismissed_json["decided_ms"].is_number());
+        let dismissed = store.load("orphan-tc-4582").unwrap();
+        assert_eq!(dismissed.status, ReviewStatus::Cancelled);
+        assert_eq!(dismissed.by.as_deref(), Some("owner"));
+        assert!(dismissed.verdict.is_none());
+        assert!(dismissed.feedback.is_none());
+        let linked = board.get(&item.id).unwrap();
+        assert_eq!(
+            linked.spec_review.as_ref().map(|review| review.status),
+            Some(ReviewStatus::Cancelled)
+        );
     }
 }

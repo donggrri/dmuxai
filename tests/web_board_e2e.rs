@@ -3672,6 +3672,8 @@ fn tc_4341_web_spec_review_card_renders() {
         by: None,
         feedback: None,
         decided_ms: None,
+        owner_pid: None,
+        owner_pid_start_time: None,
     };
     store.create(&record).expect("seed spec review record");
 
@@ -4305,4 +4307,219 @@ with sync_playwright() as p:
 
     let conf = &result["confirm"];
     assert_eq!(conf["hasHint"].as_bool(), Some(false), "{result}");
+}
+
+// SPEC-spec-review-gate UX-4580 / TC-4583: Board lists a live and an orphaned
+// spec review from another workspace, and Dismiss cancels the orphan.
+#[test]
+#[ignore = "needs Chrome and playwright; run with --ignored"]
+fn tc_4583_board_lists_orphan_spec_reviews() {
+    let Some((chrome, python)) = prepare() else {
+        return;
+    };
+    let env = setup_env();
+    let other = env.workspace.parent().unwrap().join("other-ws");
+    fs::create_dir_all(other.join("docs/specs")).expect("other specs dir");
+    fs::write(
+        other.join("docs/specs/SPEC-sample.md"),
+        "# Sample spec\n\nSynthetic review text.\n",
+    )
+    .expect("sample spec");
+
+    let store = dmuxai::graph::spec_review::SpecReviewStore::new(&env.state);
+    let pid = std::process::id();
+    let start = dmuxai::run_journal::process_start_time(pid);
+    let mut child = std::process::Command::new("true")
+        .spawn()
+        .expect("spawn true");
+    let dead = child.id();
+    let _ = child.wait();
+    let now = dmuxai::graph::spec_review::unix_now_ms();
+    let live_id = "live-tc-4583";
+    let orphan_id = "orphan-tc-4583";
+    let workspace = other.to_string_lossy().into_owned();
+    let record = |id: &str, summary: &str, owner: u32, owner_start: Option<u64>| {
+        dmuxai::graph::spec_review::SpecReviewRecord {
+            review_id: id.to_owned(),
+            graph_id: id.to_owned(),
+            run_id: "not-a-run-id".to_owned(),
+            workspace: workspace.clone(),
+            prompt_summary: summary.to_owned(),
+            spec_paths: vec!["docs/specs/SPEC-sample.md".to_owned()],
+            spec_digest: "digest-4583".to_owned(),
+            round: 1,
+            max_rounds: 5,
+            status: dmuxai::graph::spec_review::ReviewStatus::Pending,
+            created_ms: now,
+            updated_ms: now,
+            board_item_id: None,
+            verdict: None,
+            by: None,
+            feedback: None,
+            decided_ms: None,
+            owner_pid: Some(owner),
+            owner_pid_start_time: owner_start,
+        }
+    };
+    store
+        .create(&record(live_id, "Live pending spec", pid, start))
+        .expect("seed live review");
+    store
+        .create(&record(
+            orphan_id,
+            "Orphan pending spec",
+            dead,
+            Some(u64::MAX),
+        ))
+        .expect("seed orphan review");
+
+    let (_guard, url) = start_web(&env, &[]);
+    let shots = shots_dir(&env);
+    let shots_arg = shots.to_string_lossy().into_owned();
+    let tail = r#"
+live_id = sys.argv[3]
+orphan_id = sys.argv[4]
+shots = sys.argv[5]
+import os
+from urllib.parse import urlparse, parse_qs
+
+def url_token(u):
+    parts = urlparse(u)
+    for blob in (parts.query, parts.fragment):
+        vals = parse_qs(blob).get("token")
+        if vals:
+            return vals[0]
+    return ""
+
+TOKEN = url_token(url)
+
+with sync_playwright() as p:
+    browser = p.chromium.launch(executable_path=chrome, headless=True, args=["--no-sandbox"])
+    page = browser.new_page(viewport={"width": 1280, "height": 800})
+    open_board_view(page)
+    page.wait_for_selector('.board-decision-card[data-review-id="' + live_id + '"]', timeout=20000)
+    page.wait_for_selector(
+        '.board-decision-card[data-review-id="' + orphan_id + '"] .board-review-badge-orphaned',
+        timeout=20000)
+    before = page.evaluate(
+        """(ids) => {
+          function card(id) {
+            return document.querySelector('.board-decision-card[data-review-id="' + id + '"]');
+          }
+          function buttons(id) {
+            const node = card(id);
+            return node ? [...node.querySelectorAll('button')].map((b) => b.textContent.trim()) : [];
+          }
+          const badge = document.getElementById('board-badge');
+          const orphan = card(ids.orphan);
+          const live = card(ids.live);
+          const dismiss = orphan
+            ? [...orphan.querySelectorAll('button')].find((b) => b.textContent.trim() === 'Dismiss')
+            : null;
+          const badgeNode = orphan ? orphan.querySelector('.board-review-badge-orphaned') : null;
+          return {
+            liveButtons: buttons(ids.live),
+            orphanButtons: buttons(ids.orphan),
+            orphanBadge: badgeNode ? badgeNode.textContent : '',
+            liveHasOrphan: !!(live && live.querySelector('.board-review-badge-orphaned')),
+            count: badge ? badge.textContent : '',
+            empty: !!document.querySelector('#board-my-decisions .empty'),
+            liveText: live ? live.innerText : '',
+            reason: orphan ? orphan.innerText : '',
+            dismissTitle: dismiss ? (dismiss.getAttribute('title') || '') : '',
+            links: live ? live.querySelectorAll('a.md-path-link').length : 0,
+          };
+        }""",
+        {"live": live_id, "orphan": orphan_id},
+    )
+    os.makedirs(shots, exist_ok=True)
+    page.screenshot(path=os.path.join(shots, "tc4583-orphan-cards.png"))
+    token_hidden = (not TOKEN) or (TOKEN not in page.content())
+    page.locator('.board-decision-card[data-review-id="' + orphan_id + '"] button').click()
+    page.wait_for_selector(
+        '.board-decision-card[data-review-id="' + orphan_id + '"]',
+        state="detached",
+        timeout=15000,
+    )
+    page.wait_for_function(
+        """(id) => {
+          const badge = document.getElementById('board-badge');
+          return !!(badge && badge.textContent === '1'
+            && document.querySelector('.board-decision-card[data-review-id="' + id + '"]'));
+        }""",
+        arg=live_id,
+        timeout=15000,
+    )
+    after_count = page.evaluate("() => document.getElementById('board-badge').textContent")
+    after_orphan = page.locator(
+        '.board-decision-card[data-review-id="' + orphan_id + '"]'
+    ).count()
+    browser.close()
+    print(json.dumps({
+        "before": before,
+        "token_hidden": token_hidden,
+        "after_count": after_count,
+        "after_orphan": after_orphan,
+    }))
+"#;
+    let script = format!("{OPEN_BOARD_VIEW}\n{tail}");
+    let result = run_probe_for(
+        &python,
+        &chrome,
+        &script,
+        &[&url, live_id, orphan_id, &shots_arg],
+        Duration::from_secs(60),
+    );
+
+    let before = &result["before"];
+    assert_eq!(before["orphanBadge"], "Orphaned", "{result}");
+    assert_eq!(before["liveHasOrphan"], false, "{result}");
+    assert_eq!(before["count"], "2", "{result}");
+    assert_eq!(before["empty"], false, "{result}");
+    assert_eq!(before["links"], 1, "{result}");
+    let live_text = before["liveText"].as_str().unwrap_or("");
+    assert!(live_text.contains("Live pending spec"), "{result}");
+    assert!(live_text.contains("Spec review"), "{result}");
+    assert!(live_text.contains("round 1"), "{result}");
+    assert!(live_text.contains("other-ws"), "{result}");
+    let reason = before["reason"].as_str().unwrap_or("");
+    assert!(reason.contains("owner process exited"), "{result}");
+    assert_eq!(
+        before["dismissTitle"], "The run is gone; approving would not restart it",
+        "{result}"
+    );
+    let live_buttons: Vec<&str> = before["liveButtons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert_eq!(
+        live_buttons,
+        ["Approve spec", "Request changes", "Reject spec"],
+        "{result}"
+    );
+    let orphan_buttons: Vec<&str> = before["orphanButtons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert_eq!(orphan_buttons, ["Dismiss"], "{result}");
+    assert_eq!(result["token_hidden"], true, "{result}");
+    assert_eq!(result["after_count"], "1", "{result}");
+    assert_eq!(result["after_orphan"], 0, "{result}");
+    assert!(shots.join("tc4583-orphan-cards.png").is_file());
+
+    let saved = store.load(orphan_id).expect("orphan record");
+    assert_eq!(
+        saved.status,
+        dmuxai::graph::spec_review::ReviewStatus::Cancelled
+    );
+    assert_eq!(saved.by.as_deref(), Some("owner"));
+    let still = store.load(live_id).expect("live record");
+    assert_eq!(
+        still.status,
+        dmuxai::graph::spec_review::ReviewStatus::Pending
+    );
 }
