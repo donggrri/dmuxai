@@ -1303,6 +1303,91 @@
     linkify(tail, Array.isArray(turn.links) ? turn.links : []);
   }
 
+  function hasLineCounts(file) {
+    return !!file && typeof file.insertions === 'number' && typeof file.deletions === 'number';
+  }
+
+  // FR-4805: '+' (not '+++') green, '-' (not '---') red, hunk and file headers muted.
+  function turnDiffLineClass(line) {
+    if (line.indexOf('@@') === 0) { return 'msg-diff-hunk'; }
+    if (line.indexOf('diff ') === 0 || line.indexOf('index ') === 0 ||
+        line.indexOf('---') === 0 || line.indexOf('+++') === 0) {
+      return 'msg-diff-meta';
+    }
+    if (line.charAt(0) === '+') { return 'msg-diff-add'; }
+    if (line.charAt(0) === '-') { return 'msg-diff-del'; }
+    return 'msg-diff-ctx';
+  }
+
+  function renderTurnFileDiff(res) {
+    var wrap = el('div', 'msg-doc-card-diff');
+    if (res && res.binary) {
+      wrap.appendChild(el('p', 'msg-doc-card-diff-note', 'Binary file, no diff shown.'));
+      return wrap;
+    }
+    var text = res && typeof res.patch === 'string' ? res.patch : '';
+    if (text) {
+      var pre = el('pre', 'msg-turn-diff');
+      var lines = text.split('\n');
+      if (lines.length > 0 && lines[lines.length - 1] === '') { lines.pop(); }
+      for (var i = 0; i < lines.length; i++) {
+        var span = document.createElement('span');
+        span.className = turnDiffLineClass(lines[i]);
+        span.appendChild(document.createTextNode(lines[i]));
+        pre.appendChild(span);
+      }
+      wrap.appendChild(pre);
+    }
+    if (res && res.truncated) {
+      wrap.appendChild(el('p', 'msg-doc-card-diff-note',
+        'Diff truncated (256 KiB limit). Open in Diff for the full file.'));
+    }
+    return wrap;
+  }
+
+  function bindTurnDiffToggle(li, toggle, turn, fpath) {
+    var open = false;
+    var node = null;
+    var loading = false;
+    var failed = false;
+    toggle.addEventListener('click', function (event) {
+      event.stopPropagation();
+      open = !open;
+      toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+      if (!open) {
+        if (node) { node.hidden = true; }
+        return;
+      }
+      if (node && !failed) {
+        node.hidden = false;
+        return;
+      }
+      if (loading) { return; }
+      if (node && failed) {
+        node.parentNode.removeChild(node);
+        node = null;
+        failed = false;
+      }
+      loading = true;
+      var q = '/api/docs/changes/patch?turn=' + encodeURIComponent(String(turn.id || '')) +
+        '&path=' + encodeURIComponent(fpath);
+      api('GET', q).then(function (res) {
+        loading = false;
+        failed = false;
+        node = renderTurnFileDiff(res);
+        node.hidden = !open;
+        li.appendChild(node);
+      }).catch(function (err) {
+        loading = false;
+        failed = true;
+        var message = err && err.message ? err.message : 'Could not load diff';
+        node = el('p', 'msg-doc-card-diff-error', message);
+        node.hidden = !open;
+        li.appendChild(node);
+      });
+    });
+  }
+
   // FR-1210: a compact document card under the chat message whose turn
   // changed files: title and type, a one-line preview and a button that opens
   // the turn in the Documents panel. The file contents stay in Documents.
@@ -1320,9 +1405,18 @@
       files.length > 1 ? name + ' +' + (files.length - 1) + ' more' : name));
     head.appendChild(kindBadge(entryKind(path)));
     card.appendChild(head);
-    // FR-1220: one muted row per changed file; a row opens the Diff view at
-    // that file. The change log has no line counts, so no +N/-M is shown.
+    // FR-1220 / FR-4804: a row still opens the Diff view at that file. When the
+    // turn diff has counts, the card also shows a summary and per-file +N/−M.
     var list = el('ul', 'msg-doc-card-files');
+    if (typeof turn.insertions === 'number' && typeof turn.deletions === 'number') {
+      var summary = el('li', 'msg-doc-card-summary');
+      var n = files.length;
+      summary.appendChild(document.createTextNode(
+        n + (n === 1 ? ' file changed' : ' files changed')));
+      summary.appendChild(el('span', 'msg-diff-add', '+' + turn.insertions));
+      summary.appendChild(el('span', 'msg-diff-del', '\u2212' + turn.deletions));
+      list.appendChild(summary);
+    }
     var VERBS = { created: 'Created', modified: 'Edited', deleted: 'Deleted' };
     files.slice(0, 5).forEach(function (f) {
       var fpath = String(f.path || '');
@@ -1334,7 +1428,25 @@
       b.appendChild(el('span', 'msg-doc-card-verb doc-chg-' + change, VERBS[change] || 'Edited'));
       b.appendChild(el('span', 'msg-doc-card-path', fpath));
       b.addEventListener('click', function () { revealFile(turn.id, fpath); });
-      li.appendChild(b);
+      if (hasLineCounts(f)) {
+        if (f.binary) {
+          b.appendChild(el('span', 'msg-diff-bin', 'binary'));
+        } else {
+          b.appendChild(el('span', 'msg-diff-add', '+' + f.insertions));
+          b.appendChild(el('span', 'msg-diff-del', '\u2212' + f.deletions));
+        }
+        var line = el('div', 'msg-doc-card-file-line');
+        var toggle = el('button', 'msg-doc-card-diff-toggle', '\u25b8');
+        toggle.type = 'button';
+        toggle.setAttribute('aria-expanded', 'false');
+        toggle.setAttribute('aria-label', 'Show diff for ' + fpath);
+        line.appendChild(b);
+        line.appendChild(toggle);
+        li.appendChild(line);
+        bindTurnDiffToggle(li, toggle, turn, fpath);
+      } else {
+        li.appendChild(b);
+      }
       list.appendChild(li);
     });
     if (files.length > 5) {

@@ -2183,6 +2183,41 @@ mod tests {
         assert!(SESSION_CSS.contains("@media (prefers-reduced-motion: reduce) { .chat-aux-caret"));
     }
 
+    // TC-4805 / FR-4804, FR-4805, UX-4800: chat card summary, counts, toggle, patch route.
+    #[test]
+    fn tc_4805_chat_turn_diff_assets() {
+        let diff_js = js_between(DOCS_JS, "function renderTurnFileDiff", "function docCard");
+        assert!(!diff_js.contains("innerHTML"));
+        assert!(diff_js.contains("createTextNode"));
+        assert!(diff_js.contains("textContent") || diff_js.contains("el('p'"));
+        assert!(DOCS_JS.contains("files changed"));
+        assert!(DOCS_JS.contains("msg-diff-add"));
+        assert!(DOCS_JS.contains("msg-diff-del"));
+        assert!(DOCS_JS.contains("\\u2212"));
+        assert!(DOCS_JS.contains("aria-expanded"));
+        assert!(DOCS_JS.contains("Show diff for "));
+        assert!(DOCS_JS.contains("/api/docs/changes/patch?turn="));
+        assert!(
+            DOCS_JS.contains("Diff truncated (256 KiB limit). Open in Diff for the full file.")
+        );
+        assert!(DOCS_JS.contains("Binary file, no diff shown."));
+        assert!(DOCS_JS.contains("Could not load diff"));
+        assert!(DOCS_JS.contains("function revealFile(turnId, path)"));
+        let css = SESSION_CSS
+            .split("/* FR-4804")
+            .nth(1)
+            .expect("turn diff css");
+        assert!(css.contains(".msg-diff-add"));
+        assert!(css.contains("var(--ok)"));
+        assert!(css.contains(".msg-diff-del"));
+        assert!(css.contains("var(--err)"));
+        assert!(css.contains(".msg-diff-hunk"));
+        assert!(css.contains("var(--muted)"));
+        assert!(css.contains("overflow-x: auto"));
+        assert!(css.contains("max-height: 400px"));
+        assert!(css.contains("white-space: pre"));
+    }
+
     // TC-1219 (SPEC-dashboard-fullwidth FR-1223, FR-1224): one run row per
     // exchange from the turn bands; older runs open through `show_graph_run`.
     #[test]

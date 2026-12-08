@@ -573,6 +573,9 @@ struct ActiveTurn {
     turn_id: StoredTurnId,
     started_ms: u64,
     workspace_scan: Arc<Mutex<Option<WorkspaceScan>>>,
+    /// Git tree id captured when the turn started (FR-4800). Written before
+    /// `workspace_scan` is published so a finished turn never reads a stale id.
+    start_tree: Arc<Mutex<Option<String>>>,
     /// Graph node this turn was dispatched for, captured at turn start so
     /// FR-748 records keep the right node even if graph state moves on.
     graph_node_id: Option<String>,
@@ -7735,11 +7738,15 @@ impl App {
                 self.pending_images.clear();
                 let started_ms = unix_ms_now();
                 let workspace_scan = Arc::new(Mutex::new(None));
+                let start_tree = Arc::new(Mutex::new(None));
                 if self.doc_changes.is_some() {
                     let root = self.workspace_root.clone();
                     let slot = workspace_scan.clone();
+                    let tree_slot = start_tree.clone();
                     std::thread::spawn(move || {
                         let scan = dmuxai::docs::changes::scan_workspace(&root, MAX_SCAN_FILES);
+                        let tree = dmuxai::run_diff::turn_snapshot_tree(&root);
+                        *tree_slot.lock().unwrap_or_else(|e| e.into_inner()) = tree;
                         *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(scan);
                     });
                 }
@@ -7750,6 +7757,7 @@ impl App {
                         turn_id: stored_turn_id.clone(),
                         started_ms,
                         workspace_scan,
+                        start_tree,
                         graph_node_id: self.active_graph_node_for_agent(agent),
                         offscreen_activity: Vec::new(),
                         model_catalog_hint: catalog_hint,
@@ -14410,6 +14418,7 @@ impl App {
             let turn_id = active.turn_id.as_str().to_owned();
             let started_ms = active.started_ms;
             let workspace_scan = active.workspace_scan.clone();
+            let start_tree = active.start_tree.clone();
             let output_for_docs = output_text.clone();
             let graph_node_id_for_docs = graph_node_id.clone();
             std::thread::spawn(move || {
@@ -14421,6 +14430,7 @@ impl App {
                     graph_node_id_for_docs,
                     started_ms,
                     workspace_scan,
+                    start_tree,
                     &workspace_root,
                     output_for_docs,
                     output_message_id,
@@ -19051,6 +19061,7 @@ impl App {
                 turn_id: StoredTurnId::new(turn_id.as_str()),
                 started_ms: unix_ms_now(),
                 workspace_scan: Arc::new(Mutex::new(None)),
+                start_tree: Arc::new(Mutex::new(None)),
                 graph_node_id: None,
                 offscreen_activity: Vec::new(),
                 model_catalog_hint: None,
@@ -21998,6 +22009,25 @@ fn wait_for_workspace_scan(slot: &Arc<Mutex<Option<WorkspaceScan>>>) -> Option<W
     None
 }
 
+fn merge_turn_line_counts(
+    files: &mut [dmuxai::docs::changes::FileChange],
+    diff: &dmuxai::run_diff::TurnDiff,
+) -> (u32, u32) {
+    let mut insertions = 0u32;
+    let mut deletions = 0u32;
+    for file in files.iter_mut() {
+        let Some(stat) = diff.files.iter().find(|item| item.path == file.path) else {
+            continue;
+        };
+        file.insertions = Some(stat.insertions);
+        file.deletions = Some(stat.deletions);
+        file.binary = stat.binary;
+        insertions = insertions.saturating_add(stat.insertions);
+        deletions = deletions.saturating_add(stat.deletions);
+    }
+    (insertions, deletions)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn record_turn_doc_changes(
     log: ChangeLog,
@@ -22007,6 +22037,7 @@ fn record_turn_doc_changes(
     node_id: Option<String>,
     started_ms: u64,
     workspace_scan: Arc<Mutex<Option<WorkspaceScan>>>,
+    start_tree: Arc<Mutex<Option<String>>>,
     workspace_root: &Path,
     output_text: String,
     message_id: Option<String>,
@@ -22015,12 +22046,30 @@ fn record_turn_doc_changes(
         return;
     };
     let after = dmuxai::docs::changes::scan_workspace(workspace_root, MAX_SCAN_FILES);
-    let (files, truncated_diff) = diff_scans(&before, &after, MAX_FILES_PER_TURN);
+    let (mut files, truncated_diff) = diff_scans(&before, &after, MAX_FILES_PER_TURN);
     let truncated = before.truncated || after.truncated || truncated_diff;
     let links = Workspace::new(workspace_root)
         .map(|ws| links::extract_doc_links(&ws, &output_text))
         .unwrap_or_default();
     let finished_ms = unix_ms_now();
+    let start_id = start_tree
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    let mut insertions = None;
+    let mut deletions = None;
+    let mut patch_truncated = None;
+    let mut patch = String::new();
+    if let Some(start_id) = start_id
+        && let Some(end_id) = dmuxai::run_diff::turn_snapshot_tree(workspace_root)
+        && let Some(diff) = dmuxai::run_diff::turn_diff(workspace_root, &start_id, &end_id)
+    {
+        let (total_ins, total_del) = merge_turn_line_counts(&mut files, &diff);
+        insertions = Some(total_ins);
+        deletions = Some(total_del);
+        patch_truncated = Some(diff.patch_truncated);
+        patch = diff.patch;
+    }
     log.push(TurnChanges {
         id: turn_id,
         agent: agent_id,
@@ -22033,6 +22082,10 @@ fn record_turn_doc_changes(
         output_tail: output_tail(&output_text),
         links,
         message_id,
+        insertions,
+        deletions,
+        patch_truncated,
+        patch,
     });
 }
 
@@ -29212,6 +29265,7 @@ out3
                 turn_id: StoredTurnId::new("stale-turn"),
                 started_ms: 0,
                 workspace_scan: Arc::new(Mutex::new(None)),
+                start_tree: Arc::new(Mutex::new(None)),
                 graph_node_id: None,
                 offscreen_activity: Vec::new(),
                 model_catalog_hint: None,
@@ -30721,6 +30775,7 @@ out3
                 turn_id: StoredTurnId::new("turn-1"),
                 started_ms: 0,
                 workspace_scan: Arc::new(Mutex::new(None)),
+                start_tree: Arc::new(Mutex::new(None)),
                 graph_node_id: None,
                 offscreen_activity: Vec::new(),
                 model_catalog_hint: None,
@@ -30775,6 +30830,7 @@ out3
                 turn_id: StoredTurnId::new("turn-1"),
                 started_ms: 0,
                 workspace_scan: Arc::new(Mutex::new(None)),
+                start_tree: Arc::new(Mutex::new(None)),
                 graph_node_id: None,
                 offscreen_activity: Vec::new(),
                 model_catalog_hint: None,
@@ -36095,6 +36151,120 @@ out3
             std::thread::sleep(Duration::from_millis(25));
         }
         assert!(recorded, "expected created.md in change log for the turn");
+    }
+
+    // TC-4804 / FR-4800, FR-4801: a git workspace records line counts; without a
+    // start snapshot the record keeps the FR-748 shape.
+    #[test]
+    fn tc_4804_turn_record_carries_line_counts() {
+        let git_ok = std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .map(|out| out.status.success())
+            .unwrap_or(false);
+        if !git_ok {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@example.com")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@example.com")
+                .output()
+                .expect("git");
+            assert!(
+                output.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.name", "t"]);
+        git(&["config", "user.email", "t@example.com"]);
+        git(&["config", "commit.gpgsign", "false"]);
+        std::fs::write(root.join("a.rs"), "a\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "init"]);
+        let start = dmuxai::run_diff::turn_snapshot_tree(root).expect("start snapshot");
+        let before = dmuxai::docs::changes::scan_workspace(root, 1000);
+        std::fs::write(root.join("a.rs"), "a\nb\n").unwrap();
+        std::fs::write(root.join("notes.md"), "1\n2\n3\n").unwrap();
+
+        let log = ChangeLog::default();
+        record_turn_doc_changes(
+            log.clone(),
+            "turn-counts".to_owned(),
+            "codex".to_owned(),
+            None,
+            None,
+            1,
+            Arc::new(Mutex::new(Some(before.clone()))),
+            Arc::new(Mutex::new(Some(start))),
+            root,
+            "edited a.rs".to_owned(),
+            None,
+        );
+        let turn = log
+            .list(None)
+            .into_iter()
+            .find(|turn| turn.id == "turn-counts")
+            .expect("counted turn");
+        let a = turn.files.iter().find(|file| file.path == "a.rs").unwrap();
+        assert_eq!(a.insertions, Some(1));
+        assert_eq!(a.deletions, Some(0));
+        assert!(!a.binary);
+        let notes = turn
+            .files
+            .iter()
+            .find(|file| file.path == "notes.md")
+            .unwrap();
+        assert_eq!(notes.insertions, Some(3));
+        assert_eq!(notes.deletions, Some(0));
+        assert_eq!(turn.insertions, Some(4));
+        assert_eq!(turn.deletions, Some(0));
+        assert_eq!(turn.patch_truncated, Some(false));
+        let slice = log.patch_for("turn-counts", "a.rs").expect("patch slice");
+        assert!(slice.patch.contains("+b"), "{}", slice.patch);
+        assert!(!slice.binary);
+
+        let plain = ChangeLog::default();
+        record_turn_doc_changes(
+            plain.clone(),
+            "turn-plain".to_owned(),
+            "codex".to_owned(),
+            None,
+            None,
+            1,
+            Arc::new(Mutex::new(Some(before))),
+            Arc::new(Mutex::new(None)),
+            root,
+            "edited a.rs".to_owned(),
+            None,
+        );
+        let turn = plain
+            .list(None)
+            .into_iter()
+            .find(|turn| turn.id == "turn-plain")
+            .expect("plain turn");
+        assert!(turn.files.iter().any(|file| file.path == "notes.md"));
+        assert!(turn.insertions.is_none());
+        assert!(turn.deletions.is_none());
+        assert!(turn.patch_truncated.is_none());
+        assert!(
+            turn.files.iter().all(|file| {
+                file.insertions.is_none() && file.deletions.is_none() && !file.binary
+            })
+        );
+        let json = serde_json::to_value(&turn).unwrap();
+        assert!(json.get("insertions").is_none());
+        assert!(json.get("deletions").is_none());
+        assert!(json.get("patch_truncated").is_none());
+        assert!(json.get("patch").is_none());
     }
 
     // TC-1205 (SPEC-dashboard-fullwidth FR-1209): the change record names the

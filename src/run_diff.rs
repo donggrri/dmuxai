@@ -1,5 +1,6 @@
 //! Per-run git diff artifact capture (SPEC-run-diff-artifact FR-4300..FR-4303, NFR-4300).
 
+use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -137,39 +138,58 @@ fn run_git(
     let mut child = cmd
         .spawn()
         .map_err(|e| GitRunError::Failed(e.to_string()))?;
+    // Drain the pipes on other threads. Reading only after `try_wait` reports
+    // exit deadlocks once git's output fills the pipe (a turn patch can).
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let out_handle = stdout.map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            io::Read::read_to_end(&mut pipe, &mut buf).map(|_| buf)
+        })
+    });
+    let err_handle = stderr.map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            io::Read::read_to_end(&mut pipe, &mut buf).map(|_| buf)
+        })
+    });
     let start = Instant::now();
-    loop {
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(status)) => {
-                let mut out_buf = Vec::new();
-                let mut err_buf = Vec::new();
-                if let Some(mut stdout) = child.stdout.take() {
-                    let _ = io::Read::read_to_end(&mut stdout, &mut out_buf);
-                }
-                if let Some(mut stderr) = child.stderr.take() {
-                    let _ = io::Read::read_to_end(&mut stderr, &mut err_buf);
-                }
-                if status.success() {
-                    return String::from_utf8(out_buf)
-                        .map_err(|e| GitRunError::Failed(e.to_string()));
-                }
-                let msg = String::from_utf8_lossy(&err_buf).trim().to_string();
-                return Err(GitRunError::Failed(if msg.is_empty() {
-                    format!("git {} failed ({})", args.join(" "), status)
-                } else {
-                    msg
-                }));
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) if start.elapsed() >= timeout => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break Err(GitRunError::Timeout);
             }
-            Ok(None) => {
-                if start.elapsed() >= timeout {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(GitRunError::Timeout);
-                }
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            Err(e) => return Err(GitRunError::Failed(e.to_string())),
+            Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+            Err(e) => break Err(GitRunError::Failed(e.to_string())),
         }
+    };
+    let out_buf = join_pipe(out_handle)?;
+    let err_buf = join_pipe(err_handle)?;
+    let status = status?;
+    if status.success() {
+        return String::from_utf8(out_buf).map_err(|e| GitRunError::Failed(e.to_string()));
+    }
+    let msg = String::from_utf8_lossy(&err_buf).trim().to_string();
+    Err(GitRunError::Failed(if msg.is_empty() {
+        format!("git {} failed ({})", args.join(" "), status)
+    } else {
+        msg
+    }))
+}
+
+fn join_pipe(
+    handle: Option<std::thread::JoinHandle<io::Result<Vec<u8>>>>,
+) -> Result<Vec<u8>, GitRunError> {
+    match handle {
+        Some(handle) => handle
+            .join()
+            .unwrap_or_else(|_| Err(io::Error::other("git pipe reader panicked")))
+            .map_err(|e| GitRunError::Failed(e.to_string())),
+        None => Ok(Vec::new()),
     }
 }
 
@@ -660,6 +680,213 @@ pub fn patch_for_api(patch: &str) -> (String, bool) {
     (truncated, flag)
 }
 
+/// Per-turn patch cap (FR-4802). Same byte budget as the MCP patch payload.
+pub const TURN_PATCH_MAX_BYTES: usize = 256 * 1024;
+
+/// One path in a turn diff (FR-4800, FR-4801).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnFileDiff {
+    pub path: String,
+    pub insertions: u32,
+    pub deletions: u32,
+    pub binary: bool,
+}
+
+/// Workspace-relative turn diff between two tree snapshots (FR-4800, FR-4802).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnDiff {
+    pub files: Vec<TurnFileDiff>,
+    pub patch: String,
+    pub patch_truncated: bool,
+}
+
+/// Side-effect-free start (or end) tree id for a turn (FR-4800).
+///
+/// `None` when `workspace` is not a git work tree, or git errors or times out.
+/// The real index, HEAD, refs and working tree are not modified.
+pub fn turn_snapshot_tree(workspace: &Path) -> Option<String> {
+    let opts = GitCaptureOptions::default();
+    match is_git_worktree(workspace, &opts) {
+        Ok(true) => snapshot_tree(workspace, &opts).ok(),
+        _ => None,
+    }
+}
+
+/// `git diff` between `start` and `end`, limited to `workspace` (FR-4800, FR-4802).
+///
+/// Paths are relative to `workspace` (`--relative` from that directory), so a
+/// workspace that is a subdirectory of the repository excludes paths outside
+/// it. The patch is masked, binary files contribute no text, and the result
+/// is cut at 256 KiB on a line boundary. `None` on git error or timeout.
+pub fn turn_diff(workspace: &Path, start: &str, end: &str) -> Option<TurnDiff> {
+    if start.is_empty() || end.is_empty() {
+        return None;
+    }
+    let opts = GitCaptureOptions::default();
+    let numstat = run_git(
+        workspace,
+        &[],
+        &[
+            "diff-tree",
+            "--no-commit-id",
+            "--numstat",
+            "-r",
+            "--relative",
+            start,
+            end,
+        ],
+        &opts,
+    )
+    .ok()?;
+    let mut files = Vec::new();
+    let mut binary_paths = HashSet::new();
+    for line in numstat.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Some((ins, del, raw_path, binary)) = parse_numstat_line(line) else {
+            continue;
+        };
+        let path = normalize_numstat_path(&raw_path);
+        if path.is_empty() {
+            continue;
+        }
+        if binary {
+            binary_paths.insert(path.clone());
+        }
+        files.push(TurnFileDiff {
+            path,
+            insertions: ins,
+            deletions: del,
+            binary,
+        });
+    }
+    let raw = run_git(
+        workspace,
+        &[],
+        &[
+            "diff",
+            "--no-ext-diff",
+            "--no-color",
+            "--relative",
+            start,
+            end,
+        ],
+        &opts,
+    )
+    .ok()?;
+    let stripped = strip_binary_sections(&raw, &binary_paths);
+    let (capped, truncated_cap) = truncate_patch_on_line_boundary(&stripped, TURN_PATCH_MAX_BYTES);
+    let masked = mask_sensitive_tokens(&capped);
+    let (patch, truncated_mask) = if masked.len() > TURN_PATCH_MAX_BYTES {
+        truncate_patch_on_line_boundary(&masked, TURN_PATCH_MAX_BYTES)
+    } else {
+        (masked, false)
+    };
+    Some(TurnDiff {
+        files,
+        patch,
+        patch_truncated: truncated_cap || truncated_mask,
+    })
+}
+
+fn normalize_numstat_path(path: &str) -> String {
+    path.trim().trim_matches('"').to_owned()
+}
+
+fn strip_diff_prefix(token: &str) -> String {
+    token
+        .strip_prefix("a/")
+        .or_else(|| token.strip_prefix("b/"))
+        .unwrap_or(token)
+        .to_owned()
+}
+
+fn take_git_token(input: &str) -> Option<(String, &str)> {
+    let s = input.trim_start();
+    if s.is_empty() {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    if bytes[0] == b'"' {
+        let mut out = String::new();
+        let mut i = 1usize;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                out.push(bytes[i + 1] as char);
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'"' {
+                return Some((out, s[i + 1..].trim_start()));
+            }
+            out.push(bytes[i] as char);
+            i += 1;
+        }
+        return None;
+    }
+    let end = s.find(char::is_whitespace).unwrap_or(s.len());
+    Some((s[..end].to_owned(), s[end..].trim_start()))
+}
+
+pub(crate) fn diff_header_paths(line: &str) -> Option<(String, String)> {
+    let line = line.trim_end_matches(['\n', '\r']);
+    let rest = line.strip_prefix("diff --git ")?;
+    let (left, rest) = take_git_token(rest)?;
+    let (right, _) = take_git_token(rest)?;
+    Some((strip_diff_prefix(&left), strip_diff_prefix(&right)))
+}
+
+fn strip_binary_sections(patch: &str, binary_paths: &HashSet<String>) -> String {
+    if binary_paths.is_empty() || patch.is_empty() {
+        return patch.to_owned();
+    }
+    let mut out = String::with_capacity(patch.len());
+    let mut skip = false;
+    for line in patch.split_inclusive('\n') {
+        if line.starts_with("diff --git ") {
+            skip = diff_header_paths(line).is_some_and(|(left, right)| {
+                binary_paths.contains(&left) || binary_paths.contains(&right)
+            });
+        }
+        if !skip {
+            out.push_str(line);
+        }
+    }
+    out
+}
+
+/// The `diff --git` section for `path`, from its header through the line before
+/// the next file header (FR-4803).
+pub(crate) fn patch_file_section(patch: &str, path: &str) -> Option<String> {
+    if patch.is_empty() || path.is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    let mut active = false;
+    let mut found = false;
+    for line in patch.split_inclusive('\n') {
+        if line.starts_with("diff --git ") {
+            if active {
+                break;
+            }
+            active =
+                diff_header_paths(line).is_some_and(|(left, right)| left == path || right == path);
+            if active {
+                found = true;
+            }
+        }
+        if active {
+            out.push_str(line);
+        }
+    }
+    found.then_some(out)
+}
+
+pub(crate) fn patch_section_is_tail(patch: &str, section: &str) -> bool {
+    !section.is_empty() && patch.ends_with(section)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -673,5 +900,211 @@ mod tests {
         assert!(flag);
         assert!(truncated.len() <= PATCH_MAX_BYTES);
         assert!(truncated.ends_with('\n') || truncated.len() < lines.len());
+    }
+
+    fn git_ok() -> bool {
+        Command::new("git")
+            .arg("--version")
+            .output()
+            .map(|out| out.status.success())
+            .unwrap_or(false)
+    }
+
+    fn git(dir: &Path, args: &[&str]) {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@example.com")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@example.com")
+            .output()
+            .unwrap_or_else(|err| panic!("spawn git {args:?}: {err}"));
+        assert!(
+            output.status.success(),
+            "git {args:?} in {}: {}",
+            dir.display(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn init_repo(dir: &Path) {
+        git(dir, &["init", "-q"]);
+        git(dir, &["config", "user.name", "t"]);
+        git(dir, &["config", "user.email", "t@example.com"]);
+        git(dir, &["config", "commit.gpgsign", "false"]);
+        git(dir, &["config", "core.autocrlf", "false"]);
+    }
+
+    fn commit_all(dir: &Path, message: &str) {
+        git(dir, &["add", "."]);
+        git(dir, &["commit", "-q", "-m", message]);
+    }
+
+    fn index_bytes(dir: &Path) -> Vec<u8> {
+        let output = Command::new("git")
+            .args(["rev-parse", "--git-path", "index"])
+            .current_dir(dir)
+            .output()
+            .expect("git path");
+        assert!(output.status.success());
+        let rel = String::from_utf8(output.stdout).unwrap();
+        let path = PathBuf::from(rel.trim());
+        let path = if path.is_absolute() {
+            path
+        } else {
+            dir.join(path)
+        };
+        fs::read(&path).unwrap_or_default()
+    }
+
+    fn head_and_status(dir: &Path) -> (String, String) {
+        let head = Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(dir)
+            .output()
+            .expect("HEAD");
+        let status = Command::new("git")
+            .args(["status", "--porcelain"])
+            .current_dir(dir)
+            .output()
+            .expect("status");
+        assert!(head.status.success() && status.status.success());
+        (
+            String::from_utf8(head.stdout).unwrap(),
+            String::from_utf8(status.stdout).unwrap(),
+        )
+    }
+
+    // TC-4800 / FR-4800, FR-4801: turn counts exclude a pre-existing edit,
+    // include an untracked file, and leave the real index, HEAD and status alone.
+    #[test]
+    fn tc_4800_turn_diff_counts_and_isolation() {
+        if !git_ok() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_repo(root);
+        fs::write(root.join("tracked.txt"), "one\n").unwrap();
+        fs::write(root.join("pre.txt"), "old\n").unwrap();
+        commit_all(root, "init");
+        fs::write(root.join("pre.txt"), "old\nextra\n").unwrap();
+        let index_at_start = index_bytes(root);
+        let state_at_start = head_and_status(root);
+        let start = turn_snapshot_tree(root).expect("start snapshot");
+        assert_eq!(index_bytes(root), index_at_start);
+        assert_eq!(head_and_status(root), state_at_start);
+
+        fs::write(root.join("tracked.txt"), "two\nthree\n").unwrap();
+        fs::write(root.join("notes.md"), "a\nb\nc\n").unwrap();
+        let index_before = index_bytes(root);
+        let state_before = head_and_status(root);
+        let end = turn_snapshot_tree(root).expect("end snapshot");
+        let diff = turn_diff(root, &start, &end).expect("turn diff");
+        assert_eq!(index_bytes(root), index_before, "real index bytes changed");
+        assert_eq!(
+            head_and_status(root),
+            state_before,
+            "HEAD or status changed"
+        );
+
+        let by: std::collections::HashMap<&str, &TurnFileDiff> = diff
+            .files
+            .iter()
+            .map(|file| (file.path.as_str(), file))
+            .collect();
+        assert!(
+            !by.contains_key("pre.txt"),
+            "pre-existing edit counted: {:?}",
+            diff.files
+        );
+        assert_eq!(by["tracked.txt"].insertions, 2);
+        assert_eq!(by["tracked.txt"].deletions, 1);
+        assert!(!by["tracked.txt"].binary);
+        assert_eq!(by["notes.md"].insertions, 3);
+        assert_eq!(by["notes.md"].deletions, 0);
+        assert!(!diff.patch.contains("diff --git a/pre.txt"));
+        assert!(diff.patch.contains("diff --git a/notes.md"));
+        assert!(!diff.patch_truncated);
+    }
+
+    // TC-4801 / FR-4800: subdirectory workspace is relative; a non-git dir yields None.
+    #[test]
+    fn tc_4801_turn_diff_workspace_relative_and_non_git() {
+        if !git_ok() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_repo(root);
+        fs::create_dir(root.join("pkg")).unwrap();
+        fs::write(root.join("outside.txt"), "out\n").unwrap();
+        fs::write(root.join("pkg/inside.txt"), "in\n").unwrap();
+        commit_all(root, "init");
+        let pkg = root.join("pkg");
+        let start = turn_snapshot_tree(&pkg).expect("start");
+        fs::write(root.join("outside.txt"), "out\nchanged\n").unwrap();
+        fs::write(pkg.join("inside.txt"), "in\nchanged\n").unwrap();
+        fs::write(pkg.join("new.txt"), "hi\n").unwrap();
+        let end = turn_snapshot_tree(&pkg).expect("end");
+        let diff = turn_diff(&pkg, &start, &end).expect("diff");
+        let paths: Vec<&str> = diff.files.iter().map(|file| file.path.as_str()).collect();
+        assert!(paths.contains(&"inside.txt"), "{paths:?}");
+        assert!(paths.contains(&"new.txt"), "{paths:?}");
+        assert!(
+            paths
+                .iter()
+                .all(|path| !path.contains("outside") && !path.starts_with("pkg/")),
+            "{paths:?}"
+        );
+        assert!(diff.patch.contains("diff --git a/inside.txt"));
+        assert!(!diff.patch.contains("outside.txt"));
+
+        let bare = tempfile::tempdir().unwrap();
+        assert!(turn_snapshot_tree(bare.path()).is_none());
+        assert!(turn_diff(bare.path(), "abc", "def").is_none());
+    }
+
+    // TC-4802 / FR-4802: 256 KiB line-boundary cap, secret masking, binary has no patch text.
+    #[test]
+    fn tc_4802_turn_patch_cap_mask_binary() {
+        if !git_ok() {
+            return;
+        }
+        // Built at runtime so the fixture is not a literal key-like string (gitleaks).
+        let secret = format!("sk-{}", "abcdefghij".repeat(3));
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_repo(root);
+        fs::write(root.join("keep.txt"), "base\n").unwrap();
+        commit_all(root, "init");
+        let start = turn_snapshot_tree(root).expect("start");
+        let mut huge = String::new();
+        for index in 0..4000 {
+            huge.push_str(&format!("line {index} {}\n", "x".repeat(70)));
+        }
+        fs::write(root.join("huge.txt"), huge).unwrap();
+        // Sorts before huge.txt so the token stays inside the kept prefix.
+        fs::write(root.join("a-secret.txt"), format!("token {secret} end\n")).unwrap();
+        fs::write(root.join("blob.bin"), [0u8, 1, 2, 0, 255]).unwrap();
+        let end = turn_snapshot_tree(root).expect("end");
+        let diff = turn_diff(root, &start, &end).expect("diff");
+        assert!(diff.patch_truncated, "expected the patch to hit 256 KiB");
+        assert!(diff.patch.len() <= TURN_PATCH_MAX_BYTES);
+        assert!(diff.patch.ends_with('\n'));
+        assert!(!diff.patch.contains(&secret));
+        assert!(diff.patch.contains("[REDACTED]"));
+        let blob = diff
+            .files
+            .iter()
+            .find(|file| file.path == "blob.bin")
+            .expect("binary file");
+        assert!(blob.binary);
+        assert_eq!(blob.insertions, 0);
+        assert_eq!(blob.deletions, 0);
+        assert!(!diff.patch.contains("blob.bin"));
+        assert!(!diff.patch.contains("Binary files"));
     }
 }

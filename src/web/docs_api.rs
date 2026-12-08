@@ -369,6 +369,14 @@ struct ChangesQuery {
 }
 
 #[derive(Deserialize)]
+struct ChangesPatchQuery {
+    #[serde(default)]
+    turn: String,
+    #[serde(default)]
+    path: String,
+}
+
+#[derive(Deserialize)]
 struct MdViewQuery {
     #[serde(default)]
     path: String,
@@ -927,6 +935,32 @@ async fn get_changes(
     )
 }
 
+/// One file's masked turn patch (FR-4803). View-only `serve` is 404, like an unknown turn.
+async fn get_changes_patch(
+    State(state): State<DocsApiState>,
+    uri: axum::http::Uri,
+    Query(query): Query<ChangesPatchQuery>,
+) -> Response {
+    let Some(service) = state.docs_for(uri.query()) else {
+        return error_json(StatusCode::NOT_FOUND, "no such open folder");
+    };
+    if service.read_only {
+        return error_json(StatusCode::NOT_FOUND, "unknown turn");
+    }
+    let Some(slice) = service.changes.patch_for(&query.turn, &query.path) else {
+        return error_json(StatusCode::NOT_FOUND, "unknown turn");
+    };
+    json_ok(
+        StatusCode::OK,
+        &serde_json::json!({
+            "path": slice.path,
+            "patch": slice.patch,
+            "truncated": slice.truncated,
+            "binary": slice.binary,
+        }),
+    )
+}
+
 /// Builds the docs router. Compatible with any parent router state.
 /// Largest file served through a view/download ticket (read into memory).
 const MAX_RAW_BYTES: u64 = 100 * 1024 * 1024;
@@ -1028,6 +1062,7 @@ where
         .route("/docs/download/{ticket}", get(get_download_ticket))
         .route("/docs/open/{ticket}", get(get_open_ticket))
         .route("/api/docs/changes", get(get_changes))
+        .route("/api/docs/changes/patch", get(get_changes_patch))
         .layer(DefaultBodyLimit::max(4 * 1024 * 1024))
         .with_state(state)
 }
@@ -1757,6 +1792,10 @@ mod tests {
                 output_tail: vec![],
                 links: vec![],
                 message_id: None,
+                insertions: None,
+                deletions: None,
+                patch_truncated: None,
+                patch: String::new(),
             });
         }
 
@@ -2490,6 +2529,236 @@ mod tests {
         assert_eq!(
             router.oneshot(ok_req).await.unwrap().status(),
             StatusCode::OK
+        );
+    }
+
+    fn authed(token: &str, uri: &str) -> axum::http::Request<axum::body::Body> {
+        axum::http::Request::builder()
+            .uri(uri)
+            .header("Host", "localhost:7420")
+            .header("Authorization", format!("Bearer {token}"))
+            .body(axum::body::Body::empty())
+            .unwrap()
+    }
+
+    async fn json_body(resp: axum::response::Response) -> serde_json::Value {
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    // TC-4803 / FR-4801, FR-4803: counts on the change log, one file's patch,
+    // auth, unknown turn/path, view-only serve, and no-store.
+    #[tokio::test]
+    async fn tc_4803_changes_patch_route() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = Workspace::new(dir.path()).unwrap();
+        let changes = crate::docs::changes::ChangeLog::default();
+        let patch = "\
+diff --git a/src/a.rs b/src/a.rs
+--- a/src/a.rs
++++ b/src/a.rs
+@@ -1 +1,2 @@
+ context
+-old
++ONLY-IN-A
+diff --git a/notes.md b/notes.md
+--- /dev/null
++++ b/notes.md
+@@ -0,0 +1 @@
++ONLY-IN-B
+";
+        changes.push(crate::docs::changes::TurnChanges {
+            id: "turn-1".to_owned(),
+            agent: "codex".to_owned(),
+            graph_id: None,
+            node_id: None,
+            started_ms: 1,
+            finished_ms: 2,
+            files: vec![
+                crate::docs::changes::FileChange {
+                    path: "src/a.rs".to_owned(),
+                    change: crate::docs::changes::ChangeKind::Modified,
+                    insertions: Some(2),
+                    deletions: Some(1),
+                    binary: false,
+                },
+                crate::docs::changes::FileChange {
+                    path: "notes.md".to_owned(),
+                    change: crate::docs::changes::ChangeKind::Created,
+                    insertions: Some(3),
+                    deletions: Some(0),
+                    binary: false,
+                },
+                crate::docs::changes::FileChange {
+                    path: "pic.bin".to_owned(),
+                    change: crate::docs::changes::ChangeKind::Created,
+                    insertions: Some(0),
+                    deletions: Some(0),
+                    binary: true,
+                },
+                crate::docs::changes::FileChange {
+                    path: "late.txt".to_owned(),
+                    change: crate::docs::changes::ChangeKind::Created,
+                    insertions: Some(1),
+                    deletions: Some(0),
+                    binary: false,
+                },
+            ],
+            truncated: false,
+            output_tail: vec![],
+            links: vec![],
+            message_id: None,
+            insertions: Some(6),
+            deletions: Some(1),
+            patch_truncated: Some(true),
+            patch: patch.to_owned(),
+        });
+
+        let token = "testtoken";
+        let web = test_router(
+            Some(test_docs_service(ws.clone(), false, changes.clone(), None)),
+            token,
+        );
+        let serve = test_router(Some(test_docs_service(ws, true, changes, None)), token);
+
+        let unauth = axum::http::Request::builder()
+            .uri("/api/docs/changes/patch?turn=turn-1&path=src/a.rs")
+            .header("Host", "localhost:7420")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert_eq!(
+            web.clone().oneshot(unauth).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        let list = web
+            .clone()
+            .oneshot(authed(token, "/api/docs/changes"))
+            .await
+            .unwrap();
+        assert_eq!(list.status(), StatusCode::OK);
+        assert_eq!(list.headers().get("cache-control").unwrap(), "no-store");
+        let list_bytes = list.into_body().collect().await.unwrap().to_bytes();
+        let list_text = String::from_utf8(list_bytes.to_vec()).unwrap();
+        assert!(!list_text.contains("ONLY-IN-A"));
+        let val: serde_json::Value = serde_json::from_str(&list_text).unwrap();
+        let turn = &val["turns"][0];
+        assert_eq!(turn["insertions"], 6);
+        assert_eq!(turn["deletions"], 1);
+        assert_eq!(turn["patch_truncated"], true);
+        assert!(turn.get("patch").is_none());
+        assert_eq!(turn["files"][0]["insertions"], 2);
+        assert_eq!(turn["files"][0]["deletions"], 1);
+        assert!(turn["files"][0].get("binary").is_none());
+        assert_eq!(turn["files"][2]["binary"], true);
+
+        let slice = web
+            .clone()
+            .oneshot(authed(
+                token,
+                "/api/docs/changes/patch?turn=turn-1&path=src/a.rs",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(slice.status(), StatusCode::OK);
+        assert_eq!(slice.headers().get("cache-control").unwrap(), "no-store");
+        let slice = json_body(slice).await;
+        assert_eq!(slice["path"], "src/a.rs");
+        assert_eq!(slice["truncated"], false);
+        assert_eq!(slice["binary"], false);
+        let text = slice["patch"].as_str().unwrap();
+        assert!(text.contains("ONLY-IN-A"), "{text}");
+        assert!(!text.contains("ONLY-IN-B"), "{text}");
+        assert!(text.starts_with("diff --git a/src/a.rs"));
+
+        let notes = web
+            .clone()
+            .oneshot(authed(
+                token,
+                "/api/docs/changes/patch?turn=turn-1&path=notes.md",
+            ))
+            .await
+            .unwrap();
+        let notes = json_body(notes).await;
+        assert!(notes["patch"].as_str().unwrap().contains("ONLY-IN-B"));
+        assert!(!notes["patch"].as_str().unwrap().contains("ONLY-IN-A"));
+
+        let late = web
+            .clone()
+            .oneshot(authed(
+                token,
+                "/api/docs/changes/patch?turn=turn-1&path=late.txt",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(late.status(), StatusCode::OK);
+        let late = json_body(late).await;
+        assert_eq!(late["patch"], "");
+        assert_eq!(late["truncated"], true);
+        assert_eq!(late["binary"], false);
+
+        let bin = web
+            .clone()
+            .oneshot(authed(
+                token,
+                "/api/docs/changes/patch?turn=turn-1&path=pic.bin",
+            ))
+            .await
+            .unwrap();
+        let bin = json_body(bin).await;
+        assert_eq!(bin["patch"], "");
+        assert_eq!(bin["binary"], true);
+
+        let unknown_turn = web
+            .clone()
+            .oneshot(authed(
+                token,
+                "/api/docs/changes/patch?turn=missing&path=src/a.rs",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(unknown_turn.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            unknown_turn.headers().get("cache-control").unwrap(),
+            "no-store"
+        );
+        let unknown_turn = json_body(unknown_turn).await;
+        assert!(unknown_turn["error"].is_string());
+
+        let unknown_path = web
+            .clone()
+            .oneshot(authed(
+                token,
+                "/api/docs/changes/patch?turn=turn-1&path=nope.rs",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(unknown_path.status(), StatusCode::NOT_FOUND);
+
+        let readonly = serve
+            .oneshot(authed(
+                token,
+                "/api/docs/changes/patch?turn=turn-1&path=src/a.rs",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(readonly.status(), StatusCode::NOT_FOUND);
+        let readonly = json_body(readonly).await;
+        assert!(readonly["error"].is_string());
+    }
+
+    // TC-4807 / FR-4806: API.md documents the patch route and the insertions field.
+    #[test]
+    fn tc_4807_turn_diff_docs() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/API.md");
+        let doc = std::fs::read_to_string(path).unwrap();
+        assert!(
+            doc.contains("/api/docs/changes/patch"),
+            "API.md should document the patch route"
+        );
+        assert!(
+            doc.contains("insertions"),
+            "API.md should document insertions"
         );
     }
 }

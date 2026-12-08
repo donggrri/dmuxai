@@ -70,6 +70,8 @@ In scope: the header (`Diff`, `Graph` buttons), `src/web/assets/index.html`, `ap
 | FR-1985 | Must | When the snapshot's graph has phase `waiting_gate` and `waiting_gate_node`, the session view displays `div.session-gate-banner` (`role="status"`) directly above the composer form with a pause icon, approval text naming the node id and role, a "Continue" button (`session-gate-continue`) sending `graph_continue`, and a "Cancel graph" button (`session-gate-cancel`) sending `graph_cancel`. The banner is hidden otherwise, updates on every snapshot render, disables both buttons in view-only mode and while a request is in flight, and uses no `innerHTML`. | TC-1985 |
 | UX-1202 | Should | Inline rows are muted, about .82rem, one line with ellipsis, a rotating caret on expandable rows (no transition under reduced motion), and use theme variables so they read in light and dark. The approval card has a warning-colour border. | TC-1212, TC-1213 |
 
+Amendment (FR-1220): when a turn diff is available, the chat document card shows line counts per SPEC-chat-turn-diff FR-4804. This requirement is not renumbered. The Diff-view click is unchanged. "Line counts (+N/−M) are not part of the change log and are not shown" applies only when that turn has no counts.
+
 ## 5. Acceptance scenarios and test design
 
 | ID | Requirement | Level | Oracle | Test |
