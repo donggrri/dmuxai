@@ -9823,6 +9823,33 @@ impl App {
         self.clear_debug_display_run(&run_id);
     }
 
+    /// A sensitive-step gate pauses before the node starts. Keep the `/debug`
+    /// label bound to this run and node until that node's `StartNode` consumes
+    /// it (FR-4665). Ending the run, or starting a different run, still drops it.
+    fn keep_debug_display_for_gate(&mut self, node_id: &str) {
+        let Some(run_id) = self
+            .graph_session
+            .as_ref()
+            .map(|session| session.run().plan.id.clone())
+        else {
+            return;
+        };
+        let Some(pending) = self.direct_display_text.as_mut() else {
+            return;
+        };
+        if pending.run_id != run_id {
+            return;
+        }
+        if pending
+            .node_id
+            .as_deref()
+            .is_some_and(|bound| bound != node_id)
+        {
+            return;
+        }
+        pending.node_id = Some(node_id.to_owned());
+    }
+
     /// `/plan`: skip the judge and start a plan turn (FR-945).
     fn submit_plan_run(&mut self, prompt: String, agent: Agent) {
         if self.refuse_plan_gate_prompt(prompt.clone()) {
@@ -14773,8 +14800,8 @@ impl App {
                     let _ = self.start_graph_node(assignment);
                 }
                 GraphAction::PauseForGate(assignment) => {
-                    // The node did not start; drop a label bound to this run.
-                    self.clear_active_debug_display();
+                    // The node has not started. Keep the label until StartNode.
+                    self.keep_debug_display_for_gate(&assignment.node_id);
                     self.push_system(format!(
                         "Gate: confirm sensitive step {} ({}) with /graph continue",
                         assignment.node_id, assignment.role
@@ -20426,11 +20453,11 @@ impl App {
     }
 
     fn restore_deferred_input(&mut self, deferred: DeferredTurn) {
+        let text = Self::restored_input_text(&deferred.prompt, deferred.display_text.as_deref());
         if deferred.conversation_id == self.conversation_id {
-            self.input = deferred.prompt;
+            self.input = text;
         } else {
-            self.restored_inputs
-                .insert(deferred.conversation_id, deferred.prompt);
+            self.restored_inputs.insert(deferred.conversation_id, text);
         }
     }
 
@@ -39077,6 +39104,130 @@ out3
         assert_eq!(app.input, typed);
         assert!(!app.input.contains("1. Reproduce"));
         assert!(last_system(&app).contains("Could not send"));
+    }
+
+    // TC-4664 / FR-4665: a sensitive-step gate keeps `/debug <bug>` until the
+    // node starts; cancelling the gate does not leave that label behind.
+    #[test]
+    fn tc_4664_debug_display_survives_sensitive_gate() {
+        let typed = "/debug login stays blank";
+        let mut h = plan_gate_test_app();
+        h.app.input = typed.to_owned();
+        h.app.submit_prompt();
+        assert!(
+            last_system(&h.app).contains("Gate: confirm sensitive step")
+                && last_system(&h.app).contains("/graph continue")
+        );
+        assert!(
+            h.sent.lock().unwrap().is_empty(),
+            "the node waits on the gate"
+        );
+        assert!(
+            h.app
+                .messages
+                .iter()
+                .all(|message| message.role != Role::User)
+        );
+        let pending = h.app.direct_display_text.as_ref().expect("label kept");
+        assert_eq!(pending.text, typed);
+        assert_eq!(pending.node_id.as_deref(), Some("step-1"));
+
+        h.app.continue_graph_gate();
+        let user: Vec<_> = h
+            .app
+            .messages
+            .iter()
+            .filter(|message| message.role == Role::User)
+            .map(|message| message.content.as_str())
+            .collect();
+        assert_eq!(user, vec![typed]);
+        let agent_prompt = h.sent.lock().unwrap()[0].1.prompt.clone();
+        assert_ne!(agent_prompt, typed);
+        assert!(agent_prompt.contains("login"));
+        assert!(agent_prompt.contains("1. Reproduce"));
+        let (_nonce, body) = debug_data_block(&agent_prompt);
+        assert_eq!(body, "login stays blank");
+        assert!(h.app.direct_display_text.is_none());
+
+        let mut cancelled = plan_gate_test_app();
+        cancelled.app.skip_judge_for_tests = true;
+        cancelled.app.input = typed.to_owned();
+        cancelled.app.submit_prompt();
+        assert!(last_system(&cancelled.app).contains("Gate: confirm sensitive step"));
+        cancelled
+            .app
+            .handle_session_command(SessionCommand::GraphCancel)
+            .expect("gate cancel");
+        assert!(cancelled.app.graph_session.is_none());
+        assert!(
+            cancelled.app.direct_display_text.is_none(),
+            "cancelling the gate drops the label"
+        );
+        let later = "what does the readme say?";
+        cancelled.app.input = later.to_owned();
+        cancelled.app.submit_prompt();
+        let later_user: Vec<_> = cancelled
+            .app
+            .messages
+            .iter()
+            .filter(|message| message.role == Role::User)
+            .map(|message| message.content.as_str())
+            .collect();
+        assert_eq!(later_user, vec![later]);
+        assert!(
+            !cancelled
+                .app
+                .messages
+                .iter()
+                .any(|message| message.content.starts_with("/debug"))
+        );
+        let later_prompt = &cancelled.sent.lock().unwrap()[0].1.prompt;
+        assert!(!later_prompt.contains("1. Reproduce"));
+        assert!(!later_prompt.contains("login stays blank"));
+    }
+
+    // TC-4664 / FR-4665: a deferred summary that fails restores `/debug <bug>`,
+    // not the expanded template.
+    #[test]
+    fn tc_4664_debug_summary_failure_restores_typed_command() {
+        let bug = "save button stays disabled";
+        let typed = format!("/debug {bug}");
+        let mut h = plan_gate_test_app();
+        h.app.skip_judge_for_tests = true;
+        h.app.input = "large source".to_owned();
+        h.app.submit_prompt();
+        let first = h.sent.lock().unwrap()[0].1.clone();
+        assert!(h.app.apply_agent_output(AgentOutput {
+            agent: Agent::Codex,
+            conversation_id: Some(first.conversation_id.clone()),
+            turn_id: Some(first.turn_id.clone()),
+            event: AgentEvent::TextDelta("z".repeat(33_000)),
+        }));
+        assert!(h.app.apply_agent_output(AgentOutput {
+            agent: Agent::Codex,
+            conversation_id: Some(first.conversation_id),
+            turn_id: Some(first.turn_id),
+            event: AgentEvent::Completed,
+        }));
+        h.app.input = typed.clone();
+        h.app.submit_prompt();
+        let deferred = h
+            .app
+            .pending_summary
+            .as_ref()
+            .and_then(|pending| pending.deferred.as_ref())
+            .expect("debug prompt deferred for summary");
+        assert_eq!(deferred.display_text.as_deref(), Some(typed.as_str()));
+        assert!(deferred.prompt.contains("1. Reproduce"));
+        let summary = h.sent.lock().unwrap().last().unwrap().1.clone();
+        assert!(h.app.apply_agent_output(AgentOutput {
+            agent: Agent::Codex,
+            conversation_id: Some(summary.conversation_id),
+            turn_id: Some(summary.turn_id),
+            event: AgentEvent::Error(AgentError::provider("bad summary")),
+        }));
+        assert_eq!(h.app.input, typed);
+        assert!(!h.app.input.contains("1. Reproduce"));
     }
 
     fn debug_data_block(prompt: &str) -> (String, String) {
