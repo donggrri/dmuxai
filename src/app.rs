@@ -2353,12 +2353,24 @@ impl App {
     /// Attach a session's turn-ending event to that session's turn when the
     /// adapter omitted ids (Codex clears its output context, then emits process
     /// exit). Extra sessions are tagged with their conversation before this.
+    ///
+    /// An id-less `Error` is that turn's failure only when it is turn-ending
+    /// for the one running session. Model-catalog and model-selection failures
+    /// stay unbound so they remain agent-level notices. `Status` is not an
+    /// error and is not bound here.
     fn bind_session_output(&self, output: &mut AgentOutput) {
         let turn_ending = matches!(
             output.event,
             AgentEvent::Error(_) | AgentEvent::Completed | AgentEvent::Cancelled
         );
         if !turn_ending {
+            return;
+        }
+        if output.conversation_id.is_none()
+            && output.turn_id.is_none()
+            && let AgentEvent::Error(err) = &output.event
+            && !self.idless_error_ends_primary_turn(output.agent, err)
+        {
             return;
         }
         if output.conversation_id.is_none()
@@ -2377,6 +2389,21 @@ impl App {
                 output.turn_id = Some(TurnId::new(turn.turn_id.as_str()));
             }
         }
+    }
+
+    /// Id-less catalog and selection failures are not the running turn.
+    /// `ModelUnavailable` is the list/select failure kind. An auth failure
+    /// from the same model probe (`builtin_probe_agent_error`) is too. Any
+    /// other id-less error ends the turn only when this agent has exactly one
+    /// running turn, so it can only belong to that session.
+    fn idless_error_ends_primary_turn(&self, agent: Agent, err: &AgentError) -> bool {
+        if matches!(
+            err.kind,
+            AgentErrorKind::ModelUnavailable | AgentErrorKind::Auth
+        ) {
+            return false;
+        }
+        self.running_conversation_count(agent) == 1
     }
 
     fn active_turn_for(&self, agent: Agent) -> Option<&ActiveTurn> {
@@ -6274,22 +6301,27 @@ impl App {
         if !is_resume_rejection_message(&err.message) {
             return false;
         }
-        let Some(retry) = self
-            .active_turn_for(agent)
-            .and_then(|active| active.retry_fresh_request.clone())
-        else {
+        let Some(active) = self.active_turn_for(agent) else {
+            return false;
+        };
+        let Some(retry) = active.retry_fresh_request.clone() else {
             return false;
         };
         if retry.resume_session.is_some() {
             return false;
         }
+        // Retire the turn's conversation, not the one currently on screen.
+        let turn_conversation = active.conversation_id.clone();
+        let displayed = turn_conversation == self.conversation_id;
         if let Err(error) = self
             .engine
-            .retire_binding_for_resume_rejection(agent_key(agent))
+            .retire_binding_for_resume_rejection(&turn_conversation, agent_key(agent))
         {
-            self.push_system(format!(
-                "Could not retire {agent}'s rejected session: {error}"
-            ));
+            self.note_resume_retry_notice(
+                agent,
+                displayed,
+                format!("Could not retire {agent}'s rejected session: {error}"),
+            );
             return false;
         }
         let is_graph = self.active_graph_node_for_agent(agent).is_some();
@@ -6313,17 +6345,35 @@ impl App {
                 if self.headless_continuation.is_some() {
                     self.headless_resume_mode = Some("summary");
                 }
-                self.push_system(format!(
-                    "{agent}'s saved session was rejected; retrying with a fresh session."
-                ));
+                self.note_resume_retry_notice(
+                    agent,
+                    displayed,
+                    format!("{agent}'s saved session was rejected; retrying with a fresh session."),
+                );
                 true
             }
             Err(error) => {
-                self.push_system(format!(
-                    "Could not retry {agent} with a fresh session: {error}"
-                ));
+                self.note_resume_retry_notice(
+                    agent,
+                    displayed,
+                    format!("Could not retry {agent} with a fresh session: {error}"),
+                );
                 false
             }
+        }
+    }
+
+    /// A resume-retry notice for the displayed conversation stays in its
+    /// transcript. The same notice for a background turn stays on that turn's
+    /// offscreen activity, the same place a skipped background fallback goes.
+    fn note_resume_retry_notice(&mut self, agent: Agent, displayed: bool, notice: String) {
+        if displayed {
+            self.push_system(notice);
+            return;
+        }
+        if let Some(turn) = self.active_turn_for_mut(agent) {
+            turn.offscreen_activity
+                .push(Message::new(Role::System, notice));
         }
     }
 
@@ -29410,6 +29460,186 @@ out3
             event: AgentEvent::Error(AgentError::provider("session not found")),
         }));
         assert_eq!(sent.lock().unwrap().len(), 4);
+    }
+
+    // FR-4641 / FR-4647: an id-less model-catalog error while the primary turn
+    // runs is an agent-level notice. It must not fail that turn or hand it to
+    // the fallback runner.
+    #[test]
+    fn idless_model_catalog_error_does_not_fail_primary_turn() {
+        let (mut app, sent) = test_app();
+        let mut fallback = dmuxai::runner_fallback::FallbackSettings::default();
+        fallback.runners.insert(
+            "codex".to_owned(),
+            dmuxai::runner_fallback::RunnerFallbackConfig {
+                chain: Some(vec![dmuxai::runner_fallback::FallbackTarget {
+                    runner: "cursor".to_owned(),
+                    model: None,
+                }]),
+                stall_timeout_secs: None,
+                stall_api_retries: None,
+            },
+        );
+        app.settings.runner_fallback = fallback;
+        app.input = "keep the turn".to_owned();
+        app.submit_prompt();
+        let turn_id = app
+            .active_turn_for(Agent::Codex)
+            .expect("primary turn")
+            .turn_id
+            .clone();
+        app.model_catalogs.get_mut(&Agent::Codex).unwrap().loading = true;
+
+        assert!(app.apply_agent_output(AgentOutput {
+            agent: Agent::Codex,
+            conversation_id: None,
+            turn_id: None,
+            event: AgentEvent::Error(AgentError::model_unavailable(
+                "grok models failed: catalog unavailable",
+            )),
+        }));
+
+        assert_eq!(
+            sent.lock().unwrap().len(),
+            1,
+            "catalog error must not fall back"
+        );
+        assert!(app.fallback_history.is_empty());
+        assert!(!app.last_output_handed_over);
+        let still = app
+            .active_turn_for(Agent::Codex)
+            .expect("turn still running");
+        assert_eq!(still.turn_id, turn_id);
+        assert!(app.run_state(Agent::Codex).is_running());
+        assert!(!app.model_catalogs[&Agent::Codex].loading);
+        assert!(
+            app.messages
+                .iter()
+                .any(|message| message.content.contains("Codex error:")),
+            "catalog failure stays an agent-level notice"
+        );
+    }
+
+    // FR-2325 / FR-4641: a background turn's resume rejection retires that
+    // conversation's binding and leaves the displayed conversation alone.
+    #[test]
+    fn background_resume_rejection_does_not_touch_displayed_conversation() {
+        let (mut app, sent) = test_app();
+        app.input = "codex first".to_owned();
+        app.submit_prompt();
+        let first = sent.lock().unwrap()[0].1.clone();
+        let a = StoredConversationId::new(first.conversation_id.as_str());
+        assert!(app.apply_agent_output(AgentOutput {
+            agent: Agent::Codex,
+            conversation_id: Some(first.conversation_id.clone()),
+            turn_id: Some(first.turn_id.clone()),
+            event: AgentEvent::ProviderSessionBound("codex-a".to_owned()),
+        }));
+        assert!(app.apply_agent_output(AgentOutput {
+            agent: Agent::Codex,
+            conversation_id: Some(first.conversation_id.clone()),
+            turn_id: Some(first.turn_id),
+            event: AgentEvent::Completed,
+        }));
+
+        app.create_conversation(Some("displayed".to_owned()));
+        let b = app.conversation_id.clone();
+        app.input = "codex in displayed".to_owned();
+        app.submit_prompt();
+        let displayed_turn = sent.lock().unwrap()[1].1.clone();
+        assert!(app.apply_agent_output(AgentOutput {
+            agent: Agent::Codex,
+            conversation_id: Some(displayed_turn.conversation_id.clone()),
+            turn_id: Some(displayed_turn.turn_id.clone()),
+            event: AgentEvent::ProviderSessionBound("codex-b".to_owned()),
+        }));
+        assert!(app.apply_agent_output(AgentOutput {
+            agent: Agent::Codex,
+            conversation_id: Some(displayed_turn.conversation_id),
+            turn_id: Some(displayed_turn.turn_id),
+            event: AgentEvent::Completed,
+        }));
+
+        app.select_conversation(a.clone());
+        app.input = "codex resume".to_owned();
+        app.submit_prompt();
+        let resumed = sent.lock().unwrap()[2].1.clone();
+        assert_eq!(resumed.resume_session.as_deref(), Some("codex-a"));
+        app.select_conversation(b.clone());
+        assert_eq!(app.conversation_id, b);
+
+        let transcript_before: Vec<String> = app
+            .messages
+            .iter()
+            .map(|message| message.content.clone())
+            .collect();
+        assert!(app.apply_agent_output(AgentOutput {
+            agent: Agent::Codex,
+            conversation_id: Some(resumed.conversation_id.clone()),
+            turn_id: Some(resumed.turn_id.clone()),
+            event: AgentEvent::Error(AgentError::provider("session not found: codex-a")),
+        }));
+
+        let transcript_after: Vec<String> = app
+            .messages
+            .iter()
+            .map(|message| message.content.clone())
+            .collect();
+        assert_eq!(
+            transcript_after, transcript_before,
+            "displayed transcript must not gain the resume notice"
+        );
+        assert_eq!(app.conversation_id, b);
+        let displayed = app
+            .engine
+            .select(ConversationSelection::Existing(b.clone()))
+            .unwrap();
+        let displayed_binding = displayed
+            .bindings
+            .iter()
+            .find(|binding| binding.agent == AgentKey::Codex)
+            .expect("displayed conversation keeps its binding");
+        assert_eq!(
+            displayed_binding.status,
+            dmuxai::conversation::BindingStatus::Active
+        );
+        assert_eq!(displayed_binding.provider_session_id, "codex-b");
+
+        let background = app
+            .active_turns
+            .values()
+            .find(|turn| turn.conversation_id == a)
+            .expect("background turn still running");
+        assert!(
+            background
+                .offscreen_activity
+                .iter()
+                .any(|message| message.content.contains("fresh session")),
+            "the retry notice stays on the background turn"
+        );
+        let sent_requests = sent.lock().unwrap();
+        assert_eq!(sent_requests.len(), 4, "the background turn is retried");
+        assert_eq!(sent_requests[3].1.turn_id, resumed.turn_id);
+        assert!(sent_requests[3].1.resume_session.is_none());
+        assert_eq!(
+            sent_requests[3].1.conversation_id.as_str(),
+            resumed.conversation_id.as_str()
+        );
+        drop(sent_requests);
+
+        let background_snapshot = app
+            .engine
+            .select(ConversationSelection::Existing(a))
+            .unwrap();
+        let background_binding = background_snapshot
+            .bindings
+            .iter()
+            .find(|binding| binding.agent == AgentKey::Codex)
+            .expect("background conversation has a binding");
+        assert_eq!(
+            background_binding.status,
+            dmuxai::conversation::BindingStatus::Stale
+        );
     }
 
     // TC-2332 / FR-2332: delta text stays inside the untrusted envelope, keeps

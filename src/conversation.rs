@@ -1685,19 +1685,19 @@ impl ConversationEngine {
         self.retire_binding(&conversation_id, agent)
     }
 
-    /// Retires a binding after the provider rejected its session id, even
-    /// though this agent's turn is still the running one. The caller retries
-    /// the same turn once with [`RequestContext::Fresh`]; a later successful
-    /// turn can bind a new native session.
+    /// Retires `conversation_id`'s binding after the provider rejected its
+    /// session id, even though this agent's turn is still the running one.
+    /// The caller retries the same turn once with [`RequestContext::Fresh`];
+    /// a later successful turn can bind a new native session.
+    ///
+    /// The id is the turn's conversation, not whichever conversation is on
+    /// screen. A background rejection must not stale the displayed binding.
     pub fn retire_binding_for_resume_rejection(
         &mut self,
+        conversation_id: &ConversationId,
         agent: AgentKey,
     ) -> Result<bool, ConversationError> {
-        let conversation_id = self
-            .active_conversation
-            .clone()
-            .ok_or(ConversationError::NoActiveConversation)?;
-        self.retire_binding(&conversation_id, agent)
+        self.retire_binding(conversation_id, agent)
     }
 
     fn retire_binding(
