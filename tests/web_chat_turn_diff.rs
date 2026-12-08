@@ -159,9 +159,10 @@ TURNS = {"turns": [
         {"path": "src/a.rs", "change": "modified", "insertions": 2, "deletions": 1},
         {"path": "pic.bin", "change": "created", "insertions": 0, "deletions": 0, "binary": True},
         {"path": "huge.txt", "change": "modified", "insertions": 1, "deletions": 1},
+        {"path": "retry.txt", "change": "modified", "insertions": 1, "deletions": 0},
      ],
      "truncated": False, "output_tail": ["edited files"], "links": [], "message_id": "c1:1",
-     "insertions": 3, "deletions": 2, "patch_truncated": True},
+     "insertions": 4, "deletions": 2, "patch_truncated": True},
     {"id": "t2", "agent": "demo", "graph_id": None, "node_id": None, "started_ms": 3, "finished_ms": 4,
      "files": [{"path": "plain.md", "change": "modified"}],
      "truncated": False, "output_tail": ["no counts"], "links": [], "message_id": "c1:3"},
@@ -172,6 +173,8 @@ PATCHES = {
     "pic.bin": {"path": "pic.bin", "truncated": False, "binary": True, "patch": ""},
     "huge.txt": {"path": "huge.txt", "truncated": True, "binary": False, "patch":
         "diff --git a/huge.txt b/huge.txt\n--- a/huge.txt\n+++ b/huge.txt\n@@ -1 +1 @@\n-old\n+kept\n"},
+    "retry.txt": {"path": "retry.txt", "truncated": False, "binary": False, "patch":
+        "diff --git a/retry.txt b/retry.txt\n--- a/retry.txt\n+++ b/retry.txt\n@@ -1 +1 @@\n-old\n+new\n"},
 }
 SNAP = {"source": "tui", "workspace": "/tmp/x", "agents": [], "session": {
     "conversation_id": "c1", "conversation_title": "t", "selected_agent": "demo", "details_expanded": False,
@@ -185,6 +188,7 @@ SNAP = {"source": "tui", "workspace": "/tmp/x", "agents": [], "session": {
         {"id": "c1:3", "role": "agent", "agent": "demo", "content": "no counts", "streaming": False},
     ]}}
 hits = {}
+retry_hits = {"n": 0}
 
 def rgb_of(page, selector):
     return page.evaluate("""(sel) => {
@@ -204,6 +208,11 @@ with sync_playwright() as p:
         if "/api/docs/changes/patch" in url:
             path = parse_qs(urlparse(url).query).get("path", [""])[0]
             hits[path] = hits.get(path, 0) + 1
+            if path == "retry.txt":
+                retry_hits["n"] += 1
+                if retry_hits["n"] == 1:
+                    route.fulfill(status=500, content_type="application/json", body='{"error":"temporary"}')
+                    return
             body = PATCHES.get(path)
             if body is None:
                 route.fulfill(status=404, content_type="application/json", body='{"error":"unknown path"}')
@@ -285,6 +294,20 @@ with sync_playwright() as p:
         return notes.some(t => t.indexOf('Binary file') >= 0) && notes.some(t => t.indexOf('truncated') >= 0);
     }""", timeout=5000)
     out["notes"] = pg.evaluate("""() => [...document.querySelectorAll('li.msg[data-msg-id="c1:1"] .msg-doc-card-diff-note')].map(n => n.textContent)""")
+    pg.click('li.msg[data-msg-id="c1:1"] .msg-doc-card-diff-toggle[aria-label="Show diff for retry.txt"]')
+    pg.wait_for_selector('li.msg[data-msg-id="c1:1"] .msg-doc-card-diff-error', timeout=5000)
+    out["retry_error"] = pg.evaluate("""() => document.querySelector('li.msg[data-msg-id="c1:1"] .msg-doc-card-diff-error').textContent""")
+    pg.click('li.msg[data-msg-id="c1:1"] .msg-doc-card-diff-toggle[aria-label="Show diff for retry.txt"]')
+    pg.click('li.msg[data-msg-id="c1:1"] .msg-doc-card-diff-toggle[aria-label="Show diff for retry.txt"]')
+    pg.wait_for_function("""() => {
+        const li = [...document.querySelectorAll('li.msg[data-msg-id="c1:1"] .msg-doc-card-file')].find(el => (el.innerText || '').indexOf('retry.txt') >= 0);
+        return li && li.querySelector('.msg-turn-diff .msg-diff-add') && !li.querySelector('.msg-doc-card-diff-error');
+    }""", timeout=5000)
+    out["retry_add"] = pg.evaluate("""() => {
+        const li = [...document.querySelectorAll('li.msg[data-msg-id="c1:1"] .msg-doc-card-file')].find(el => (el.innerText || '').indexOf('retry.txt') >= 0);
+        return li.querySelector('.msg-turn-diff .msg-diff-add').textContent;
+    }""")
+    out["retry_hits"] = retry_hits["n"]
     out["hits"] = hits
     print(json.dumps(out))
     b.close()
@@ -292,8 +315,8 @@ with sync_playwright() as p:
     let v = run_probe(python, &chrome, &url, script);
     let cards = &v["cards"];
     let summary = cards["summary"].as_str().unwrap();
-    assert!(summary.contains("3 files changed"), "{v}");
-    assert!(summary.contains("+3"), "{v}");
+    assert!(summary.contains("4 files changed"), "{v}");
+    assert!(summary.contains("+4"), "{v}");
     assert!(summary.contains('\u{2212}'), "{v}");
     assert!(summary.contains('2'), "{v}");
     let file = cards["file"].as_str().unwrap();
@@ -345,4 +368,10 @@ with sync_playwright() as p:
         "{v}"
     );
     assert!(joined.contains("Binary file, no diff shown."), "{v}");
+    assert!(
+        v["retry_error"].as_str().unwrap().contains("temporary"),
+        "{v}"
+    );
+    assert_eq!(v["retry_hits"].as_i64(), Some(2), "{v}");
+    assert!(v["retry_add"].as_str().unwrap().starts_with('+'), "{v}");
 }

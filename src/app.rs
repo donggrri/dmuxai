@@ -22012,20 +22012,22 @@ fn wait_for_workspace_scan(slot: &Arc<Mutex<Option<WorkspaceScan>>>) -> Option<W
 fn merge_turn_line_counts(
     files: &mut [dmuxai::docs::changes::FileChange],
     diff: &dmuxai::run_diff::TurnDiff,
-) -> (u32, u32) {
+) -> Option<(u32, u32)> {
     let mut insertions = 0u32;
     let mut deletions = 0u32;
+    let mut matched = false;
     for file in files.iter_mut() {
         let Some(stat) = diff.files.iter().find(|item| item.path == file.path) else {
             continue;
         };
+        matched = true;
         file.insertions = Some(stat.insertions);
         file.deletions = Some(stat.deletions);
         file.binary = stat.binary;
         insertions = insertions.saturating_add(stat.insertions);
         deletions = deletions.saturating_add(stat.deletions);
     }
-    (insertions, deletions)
+    matched.then_some((insertions, deletions))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -22064,9 +22066,10 @@ fn record_turn_doc_changes(
         && let Some(end_id) = dmuxai::run_diff::turn_snapshot_tree(workspace_root)
         && let Some(diff) = dmuxai::run_diff::turn_diff(workspace_root, &start_id, &end_id)
     {
-        let (total_ins, total_del) = merge_turn_line_counts(&mut files, &diff);
-        insertions = Some(total_ins);
-        deletions = Some(total_del);
+        if let Some((total_ins, total_del)) = merge_turn_line_counts(&mut files, &diff) {
+            insertions = Some(total_ins);
+            deletions = Some(total_del);
+        }
         patch_truncated = Some(diff.patch_truncated);
         patch = diff.patch;
     }
@@ -36163,6 +36166,7 @@ out3
             .map(|out| out.status.success())
             .unwrap_or(false);
         if !git_ok {
+            println!("SKIP: git not available");
             return;
         }
         let dir = tempfile::tempdir().unwrap();
@@ -36187,6 +36191,7 @@ out3
         git(&["config", "user.name", "t"]);
         git(&["config", "user.email", "t@example.com"]);
         git(&["config", "commit.gpgsign", "false"]);
+        git(&["config", "core.autocrlf", "false"]);
         std::fs::write(root.join("a.rs"), "a\n").unwrap();
         git(&["add", "."]);
         git(&["commit", "-q", "-m", "init"]);
@@ -36265,6 +36270,64 @@ out3
         assert!(json.get("deletions").is_none());
         assert!(json.get("patch_truncated").is_none());
         assert!(json.get("patch").is_none());
+    }
+
+    // FR-4801: turn totals stay omitted unless a listed scan path received counts.
+    // A match of 0/0 still publishes totals; a diff that names other paths does not.
+    #[test]
+    fn tc_4804_totals_omitted_when_nothing_matches() {
+        use dmuxai::docs::changes::{ChangeKind, FileChange};
+        use dmuxai::run_diff::{TurnDiff, TurnFileDiff};
+
+        let diff_for = |path: &str, insertions: u32, deletions: u32| TurnDiff {
+            files: vec![TurnFileDiff {
+                path: path.to_owned(),
+                insertions,
+                deletions,
+                binary: false,
+            }],
+            patch: String::new(),
+            patch_truncated: false,
+        };
+        let mut files = vec![FileChange {
+            path: "notes.md".to_owned(),
+            change: ChangeKind::Modified,
+            insertions: None,
+            deletions: None,
+            binary: false,
+        }];
+        assert!(merge_turn_line_counts(&mut files, &diff_for("other.md", 4, 1)).is_none());
+        assert!(files[0].insertions.is_none());
+        assert!(files[0].deletions.is_none());
+        assert!(!files[0].binary);
+
+        assert_eq!(
+            merge_turn_line_counts(&mut files, &diff_for("notes.md", 2, 1)),
+            Some((2, 1))
+        );
+        assert_eq!(files[0].insertions, Some(2));
+        assert_eq!(files[0].deletions, Some(1));
+
+        let mut binary = vec![FileChange {
+            path: "pic.bin".to_owned(),
+            change: ChangeKind::Created,
+            insertions: None,
+            deletions: None,
+            binary: false,
+        }];
+        let zero = TurnDiff {
+            files: vec![TurnFileDiff {
+                path: "pic.bin".to_owned(),
+                insertions: 0,
+                deletions: 0,
+                binary: true,
+            }],
+            patch: String::new(),
+            patch_truncated: false,
+        };
+        assert_eq!(merge_turn_line_counts(&mut binary, &zero), Some((0, 0)));
+        assert!(binary[0].binary);
+        assert_eq!(binary[0].insertions, Some(0));
     }
 
     // TC-1205 (SPEC-dashboard-fullwidth FR-1209): the change record names the

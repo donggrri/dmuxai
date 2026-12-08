@@ -2,9 +2,11 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -110,6 +112,8 @@ fn is_git_worktree(workspace: &Path, opts: &GitCaptureOptions) -> Result<bool, G
     }
 }
 
+/// Full stdout, strict UTF-8. Headless run capture (`capture_start` /
+/// `capture_finish`) keeps this and fails closed on non-UTF-8 output.
 fn run_git(
     workspace: &Path,
     extra_env: &[(&str, &str)],
@@ -190,6 +194,153 @@ fn join_pipe(
             .unwrap_or_else(|_| Err(io::Error::other("git pipe reader panicked")))
             .map_err(|e| GitRunError::Failed(e.to_string())),
         None => Ok(Vec::new()),
+    }
+}
+
+fn read_retry(pipe: &mut impl Read, chunk: &mut [u8]) -> io::Result<usize> {
+    loop {
+        match pipe.read(chunk) {
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            other => return other,
+        }
+    }
+}
+
+/// `None` reads the whole stream. `Some(limit)` keeps at most `limit` bytes and
+/// reports whether stdout continued past that, without storing the rest.
+fn read_stdout_limited(mut pipe: impl Read, limit: Option<usize>) -> (Vec<u8>, bool) {
+    let mut buf = Vec::new();
+    let Some(limit) = limit else {
+        let _ = pipe.read_to_end(&mut buf);
+        return (buf, false);
+    };
+    if limit == 0 {
+        return (buf, false);
+    }
+    buf.reserve(limit.min(64 * 1024));
+    let mut chunk = [0u8; 8192];
+    loop {
+        let n = match read_retry(&mut pipe, &mut chunk) {
+            Ok(0) => return (buf, false),
+            Ok(n) => n,
+            Err(_) => return (buf, false),
+        };
+        if buf.len() >= limit {
+            return (buf, true);
+        }
+        let room = limit - buf.len();
+        if n > room {
+            buf.extend_from_slice(&chunk[..room]);
+            return (buf, true);
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+}
+
+fn drain_capped(mut pipe: impl Read, keep: usize) -> Vec<u8> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match read_retry(&mut pipe, &mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if buf.len() < keep {
+                    let room = keep - buf.len();
+                    buf.extend_from_slice(&chunk[..n.min(room)]);
+                }
+            }
+        }
+    }
+    buf
+}
+
+enum GitStdoutStop {
+    Done(std::process::ExitStatus),
+    Timeout,
+    Capped,
+    Wait(String),
+}
+
+/// Turn-diff git stdout. Lossy UTF-8, so a non-UTF-8 path does not drop the turn.
+/// `max_keep` bounds the patch read: once stdout continues past it the child is
+/// killed (or the pipe is closed) so a large diff cannot deadlock or grow without limit.
+fn run_git_lossy(
+    workspace: &Path,
+    args: &[&str],
+    opts: &GitCaptureOptions,
+    max_keep: Option<usize>,
+) -> Result<(String, bool), GitRunError> {
+    let timeout = effective_git_timeout(opts);
+    let mut cmd = Command::new("git");
+    apply_child_env_policy(&mut cmd);
+    apply_child_cwd(&mut cmd, workspace);
+    cmd.args(args);
+    cmd.stdin(Stdio::null());
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .map_err(|err| GitRunError::Failed(err.to_string()))?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let hit_cap = Arc::new(AtomicBool::new(false));
+    let hit = Arc::clone(&hit_cap);
+    let out_handle = stdout.map(|pipe| {
+        std::thread::spawn(move || {
+            let (buf, truncated) = read_stdout_limited(pipe, max_keep);
+            if truncated {
+                hit.store(true, Ordering::Release);
+            }
+            (buf, truncated)
+        })
+    });
+    let err_handle = stderr.map(|pipe| std::thread::spawn(move || drain_capped(pipe, 64 * 1024)));
+    let start = Instant::now();
+    let stop = loop {
+        if hit_cap.load(Ordering::Acquire) {
+            let _ = child.kill();
+            let _ = child.wait();
+            break GitStdoutStop::Capped;
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break GitStdoutStop::Done(status),
+            Ok(None) if start.elapsed() >= timeout => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break GitStdoutStop::Timeout;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break GitStdoutStop::Wait(err.to_string());
+            }
+        }
+    };
+    let (out_buf, truncated) = out_handle
+        .map(|handle| handle.join().unwrap_or((Vec::new(), false)))
+        .unwrap_or((Vec::new(), false));
+    let err_buf = err_handle
+        .map(|handle| handle.join().unwrap_or_default())
+        .unwrap_or_default();
+    if truncated || matches!(stop, GitStdoutStop::Capped) {
+        return Ok((String::from_utf8_lossy(&out_buf).into_owned(), true));
+    }
+    match stop {
+        GitStdoutStop::Timeout => Err(GitRunError::Timeout),
+        GitStdoutStop::Wait(msg) => Err(GitRunError::Failed(msg)),
+        GitStdoutStop::Capped => Ok((String::from_utf8_lossy(&out_buf).into_owned(), true)),
+        GitStdoutStop::Done(status) if status.success() => {
+            Ok((String::from_utf8_lossy(&out_buf).into_owned(), false))
+        }
+        GitStdoutStop::Done(status) => {
+            let msg = String::from_utf8_lossy(&err_buf).trim().to_string();
+            Err(GitRunError::Failed(if msg.is_empty() {
+                format!("git {} failed ({status})", args.join(" "))
+            } else {
+                msg
+            }))
+        }
     }
 }
 
@@ -683,6 +834,9 @@ pub fn patch_for_api(patch: &str) -> (String, bool) {
 /// Per-turn patch cap (FR-4802). Same byte budget as the MCP patch payload.
 pub const TURN_PATCH_MAX_BYTES: usize = 256 * 1024;
 
+/// Bytes read past [`TURN_PATCH_MAX_BYTES`] so the stored patch can end on a newline.
+const TURN_PATCH_READ_MARGIN: usize = 8 * 1024;
+
 /// One path in a turn diff (FR-4800, FR-4801).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TurnFileDiff {
@@ -716,63 +870,61 @@ pub fn turn_snapshot_tree(workspace: &Path) -> Option<String> {
 ///
 /// Paths are relative to `workspace` (`--relative` from that directory), so a
 /// workspace that is a subdirectory of the repository excludes paths outside
-/// it. The patch is masked, binary files contribute no text, and the result
-/// is cut at 256 KiB on a line boundary. `None` on git error or timeout.
+/// it. Numstat is NUL-separated (`-z`) so counts use the raw path. Rename
+/// detection is off on both the counts and the patch, so a rename is a deleted
+/// path plus an added path. The patch is masked, binary files contribute no
+/// text, and the result is cut at 256 KiB on a line boundary. `None` on git
+/// error or timeout.
 pub fn turn_diff(workspace: &Path, start: &str, end: &str) -> Option<TurnDiff> {
     if start.is_empty() || end.is_empty() {
         return None;
     }
     let opts = GitCaptureOptions::default();
-    let numstat = run_git(
+    let (numstat, _) = run_git_lossy(
         workspace,
-        &[],
         &[
+            "-c",
+            "core.quotepath=false",
             "diff-tree",
             "--no-commit-id",
             "--numstat",
+            "-z",
             "-r",
+            "--no-renames",
+            "--no-ext-diff",
+            "--no-color",
+            "--no-textconv",
             "--relative",
             start,
             end,
         ],
         &opts,
+        None,
     )
     .ok()?;
-    let mut files = Vec::new();
-    let mut binary_paths = HashSet::new();
-    for line in numstat.lines() {
-        if line.trim().is_empty() {
-            continue;
-        }
-        let Some((ins, del, raw_path, binary)) = parse_numstat_line(line) else {
-            continue;
-        };
-        let path = normalize_numstat_path(&raw_path);
-        if path.is_empty() {
-            continue;
-        }
-        if binary {
-            binary_paths.insert(path.clone());
-        }
-        files.push(TurnFileDiff {
-            path,
-            insertions: ins,
-            deletions: del,
-            binary,
-        });
-    }
-    let raw = run_git(
+    let files = parse_turn_numstat(&numstat);
+    let binary_paths: HashSet<String> = files
+        .iter()
+        .filter(|file| file.binary)
+        .map(|file| file.path.clone())
+        .collect();
+    let read_limit = TURN_PATCH_MAX_BYTES.saturating_add(TURN_PATCH_READ_MARGIN);
+    let (raw, read_truncated) = run_git_lossy(
         workspace,
-        &[],
         &[
+            "-c",
+            "core.quotepath=false",
             "diff",
             "--no-ext-diff",
             "--no-color",
+            "--no-textconv",
+            "--no-renames",
             "--relative",
             start,
             end,
         ],
         &opts,
+        Some(read_limit),
     )
     .ok()?;
     let stripped = strip_binary_sections(&raw, &binary_paths);
@@ -786,12 +938,30 @@ pub fn turn_diff(workspace: &Path, start: &str, end: &str) -> Option<TurnDiff> {
     Some(TurnDiff {
         files,
         patch,
-        patch_truncated: truncated_cap || truncated_mask,
+        patch_truncated: read_truncated || truncated_cap || truncated_mask,
     })
 }
 
-fn normalize_numstat_path(path: &str) -> String {
-    path.trim().trim_matches('"').to_owned()
+fn parse_turn_numstat(raw: &str) -> Vec<TurnFileDiff> {
+    let mut files = Vec::new();
+    for record in raw.split('\0') {
+        if record.is_empty() {
+            continue;
+        }
+        let Some((insertions, deletions, path, binary)) = parse_numstat_line(record) else {
+            continue;
+        };
+        if path.is_empty() {
+            continue;
+        }
+        files.push(TurnFileDiff {
+            path,
+            insertions,
+            deletions,
+            binary,
+        });
+    }
+    files
 }
 
 fn strip_diff_prefix(token: &str) -> String {
@@ -802,6 +972,44 @@ fn strip_diff_prefix(token: &str) -> String {
         .to_owned()
 }
 
+/// Git C-quote decode (`\"`, `\\`, `\n`, and `\nnn` octal bytes).
+fn unescape_git_c_quoted(inner: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(inner.len());
+    let mut i = 0;
+    while i < inner.len() {
+        if inner[i] != b'\\' || i + 1 >= inner.len() {
+            out.push(inner[i]);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        let ch = inner[i];
+        match ch {
+            b'a' => out.push(0x07),
+            b'b' => out.push(0x08),
+            b't' => out.push(b'\t'),
+            b'n' => out.push(b'\n'),
+            b'v' => out.push(0x0b),
+            b'f' => out.push(0x0c),
+            b'r' => out.push(b'\r'),
+            b'\\' | b'"' => out.push(ch),
+            b'0'..=b'7' => {
+                let mut val = u32::from(ch - b'0');
+                let mut digits = 1;
+                while digits < 3 && i + 1 < inner.len() && (b'0'..=b'7').contains(&inner[i + 1]) {
+                    i += 1;
+                    val = (val << 3) | u32::from(inner[i] - b'0');
+                    digits += 1;
+                }
+                out.push(val as u8);
+            }
+            other => out.push(other),
+        }
+        i += 1;
+    }
+    out
+}
+
 fn take_git_token(input: &str) -> Option<(String, &str)> {
     let s = input.trim_start();
     if s.is_empty() {
@@ -809,18 +1017,17 @@ fn take_git_token(input: &str) -> Option<(String, &str)> {
     }
     let bytes = s.as_bytes();
     if bytes[0] == b'"' {
-        let mut out = String::new();
         let mut i = 1usize;
         while i < bytes.len() {
             if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                out.push(bytes[i + 1] as char);
                 i += 2;
                 continue;
             }
             if bytes[i] == b'"' {
-                return Some((out, s[i + 1..].trim_start()));
+                let decoded =
+                    String::from_utf8_lossy(&unescape_git_c_quoted(&bytes[1..i])).into_owned();
+                return Some((decoded, s[i + 1..].trim_start()));
             }
-            out.push(bytes[i] as char);
             i += 1;
         }
         return None;
@@ -837,50 +1044,93 @@ pub(crate) fn diff_header_paths(line: &str) -> Option<(String, String)> {
     Some((strip_diff_prefix(&left), strip_diff_prefix(&right)))
 }
 
+fn diff_ab_path(line: &str) -> Option<String> {
+    let line = line.trim_end_matches(['\n', '\r']);
+    let rest = line
+        .strip_prefix("--- ")
+        .or_else(|| line.strip_prefix("+++ "))?;
+    let (token, _) = take_git_token(rest)?;
+    if token == "/dev/null" {
+        return None;
+    }
+    let path = strip_diff_prefix(&token);
+    if path.is_empty() { None } else { Some(path) }
+}
+
+fn section_mentions_path(section: &str, path: &str) -> bool {
+    if path.is_empty() {
+        return false;
+    }
+    for line in section.lines() {
+        if let Some((left, right)) = diff_header_paths(line)
+            && (left == path || right == path)
+        {
+            return true;
+        }
+        if diff_ab_path(line).as_deref() == Some(path) {
+            return true;
+        }
+        if line.starts_with("@@") {
+            break;
+        }
+    }
+    false
+}
+
+fn visit_diff_sections(patch: &str, mut visit: impl FnMut(&str) -> bool) {
+    if patch.is_empty() {
+        return;
+    }
+    let mut start = 0usize;
+    let mut current = 0usize;
+    for line in patch.split_inclusive('\n') {
+        if line.starts_with("diff --git ") && current > start {
+            if visit(&patch[start..current]) {
+                return;
+            }
+            start = current;
+        }
+        current += line.len();
+    }
+    if start < patch.len() {
+        let _ = visit(&patch[start..]);
+    }
+}
+
 fn strip_binary_sections(patch: &str, binary_paths: &HashSet<String>) -> String {
     if binary_paths.is_empty() || patch.is_empty() {
         return patch.to_owned();
     }
     let mut out = String::with_capacity(patch.len());
-    let mut skip = false;
-    for line in patch.split_inclusive('\n') {
-        if line.starts_with("diff --git ") {
-            skip = diff_header_paths(line).is_some_and(|(left, right)| {
-                binary_paths.contains(&left) || binary_paths.contains(&right)
-            });
+    visit_diff_sections(patch, |section| {
+        let binary = binary_paths
+            .iter()
+            .any(|path| section_mentions_path(section, path));
+        if !binary {
+            out.push_str(section);
         }
-        if !skip {
-            out.push_str(line);
-        }
-    }
+        false
+    });
     out
 }
 
 /// The `diff --git` section for `path`, from its header through the line before
-/// the next file header (FR-4803).
+/// the next file header (FR-4803). Header paths are C-unquoted, and `---` / `+++`
+/// lines are matched the same way.
 pub(crate) fn patch_file_section(patch: &str, path: &str) -> Option<String> {
     if patch.is_empty() || path.is_empty() {
         return None;
     }
-    let mut out = String::new();
-    let mut active = false;
-    let mut found = false;
-    for line in patch.split_inclusive('\n') {
-        if line.starts_with("diff --git ") {
-            if active {
-                break;
-            }
-            active =
-                diff_header_paths(line).is_some_and(|(left, right)| left == path || right == path);
-            if active {
-                found = true;
-            }
+    let mut found = None;
+    visit_diff_sections(patch, |section| {
+        if section_mentions_path(section, path) {
+            found = Some(section.to_owned());
+            true
+        } else {
+            false
         }
-        if active {
-            out.push_str(line);
-        }
-    }
-    found.then_some(out)
+    });
+    found
 }
 
 pub(crate) fn patch_section_is_tail(patch: &str, section: &str) -> bool {
@@ -982,6 +1232,7 @@ mod tests {
     #[test]
     fn tc_4800_turn_diff_counts_and_isolation() {
         if !git_ok() {
+            println!("SKIP: git not available");
             return;
         }
         let dir = tempfile::tempdir().unwrap();
@@ -1034,6 +1285,7 @@ mod tests {
     #[test]
     fn tc_4801_turn_diff_workspace_relative_and_non_git() {
         if !git_ok() {
+            println!("SKIP: git not available");
             return;
         }
         let dir = tempfile::tempdir().unwrap();
@@ -1071,6 +1323,7 @@ mod tests {
     #[test]
     fn tc_4802_turn_patch_cap_mask_binary() {
         if !git_ok() {
+            println!("SKIP: git not available");
             return;
         }
         // Built at runtime so the fixture is not a literal key-like string (gitleaks).
@@ -1106,5 +1359,174 @@ mod tests {
         assert_eq!(blob.deletions, 0);
         assert!(!diff.patch.contains("blob.bin"));
         assert!(!diff.patch.contains("Binary files"));
+    }
+
+    fn patch_hunk_counts(section: &str) -> (u32, u32) {
+        let mut insertions = 0u32;
+        let mut deletions = 0u32;
+        for line in section.lines() {
+            if line.starts_with("+++") || line.starts_with("---") {
+                continue;
+            }
+            if line.starts_with('+') {
+                insertions += 1;
+            } else if line.starts_with('-') {
+                deletions += 1;
+            }
+        }
+        (insertions, deletions)
+    }
+
+    #[test]
+    fn capped_stdout_read_stops_at_the_limit() {
+        let exact = vec![b'x'; 100];
+        let (buf, truncated) = read_stdout_limited(std::io::Cursor::new(exact.clone()), Some(100));
+        assert_eq!(buf, exact);
+        assert!(!truncated);
+        let mut extra = exact;
+        extra.push(b'y');
+        let (buf, truncated) = read_stdout_limited(std::io::Cursor::new(extra), Some(100));
+        assert_eq!(buf.len(), 100);
+        assert!(truncated);
+        assert!(!buf.contains(&b'y'));
+        let (buf, truncated) = read_stdout_limited(std::io::Cursor::new(b"hi\n".to_vec()), None);
+        assert_eq!(buf, b"hi\n");
+        assert!(!truncated);
+    }
+
+    #[test]
+    fn parse_turn_numstat_z_preserves_special_paths() {
+        let raw = [
+            "1\t0\tdocs/한글.md",
+            "1\t2\tsay\"hi.txt",
+            "3\t4\ta\\b.txt",
+            "-\t-\tbin.dat",
+            "",
+        ]
+        .join("\0");
+        let files = parse_turn_numstat(&raw);
+        assert_eq!(files.len(), 4, "{files:?}");
+        assert_eq!(files[0].path, "docs/한글.md");
+        assert_eq!((files[0].insertions, files[0].deletions), (1, 0));
+        assert_eq!(files[1].path, "say\"hi.txt");
+        assert_eq!((files[1].insertions, files[1].deletions), (1, 2));
+        assert_eq!(files[2].path, "a\\b.txt");
+        assert_eq!((files[2].insertions, files[2].deletions), (3, 4));
+        assert!(files[3].binary);
+        assert_eq!(files[3].path, "bin.dat");
+        assert_eq!((files[3].insertions, files[3].deletions), (0, 0));
+    }
+
+    #[test]
+    fn diff_header_decodes_octal_quotes_and_backslashes() {
+        let (left, right) = diff_header_paths(
+            r#"diff --git "a/docs/\355\225\234\352\270\200.md" "b/docs/\355\225\234\352\270\200.md""#,
+        )
+        .expect("octal header");
+        assert_eq!(left, "docs/한글.md");
+        assert_eq!(right, "docs/한글.md");
+        let (left, right) =
+            diff_header_paths(r#"diff --git "a/say\"hi.txt" "b/a\\b.txt""#).expect("quoted");
+        assert_eq!(left, "say\"hi.txt");
+        assert_eq!(right, "a\\b.txt");
+        assert_eq!(
+            diff_ab_path(r#"+++ "b/docs/\355\225\234\352\270\200.md""#).as_deref(),
+            Some("docs/한글.md")
+        );
+        assert_eq!(diff_ab_path("+++ /dev/null"), None);
+        assert_eq!(diff_ab_path("--- a/old.txt").as_deref(), Some("old.txt"));
+        let patch = r#"diff --git "a/docs/\355\225\234\352\270\200.md" "b/docs/\355\225\234\352\270\200.md"
+--- "a/docs/\355\225\234\352\270\200.md"
++++ "b/docs/\355\225\234\352\270\200.md"
+@@ -1 +1,2 @@
+ 가
++나
+"#;
+        let section = patch_file_section(patch, "docs/한글.md").expect("section");
+        assert_eq!(patch_hunk_counts(&section), (1, 0));
+        assert!(patch_file_section(patch, "missing.txt").is_none());
+    }
+
+    // FR-4800 / FR-4801: counts and patch slices attach to scan paths for a
+    // non-ASCII name, a quoted name, and a rename (deleted old + added new).
+    #[test]
+    fn tc_4800_quoted_unicode_rename_paths_match_scan() {
+        if !git_ok() {
+            println!("SKIP: git not available");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_repo(root);
+        git(root, &["config", "core.quotepath", "true"]);
+        fs::create_dir(root.join("docs")).unwrap();
+        fs::write(root.join("docs").join("한글.md"), "가\n나\n").unwrap();
+        fs::write(root.join("old.txt"), "one\ntwo\nthree\nfour\nfive\n").unwrap();
+        let quote_paths = !cfg!(windows);
+        if quote_paths {
+            fs::write(root.join("say\"hi.txt"), "q\n").unwrap();
+            fs::write(root.join("a\\b.txt"), "b\n").unwrap();
+        } else {
+            println!("SKIP: quote and backslash paths on Windows");
+        }
+        commit_all(root, "init");
+        let before = crate::docs::changes::scan_workspace(root, 1000);
+        let start = turn_snapshot_tree(root).expect("start");
+
+        fs::write(root.join("docs").join("한글.md"), "가\n나\n다\n").unwrap();
+        fs::rename(root.join("old.txt"), root.join("new.txt")).unwrap();
+        fs::write(root.join("new.txt"), "one\ntwo\nthree\nfour\nfive!\n").unwrap();
+        if quote_paths {
+            fs::write(root.join("say\"hi.txt"), "q\nqq\n").unwrap();
+            fs::write(root.join("a\\b.txt"), "b\nbb\n").unwrap();
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let name = std::ffi::OsStr::from_bytes(b"bad\xff.name");
+            fs::write(root.join(name), b"\xff\xfe\n").unwrap();
+        }
+        let end = turn_snapshot_tree(root).expect("end");
+        let after = crate::docs::changes::scan_workspace(root, 1000);
+        let (scanned, truncated) = crate::docs::changes::diff_scans(&before, &after, 200);
+        assert!(!truncated, "{scanned:?}");
+        let diff = turn_diff(root, &start, &end).expect("turn diff");
+        assert!(
+            !diff.patch.contains("rename from") && !diff.patch.contains("rename to"),
+            "rename detection leaked into the patch:\n{}",
+            diff.patch
+        );
+
+        let mut expect = vec![
+            ("docs/한글.md", 1u32, 0u32),
+            ("old.txt", 0, 5),
+            ("new.txt", 5, 0),
+        ];
+        if quote_paths {
+            expect.push(("say\"hi.txt", 1, 0));
+            expect.push(("a\\b.txt", 1, 0));
+        }
+        for (path, insertions, deletions) in expect {
+            assert!(
+                scanned.iter().any(|file| file.path == path),
+                "scan missing {path}: {scanned:?}"
+            );
+            let stat = diff
+                .files
+                .iter()
+                .find(|file| file.path == path)
+                .unwrap_or_else(|| panic!("counts missing for {path}: {:?}", diff.files));
+            assert_eq!((stat.insertions, stat.deletions), (insertions, deletions));
+            assert!(!stat.binary, "{path}");
+            let section = patch_file_section(&diff.patch, path)
+                .unwrap_or_else(|| panic!("empty patch slice for {path}\n{}", diff.patch));
+            assert!(!section.is_empty(), "{path}");
+            assert_eq!(
+                patch_hunk_counts(&section),
+                (stat.insertions, stat.deletions),
+                "{path}\n{section}"
+            );
+        }
+        assert!(patch_file_section(&diff.patch, "not-in-turn.txt").is_none());
     }
 }

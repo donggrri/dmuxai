@@ -476,6 +476,33 @@ mod tests {
         drop(store);
     }
 
+    // FR-4801 / FR-4803: a C-quoted `diff --git` header still slices to the scan path.
+    #[test]
+    fn patch_for_decodes_octal_quoted_header() {
+        let log = ChangeLog::default();
+        let mut item = turn(1, None);
+        item.files.push(FileChange::from_scan(
+            "docs/한글.md".to_owned(),
+            ChangeKind::Modified,
+        ));
+        item.patch =
+            r#"diff --git "a/docs/\355\225\234\352\270\200.md" "b/docs/\355\225\234\352\270\200.md"
+--- "a/docs/\355\225\234\352\270\200.md"
++++ "b/docs/\355\225\234\352\270\200.md"
+@@ -1 +1,2 @@
+ 가
++나
+"#
+            .to_owned();
+        item.patch_truncated = Some(false);
+        log.push(item);
+        let slice = log.patch_for("1", "docs/한글.md").expect("slice");
+        assert!(!slice.patch.is_empty());
+        assert!(slice.patch.contains("+나"), "{}", slice.patch);
+        assert!(!slice.truncated);
+        assert!(!slice.binary);
+    }
+
     #[test]
     fn output_tail_bounds_lines_and_width() {
         let wide = "x".repeat(600);
