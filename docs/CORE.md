@@ -160,7 +160,7 @@ approvals, conversations). Moving the UI does not move that state out of core.
 
 | Feature | Class | Reason | FR refs |
 | --- | --- | --- | --- |
-| Interactive TUI (`dmuxai --tui`, `DMUXAI_UI=tui`) and its slash commands | deprecated | [VISION.md](VISION.md): move behavior to the dashboard and CLI, then remove the TUI. Still shipped. Commands: `/agent`, `/plan`, `/direct`, `/effort`, `/status`, `/quit`, `/new`, `/conversations`, `/resume`, `/summarize`, `/compact`, `/share`, `/image`, `/details`, `/remember`, `/memory`, `/skills`, `/interview`, `/graph` (status, continue, approve, edit, reject, replan, override). `/mode` is already removed, not deprecated. | FR-784, UX-011, FR-1306 |
+| Interactive TUI (`dmuxai --tui`, `DMUXAI_UI=tui`) and its slash commands | deprecated | [VISION.md](VISION.md): move behavior to the dashboard and CLI, then remove the TUI. Still shipped. Commands: `/agent`, `/plan`, `/direct`, `/debug`, `/effort`, `/status`, `/quit`, `/new`, `/conversations`, `/resume`, `/summarize`, `/compact`, `/share`, `/image`, `/details`, `/remember`, `/memory`, `/skills`, `/interview`, `/graph` (status, continue, approve, edit, reject, replan, override). `/mode` is already removed, not deprecated. | FR-784, UX-011, FR-1306 |
 | TUI clipboard image paste (Ctrl+V / Alt+V) | deprecated | TUI input path. Saving a PNG under `.dmuxai/attachments/` and passing the path on a headless turn stays core (FR-1891, FR-1892). | FR-201, FR-202 |
 | TUI theme colors | deprecated | Retired with the TUI. Dashboard theme is the plugin-candidate row above. | FR-600, FR-601 |
 
