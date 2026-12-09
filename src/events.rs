@@ -764,10 +764,9 @@ impl StallDetector {
     }
 
     pub fn idle(&mut self, runner: &str, task: Option<&str>) {
-        if let Some(entry) = self.runners.get_mut(&stall_key(runner, task)) {
-            entry.busy = false;
-            entry.emitted = false;
-        }
+        // Drop the entry so a finished turn cannot stall later, and so the
+        // map does not keep one row per conversation for the process lifetime.
+        self.runners.remove(&stall_key(runner, task));
     }
 
     pub fn tick(&mut self, now: Instant) -> Vec<EventDraft> {
@@ -1398,6 +1397,7 @@ mod tests {
 
         detector.idle("cursor", Some("conv-a"));
         detector.idle("cursor", Some("conv-b"));
+        assert!(detector.runners.is_empty(), "idle removes the stall entry");
         let after_idle = detector.tick(start + Duration::from_secs(200));
         assert!(
             after_idle.is_empty(),
@@ -1439,6 +1439,10 @@ mod tests {
             agent("completed", "conv-a"),
             agent("completed", "conv-b"),
         ]);
+        assert!(
+            sink.stall.lock().unwrap().runners.is_empty(),
+            "completed removes stall entries so a later tick cannot stall"
+        );
         {
             let mut stall = sink.stall.lock().unwrap();
             let stale = Instant::now() - Duration::from_secs(200);

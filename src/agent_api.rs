@@ -225,6 +225,133 @@ fn resolve_status_dashboard(workspace_root: &Path) -> Value {
     Value::Null
 }
 
+fn agent_status_state(to_state: &str) -> &'static str {
+    match to_state {
+        "started" | "running" | "pending" | "stalled" => "running",
+        "completed" => "done",
+        "error" => "failed",
+        "cancelled" => "cancelled",
+        _ => "idle",
+    }
+}
+
+/// One conversation's run object (FR-763, FR-820). `prev` is that same
+/// conversation only, so a second conversation does not replace it.
+fn apply_agent_status_event(prev: Option<&Value>, rec: &crate::events::EventRecord) -> Value {
+    let state = agent_status_state(&rec.to_state);
+    let mut run_val = json!({ "state": state });
+    let prev_running =
+        prev.filter(|prev| prev.get("state").and_then(|s| s.as_str()) == Some("running"));
+    if state == "running" {
+        let prev_start = prev_running.and_then(|prev| prev.get("started_at_ms").cloned());
+        let started_at = prev_start.unwrap_or_else(|| json!(rec.ts_ms));
+        run_val["started_at_ms"] = started_at.clone();
+
+        let prev_output = prev_running.and_then(|prev| prev.get("last_output_at_ms").cloned());
+        let last_output = match rec.to_state.as_str() {
+            "stalled" | "pending" => prev_output.unwrap_or(started_at),
+            _ => json!(rec.ts_ms),
+        };
+        run_val["last_output_at_ms"] = last_output;
+    } else if state != "idle" {
+        // done / failed / cancelled carry ended_at and, when the
+        // run's start is known, its duration (FR-820).
+        run_val["ended_at_ms"] = json!(rec.ts_ms);
+        if let Some(start) = prev_running
+            .and_then(|prev| prev.get("started_at_ms"))
+            .and_then(|v| v.as_u64())
+        {
+            run_val["started_at_ms"] = json!(start);
+            run_val["duration_ms"] = json!(rec.ts_ms.saturating_sub(start));
+        }
+        if let Some(last_output) =
+            prev_running.and_then(|prev| prev.get("last_output_at_ms").cloned())
+        {
+            run_val["last_output_at_ms"] = last_output;
+        }
+    }
+    if let Some(node) = rec.node.clone() {
+        run_val["node"] = json!(node);
+    } else if let Some(prev_node) = prev_running.and_then(|prev| prev.get("node").cloned()) {
+        run_val["node"] = prev_node;
+    }
+    run_val
+}
+
+struct TrackedRun {
+    run: Value,
+    seq: u64,
+}
+
+/// Runner status from its conversation runs (FR-4651). One conversation is
+/// returned unchanged. Several stay `running` while any conversation is.
+fn fold_agent_status(mut runs: Vec<TrackedRun>) -> Value {
+    if runs.len() == 1 {
+        return runs.pop().expect("one run").run;
+    }
+    let running: Vec<&TrackedRun> = runs
+        .iter()
+        .filter(|tracked| tracked.run.get("state").and_then(|s| s.as_str()) == Some("running"))
+        .collect();
+    if running.len() == 1 {
+        return running[0].run.clone();
+    }
+    if running.len() > 1 {
+        let started_at = running
+            .iter()
+            .filter_map(|tracked| tracked.run.get("started_at_ms").and_then(|v| v.as_u64()))
+            .min();
+        let last_output = running
+            .iter()
+            .filter_map(|tracked| {
+                tracked
+                    .run
+                    .get("last_output_at_ms")
+                    .and_then(|v| v.as_u64())
+            })
+            .max();
+        let node = running
+            .iter()
+            .max_by_key(|tracked| {
+                (
+                    tracked
+                        .run
+                        .get("last_output_at_ms")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0),
+                    tracked.seq,
+                )
+            })
+            .and_then(|tracked| tracked.run.get("node"))
+            .filter(|node| !node.is_null())
+            .cloned();
+        let mut run = json!({ "state": "running" });
+        if let Some(started_at) = started_at {
+            run["started_at_ms"] = json!(started_at);
+        }
+        if let Some(last_output) = last_output {
+            run["last_output_at_ms"] = json!(last_output);
+        }
+        if let Some(node) = node {
+            run["node"] = node;
+        }
+        return run;
+    }
+    runs.into_iter()
+        .max_by_key(|tracked| {
+            (
+                tracked
+                    .run
+                    .get("ended_at_ms")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0),
+                tracked.seq,
+            )
+        })
+        .map(|tracked| tracked.run)
+        .unwrap_or_else(|| json!({ "state": "idle" }))
+}
+
 /// `dmuxai status --json` (FR-763).
 pub fn status_json(workspace_root: &Path) -> Value {
     let settings = DmuxSettings::load(workspace_root);
@@ -232,8 +359,7 @@ pub fn status_json(workspace_root: &Path) -> Value {
     let workspace = crate::workspace::normalize_workspace_path(workspace_root)
         .unwrap_or_else(|_| workspace_root.display().to_string());
 
-    let mut last_agent_run: std::collections::HashMap<String, Value> =
-        std::collections::HashMap::new();
+    let mut task_runs: HashMap<(String, Option<String>), TrackedRun> = HashMap::new();
     let events_path = crate::events::events_path(workspace_root);
     if let Ok(records) = std::fs::read_to_string(&events_path) {
         for line in records.lines() {
@@ -244,69 +370,33 @@ pub fn status_json(workspace_root: &Path) -> Value {
                     .map(|r| crate::runner_id::canonical_runner_id(&r))
             {
                 rec.runner = Some(runner.clone());
+                let key = (runner, rec.task.clone());
                 if rec.kind == "activity" {
-                    if let Some(prev) = last_agent_run.get_mut(&runner)
-                        && prev.get("state").and_then(|s| s.as_str()) == Some("running")
+                    if let Some(prev) = task_runs.get_mut(&key)
+                        && prev.run.get("state").and_then(|s| s.as_str()) == Some("running")
                     {
-                        prev["last_output_at_ms"] = json!(rec.ts_ms);
+                        prev.run["last_output_at_ms"] = json!(rec.ts_ms);
                     }
                     continue;
                 }
                 if rec.kind != "agent" {
                     continue;
                 }
-                let state = match rec.to_state.as_str() {
-                    "started" | "running" | "pending" | "stalled" => "running",
-                    "completed" => "done",
-                    "error" => "failed",
-                    "cancelled" => "cancelled",
-                    _ => "idle",
-                };
-                let mut run_val = json!({ "state": state });
-                let prev_run = last_agent_run.get(&runner);
-                let prev_running = prev_run
-                    .filter(|prev| prev.get("state").and_then(|s| s.as_str()) == Some("running"));
-                if state == "running" {
-                    let prev_start =
-                        prev_running.and_then(|prev| prev.get("started_at_ms").cloned());
-                    let started_at = prev_start.unwrap_or_else(|| json!(rec.ts_ms));
-                    run_val["started_at_ms"] = started_at.clone();
-
-                    let prev_output =
-                        prev_running.and_then(|prev| prev.get("last_output_at_ms").cloned());
-                    let last_output = match rec.to_state.as_str() {
-                        "stalled" | "pending" => prev_output.unwrap_or(started_at),
-                        _ => json!(rec.ts_ms),
-                    };
-                    run_val["last_output_at_ms"] = last_output;
-                } else if state != "idle" {
-                    // done / failed / cancelled carry ended_at and, when the
-                    // run's start is known, its duration (FR-820).
-                    run_val["ended_at_ms"] = json!(rec.ts_ms);
-                    if let Some(start) = prev_running
-                        .and_then(|prev| prev.get("started_at_ms"))
-                        .and_then(|v| v.as_u64())
-                    {
-                        run_val["started_at_ms"] = json!(start);
-                        run_val["duration_ms"] = json!(rec.ts_ms.saturating_sub(start));
-                    }
-                    if let Some(last_output) =
-                        prev_running.and_then(|prev| prev.get("last_output_at_ms").cloned())
-                    {
-                        run_val["last_output_at_ms"] = last_output;
-                    }
-                }
-                if let Some(node) = rec.node {
-                    run_val["node"] = json!(node);
-                } else if let Some(prev_node) =
-                    prev_running.and_then(|prev| prev.get("node").cloned())
-                {
-                    run_val["node"] = prev_node;
-                }
-                last_agent_run.insert(runner, run_val);
+                let prev = task_runs.get(&key).map(|tracked| tracked.run.clone());
+                let run = apply_agent_status_event(prev.as_ref(), &rec);
+                task_runs.insert(key, TrackedRun { run, seq: rec.seq });
             }
         }
     }
+
+    let mut grouped: HashMap<String, Vec<TrackedRun>> = HashMap::new();
+    for ((runner, _), tracked) in task_runs {
+        grouped.entry(runner).or_default().push(tracked);
+    }
+    let last_agent_run: HashMap<String, Value> = grouped
+        .into_iter()
+        .map(|(runner, runs)| (runner, fold_agent_status(runs)))
+        .collect();
 
     let agents: Vec<Value> = runner_ids(&settings)
         .into_iter()
@@ -1233,6 +1323,78 @@ mod tests {
         assert_eq!(run2["state"], "running");
         assert_eq!(run2["started_at_ms"], 1000);
         assert_eq!(run2["last_output_at_ms"], 6000);
+    }
+
+    // TC-4651 / FR-4651: one conversation finishing does not mark the runner
+    // done while another conversation of the same agent is still running.
+    // Activity for the live conversation still moves last_output_at_ms.
+    #[test]
+    fn tc_4651_status_stays_running_until_every_conversation_finishes() {
+        let dir = tempfile::tempdir().unwrap();
+        let dmux_dir = dir.path().join(".dmuxai");
+        std::fs::create_dir_all(&dmux_dir).unwrap();
+        let events_file = dmux_dir.join("events.jsonl");
+        let workspace = dir.path().display().to_string();
+
+        let line = |seq: u64, task: &str, kind: &str, to_state: &str, ts_ms: u64| {
+            let rec = crate::events::EventRecord {
+                v: 1,
+                seq,
+                ts: "2026-12-09T00:00:00Z".to_string(),
+                ts_ms,
+                workspace: workspace.clone(),
+                kind: kind.to_string(),
+                task: Some(task.to_string()),
+                todo: None,
+                node: None,
+                runner: Some("cursor".to_string()),
+                model: None,
+                from_state: None,
+                to_state: to_state.to_string(),
+                message: None,
+                error_kind: None,
+                run_id: None,
+            };
+            serde_json::to_string(&rec).unwrap()
+        };
+        let cursor_state = |path: &std::path::Path| {
+            let val = status_json(path);
+            val["agents"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|agent| agent["id"] == crate::runner_id::CURSOR_RUNNER_ID)
+                .unwrap()["run"]
+                .clone()
+        };
+
+        let mut body = String::new();
+        body.push_str(&line(1, "conv-a", "agent", "started", 1000));
+        body.push('\n');
+        body.push_str(&line(2, "conv-b", "agent", "started", 2000));
+        body.push('\n');
+        body.push_str(&line(3, "conv-a", "agent", "completed", 5000));
+        body.push('\n');
+        std::fs::write(&events_file, &body).unwrap();
+        let mid = cursor_state(dir.path());
+        assert_eq!(mid["state"], "running", "B is still running: {mid}");
+        assert_eq!(mid["started_at_ms"], 2000);
+
+        body.push_str(&line(4, "conv-b", "activity", "tool", 6000));
+        body.push('\n');
+        std::fs::write(&events_file, &body).unwrap();
+        let after_activity = cursor_state(dir.path());
+        assert_eq!(after_activity["state"], "running");
+        assert_eq!(after_activity["last_output_at_ms"], 6000);
+
+        body.push_str(&line(5, "conv-b", "agent", "completed", 8000));
+        body.push('\n');
+        std::fs::write(&events_file, &body).unwrap();
+        let done = cursor_state(dir.path());
+        assert_eq!(done["state"], "done", "both conversations finished: {done}");
+        assert_eq!(done["ended_at_ms"], 8000);
+        assert_eq!(done["started_at_ms"], 2000);
+        assert_eq!(done["duration_ms"], 6000);
     }
 
     // TC-2839 / FR-2838: status allowed matches headless run admission, graph_allowed reflects graph policy

@@ -5942,16 +5942,65 @@ impl App {
         }
     }
 
+    /// The live turn this output belongs to (FR-4652). A conversation id on
+    /// the output selects that conversation, not whichever one is open. A
+    /// turn id that no longer matches means the turn is already gone.
+    fn live_activity_turn(&self, output: &AgentOutput) -> Option<&ActiveTurn> {
+        let conversation_id = match output.conversation_id.as_ref() {
+            Some(id) => StoredConversationId::new(id.as_str()),
+            None => self.turn_key_now(output.agent).conversation_id,
+        };
+        let turn = self.active_turns.get(&TurnKey {
+            agent: output.agent,
+            conversation_id,
+        })?;
+        if let Some(turn_id) = output.turn_id.as_ref()
+            && turn.turn_id.as_str() != turn_id.as_str()
+        {
+            return None;
+        }
+        Some(turn)
+    }
+
+    /// Task label for an activity event (FR-4652). A live turn uses its own
+    /// conversation. An event whose turn is already gone is dropped when the
+    /// only other label would be a different open conversation. An event for
+    /// the open conversation, with no other live turn, keeps that conversation
+    /// so a single conversation still logs activity.
+    fn activity_event_task(&self, output: &AgentOutput) -> Option<String> {
+        if let Some(turn) = self.live_activity_turn(output) {
+            return Some(turn.conversation_id.as_str().to_owned());
+        }
+        let Some(id) = output.conversation_id.as_ref() else {
+            return Some(self.conversation_id.as_str().to_owned());
+        };
+        if id.as_str() != self.conversation_id.as_str() {
+            return None;
+        }
+        let key = TurnKey {
+            agent: output.agent,
+            conversation_id: self.conversation_id.clone(),
+        };
+        match self.active_turns.get(&key) {
+            Some(turn)
+                if output
+                    .turn_id
+                    .as_ref()
+                    .is_some_and(|turn_id| turn.turn_id.as_str() != turn_id.as_str()) =>
+            {
+                None
+            }
+            _ => Some(id.as_str().to_owned()),
+        }
+    }
+
     fn maybe_emit_activity_event(&mut self, output: &AgentOutput) {
         let Some(hub) = self.dashboard.clone() else {
             return;
         };
         let runner = self.agent_runner_name(output.agent);
-        let active = self.active_turn_for(output.agent).cloned();
-        let task = active
-            .as_ref()
-            .map(|a| a.conversation_id.as_str().to_owned())
-            .or_else(|| Some(self.conversation_id.as_str().to_owned()));
+        let active = self.live_activity_turn(output).cloned();
+        let task = self.activity_event_task(output);
         let todo = active
             .as_ref()
             .and_then(|a| self.todos.turn_todo(output.agent, &a.turn_id));
@@ -5960,6 +6009,15 @@ impl App {
             .model_catalogs
             .get(&output.agent)
             .and_then(|catalog| catalog.selected.clone());
+        // FR-4652: a late event for a finished turn in another conversation is
+        // not written, so it cannot reset the open conversation's stall timer.
+        let emits_activity = matches!(
+            output.event,
+            AgentEvent::ToolProgress { .. } | AgentEvent::Activity(_) | AgentEvent::TextDelta(_)
+        );
+        if emits_activity && task.is_none() {
+            return;
+        }
 
         match &output.event {
             AgentEvent::ToolProgress {
@@ -36454,6 +36512,83 @@ out3
         assert!(
             !events.iter().any(|record| record.to_state == "stalled"),
             "a live turn must not stall, and a finished turn must not either: {events:?}"
+        );
+    }
+
+    // TC-4652 / FR-4652: a tool-progress event for a turn that already finished
+    // is dropped, so it cannot reset the other conversation's stall timer.
+    #[test]
+    fn tc_4652_late_tool_progress_does_not_reset_other_stall() {
+        use dmuxai::events::{EventLog, EventSink, events_path, read_since};
+        use dmuxai::web::SnapshotSource;
+
+        let dir = tempfile::tempdir().unwrap();
+        let log = EventLog::open(dir.path(), dir.path().display().to_string());
+        let sink = EventSink::new(log, Duration::from_secs(25), None);
+        let hub =
+            dmuxai::web::DashboardHub::new(SnapshotSource::Tui, dir.path().display().to_string())
+                .with_events(sink.clone());
+
+        let (mut app, sent, event_tx) = test_app_with_event_sender();
+        app.attach_dashboard(hub);
+
+        app.handle_dashboard_submit_prompt(
+            "work A".to_owned(),
+            Some("codex".to_owned()),
+            None,
+            Some("direct".to_owned()),
+            Vec::new(),
+        )
+        .expect("conversation A starts");
+        app.create_conversation(Some("conversation B".to_owned()));
+        let conversation_b = app.conversation_id.clone();
+        app.handle_dashboard_submit_prompt(
+            "work B".to_owned(),
+            Some("codex".to_owned()),
+            None,
+            Some("direct".to_owned()),
+            Vec::new(),
+        )
+        .expect("conversation B starts");
+
+        let sent_now = sent.lock().unwrap().clone();
+        assert_eq!(sent_now.len(), 2);
+        let (agent_a, request_a) = sent_now[0].clone();
+        assert!(app.apply_agent_output(triage_output(agent_a, &request_a, AgentEvent::Completed)));
+
+        let runner = app.agent_runner_name(agent_a);
+        let before = sink
+            .stall_last_activity(&runner)
+            .expect("B is still tracked");
+        let seq = sink.log().last_seq();
+        std::thread::sleep(Duration::from_millis(5));
+
+        event_tx
+            .try_send(AgentOutput {
+                agent: agent_a,
+                conversation_id: Some(request_a.conversation_id.clone()),
+                turn_id: Some(request_a.turn_id.clone()),
+                event: AgentEvent::ToolProgress {
+                    item_id: "tool-a".to_owned(),
+                    summary: "cargo check".to_owned(),
+                    state: "running".to_owned(),
+                },
+            })
+            .unwrap();
+        app.drain_agent_events();
+
+        let after = sink.stall_last_activity(&runner).expect("B stays tracked");
+        assert_eq!(
+            after, before,
+            "a finished turn's tool progress must not refresh B's stall timer"
+        );
+        assert_eq!(sink.log().last_seq(), seq, "the late event is not logged");
+        let events = read_since(&events_path(dir.path()), 0, None);
+        assert!(
+            !events.iter().any(|record| {
+                record.kind == "activity" && record.task.as_deref() == Some(conversation_b.as_str())
+            }),
+            "the late event must not be tagged with the open conversation: {events:?}"
         );
     }
 
