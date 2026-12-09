@@ -1084,6 +1084,9 @@ const WRITE_STEP_NOTE: &str = "This step runs with file write access. Earlier re
 
 struct SkillInterview {
     agent: Agent,
+    /// Conversation that owns this interview. A finished turn of the same
+    /// agent in another conversation must not close it or supply its answer.
+    conversation_id: StoredConversationId,
     prompt: String,
     route: Route,
     reason: String,
@@ -17075,6 +17078,7 @@ impl App {
         ));
         self.skill_interview = Some(SkillInterview {
             agent,
+            conversation_id: self.conversation_id.clone(),
             prompt: prompt.to_owned(),
             route,
             reason: reason.to_owned(),
@@ -17153,7 +17157,22 @@ impl App {
         }
     }
 
-    /// Called when any turn ends (FR-1512): the marker or the last round ends the interview.
+    /// Conversation of the turn whose end is being handled.
+    ///
+    /// `turn_scope` is that conversation while an agent event is applied, and
+    /// remains set after a runner handover has already taken the turn. With no
+    /// scope, the turn is the one in the displayed conversation.
+    fn finishing_conversation_id(&self, agent: Agent) -> String {
+        if let Some(scope) = &self.turn_scope {
+            return scope.as_str().to_owned();
+        }
+        self.active_turn_for(agent)
+            .map(|turn| turn.conversation_id.as_str().to_owned())
+            .unwrap_or_else(|| self.conversation_id.as_str().to_owned())
+    }
+
+    /// Called when a turn ends (FR-1512): the marker or the last round ends the
+    /// interview. Only the conversation that owns the interview is considered.
     fn note_skill_interview_turn_end(
         &mut self,
         agent: Agent,
@@ -17161,10 +17180,14 @@ impl App {
         error: Option<&str>,
         output: &str,
     ) {
+        let finished = self.finishing_conversation_id(agent);
         let Some(interview) = self.skill_interview.as_ref() else {
             return;
         };
-        if interview.agent != agent || self.active_graph_node_for_agent(agent).is_some() {
+        if interview.agent != agent
+            || interview.conversation_id.as_str() != finished
+            || self.active_graph_node_for_agent(agent).is_some()
+        {
             return;
         }
         if error == Some("cancelled") {
@@ -17539,8 +17562,9 @@ impl App {
         }
     }
 
-    /// Called when any turn ends (FR-3902): stores the reply and waits for
-    /// the human (answers or the confirmation card).
+    /// Called when a turn ends (FR-3902): stores the reply and waits for
+    /// the human (answers or the confirmation card). Only the conversation
+    /// recorded on the interview is considered.
     fn note_grill_turn_end(
         &mut self,
         agent: Agent,
@@ -17548,10 +17572,12 @@ impl App {
         error: Option<&str>,
         output: &str,
     ) {
+        let finished = self.finishing_conversation_id(agent);
         let Some(grill) = self.grill.as_ref() else {
             return;
         };
         if grill.agent != agent
+            || grill.record.conversation_id != finished
             || !grill.turn_running
             || self.pending_plan.is_some()
             || self.active_graph_node_for_agent(agent).is_some()
@@ -45333,6 +45359,180 @@ out3
         assert!(!turn.output_tail.iter().any(|line| line.contains("ONLY-A")));
     }
 
+    /// A second stored conversation, with the original one left on screen.
+    fn open_other_conversation(app: &mut App) -> StoredConversationId {
+        let here = app.conversation_id.clone();
+        app.create_conversation(Some("conversation B".to_owned()));
+        let other = app.conversation_id.clone();
+        assert_ne!(other, here);
+        app.select_conversation(here);
+        other
+    }
+
+    fn park_background_turn(app: &mut App, conversation_id: &StoredConversationId, turn_id: &str) {
+        let key = TurnKey {
+            agent: Agent::Codex,
+            conversation_id: conversation_id.clone(),
+        };
+        app.session_slots.insert(key, SessionSlot::Extra);
+        app.insert_active_turn(
+            Agent::Codex,
+            ActiveTurn {
+                conversation_id: conversation_id.clone(),
+                turn_id: StoredTurnId::new(turn_id),
+                started_ms: 0,
+                workspace_scan: Arc::new(Mutex::new(None)),
+                graph_node_id: None,
+                offscreen_activity: Vec::new(),
+                output_text: String::new(),
+                model_catalog_hint: None,
+                fallback_original_prompt: String::new(),
+                fallback_display_text: None,
+                fallback_policy: None,
+                fallback_chain: None,
+                retry_fresh_request: None,
+                fanout_worktree: None,
+            },
+        );
+    }
+
+    fn finish_parked_turn(app: &mut App, conversation_id: &str, turn_id: &str, text: &str) {
+        let output = |event| AgentOutput {
+            agent: Agent::Codex,
+            conversation_id: Some(ConversationId::new(conversation_id)),
+            turn_id: Some(TurnId::new(turn_id)),
+            event,
+        };
+        assert!(app.apply_agent_output(output(AgentEvent::TextDelta(text.to_owned()))));
+        assert!(app.apply_agent_output(output(AgentEvent::Completed)));
+    }
+
+    // TC-4641: a background turn of the interview agent must not close the
+    // displayed conversation's skill interview or become its summary.
+    #[test]
+    fn tc_4641_background_turn_does_not_end_skill_interview() {
+        let mut h = stage_skill_harness("[stages.planner]\nskills = [\"grill-me\"]\n");
+        let other = open_other_conversation(&mut h.app);
+        let displayed = h.app.conversation_id.clone();
+        h.app.input = "/plan build a login page".to_owned();
+        h.app.submit_prompt();
+        let interview = plain_requests(&h.sent);
+        assert_eq!(interview.len(), 1, "one interview turn");
+        let skill = h.app.skill_interview.as_ref().expect("interview open");
+        assert_eq!(skill.agent, Agent::Codex);
+        assert_eq!(skill.conversation_id, displayed);
+        let round = skill.round;
+        let answers = skill.answers.clone();
+
+        park_background_turn(&mut h.app, &other, "bg-skill");
+        finish_parked_turn(
+            &mut h.app,
+            other.as_str(),
+            "bg-skill",
+            "FROM-B\nDMUXAI_INTERVIEW_DONE",
+        );
+        h.app.tick();
+
+        assert!(
+            !h.app
+                .active_turns
+                .keys()
+                .any(|key| key.conversation_id == other),
+            "B's turn finished"
+        );
+        assert!(
+            h.app
+                .active_turns
+                .keys()
+                .any(|key| key.conversation_id == displayed && key.agent == Agent::Codex),
+            "A's interview turn is still running"
+        );
+        let skill = h
+            .app
+            .skill_interview
+            .as_ref()
+            .expect("background turn left the interview open");
+        assert_eq!(skill.round, round);
+        assert_eq!(skill.answers, answers);
+        assert!(h.app.skill_interview_finish.is_none());
+        assert!(requests_with_prefix(&h.sent, "plan-").is_empty());
+        assert!(
+            h.app
+                .messages
+                .iter()
+                .all(|message| !message.content.contains("FROM-B"))
+        );
+
+        finish_plain(
+            &mut h,
+            &interview[0],
+            "FROM-A decided\nDMUXAI_INTERVIEW_DONE",
+        );
+        assert!(h.app.skill_interview.is_none());
+        let plans = requests_with_prefix(&h.sent, "plan-");
+        assert_eq!(plans.len(), 1, "A's interview turn still starts planning");
+        assert!(plans[0].prompt.contains("FROM-A"));
+        assert!(!plans[0].prompt.contains("FROM-B"));
+    }
+
+    // TC-4641: a background turn of the interview agent must not be stored as
+    // the grill reply. The displayed conversation's own turn still is.
+    #[test]
+    fn tc_4641_background_turn_does_not_answer_grill_interview() {
+        let mut h = grill_harness();
+        let other = open_other_conversation(&mut h.app);
+        let displayed = h.app.conversation_id.clone();
+        h.app.input = "/plan hi".to_owned();
+        h.app.submit_prompt();
+        let grill_turn = last_grill_request(&h);
+        assert!(h.app.grill.as_ref().expect("grill open").turn_running);
+        assert_eq!(grill_record(&h).conversation_id, displayed.as_str());
+        let before = grill_record(&h);
+
+        park_background_turn(&mut h.app, &other, "bg-grill");
+        finish_parked_turn(
+            &mut h.app,
+            other.as_str(),
+            "bg-grill",
+            "FROM-B\nDMUXAI_INTERVIEW_DONE",
+        );
+        h.app.tick();
+
+        assert!(
+            !h.app
+                .active_turns
+                .keys()
+                .any(|key| key.conversation_id == other),
+            "B's turn finished"
+        );
+        assert!(
+            h.app
+                .active_turns
+                .keys()
+                .any(|key| key.conversation_id == displayed && key.agent == Agent::Codex),
+            "A's interview turn is still running"
+        );
+        let grill = h.app.grill.as_ref().expect("grill still open");
+        assert!(grill.turn_running);
+        let after = grill.record.clone();
+        assert_eq!(after.rounds, before.rounds);
+        assert_eq!(after.summary, before.summary);
+        assert_eq!(after.confirmation_due, before.confirmation_due);
+        assert_eq!(after.status, before.status);
+        assert_eq!(after.proposed_slug, before.proposed_slug);
+        assert!(!format!("{after:?}").contains("FROM-B"));
+        assert_eq!(run_phase(&h), GraphRunPhase::Interviewing);
+
+        finish_plain(&mut h, &grill_turn, GRILL_ROUND);
+        let grill = h.app.grill.as_ref().expect("waiting for the human");
+        assert!(!grill.turn_running);
+        assert_eq!(run_phase(&h), GraphRunPhase::AwaitingInterview);
+        let record = grill_record(&h);
+        assert_eq!(record.open_questions().len(), 2);
+        assert!(record.summary.is_none());
+        assert!(!format!("{record:?}").contains("FROM-B"));
+    }
+
     // TC-4642 / FR-4642: cancel stops only the displayed conversation's session.
     #[test]
     fn tc_4642_cancel_stops_only_that_conversation_session() {
@@ -46727,6 +46927,7 @@ out3
         // interview role
         app.skill_interview = Some(SkillInterview {
             agent: Agent::Codex,
+            conversation_id: app.conversation_id.clone(),
             prompt: "p".to_owned(),
             route: dmuxai::graph::Route::Simple,
             reason: "r".to_owned(),
