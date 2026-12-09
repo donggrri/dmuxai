@@ -18,8 +18,7 @@ In scope: dashboard prompt submission (`/api/prompt`, chat box), the follow-up q
 conversation switching (`load_conversation`, `new_conversation`), Sessions `running` flags,
 background turn output.
 Out of scope: TUI layout; graph runs (a graph run still blocks other sends, unchanged);
-running the **same agent** in two conversations at once (one runner process per agent today —
-see FR-1623).
+running the **same agent** in two conversations at once is covered by SPEC-per-conversation-sessions (FR-1623).
 
 ## 4. Requirements
 | ID | Pri | Requirement |
@@ -27,7 +26,7 @@ see FR-1623).
 | FR-1620 | Must | A prompt for agent X in conversation B starts immediately when X has no running turn, even while another agent runs a turn in conversation A. It is not queued and A keeps running. |
 | FR-1621 | Must | Switching conversations (`load_conversation`, `new_conversation`) while a turn runs does not cancel, reset or detach it. Its output keeps being stored under its own conversation and never appears in another conversation's transcript. |
 | FR-1622 | Must | Switching back to a conversation with a running turn shows its live progress (streaming text, activity) and then its final result; a turn that finished in the background shows its final result. |
-| FR-1623 | Must | At most one running turn per (conversation, agent). A second prompt into the same conversation while that conversation has a run keeps the existing follow-up behaviour (queued on a writable dashboard, `409 busy` on a read-only one). A prompt for agent X while X runs in a *different* conversation is refused with `409` and the message `agent 'X' is running in another conversation (<title>); wait or pick another agent`. |
+| FR-1623 | Must | At most one running turn per (conversation, agent). A second prompt into the same conversation while that conversation has a run keeps the existing follow-up behaviour (queued on a writable dashboard, `409 busy` on a read-only one). A prompt for agent X in a *different* conversation while X runs elsewhere is allowed up to the per-agent cap `[agents] max_sessions_per_agent` (SPEC-per-conversation-sessions FR-4640, FR-4644); past the cap it is refused with `409` and the cap message. |
 | FR-1624 | Must | Each Sessions sidebar entry has `running: true` exactly while that conversation has a running turn; the sidebar spinner follows it. `session.run_active` reflects only the displayed conversation. |
 | FR-1625 | Must | When a background turn ends (completed, cancelled, error) its agent becomes idle and the run state is cleared, so later prompts in any conversation are not queued forever. Follow-ups queued for a conversation start once that conversation has no run, at the latest when it is displayed again. |
 | FR-1666 | Must | When the user opens a conversation whose graph turn is still running in the background while another conversation owns the process-wide live `graph_session`, the dashboard snapshot for the opened conversation must still describe that run as live (active phase and running step), not as cancelled or stopped. |
@@ -41,7 +40,7 @@ see FR-1623).
 | TC-1620 | FR-1620 | Automated: `tc_1620_concurrent_send_other_conversation_other_agent_starts`. Manual (dashboard): start a long grok turn in A, open B, send to cursor. Expected: B reply arrives while A still streams; `queued: false`. |
 | TC-1621 | FR-1621 | Automated: `tc_1621_switch_conversation_keeps_background_turn`. Manual: during A's grok turn switch to B and back. Expected: A finishes with full output; B transcript has no A text. |
 | TC-1622 | FR-1622 | Manual: switch to A while it streams. Expected: live text grows; final result shown when done. Light-theme screenshot. |
-| TC-1623 | FR-1623 | Automated: `tc_1623_same_agent_other_conversation_refused`, existing follow-up queue tests. Manual: grok running in A, send grok in B. Expected: 409 with the message above; sending again in A is queued as before. |
+| TC-1623 | FR-1623 | Automated: `tc_1623_same_agent_other_conversation_refused` (cap case), existing follow-up queue tests. Manual: with `max_sessions_per_agent = 1`, grok running in A, send grok in B. Expected: 409 with the cap message; sending again in A is queued as before. |
 | TC-1624 | FR-1624 | Automated: `tc_1624_sessions_running_flag_per_conversation`. Manual: A and B both running → both entries show the spinner; each clears when its turn ends. Screenshot. |
 | TC-1625 | FR-1625 | Automated: `tc_1625_background_turn_end_clears_run_state`. Manual: after A finishes in the background, a new prompt in B is `queued: false`. |
 | TC-1626 | FR-1620..1625 | Automated: `tc_1626_two_conversations_graph_runs_complete_independently`. Manual matrix in one dashboard process: grok A + cursor (composer-2.5) B, cursor A + agy (gemini-3.8-flash) B, agy A + grok B. Expected: each pair runs concurrently and both results are correct. |
@@ -54,3 +53,5 @@ see FR-1623).
 | TC-1672 | FR-1669 | Automated: `tc_1672_multi_turn_offscreen_activity_stays_per_turn`. Two turns in A each produce activity (turn 1 while displayed, turn 2 in the background); switch away and back twice. Expected: each turn's activity row sits between its own user prompt and its own assistant reply, exactly once. |
 
 Amendment (SPEC-dashboard-feature-coverage §6): TC-1622 is also automated by TC-3759 (`tests/web_session_sidebar.rs`); the light-theme screenshot stays manual.
+
+Amendment (SPEC-per-conversation-sessions §6, #476): the different-conversation refusal in FR-1623 is replaced by FR-4640 and FR-4644 (same agent may run in several conversations up to `[agents] max_sessions_per_agent`). The same-conversation follow-up rule stays.

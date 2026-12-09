@@ -273,9 +273,9 @@ impl DashboardHub {
         }
     }
 
-    pub fn note_runner_activity(&self, runner: &str) {
+    pub fn note_runner_activity(&self, runner: &str, task: Option<&str>) {
         if let Some(sink) = &self.events {
-            sink.note_activity(runner);
+            sink.note_activity(runner, task);
         }
     }
 

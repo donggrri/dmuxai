@@ -64,6 +64,10 @@ const STARTER_CONFIG: &str = r##"# DmuxAI configuration (dmuxai.toml). Everythin
 # and asks you to run `grok login`. Set to false to hide it. Graph nodes need
 # allowed_runners to include grok.
 # builtin_grok = true
+# How many conversations may run the same agent at once (default 3, range 1..8).
+# At the limit a new conversation is refused until one of those turns ends.
+# Extra sessions stop after 10 minutes idle; the startup session stays up.
+# max_sessions_per_agent = 3
 "##;
 
 /// Commented copy of the built-in opencode preset (FR-814). It is only written

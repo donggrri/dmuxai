@@ -536,6 +536,9 @@ pub struct DmuxSettings {
     /// `[agents] builtin_grok` (default true). `false` hides the built-in
     /// grok preset (SPEC-grok-runner FR-891).
     pub builtin_grok: bool,
+    /// `[agents] max_sessions_per_agent` (FR-4645). Conversations that may run
+    /// one agent at the same time. Default 3, clamped to 1..=8.
+    pub max_sessions_per_agent: u8,
     /// `[[mcp.servers]]` merged from user and repo configs by name (repo wins).
     pub mcp_servers: Vec<crate::mcp::McpServerSpec>,
     /// `[todo] jira_base_url` (user or repo, repo wins) used to derive links
@@ -782,6 +785,33 @@ struct AgentsToml {
     builtin_grok: Option<bool>,
     grok_protocol: Option<String>,
     opencode_protocol: Option<String>,
+    /// Integer, or a non-integer [`toml::Value`] so a string is a config error
+    /// instead of an unknown key or a whole-file parse failure (FR-4645).
+    max_sessions_per_agent: Option<toml::Value>,
+}
+
+/// Default cap of conversations that may run one agent at once (OQ-4641).
+pub const MAX_SESSIONS_PER_AGENT_DEFAULT: u8 = 3;
+const MAX_SESSIONS_PER_AGENT_MIN: u8 = 1;
+const MAX_SESSIONS_PER_AGENT_MAX: u8 = 8;
+
+/// Parses `[agents] max_sessions_per_agent` (FR-4645, OQ-4641). Integers outside
+/// 1..=8 are clamped; the `Ok` warning is the one-line config notice. Anything
+/// else is a config error and does not change the previous value.
+fn parse_max_sessions_per_agent(value: &toml::Value) -> Result<(u8, Option<String>), String> {
+    let Some(raw) = value.as_integer() else {
+        return Err(format!(
+            "[agents] max_sessions_per_agent: expected an integer, got {value}"
+        ));
+    };
+    let clamped = raw.clamp(
+        i64::from(MAX_SESSIONS_PER_AGENT_MIN),
+        i64::from(MAX_SESSIONS_PER_AGENT_MAX),
+    ) as u8;
+    let warning = (raw < i64::from(MAX_SESSIONS_PER_AGENT_MIN)
+        || raw > i64::from(MAX_SESSIONS_PER_AGENT_MAX))
+    .then(|| format!("[agents] max_sessions_per_agent = {raw} is outside 1..8; using {clamped}"));
+    Ok((clamped, warning))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1639,6 +1669,17 @@ impl DmuxSettings {
                     "[agents] opencode_protocol ignored: opencode runs headless (`opencode run`)"
                         .to_owned(),
                 );
+            }
+            if let Some(value) = agents.max_sessions_per_agent {
+                match parse_max_sessions_per_agent(&value) {
+                    Ok((limit, warning)) => {
+                        self.max_sessions_per_agent = limit;
+                        if let Some(warning) = warning {
+                            self.config_warnings.push(warning);
+                        }
+                    }
+                    Err(message) => self.config_warnings.push(message),
+                }
             }
         }
         if let Some(mcp) = parsed.mcp {
@@ -2804,6 +2845,7 @@ impl Default for DmuxSettings {
             custom_agents: Vec::new(),
             builtin_opencode: true,
             builtin_grok: true,
+            max_sessions_per_agent: MAX_SESSIONS_PER_AGENT_DEFAULT,
             mcp_servers: Vec::new(),
             todo_jira_base_url: None,
             jira: None,
@@ -8663,5 +8705,110 @@ require_tests = "no"
         std::fs::remove_file(ws.join("dmuxai.toml")).unwrap();
         let settings = DmuxSettings::load_with_user_config_and_env(&ws, Some(&user), &env);
         assert!(!settings.workflow.spec_review_enabled());
+    }
+}
+
+#[cfg(test)]
+mod max_sessions_per_agent_tests {
+    use super::*;
+
+    fn load_pair(user: Option<&str>, workspace: Option<&str>) -> DmuxSettings {
+        let tmp = tempfile::tempdir().unwrap();
+        let user_dir = tmp.path().join("user");
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&user_dir).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        let user_path = user_dir.join("dmuxai.toml");
+        if let Some(body) = user {
+            std::fs::write(&user_path, body).unwrap();
+        }
+        if let Some(body) = workspace {
+            std::fs::write(ws.join("dmuxai.toml"), body).unwrap();
+        }
+        let env = RuntimeEnv::from_process();
+        DmuxSettings::load_with_user_config_and_env(
+            &ws,
+            Some(
+                if user.is_some() {
+                    user_path
+                } else {
+                    user_dir.join("missing.toml")
+                }
+                .as_path(),
+            ),
+            &env,
+        )
+    }
+
+    // TC-4645 / FR-4645, OQ-4641: default 3, clamp 1..=8 with a warning, repo wins,
+    // non-integer is an error. In-range values, including 3, do not warn.
+    #[test]
+    fn tc_4645_max_sessions_per_agent_default_clamp_and_type_error() {
+        let missing = load_pair(None, None);
+        assert_eq!(missing.max_sessions_per_agent, 3);
+        assert!(
+            !missing
+                .config_warnings
+                .iter()
+                .any(|w| w.contains("max_sessions_per_agent") || w.contains("unknown key")),
+            "{:?}",
+            missing.config_warnings
+        );
+
+        let two = load_pair(Some("[agents]\nmax_sessions_per_agent = 2\n"), None);
+        assert_eq!(two.max_sessions_per_agent, 2);
+        assert!(two.config_warnings.is_empty(), "{:?}", two.config_warnings);
+
+        let three = load_pair(Some("[agents]\nmax_sessions_per_agent = 3\n"), None);
+        assert_eq!(three.max_sessions_per_agent, 3);
+        assert!(
+            three.config_warnings.is_empty(),
+            "{:?}",
+            three.config_warnings
+        );
+
+        let zero = load_pair(Some("[agents]\nmax_sessions_per_agent = 0\n"), None);
+        assert_eq!(zero.max_sessions_per_agent, 1);
+        assert_eq!(
+            zero.config_warnings,
+            vec!["[agents] max_sessions_per_agent = 0 is outside 1..8; using 1".to_owned()]
+        );
+
+        let high = load_pair(Some("[agents]\nmax_sessions_per_agent = 20\n"), None);
+        assert_eq!(high.max_sessions_per_agent, 8);
+        assert_eq!(
+            high.config_warnings,
+            vec!["[agents] max_sessions_per_agent = 20 is outside 1..8; using 8".to_owned()]
+        );
+
+        let repo = load_pair(
+            Some("[agents]\nmax_sessions_per_agent = 2\n"),
+            Some("[agents]\nmax_sessions_per_agent = 4\n"),
+        );
+        assert_eq!(repo.max_sessions_per_agent, 4, "repo wins");
+
+        let bad = load_pair(
+            Some("[agents]\nmax_sessions_per_agent = 2\nbuiltin_opencode = true\n"),
+            Some("[agents]\nmax_sessions_per_agent = \"many\"\nbuiltin_opencode = false\n"),
+        );
+        assert_eq!(
+            bad.max_sessions_per_agent, 2,
+            "invalid value keeps the previous cap"
+        );
+        assert!(!bad.builtin_opencode, "the rest of the file still applies");
+        assert!(
+            bad.config_warnings.iter().any(|w| {
+                w.contains("[agents] max_sessions_per_agent") && w.contains("integer")
+            }),
+            "{:?}",
+            bad.config_warnings
+        );
+        assert!(
+            !bad.config_warnings
+                .iter()
+                .any(|w| w.contains("unknown key")),
+            "{:?}",
+            bad.config_warnings
+        );
     }
 }

@@ -3,8 +3,8 @@
 //! Events are one JSON line each in `<workspace>/.dmuxai/events.jsonl`, written
 //! with a cross-process lock so two DmuxAI processes sharing a workspace never
 //! reuse a `seq`. `StateTracker` turns dashboard snapshots into the small set of
-//! state transitions the spec defines, and `StallDetector` reports a busy runner
-//! that has produced no output for `stall_after`.
+//! state transitions the spec defines, and `StallDetector` reports a busy turn
+//! (runner plus conversation `task`) that has produced no output for `stall_after`.
 
 use std::collections::HashMap;
 use std::fs::OpenOptions;
@@ -700,11 +700,26 @@ struct RunnerStall {
     emitted: bool,
 }
 
-/// Per-runner stall timer: one `stalled` draft per busy span. A zero `after`
-/// disables detection entirely.
+/// Stall identity. `task` is the conversation id, or `None` when the event
+/// carries no task (single-turn paths that omit it, FR-769 / FR-4650).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct StallKey {
+    runner: String,
+    task: Option<String>,
+}
+
+fn stall_key(runner: &str, task: Option<&str>) -> StallKey {
+    StallKey {
+        runner: runner.to_owned(),
+        task: task.map(str::to_owned),
+    }
+}
+
+/// Per-turn stall timer: one `stalled` draft per busy `(runner, task)` span.
+/// A zero `after` disables detection entirely.
 pub struct StallDetector {
     after: Duration,
-    runners: HashMap<String, RunnerStall>,
+    runners: HashMap<StallKey, RunnerStall>,
 }
 
 impl StallDetector {
@@ -715,13 +730,13 @@ impl StallDetector {
         }
     }
 
-    pub fn busy(&mut self, runner: &str, model: Option<String>, now: Instant) {
+    pub fn busy(&mut self, runner: &str, task: Option<&str>, model: Option<String>, now: Instant) {
         if self.after.is_zero() {
             return;
         }
         let entry = self
             .runners
-            .entry(runner.to_string())
+            .entry(stall_key(runner, task))
             .or_insert(RunnerStall {
                 busy: true,
                 last_activity: now,
@@ -736,18 +751,22 @@ impl StallDetector {
         entry.model = model;
     }
 
-    pub fn activity(&mut self, runner: &str, now: Instant) {
-        if let Some(entry) = self.runners.get_mut(runner) {
-            entry.last_activity = now;
-            entry.emitted = false;
+    pub fn activity(&mut self, runner: &str, task: Option<&str>, now: Instant) {
+        let Some(entry) = self.runners.get_mut(&stall_key(runner, task)) else {
+            return;
+        };
+        // An idle key stays idle. Late output must not arm another `stalled`.
+        if !entry.busy {
+            return;
         }
+        entry.last_activity = now;
+        entry.emitted = false;
     }
 
-    pub fn idle(&mut self, runner: &str) {
-        if let Some(entry) = self.runners.get_mut(runner) {
-            entry.busy = false;
-            entry.emitted = false;
-        }
+    pub fn idle(&mut self, runner: &str, task: Option<&str>) {
+        // Drop the entry so a finished turn cannot stall later, and so the
+        // map does not keep one row per conversation for the process lifetime.
+        self.runners.remove(&stall_key(runner, task));
     }
 
     pub fn tick(&mut self, now: Instant) -> Vec<EventDraft> {
@@ -755,14 +774,15 @@ impl StallDetector {
         if self.after.is_zero() {
             return drafts;
         }
-        for (runner, entry) in &mut self.runners {
+        for (key, entry) in &mut self.runners {
             if entry.busy
                 && !entry.emitted
                 && now.saturating_duration_since(entry.last_activity) >= self.after
             {
                 drafts.push(EventDraft {
                     kind: "agent".to_string(),
-                    runner: Some(runner.clone()),
+                    task: key.task.clone(),
+                    runner: Some(key.runner.clone()),
                     model: entry.model.clone(),
                     from_state: Some("running".to_string()),
                     to_state: "stalled".to_string(),
@@ -827,53 +847,68 @@ impl EventSink {
         &self.log
     }
 
-    /// Last stall-timer activity instant for `runner`, when that runner is tracked.
+    /// Latest stall-timer activity instant across `runner`'s turn keys.
     pub fn stall_last_activity(&self, runner: &str) -> Option<Instant> {
         self.stall
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .runners
-            .get(runner)
-            .map(|entry| entry.last_activity)
+            .iter()
+            .filter(|(key, _)| key.runner == runner)
+            .map(|(_, entry)| entry.last_activity)
+            .max()
     }
 
     pub fn emit(&self, drafts: Vec<EventDraft>) {
         if drafts.is_empty() {
             return;
         }
-        let records = match self.log.append(drafts) {
-            Ok(records) => records,
-            Err(error) => {
-                log_append_failure(self.log.path(), &error);
-                return;
+        let records = {
+            // Same lock as `tick`, so a `cancelled` append cannot land between
+            // the stall check and the `stalled` append.
+            let mut stall = self.stall.lock().unwrap_or_else(|p| p.into_inner());
+            let records = match self.log.append(drafts) {
+                Ok(records) => records,
+                Err(error) => {
+                    log_append_failure(self.log.path(), &error);
+                    return;
+                }
+            };
+            for record in &records {
+                Self::feed_stall_in(&mut stall, record);
             }
+            records
         };
         for record in &records {
             let _ = self.broadcaster.send(record.clone());
             if let Some(notifier) = &self.notifier {
                 notifier.notify(record);
             }
-            self.feed_stall(record);
         }
     }
 
     fn feed_stall(&self, record: &EventRecord) {
+        let mut stall = self.stall.lock().unwrap_or_else(|p| p.into_inner());
+        Self::feed_stall_in(&mut stall, record);
+    }
+
+    fn feed_stall_in(stall: &mut StallDetector, record: &EventRecord) {
         let Some(runner) = record.runner.as_deref() else {
             return;
         };
+        let task = record.task.as_deref();
         let now = Instant::now();
-        let mut stall = self.stall.lock().unwrap_or_else(|p| p.into_inner());
         if record.kind == "activity" {
-            stall.activity(runner, now);
+            stall.activity(runner, task, now);
             return;
         }
         if record.kind != "agent" {
             return;
         }
         match record.to_state.as_str() {
-            "pending" | "started" => stall.busy(runner, record.model.clone(), now),
-            "running" => stall.activity(runner, now),
-            "completed" | "error" | "cancelled" => stall.idle(runner),
+            "pending" | "started" => stall.busy(runner, task, record.model.clone(), now),
+            "running" => stall.activity(runner, task, now),
+            "completed" | "error" | "cancelled" => stall.idle(runner, task),
             _ => {}
         }
     }
@@ -887,20 +922,50 @@ impl EventSink {
         self.emit(drafts);
     }
 
-    pub fn note_activity(&self, runner: &str) {
+    pub fn note_activity(&self, runner: &str, task: Option<&str>) {
         self.stall
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .activity(runner, Instant::now());
+            .activity(runner, task, Instant::now());
     }
 
     pub fn tick(&self) {
-        let drafts = self
-            .stall
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .tick(Instant::now());
-        self.emit(drafts);
+        let records = {
+            let mut stall = self.stall.lock().unwrap_or_else(|p| p.into_inner());
+            let drafts = stall.tick(Instant::now());
+            // Re-check under the same lock, then append before releasing it.
+            // A shutdown `cancelled` takes this lock before it writes, so it
+            // cannot land first and then be overwritten by this `stalled`.
+            let drafts: Vec<_> = drafts
+                .into_iter()
+                .filter(|draft| {
+                    let Some(runner) = draft.runner.as_deref() else {
+                        return false;
+                    };
+                    stall
+                        .runners
+                        .get(&stall_key(runner, draft.task.as_deref()))
+                        .is_some_and(|entry| entry.busy)
+                })
+                .collect();
+            if drafts.is_empty() {
+                return;
+            }
+            match self.log.append(drafts) {
+                Ok(records) => records,
+                Err(error) => {
+                    log_append_failure(self.log.path(), &error);
+                    return;
+                }
+            }
+        };
+        for record in &records {
+            let _ = self.broadcaster.send(record.clone());
+            if let Some(notifier) = &self.notifier {
+                notifier.notify(record);
+            }
+            self.feed_stall(record);
+        }
     }
 
     /// Starts a 5 s background tick holding only a `Weak` reference. Each tick
@@ -1313,7 +1378,7 @@ mod tests {
         let after = Duration::from_secs(10);
         let mut detector = StallDetector::new(after);
         let start = Instant::now();
-        detector.busy("cursor", Some("model-1".to_string()), start);
+        detector.busy("cursor", None, Some("model-1".to_string()), start);
 
         assert!(detector.tick(start + Duration::from_secs(5)).is_empty());
 
@@ -1333,7 +1398,7 @@ mod tests {
         assert!(detector.tick(start + Duration::from_secs(12)).is_empty());
 
         // Activity re-arms the timer.
-        detector.activity("cursor", start + Duration::from_secs(13));
+        detector.activity("cursor", None, start + Duration::from_secs(13));
         assert!(detector.tick(start + Duration::from_secs(20)).is_empty());
         let drafts = detector.tick(start + Duration::from_secs(24));
         assert_eq!(drafts.len(), 1);
@@ -1341,8 +1406,101 @@ mod tests {
 
         // Zero disables the detector.
         let mut disabled = StallDetector::new(Duration::ZERO);
-        disabled.busy("cursor", None, start);
+        disabled.busy("cursor", None, None, start);
         assert!(disabled.tick(start + Duration::from_secs(999)).is_empty());
+    }
+
+    // TC-4650 / FR-4650: stall timers are per (runner, task). One conversation's
+    // output does not refresh the other, an idle turn never stalls, and the
+    // stalled draft names the silent conversation.
+    #[test]
+    fn tc_4650_stall_timer_is_per_task() {
+        let after = Duration::from_secs(25);
+        let mut detector = StallDetector::new(after);
+        let start = Instant::now();
+        detector.busy("cursor", Some("conv-a"), Some("model-1".to_string()), start);
+        detector.busy("cursor", Some("conv-b"), Some("model-1".to_string()), start);
+
+        detector.activity("cursor", Some("conv-a"), start + Duration::from_secs(24));
+        detector.activity("cursor", Some("conv-a"), start + Duration::from_secs(48));
+        detector.activity("cursor", Some("conv-a"), start + Duration::from_secs(72));
+        detector.activity("cursor", Some("conv-a"), start + Duration::from_secs(96));
+
+        let drafts = detector.tick(start + Duration::from_secs(112));
+        assert_eq!(
+            drafts.len(),
+            1,
+            "silent B stalls; chatty A does not: {drafts:?}"
+        );
+        assert_eq!(drafts[0].to_state, "stalled");
+        assert_eq!(drafts[0].runner.as_deref(), Some("cursor"));
+        assert_eq!(drafts[0].task.as_deref(), Some("conv-b"));
+        assert!(drafts.iter().all(|draft| draft.task.is_some()));
+
+        detector.idle("cursor", Some("conv-a"));
+        detector.idle("cursor", Some("conv-b"));
+        assert!(detector.runners.is_empty(), "idle removes the stall entry");
+        let after_idle = detector.tick(start + Duration::from_secs(200));
+        assert!(
+            after_idle.is_empty(),
+            "ended turns must not stall: {after_idle:?}"
+        );
+
+        detector.activity("cursor", Some("conv-b"), start + Duration::from_secs(201));
+        let revived = detector.tick(start + Duration::from_secs(300));
+        assert!(
+            revived.is_empty(),
+            "activity on an idle key must not revive it: {revived:?}"
+        );
+
+        // The sink wires the same key: A's output must not refresh B, and
+        // completed events idle the turn so a later tick cannot emit task=null.
+        let dir = tempfile::tempdir().unwrap();
+        let log = EventLog::open(dir.path(), "ws".to_string());
+        let sink = EventSink::new(log, after, None);
+        let agent = |to_state: &str, task: &str| EventDraft {
+            kind: "agent".to_owned(),
+            task: Some(task.to_owned()),
+            runner: Some("cursor".to_owned()),
+            to_state: to_state.to_owned(),
+            ..EventDraft::default()
+        };
+        sink.emit(vec![agent("pending", "conv-a"), agent("pending", "conv-b")]);
+        {
+            let mut stall = sink.stall.lock().unwrap();
+            let stale = Instant::now() - Duration::from_secs(112);
+            for (key, entry) in stall.runners.iter_mut() {
+                if key.task.as_deref() == Some("conv-b") {
+                    entry.last_activity = stale;
+                }
+            }
+        }
+        sink.note_activity("cursor", Some("conv-a"));
+        sink.tick();
+        sink.emit(vec![
+            agent("completed", "conv-a"),
+            agent("completed", "conv-b"),
+        ]);
+        assert!(
+            sink.stall.lock().unwrap().runners.is_empty(),
+            "completed removes stall entries so a later tick cannot stall"
+        );
+        {
+            let mut stall = sink.stall.lock().unwrap();
+            let stale = Instant::now() - Duration::from_secs(200);
+            for entry in stall.runners.values_mut() {
+                entry.last_activity = stale;
+            }
+        }
+        sink.tick();
+        let records = read_since(&events_path(dir.path()), 0, None);
+        let stalled: Vec<_> = records
+            .iter()
+            .filter(|record| record.to_state == "stalled")
+            .collect();
+        assert_eq!(stalled.len(), 1, "events: {records:?}");
+        assert_eq!(stalled[0].task.as_deref(), Some("conv-b"));
+        assert!(stalled.iter().all(|record| record.task.is_some()));
     }
 
     // TC-4781 / FR-4781: tool-line activity keeps a busy runner out of stall,
@@ -1354,8 +1512,8 @@ mod tests {
         let after = Duration::from_secs(10);
         let mut detector = StallDetector::new(after);
         let start = Instant::now();
-        detector.busy("cursor", Some("model-1".to_string()), start);
-        detector.activity("cursor", start + Duration::from_secs(9));
+        detector.busy("cursor", None, Some("model-1".to_string()), start);
+        detector.activity("cursor", None, start + Duration::from_secs(9));
         assert!(
             detector.tick(start + Duration::from_secs(15)).is_empty(),
             "activity at 9s keeps the 15s tick inside the window"
@@ -1369,15 +1527,15 @@ mod tests {
         );
 
         let mut disabled = StallDetector::new(Duration::ZERO);
-        disabled.busy("cursor", None, start);
-        disabled.activity("cursor", start);
+        disabled.busy("cursor", None, None, start);
+        disabled.activity("cursor", None, start);
         assert!(disabled.tick(start + Duration::from_secs(999)).is_empty());
 
         let dir = tempfile::tempdir().unwrap();
         let log = EventLog::open(dir.path(), "ws".to_string());
         let sink = EventSink::new(log, after, None);
         assert_eq!(sink.log().last_seq(), 0);
-        sink.note_activity("cursor");
+        sink.note_activity("cursor", None);
         assert_eq!(
             sink.log().last_seq(),
             0,
