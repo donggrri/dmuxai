@@ -655,10 +655,13 @@ struct OffscreenActivityAnchors {
 }
 
 /// Last emitted agent lifecycle `to_state` and running-phase label (FR-768).
+/// One entry per running turn (FR-4649), not per agent.
 #[derive(Debug, Clone, Default)]
 struct AgentLifecycleState {
     last_to_state: String,
     last_running_phase: Option<String>,
+    /// Phase this turn would report on its next `running` event.
+    phase: ActivityPhase,
 }
 
 type MessageLinkSpans = Vec<(Range<usize>, String)>;
@@ -704,8 +707,9 @@ enum ActivityState {
     Running,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum ActivityPhase {
+    #[default]
     Starting,
     Working,
     Responding,
@@ -722,6 +726,23 @@ impl ActivityPhase {
             Self::Tool => "tool",
             Self::Summarizing => "summarizing",
         }
+    }
+}
+
+/// Running-phase label for one turn event (FR-4649). Matches
+/// [`AgentActivity::observe`] for `ActivityKind::Turn`.
+fn turn_activity_phase(event: &AgentEvent) -> Option<ActivityPhase> {
+    match event {
+        AgentEvent::Started => Some(ActivityPhase::Starting),
+        AgentEvent::ProviderSessionBound(_) | AgentEvent::Notice(_) => Some(ActivityPhase::Working),
+        AgentEvent::TextDelta(_) => Some(ActivityPhase::Responding),
+        AgentEvent::ToolProgress { .. } => Some(ActivityPhase::Tool),
+        AgentEvent::Activity(item) => Some(if item.is_thinking() {
+            ActivityPhase::Working
+        } else {
+            ActivityPhase::Tool
+        }),
+        _ => None,
     }
 }
 
@@ -2192,7 +2213,8 @@ pub struct App {
     /// every event of the turn.
     turn_save_failed_turns: HashSet<String>,
     mcp_registry: Arc<McpRegistry>,
-    agent_lifecycle: HashMap<Agent, AgentLifecycleState>,
+    /// Lifecycle dedup state per running turn (FR-4649).
+    agent_lifecycle: HashMap<TurnKey, AgentLifecycleState>,
     /// Recent conversations for the dashboard session, refreshed at most every
     /// few seconds or when the active conversation changes (FR-780).
     session_conversations: Option<(Instant, String, Vec<SessionConversation>)>,
@@ -6193,7 +6215,10 @@ impl App {
                 if matches!(output.event, AgentEvent::OutputLine { .. }) {
                     let runner = self.agent_runner_name(output.agent);
                     if let Some(hub) = &self.dashboard {
-                        hub.note_runner_activity(&runner);
+                        hub.note_runner_activity(
+                            &runner,
+                            output.conversation_id.as_ref().map(|id| id.as_str()),
+                        );
                     }
                 }
                 return true;
@@ -6254,7 +6279,10 @@ impl App {
                 }
 
                 if let Some(hub) = &self.dashboard {
-                    hub.note_runner_activity(&self.agent_runner_name(output.agent));
+                    hub.note_runner_activity(
+                        &self.agent_runner_name(output.agent),
+                        Some(conversation_id.as_str()),
+                    );
                 }
 
                 if conversation_id.as_str() == self.conversation_id.as_str() {
@@ -7033,16 +7061,40 @@ impl App {
         self.retired_internal_turns
             .insert(old_turn_id.as_str().to_owned());
 
-        if self
+        let removed_for_lifecycle = removed_active.as_ref();
+        let other_conversation_running = removed_for_lifecycle.is_some_and(|old| {
+            self.active_turns
+                .keys()
+                .any(|key| key.agent == agent && key.conversation_id != old.conversation_id)
+        });
+        let replaced_same_conversation = removed_for_lifecycle.is_some_and(|old| {
+            self.active_turns
+                .get(&TurnKey {
+                    agent,
+                    conversation_id: old.conversation_id.clone(),
+                })
+                .is_some_and(|current| current.turn_id != old.turn_id)
+        });
+        let tracked_turn = self
             .activities
             .get(&agent)
-            .is_some_and(|activity| activity.kind == ActivityKind::Turn)
-        {
+            .is_some_and(|activity| activity.kind == ActivityKind::Turn);
+        if tracked_turn || other_conversation_running {
             let message = Some(Self::truncate_agent_lifecycle_message(err.to_string()));
-            self.emit_agent_lifecycle(agent, "error", message, Some(err.kind.as_str().to_owned()));
+            let error_kind = Some(err.kind.as_str().to_owned());
+            if other_conversation_running && !replaced_same_conversation {
+                if let Some(old) = removed_for_lifecycle {
+                    self.emit_agent_lifecycle_for(agent, old, "error", message, error_kind);
+                }
+            } else if tracked_turn {
+                self.emit_agent_lifecycle(agent, "error", message, error_kind);
+            }
         }
-        if !self.agent_has_turn(agent) {
-            self.agent_lifecycle.remove(&agent);
+        if let Some(old) = removed_for_lifecycle.filter(|_| !replaced_same_conversation) {
+            self.agent_lifecycle.remove(&TurnKey {
+                agent,
+                conversation_id: old.conversation_id.clone(),
+            });
         }
         self.release_agent_busy(agent);
         self.session_conversations = None;
@@ -8900,9 +8952,14 @@ impl App {
                     agent,
                     AgentActivity::queued(ActivityKind::Turn, Instant::now()),
                 );
-                self.agent_lifecycle
-                    .insert(agent, AgentLifecycleState::default());
-                self.emit_agent_lifecycle(agent, "pending", None, None);
+                self.agent_lifecycle.insert(
+                    TurnKey {
+                        agent,
+                        conversation_id: stored_conversation_id.clone(),
+                    },
+                    AgentLifecycleState::default(),
+                );
+                self.emit_agent_lifecycle_in(agent, &stored_conversation_id, "pending", None, None);
                 if !is_graph {
                     self.clear_pending_turn_policy();
                 }
@@ -15561,16 +15618,16 @@ impl App {
             || error.as_ref().map(|e| e.to_string()).as_deref() == Some("cancelled");
         let error_string = error.as_ref().map(|e| e.to_string());
         let error_kind = error.as_ref().map(|e| e.kind.as_str().to_owned());
-        if self
-            .activities
-            .get(&agent)
-            .is_some_and(|activity| activity.kind == ActivityKind::Turn)
-        {
+        // FR-4649: emit for this turn even when the shared activity row belongs
+        // to another conversation of the same agent. Capture the turn before
+        // it is taken.
+        if let Some(turn) = self.active_turn_for(agent).cloned() {
             if success {
-                self.emit_agent_lifecycle(agent, "completed", None, None);
+                self.emit_agent_lifecycle_for(agent, &turn, "completed", None, None);
             } else if is_cancelled {
-                self.emit_agent_lifecycle(
+                self.emit_agent_lifecycle_for(
                     agent,
+                    &turn,
                     "cancelled",
                     None,
                     Some(AgentErrorKind::Cancelled.as_str().to_owned()),
@@ -15579,7 +15636,7 @@ impl App {
                 let message = error_string
                     .as_ref()
                     .map(|text| Self::truncate_agent_lifecycle_message(text.clone()));
-                self.emit_agent_lifecycle(agent, "error", message, error_kind);
+                self.emit_agent_lifecycle_for(agent, &turn, "error", message, error_kind);
             }
         }
         self.release_agent_busy(agent);
@@ -15608,8 +15665,11 @@ impl App {
         // links the change record to it instead of rendering the text twice.
         let output_message_id = self.finished_turn_message_id(agent);
         let active_turn = self.take_active_turn(agent);
-        if !self.agent_has_turn(agent) {
-            self.agent_lifecycle.remove(&agent);
+        if let Some(turn) = active_turn.as_ref() {
+            self.agent_lifecycle.remove(&TurnKey {
+                agent,
+                conversation_id: turn.conversation_id.clone(),
+            });
         }
         // FR-2140: the turn is over, so the next one starts with a fresh
         // busy-retry budget for its conversation saves.
@@ -19151,6 +19211,39 @@ impl App {
         message.chars().take(AGENT_LIFECYCLE_ERROR_CHARS).collect()
     }
 
+    fn summary_blocks_agent_lifecycle(
+        &self,
+        agent: Agent,
+        conversation_id: &StoredConversationId,
+    ) -> bool {
+        if !self
+            .activities
+            .get(&agent)
+            .is_some_and(|activity| activity.kind == ActivityKind::Summary)
+        {
+            return false;
+        }
+        conversation_id == &self.conversation_id
+            || self.pending_summary.as_ref().is_some_and(|pending| {
+                pending.agent == agent && &pending.conversation_id == conversation_id
+            })
+    }
+
+    /// Node recorded on the event. One running turn keeps the agent map so the
+    /// single-conversation payload stays the same. Parallel turns use the node
+    /// captured on that turn.
+    fn lifecycle_node(&self, agent: Agent, active: &ActiveTurn) -> Option<String> {
+        let others = self
+            .active_turns
+            .keys()
+            .any(|key| key.agent == agent && key.conversation_id != active.conversation_id);
+        if others {
+            active.graph_node_id.clone()
+        } else {
+            self.graph_agent_nodes.get(&agent).cloned()
+        }
+    }
+
     fn emit_agent_lifecycle(
         &mut self,
         agent: Agent,
@@ -19158,21 +19251,57 @@ impl App {
         message: Option<String>,
         error_kind: Option<String>,
     ) {
-        if self
-            .activities
-            .get(&agent)
-            .is_some_and(|activity| activity.kind == ActivityKind::Summary)
-        {
+        let Some(active) = self.active_turn_for(agent).cloned() else {
+            return;
+        };
+        self.emit_agent_lifecycle_for(agent, &active, to_state, message, error_kind);
+    }
+
+    fn emit_agent_lifecycle_in(
+        &mut self,
+        agent: Agent,
+        conversation_id: &StoredConversationId,
+        to_state: &str,
+        message: Option<String>,
+        error_kind: Option<String>,
+    ) {
+        let key = TurnKey {
+            agent,
+            conversation_id: conversation_id.clone(),
+        };
+        let Some(active) = self.active_turns.get(&key).cloned() else {
+            return;
+        };
+        self.emit_agent_lifecycle_for(agent, &active, to_state, message, error_kind);
+    }
+
+    fn emit_agent_lifecycle_for(
+        &mut self,
+        agent: Agent,
+        active: &ActiveTurn,
+        to_state: &str,
+        message: Option<String>,
+        error_kind: Option<String>,
+    ) {
+        if self.summary_blocks_agent_lifecycle(agent, &active.conversation_id) {
             return;
         }
         let Some(hub) = self.dashboard.clone() else {
             return;
         };
-        let Some(active) = self.active_turn_for(agent).cloned() else {
-            return;
-        };
         let runner = self.agent_runner_name(agent);
-        let lifecycle = self.agent_lifecycle.entry(agent).or_default();
+        let todo = self.todos.turn_todo(agent, &active.turn_id);
+        let node = self.lifecycle_node(agent, active);
+        let model = self
+            .model_catalogs
+            .get(&agent)
+            .and_then(|catalog| catalog.selected.clone());
+        let task = active.conversation_id.as_str().to_owned();
+        let key = TurnKey {
+            agent,
+            conversation_id: active.conversation_id.clone(),
+        };
+        let lifecycle = self.agent_lifecycle.entry(key).or_default();
         if lifecycle.last_to_state == to_state && to_state != "running" {
             return;
         }
@@ -19181,15 +19310,9 @@ impl App {
         } else {
             lifecycle.last_to_state.clone()
         };
-        let todo = self.todos.turn_todo(agent, &active.turn_id);
-        let node = self.graph_agent_nodes.get(&agent).cloned();
-        let model = self
-            .model_catalogs
-            .get(&agent)
-            .and_then(|catalog| catalog.selected.clone());
         hub.emit_event(EventDraft {
             kind: "agent".to_owned(),
-            task: Some(active.conversation_id.as_str().to_owned()),
+            task: Some(task),
             todo,
             node,
             runner: Some(runner),
@@ -19202,18 +19325,38 @@ impl App {
         lifecycle.last_to_state = to_state.to_owned();
     }
 
+    fn note_turn_lifecycle_phase(
+        &mut self,
+        agent: Agent,
+        conversation_id: &StoredConversationId,
+        event: &AgentEvent,
+    ) {
+        let key = TurnKey {
+            agent,
+            conversation_id: conversation_id.clone(),
+        };
+        let Some(lifecycle) = self.agent_lifecycle.get_mut(&key) else {
+            return;
+        };
+        if let Some(phase) = turn_activity_phase(event) {
+            lifecycle.phase = phase;
+        }
+    }
+
     fn on_agent_lifecycle_event(&mut self, agent: Agent, event: &AgentEvent) {
-        if self
-            .activities
-            .get(&agent)
-            .is_some_and(|activity| activity.kind == ActivityKind::Summary)
-        {
+        let conversation_id = self.turn_key_now(agent).conversation_id;
+        if self.summary_blocks_agent_lifecycle(agent, &conversation_id) {
             return;
         }
+        self.note_turn_lifecycle_phase(agent, &conversation_id, event);
         match event {
             AgentEvent::Started => {
                 self.emit_agent_lifecycle(agent, "started", None, None);
-                if let Some(lifecycle) = self.agent_lifecycle.get_mut(&agent) {
+                let key = TurnKey {
+                    agent,
+                    conversation_id,
+                };
+                if let Some(lifecycle) = self.agent_lifecycle.get_mut(&key) {
                     lifecycle.last_running_phase = None;
                 }
             }
@@ -19226,23 +19369,44 @@ impl App {
         if !self.busy_agents.contains(&agent) {
             return;
         }
-        let Some(activity) = self.activities.get(&agent) else {
-            return;
-        };
-        if activity.kind != ActivityKind::Turn {
+        let conversation_id = self.turn_key_now(agent).conversation_id;
+        if self.summary_blocks_agent_lifecycle(agent, &conversation_id) {
             return;
         }
-        let phase = activity.phase.label().to_owned();
+        let key = TurnKey {
+            agent,
+            conversation_id: conversation_id.clone(),
+        };
+        let parallel = self
+            .active_turns
+            .keys()
+            .any(|other| other.agent == agent && other.conversation_id != conversation_id);
+        let phase = if parallel {
+            let Some(lifecycle) = self.agent_lifecycle.get(&key) else {
+                return;
+            };
+            lifecycle.phase.label().to_owned()
+        } else {
+            // Single conversation: the status-line activity is this turn, so
+            // the running label stays what it was before per-turn lifecycle.
+            let Some(activity) = self.activities.get(&agent) else {
+                return;
+            };
+            if activity.kind != ActivityKind::Turn {
+                return;
+            }
+            activity.phase.label().to_owned()
+        };
         let duplicate = self
             .agent_lifecycle
-            .get(&agent)
+            .get(&key)
             .and_then(|lifecycle| lifecycle.last_running_phase.as_deref())
-            == Some(&phase);
+            == Some(phase.as_str());
         if duplicate {
             return;
         }
         self.emit_agent_lifecycle(agent, "running", Some(phase.clone()), None);
-        if let Some(lifecycle) = self.agent_lifecycle.get_mut(&agent) {
+        if let Some(lifecycle) = self.agent_lifecycle.get_mut(&key) {
             lifecycle.last_running_phase = Some(phase);
         }
     }
@@ -36065,6 +36229,7 @@ out3
         let runner = dmuxai::runner_id::CURSOR_RUNNER_ID;
         hub.emit_event(dmuxai::events::EventDraft {
             kind: "agent".to_owned(),
+            task: Some(app.conversation_id.as_str().to_owned()),
             runner: Some(runner.to_owned()),
             to_state: "started".to_owned(),
             ..Default::default()
@@ -36144,6 +36309,7 @@ out3
         let runner = dmuxai::runner_id::CURSOR_RUNNER_ID;
         hub.emit_event(dmuxai::events::EventDraft {
             kind: "agent".to_owned(),
+            task: Some(app.conversation_id.as_str().to_owned()),
             runner: Some(runner.to_owned()),
             to_state: "started".to_owned(),
             ..Default::default()
@@ -36177,6 +36343,117 @@ out3
             sink.log().last_seq(),
             seq,
             "OutputLine must not append an events.jsonl row"
+        );
+    }
+
+    // TC-4649 / FR-4649: two conversations on one agent each emit their own
+    // lifecycle, including completed, and neither turn relabels the other.
+    #[test]
+    fn tc_4649_lifecycle_events_are_per_conversation() {
+        use dmuxai::events::{EventLog, EventSink, events_path, read_since};
+        use dmuxai::web::SnapshotSource;
+
+        let dir = tempfile::tempdir().unwrap();
+        let log = EventLog::open(dir.path(), dir.path().display().to_string());
+        let sink = EventSink::new(log, Duration::from_secs(25), None);
+        let hub =
+            dmuxai::web::DashboardHub::new(SnapshotSource::Tui, dir.path().display().to_string())
+                .with_events(sink);
+
+        let (mut app, sent, _event_tx) = test_app_with_event_sender();
+        app.attach_dashboard(hub);
+
+        let conversation_a = app.conversation_id.clone();
+        app.handle_dashboard_submit_prompt(
+            "work A".to_owned(),
+            Some("codex".to_owned()),
+            None,
+            Some("direct".to_owned()),
+            Vec::new(),
+        )
+        .expect("conversation A starts");
+        app.create_conversation(Some("conversation B".to_owned()));
+        let conversation_b = app.conversation_id.clone();
+        app.handle_dashboard_submit_prompt(
+            "work B".to_owned(),
+            Some("codex".to_owned()),
+            None,
+            Some("direct".to_owned()),
+            Vec::new(),
+        )
+        .expect("conversation B starts");
+
+        let sent_now = sent.lock().unwrap().clone();
+        assert_eq!(sent_now.len(), 2, "both conversations must start a turn");
+        let (agent_a, request_a) = sent_now[0].clone();
+        let (agent_b, request_b) = sent_now[1].clone();
+        assert_eq!(agent_a, agent_b);
+        assert_eq!(request_a.conversation_id.as_str(), conversation_a.as_str());
+        assert_eq!(request_b.conversation_id.as_str(), conversation_b.as_str());
+
+        assert!(app.apply_agent_output(triage_output(agent_a, &request_a, AgentEvent::Started)));
+        assert!(app.apply_agent_output(triage_output(
+            agent_a,
+            &request_a,
+            AgentEvent::TextDelta("from-a".to_owned()),
+        )));
+        assert!(app.apply_agent_output(triage_output(agent_b, &request_b, AgentEvent::Started)));
+        assert!(app.apply_agent_output(triage_output(
+            agent_b,
+            &request_b,
+            AgentEvent::ToolProgress {
+                item_id: "tool-b".to_owned(),
+                summary: "cargo check".to_owned(),
+                state: "running".to_owned(),
+            },
+        )));
+        assert!(app.apply_agent_output(triage_output(agent_a, &request_a, AgentEvent::Completed)));
+        assert!(app.apply_agent_output(triage_output(agent_b, &request_b, AgentEvent::Completed)));
+
+        let events = read_since(&events_path(dir.path()), 0, None);
+        let agent_events: Vec<_> = events
+            .iter()
+            .filter(|record| record.kind == "agent")
+            .collect();
+        let states = |task: &str| -> Vec<String> {
+            agent_events
+                .iter()
+                .filter(|record| record.task.as_deref() == Some(task))
+                .map(|record| record.to_state.clone())
+                .collect()
+        };
+        assert_eq!(
+            states(conversation_a.as_str()),
+            ["pending", "started", "running", "completed"],
+            "A: {agent_events:?}"
+        );
+        assert_eq!(
+            states(conversation_b.as_str()),
+            ["pending", "started", "running", "completed"],
+            "B: {agent_events:?}"
+        );
+        let running_message = |task: &str| {
+            agent_events
+                .iter()
+                .find(|record| record.task.as_deref() == Some(task) && record.to_state == "running")
+                .and_then(|record| record.message.clone())
+        };
+        assert_eq!(
+            running_message(conversation_a.as_str()).as_deref(),
+            Some("responding"),
+            "A's running phase must come from A's text, not B's tool"
+        );
+        assert_eq!(
+            running_message(conversation_b.as_str()).as_deref(),
+            Some("tool")
+        );
+        assert!(
+            agent_events.iter().all(|record| record.task.is_some()),
+            "lifecycle events name their conversation: {agent_events:?}"
+        );
+        assert!(
+            !events.iter().any(|record| record.to_state == "stalled"),
+            "a live turn must not stall, and a finished turn must not either: {events:?}"
         );
     }
 

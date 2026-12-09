@@ -24,6 +24,7 @@ This supersedes the "different conversation" refusal in FR-1623. Everything else
 - User/repo config key `[agents] max_sessions_per_agent`.
 - Idle cleanup of extra sessions.
 - README / CHANGELOG text for the key.
+- Agent lifecycle events and the stall timer, keyed by `(agent, conversation)` the same way running turns are.
 
 ### Out of scope / non-goals
 
@@ -34,6 +35,7 @@ This supersedes the "different conversation" refusal in FR-1623. Everything else
 - Sharing one runner child process between conversations (multiplexing a session id over one process).
 - Persisting sessions across restart. Native resume still comes from the stored provider session id in `AgentRequest.resume_session`.
 - New dashboard UI. The cap message reuses the existing busy/409 notice.
+- `--progress` heartbeats. A runner `OutputLine` still does not reset the heartbeat timer, and collapsed heartbeat rows stay as shipped in #499 (FR-769, FR-2432).
 
 ### Decisions
 
@@ -67,6 +69,8 @@ This supersedes the "different conversation" refusal in FR-1623. Everything else
 | FR-4646 | Must | An extra session that has had no running turn for 600 s is stopped (adapter dropped, worker task ended, child process gone). Starting a new conversation, deleting a conversation or quitting stops that conversation's extra session when it is idle; quitting stops all sessions. A later prompt in that conversation spawns a new session and resumes with the stored provider session id. |
 | FR-4647 | Must | A new extra session gets the agent's current model and effort selection before its first turn (OQ-4643); catalog, status and prewarm requests use only the primary session (OQ-4644). |
 | FR-4648 | Should | Spawning extra sessions goes through one factory on `App` (the same `spawn_*_adapter` functions used at startup, with a retained event sender), so unit tests can inject fake adapters. |
+| FR-4649 | Must | Agent lifecycle events (`pending`, `started`, `running`, `completed`, `error`, `cancelled`) are per (agent, conversation). Each turn emits its own sequence with `task` set to that turn's conversation id. Finishing a turn emits `completed`, `error`, or `cancelled` for that turn even when another conversation's turn of the same agent is still running. |
+| FR-4650 | Must | The stall timer is per turn (runner and conversation). Output from one conversation does not reset another conversation's timer. After a turn ends (`completed`, `error`, or `cancelled`), later activity or ticks emit no `stalled` event for that turn. A `stalled` event carries that conversation id as `task`. Single-conversation stall reset (FR-769) is unchanged: that turn's own output still resets its timer, and `stall_after_secs = 0` still disables detection. |
 | NFR-4640 | Must | No new dependency, no MCP change, no new HTTP route, no dashboard JS change beyond what the existing busy notice already shows. One process per running session; idle sessions above the primary do not live longer than the idle timeout plus one tick. |
 
 ## 5. Acceptance scenarios and test design
@@ -82,6 +86,8 @@ This supersedes the "different conversation" refusal in FR-1623. Everything else
 | TC-4646 | FR-4646, NFR-4640 | Automated: an extra session idle past the timeout (injected clock or test hook) is dropped on tick; the primary is never dropped; a later prompt in that conversation spawns a new session and passes `resume_session`. |
 | TC-4647 | FR-4647 | Automated: select model M for X, then start X in a second conversation. Expected: the new session receives `select_model(M)` before `send`; `request_models` / `request_status` are only sent to the primary. |
 | TC-4648 | FR-4640, FR-4644, NFR-4640 | Web (`tests/web_per_conversation_sessions.rs`, fake runner): two conversations run the same fake agent at once; both show the running spinner in Sessions and both replies arrive. Manual (dashboard, fake runner): screenshots of two conversations running the same agent, and the cap-reached notice. |
+| TC-4649 | FR-4649 | Automated (`src/app.rs` unit): two conversations run the same agent; finish A, then B. Expected: one `completed` per conversation with `task` equal to that conversation id; A's `running` phase comes from A's text and B's from B's tool. No `stalled` event while the turns are live or immediately after both finish. |
+| TC-4650 | FR-4650 | Automated (`src/events.rs` unit, fake clock): two tasks on one runner; A keeps producing output and B is silent for `stall_after`. Expected: one `stalled` for B with `task` = B and none for A. After both turns are idle, a later tick emits no `stalled`. Activity for an idle turn does not start the timer again. |
 
 ## 6. Amendment to SPEC-concurrent-conversations
 

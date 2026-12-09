@@ -12,6 +12,7 @@ All notable changes to dmuxai are listed here. Versions follow
 
 ### Added
 
+- Same agent, several conversations (#476, SPEC-per-conversation-sessions): `[agents] max_sessions_per_agent` (default 3, range 1..8) lets one agent run in that many conversations at once, each with its own session. At the limit a new conversation is told to wait or pick another agent. An extra session idle for 10 minutes is stopped; the startup session is not.
 - `/debug <bug>` in the TUI slash list and the dashboard Ctrl+K palette (issue #484): one quiet run on the selected agent, like `/direct` (no judge, no planner, no spec-first expansion), with a built-in prompt that reports reproduce, root cause, minimal fix, and verify.
 - Web chat shows what each agent turn changed, GitHub style (issue #485, SPEC-chat-turn-diff): the document card under a reply gets an `N files changed +X −Y` summary, green `+N` / red `−M` per file, and a per-file toggle that expands the turn's own diff inline (added lines green, removed red). Computed from git tree snapshots at turn start and end (pre-existing edits excluded), masked, capped at 256 KiB per turn, binary files marked; new `GET /api/docs/changes/patch`. Non-git workspaces keep the file list only.
 - Board notify event `waiting_decision` (issue #470, SPEC-board-waiting-alert): while `dmuxai --web` is running, a `needs_decision` item with no decision, a grill-interview round waiting for an answer, or a pending spec review, notifies the existing `[board]` command or webhook after `waiting_alert_minutes` (user config, default 10, `0` off, max 10080). One alert per item version, interview round, or spec-review round (`kind` `spec_review`). The event only informs; decisions stay human-only. Feedback text is not included.
@@ -33,6 +34,7 @@ All notable changes to dmuxai are listed here. Versions follow
 
 ### Fixed
 
+- Two conversations on one agent no longer share lifecycle or stall state (#476): each turn writes its own `completed` (and `error` / `cancelled`), one conversation's output does not reset the other's stall timer, a `stalled` event names that conversation, and a finished turn does not emit `stalled`.
 - cursor-agent tool calls now count as runner output, so busy runs are no longer reported stalled; Run detail collapses consecutive heartbeat rows (#479).
 - Headless runs stopped by a spec review now report error_kind `spec_rejected`, `spec_review_timeout` or `spec_review_cancelled` (#482).
 - Graph runs no longer start a replan for failures a new plan cannot fix (runner not installed, runner not allowed, spec gate violations) (#483).
