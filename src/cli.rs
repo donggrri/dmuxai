@@ -7590,6 +7590,12 @@ fn outcome_json(outcome: &HeadlessOutcome, first_seq: u64, last_seq: u64) -> Val
     {
         target.extend(fields);
     }
+    // FR-4705: exit 1 has no interview object. Exit 8 already filled `hint`.
+    if value.get("hint").is_none_or(Value::is_null)
+        && let Some(hint) = &outcome.hint
+    {
+        value["hint"] = json!(hint);
+    }
     value
 }
 
@@ -7624,6 +7630,11 @@ async fn run_and_report(
                     && !outcome.ok
                 {
                     eprintln!("error: {error}");
+                }
+                if !outcome.ok
+                    && let Some(hint) = &outcome.hint
+                {
+                    eprintln!("hint: {hint}");
                 }
             }
             outcome.exit_code
@@ -9104,6 +9115,7 @@ mod tests {
                 ],
             }),
             resume: None,
+            hint: None,
             interview: None,
         };
         let json = outcome_json(&outcome, 0, 0);
@@ -9204,6 +9216,7 @@ mod tests {
                 ],
             }),
             resume: None,
+            hint: None,
             interview: None,
         };
         let json = outcome_json(&outcome, 0, 0);
@@ -9325,6 +9338,7 @@ mod tests {
             fanout_judge: None,
             spec_review: None,
             resume: None,
+            hint: None,
             interview: None,
         };
         let json = outcome_json(&outcome, 1, 2);
@@ -9358,6 +9372,7 @@ mod tests {
             fanout_judge: None,
             spec_review: None,
             resume: None,
+            hint: None,
             interview: None,
         };
         let json = outcome_json(&outcome, 0, 0);

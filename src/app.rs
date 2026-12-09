@@ -1413,6 +1413,11 @@ pub struct HeadlessOutcome {
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_kind: Option<String>,
+    /// SPEC-headless-interview-busy FR-4705 / FR-4706: extra line for the
+    /// human-readable headless error. Exit 8 keeps its command in
+    /// `interview.hint`; this field is the retry hint or the other-open note.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
     pub todo: Option<Todo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub triage: Option<Triage>,
@@ -1469,6 +1474,7 @@ impl HeadlessOutcome {
             messages: Vec::new(),
             error: Some(error.into()),
             error_kind: None,
+            hint: None,
             todo: None,
             triage: None,
             plan: None,
@@ -16445,20 +16451,80 @@ impl App {
         )
     }
 
-    /// Headless runner failure closes the interview (`cancelled`) and fails the
-    /// graph run. The TUI keeps [`Self::grill_fail`] so `/interview continue`
-    /// can retry (FR-4702, D4).
+    /// Headless runner failure deletes the interview file and fails the graph
+    /// run. The TUI keeps [`Self::grill_fail`] so `/interview continue` can
+    /// retry (FR-4702, D3, D4).
     fn close_grill_after_headless_runner_failure(&mut self, error: &str, kind: AgentErrorKind) {
         let Some(grill) = self.grill.as_mut() else {
             return;
         };
         grill.turn_running = false;
-        grill.record.cancel();
+        let id = grill.record.interview_id.clone();
         self.headless_grill_runner_failure = Some((error.to_owned(), kind.as_str().to_owned()));
-        self.persist_grill();
+        self.remove_grill_record(&id);
         self.set_grill_run_phase(GraphRunPhase::Failed);
         self.grill = None;
         self.grill_done_confirm = false;
+    }
+
+    /// FR-4702: a failed headless interview turn must not leave a record.
+    fn remove_grill_record(&mut self, id: &str) {
+        let Ok(store) = Self::grill_store() else {
+            return;
+        };
+        let Ok(path) = store.path(id) else {
+            return;
+        };
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                self.push_system(format!("Could not remove interview {id}: {error}"));
+            }
+        }
+    }
+
+    /// FR-4706: other `awaiting_interview` records of this workspace.
+    fn other_open_interviews_note(&self, current_id: &str) -> Option<String> {
+        let store = Self::grill_store().ok()?;
+        let n = store
+            .list_open(&self.workspace_root)
+            .into_iter()
+            .filter(|record| {
+                record.interview_id != current_id
+                    && record.status == InterviewStatus::AwaitingInterview
+            })
+            .count();
+        if n == 0 {
+            None
+        } else {
+            Some(format!(
+                "{n} other open interviews; see `dmuxai interview show <id>`"
+            ))
+        }
+    }
+
+    /// FR-4706: append the other-open sentence to the exit 8 hint, and keep a
+    /// copy for the human-readable `hint:` line.
+    fn note_other_open_interviews(&self, outcome: &mut HeadlessOutcome) {
+        let Some(id) = outcome
+            .interview
+            .as_ref()
+            .map(|interview| interview.interview_id.clone())
+        else {
+            return;
+        };
+        let Some(note) = self.other_open_interviews_note(&id) else {
+            return;
+        };
+        if let Some(interview) = outcome.interview.as_mut() {
+            if interview.hint.is_empty() {
+                interview.hint = note.clone();
+            } else {
+                interview.hint = format!("{} {note}", interview.hint);
+            }
+        }
+        outcome.hint = Some(note);
     }
 
     fn send_grill_turn(&mut self) {
@@ -17170,8 +17236,29 @@ impl App {
         let _ = save_run(&self.workspace_root, &run);
         self.last_graph_run = Some(run);
         self.push_system("Resumed the grill interview of this conversation.");
+        self.hide_resumed_grill_raw_round();
         self.show_grill_state();
         true
+    }
+
+    /// FR-4707: the restored transcript already has the agent's raw `❓ **Qn**`
+    /// round. The formatted `Grill round` block is the one to show.
+    fn hide_resumed_grill_raw_round(&mut self) {
+        let Some(marker) = self.grill.as_ref().and_then(|grill| {
+            grill
+                .record
+                .open_questions()
+                .first()
+                .map(|question| format!("**Q{}**", question.n))
+        }) else {
+            return;
+        };
+        let Some(index) = self.messages.iter().rposition(|message| {
+            matches!(message.role, Role::Agent(_)) && message.content.contains(&marker)
+        }) else {
+            return;
+        };
+        self.messages.remove(index);
     }
 
     /// UX-1500: `/skills [list|approve <source>|sync|done]`.
@@ -18177,6 +18264,7 @@ impl App {
         .with_text(dmuxai::run_journal::mask_sensitive_tokens(&text));
         outcome.messages = self.mapped_headless_messages(0);
         outcome.interview = self.headless_interview_fields();
+        self.note_other_open_interviews(&mut outcome);
         outcome
     }
 
@@ -18198,6 +18286,7 @@ impl App {
         if let Some(interview) = outcome.interview.as_mut() {
             interview.hint = format!("dmuxai interview continue {id}");
         }
+        self.note_other_open_interviews(&mut outcome);
         outcome
     }
 
@@ -19622,6 +19711,7 @@ impl App {
             fanout_judge,
             spec_review: None,
             resume: None,
+            hint: None,
             interview: None,
         }
     }
@@ -20345,6 +20435,10 @@ impl App {
                 mode: mode.to_owned(),
                 agent: runner_name(self.adapters[self.selected].agent()).to_owned(),
             }),
+            hint: self
+                .headless_grill_runner_failure
+                .as_ref()
+                .map(|_| "re-running the same command starts a new interview".to_owned()),
             interview: None,
         }
     }
@@ -23613,6 +23707,22 @@ mod tests {
             }
             dir
         });
+    }
+
+    /// Hold the process state-dir lock and point it back at the pinned dir.
+    /// `tc_3915` replaces `DMUXAI_STATE_DIR` for its whole body; interview
+    /// tests that read the file they just wrote must not overlap that window.
+    fn hold_pinned_state_dir() -> std::sync::MutexGuard<'static, ()> {
+        pin_test_state_dir();
+        let guard = dmuxai::state_path::test_env_lock();
+        let state = TEST_STATE_DIR
+            .get()
+            .expect("pinned state dir")
+            .path()
+            .join("dmuxai");
+        // SAFETY: tests should not share the developer's real state directory.
+        unsafe { std::env::set_var("DMUXAI_STATE_DIR", &state) };
+        guard
     }
 
     fn disable_builtin_prompts(app: &mut App) {
@@ -47447,6 +47557,7 @@ out3
     // start the grill interview; no plan turn and no implement step yet.
     #[test]
     fn tc_3900_plan_and_complex_start_interview() {
+        let _env = hold_pinned_state_dir();
         let mut h = grill_harness();
         h.app.input = "/plan hi".to_owned();
         h.app.submit_prompt();
@@ -48112,6 +48223,7 @@ out3
     // never exit 0, and the runner does not receive the new prompt.
     #[test]
     fn tc_4700_headless_grill_busy_is_exit_8() {
+        let _env = hold_pinned_state_dir();
         let mut h = grill_harness();
         h.app.input = "/plan build a login page".to_owned();
         h.app.submit_prompt();
@@ -48147,13 +48259,21 @@ out3
         );
         let interview = outcome.interview.expect("interview fields");
         assert_eq!(interview.interview_id, id);
-        assert_eq!(interview.hint, format!("dmuxai interview continue {id}"));
+        let prefix = format!("dmuxai interview continue {id}");
+        assert!(
+            interview.hint == prefix
+                || (interview.hint.starts_with(&format!("{prefix} "))
+                    && interview.hint.contains("other open interviews")),
+            "{}",
+            interview.hint
+        );
     }
 
     // TC-4702 / FR-4702: a headless runner failure cancels the interview and
     // fails the graph run. The TUI still parks at awaiting_interview.
     #[test]
     fn tc_4702_headless_runner_failure_cancels_interview() {
+        let _env = hold_pinned_state_dir();
         for kind in [
             AgentErrorKind::ProcessExit,
             AgentErrorKind::Provider,
@@ -48176,8 +48296,11 @@ out3
                 "{kind:?}"
             );
             assert_eq!(run_phase(&h), GraphRunPhase::Failed, "{kind:?}");
-            let stored = InterviewStore::open_default().unwrap().load(&id).unwrap();
-            assert_eq!(stored.status, InterviewStatus::Cancelled, "{kind:?}");
+            let loaded = InterviewStore::open_default().unwrap().load(&id);
+            assert!(
+                loaded.is_err(),
+                "{kind:?} must remove the interview file, got {loaded:?}"
+            );
             assert!(
                 !InterviewStore::open_default()
                     .unwrap()
@@ -48211,6 +48334,7 @@ out3
     // `tc_3905_interview_persists_and_resumes`.
     #[test]
     fn tc_4703_same_conversation_resumes_interrupted_interview() {
+        let _env = hold_pinned_state_dir();
         let mut h = grill_harness();
         h.app.input = "/plan build a login page".to_owned();
         h.app.submit_prompt();
@@ -48242,6 +48366,66 @@ out3
         assert_eq!(grill_record(&h).status, InterviewStatus::AwaitingInterview);
         let stored = InterviewStore::open_default().unwrap().load(&id).unwrap();
         assert_eq!(stored.status, InterviewStatus::AwaitingInterview);
+    }
+
+    // TC-4704 / FR-4702: a headless runner failure deletes the interview file
+    // written when the turn started.
+    #[test]
+    fn tc_4704_headless_runner_failure_removes_interview_file() {
+        let _env = hold_pinned_state_dir();
+        let mut h = grill_harness();
+        h.app.input = "/plan build a login page".to_owned();
+        h.app.submit_prompt();
+        let id = grill_record(&h).interview_id.clone();
+        let path = InterviewStore::open_default().unwrap().path(&id).unwrap();
+        assert!(path.is_file(), "the turn writes a record before it fails");
+        h.app.headless_run = true;
+        h.app.note_grill_turn_end(
+            Agent::Codex,
+            false,
+            Some("fake failed: boom"),
+            "",
+            Some(AgentErrorKind::ProcessExit),
+        );
+        assert!(!path.exists(), "failed headless turn must delete {path:?}");
+        assert!(h.app.grill.is_none());
+        assert_eq!(run_phase(&h), GraphRunPhase::Failed);
+    }
+
+    // TC-4707 / FR-4707: resume shows the formatted grill round once, not also
+    // the raw `❓ **Q1**` transcript line.
+    #[test]
+    fn tc_4707_resume_prints_grill_round_once() {
+        let _env = hold_pinned_state_dir();
+        let mut h = grill_harness();
+        h.app.input = "/plan build a login page".to_owned();
+        h.app.submit_prompt();
+        let first = last_grill_request(&h);
+        finish_plain(&mut h, &first, GRILL_ROUND);
+        let id = grill_record(&h).interview_id.clone();
+        h.app.messages.clear();
+        h.app
+            .messages
+            .push(Message::new(Role::Agent(Agent::Codex), GRILL_ROUND));
+        h.app.grill = None;
+        h.app.last_graph_run = None;
+        h.app.restore_graph_runs_on_startup();
+        let raw = h
+            .app
+            .messages
+            .iter()
+            .filter(|message| message.content.contains("**Q1**"))
+            .count();
+        let formatted = h
+            .app
+            .messages
+            .iter()
+            .filter(|message| message.content.contains("Grill round"))
+            .count();
+        assert_eq!(raw, 0, "raw round must not be shown again");
+        assert_eq!(formatted, 1, "formatted round is shown once");
+        assert_eq!(grill_record(&h).interview_id, id);
+        assert_eq!(grill_record(&h).status, InterviewStatus::AwaitingInterview);
     }
 
     struct DataDirGuard {
