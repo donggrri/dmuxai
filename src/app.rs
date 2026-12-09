@@ -13304,7 +13304,7 @@ impl App {
             }
         }
         let error = policy_error.as_deref().or(error);
-        // FR-4720..FR-4723: exhaust retries the same way a read-only workspace
+        // FR-4900..FR-4903: exhaust retries the same way a read-only workspace
         // write does, then fail the graph without a replanner turn.
         let skip_failure_replan = !success
             && dmuxai::graph::failure_replan_unrecoverable(error_kind, error.unwrap_or(""));
@@ -39664,9 +39664,9 @@ out3
             .unwrap();
     }
 
-    // TC-4720 / FR-4720: a missing runner fails the graph once, with its kind.
+    // TC-4900 / FR-4900: a missing runner fails the graph once, with its kind.
     #[test]
-    fn tc_4720_runner_not_installed_skips_replan() {
+    fn tc_4900_runner_not_installed_skips_replan() {
         let mut h = plan_gate_test_app();
         h.app.settings.graph_max_retries = 2;
         approve_three_step_codex(&mut h);
@@ -39715,9 +39715,9 @@ out3
         assert_eq!(node.status, GraphNodeStatus::Failed);
     }
 
-    // TC-4721 / FR-4721: spec-gate failures do not start a replanner turn.
+    // TC-4901 / FR-4901: spec-gate failures do not start a replanner turn.
     #[test]
-    fn tc_4721_spec_gate_failure_skips_replan() {
+    fn tc_4901_spec_gate_failure_skips_replan() {
         fn git_workspace() -> tempfile::TempDir {
             let dir = tempfile::tempdir().unwrap();
             assert!(
@@ -39780,10 +39780,10 @@ out3
         assert_eq!(graph_node_requests(&h.sent).len(), 1);
     }
 
-    // TC-4722 / FR-4722: ordinary failures still retry, then replan, and a
+    // TC-4902 / FR-4902: ordinary failures still retry, then replan, and a
     // rejected replan keeps the original node error on Graph failed.
     #[test]
-    fn tc_4722_ordinary_node_failure_still_retries_and_replans() {
+    fn tc_4902_ordinary_node_failure_still_retries_and_replans() {
         let mut h = plan_gate_test_app();
         h.app.settings.graph_max_retries = 2;
         approve_three_step_codex(&mut h);

@@ -854,7 +854,7 @@ pub fn cap_replan_step_summary(text: &str) -> String {
     cut_with_ellipsis(text.trim(), SUMMARY_MAX_CHARS)
 }
 
-/// Whether a failure replan cannot fix this node failure (FR-4720..FR-4723).
+/// Whether a failure replan cannot fix this node failure (FR-4900..FR-4903).
 ///
 /// `kind` is the agent error kind string (`runner_not_installed`, `auth`,
 /// `policy`, …) or `None` when the failure is a gate message rather than an
@@ -901,11 +901,11 @@ mod tests {
     use super::*;
     use crate::graph::types::{GraphEdge, GraphLimits, PlanTask, TaskSize};
 
-    // TC-4723 / FR-4723: allow-list and spec-gate failures are unrecoverable.
+    // TC-4903 / FR-4903: allow-list and spec-gate failures are unrecoverable.
     // A disallowed runner or model is rejected in plan preflight (FR-939,
     // FR-957) before a node starts, so this classifier is the evidence.
     #[test]
-    fn tc_4723_unrecoverable_failure_classifier() {
+    fn tc_4903_unrecoverable_failure_classifier() {
         assert!(failure_replan_unrecoverable(
             Some("runner_not_installed"),
             "opencode not found on PATH"
