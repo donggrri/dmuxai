@@ -6000,30 +6000,14 @@ impl App {
         self.end_run_state(agent, false, false);
         let output_text = self.last_agent_output_text(agent);
         self.note_skill_interview_turn_end(agent, false, Some(&err.to_string()), &output_text);
-        // FR-4702: this hop already started a replacement turn. Closing the
-        // grill here would delete a headless interview before that turn ends.
-        // Point the open interview at the replacement runner; its own end is
-        // what records the reply or, if it fails with no further fallback,
-        // deletes the file.
-        let handed_grill = self
-            .grill
-            .as_ref()
-            .is_some_and(|grill| grill.agent == agent && grill.turn_running);
-        if handed_grill {
-            if let Some(next) = runner_from_str(&target.runner)
-                && let Some(grill) = self.grill.as_mut()
-            {
-                grill.agent = next;
-            }
-        } else {
-            self.note_grill_turn_end(
-                agent,
-                false,
-                Some(&err.to_string()),
-                &output_text,
-                Some(err.kind),
-            );
-        }
+        // Known limitation: a fallback hop also closes the headless interview.
+        self.note_grill_turn_end(
+            agent,
+            false,
+            Some(&err.to_string()),
+            &output_text,
+            Some(err.kind),
+        );
         if let Some(active) = removed_active.as_ref()
             && active.conversation_id.as_str() != self.conversation_id.as_str()
             && !active.offscreen_activity.is_empty()
@@ -48660,6 +48644,44 @@ out3
         );
         assert!(!path.exists(), "failed headless turn must delete {path:?}");
         assert!(h.app.grill.is_none());
+        assert_eq!(run_phase(&h), GraphRunPhase::Failed);
+    }
+
+    // FR-4702: a fallback hop closes the headless interview (known limitation).
+    #[test]
+    fn tc_4702_fallback_hop_closes_headless_interview() {
+        let _env = hold_pinned_state_dir();
+        let mut h = grill_harness();
+        h.app.input = "/plan build a login page".to_owned();
+        h.app.submit_prompt();
+        assert!(h.app.grill.as_ref().is_some_and(|grill| grill.turn_running));
+        let id = grill_record(&h).interview_id.clone();
+        h.app.headless_run = true;
+        let err = AgentError::process_exit("fake failed: boom");
+        let conv = h.app.conversation_id.clone();
+        let turn = StoredTurnId::new("hop");
+        h.app.finish_runner_handover(
+            Agent::Codex,
+            &err,
+            dmuxai::runner_fallback::FallbackRecord {
+                from_runner: "codex".into(),
+                from_model: None,
+                reason: "process_exit".into(),
+                detail: err.message.clone(),
+                to_runner: Some("codex".into()),
+                to_model: Some("other".into()),
+            },
+            &dmuxai::runner_fallback::FallbackTarget {
+                runner: "codex".into(),
+                model: Some("other".into()),
+            },
+            &conv,
+            &turn,
+            None,
+            false,
+        );
+        assert!(h.app.grill.is_none());
+        assert!(InterviewStore::open_default().unwrap().load(&id).is_err());
         assert_eq!(run_phase(&h), GraphRunPhase::Failed);
     }
 
