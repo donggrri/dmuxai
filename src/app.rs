@@ -2522,6 +2522,12 @@ impl App {
         ))
     }
 
+    /// Cap and cross-conversation graph refusal for a send that is not locally busy.
+    fn parallel_send_block(&self, agent: Agent) -> Option<String> {
+        self.graph_cross_conversation_block(agent)
+            .or_else(|| self.session_cap_refusal(agent))
+    }
+
     fn refuse_parallel_submit(&mut self, agent: Agent, prompt: &str) -> bool {
         if self.turn_busy_here(agent) {
             self.input = prompt.to_owned();
@@ -2530,12 +2536,7 @@ impl App {
             ));
             return true;
         }
-        if let Some(message) = self.graph_cross_conversation_block(agent) {
-            self.input = prompt.to_owned();
-            self.push_system(message);
-            return true;
-        }
-        if let Some(message) = self.session_cap_refusal(agent) {
+        if let Some(message) = self.parallel_send_block(agent) {
             self.input = prompt.to_owned();
             self.push_system(message);
             return true;
@@ -4354,17 +4355,17 @@ impl App {
         // works, exactly like typing them in the TUI (SPEC-dashboard-parity FR-783).
         // The typed text decides: a route turns a prompt into `/plan …` or
         // `/direct …`, which is still a prompt and still waits for the agent.
-        if let Some(message) = self.graph_cross_conversation_block(target_agent) {
-            return Err(RunTodoError::Busy(message));
-        }
-        if let Some(message) = self.session_cap_refusal(target_agent) {
-            return Err(RunTodoError::Busy(message));
-        }
-
-        // Slash commands (except the `//` escape) are allowed while the agent
-        // works, exactly like typing them in the TUI (SPEC-dashboard-parity FR-783).
-        if !display_is_slash && self.turn_busy_here(target_agent) {
-            return Err(RunTodoError::Busy(format!("agent '{runner_id}' is busy")));
+        // A literal `/plan` or `/direct` is refused at the cap in slash dispatch.
+        if !display_is_slash {
+            if let Some(message) = self.graph_cross_conversation_block(target_agent) {
+                return Err(RunTodoError::Busy(message));
+            }
+            if let Some(message) = self.session_cap_refusal(target_agent) {
+                return Err(RunTodoError::Busy(message));
+            }
+            if self.turn_busy_here(target_agent) {
+                return Err(RunTodoError::Busy(format!("agent '{runner_id}' is busy")));
+            }
         }
 
         if let Some(mode_str) = mode.as_ref().map(|s| s.trim()).filter(|s| !s.is_empty()) {
@@ -45813,17 +45814,75 @@ out3
         assert!(!h.app.messages.iter().any(|m| m.content.contains("run C")));
     }
 
+    // TC-4644 / FR-783, FR-4644: at the cap a non-agent slash command in another
+    // conversation is still accepted. A literal `/direct` starts a turn, so
+    // slash dispatch refuses it with the cap notice and spawns nothing.
+    #[test]
+    fn tc_4644_dashboard_slash_at_cap_allows_new_and_refuses_direct() {
+        let mut h = plan_gate_test_app();
+        h.app.settings.max_sessions_per_agent = 2;
+        submit_direct_agent(&mut h.app, "codex", "run A");
+        h.app.create_conversation(Some("conversation B".to_owned()));
+        submit_direct_agent(&mut h.app, "codex", "run B");
+        h.app.create_conversation(Some("conversation C".to_owned()));
+        stamp_cap_title_order(&mut h.app, Agent::Codex, &["run A", "conversation B"]);
+        let third = h.app.conversation_id.clone();
+        let before_sent = h.sent.lock().unwrap().len();
+        let before_sessions = h.app.extra_sessions.len();
+        let created = h.app.submit_dashboard_prompt(
+            "/new".to_owned(),
+            Some("codex".to_owned()),
+            None,
+            None,
+            Vec::new(),
+            true,
+            None,
+            true,
+        );
+        assert!(created.is_ok(), "{created:?}");
+        assert_ne!(h.app.conversation_id, third);
+        assert_eq!(h.sent.lock().unwrap().len(), before_sent);
+        assert_eq!(h.app.extra_sessions.len(), before_sessions);
+        assert_eq!(h.app.running_conversation_count(Agent::Codex), 2);
+
+        h.app.select_conversation(third);
+        let before_sent = h.sent.lock().unwrap().len();
+        let before_sessions = h.app.extra_sessions.len();
+        let refused = h.app.submit_dashboard_prompt(
+            "/direct run x".to_owned(),
+            Some("codex".to_owned()),
+            None,
+            None,
+            Vec::new(),
+            true,
+            None,
+            true,
+        );
+        assert!(refused.is_ok(), "{refused:?}");
+        assert_eq!(
+            last_system(&h.app),
+            "agent 'codex' is already running in 2 conversations (\"run A\", \"conversation B\"); wait for one to finish or pick another agent"
+        );
+        assert_eq!(h.sent.lock().unwrap().len(), before_sent);
+        assert_eq!(h.app.extra_sessions.len(), before_sessions);
+        assert_eq!(h.app.running_conversation_count(Agent::Codex), 2);
+        assert!(!h.app.messages.iter().any(|message| {
+            matches!(message.role, Role::User) && message.content.contains("run x")
+        }));
+    }
+
     // TC-4644 / FR-4644: titles cut to 40 characters, then `+K more`.
     #[test]
     fn tc_4644_cap_message_truncates_titles_and_counts_the_rest() {
         let mut h = plan_gate_test_app();
         h.app.settings.max_sessions_per_agent = 5;
         let long_a = "a".repeat(45);
-        let long_b = "b".repeat(50);
+        // 45 Hangul characters: the cap cuts at 40 characters, not 40 bytes.
+        let hangul = "가".repeat(45);
         let exact = "c".repeat(40);
         submit_direct_agent(&mut h.app, "codex", &long_a);
         assert_eq!(h.app.conversation_title, long_a);
-        h.app.create_conversation(Some(long_b.clone()));
+        h.app.create_conversation(Some(hangul.clone()));
         submit_direct_agent(&mut h.app, "codex", "run b");
         h.app.create_conversation(Some(exact.clone()));
         submit_direct_agent(&mut h.app, "codex", "run c");
@@ -45835,7 +45894,7 @@ out3
         stamp_cap_title_order(
             &mut h.app,
             Agent::Codex,
-            &[&long_a, &long_b, &exact, "delta", "echo"],
+            &[&long_a, &hangul, &exact, "delta", "echo"],
         );
         let before_sent = h.sent.lock().unwrap().len();
         let refused = h.app.submit_dashboard_prompt(
@@ -45853,12 +45912,17 @@ out3
             other => panic!("expected cap refusal, got {other:?}"),
         };
         let shown_a = format!("\"{}\u{2026}\"", "a".repeat(40));
-        let shown_b = format!("\"{}\u{2026}\"", "b".repeat(40));
+        let shown_hangul = format!("\"{}\u{2026}\"", "가".repeat(40));
         let shown_c = format!("\"{exact}\"");
+        assert_eq!("가".repeat(40).chars().count(), 40);
+        assert!(
+            !message.contains(&hangul),
+            "title was not cut at 40 characters"
+        );
         assert_eq!(
             message,
             format!(
-                "agent 'codex' is already running in 5 conversations ({shown_a}, {shown_b}, {shown_c}, +2 more); wait for one to finish or pick another agent"
+                "agent 'codex' is already running in 5 conversations ({shown_a}, {shown_hangul}, {shown_c}, +2 more); wait for one to finish or pick another agent"
             )
         );
         assert_eq!(h.sent.lock().unwrap().len(), before_sent);
