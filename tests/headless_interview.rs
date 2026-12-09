@@ -1194,3 +1194,248 @@ fn tc_3932_closed_stdout_pipe_is_quiet() {
         );
     }
 }
+
+// TC-4701 / FR-4701: a later headless run does not adopt an interview left by
+// an earlier process. It starts its own grill for the new prompt.
+#[test]
+fn tc_4701_second_headless_run_does_not_adopt_interview() {
+    let sandbox = Sandbox::new();
+    let (id, first) = sandbox.start();
+    assert_eq!(first["ok"], false, "{first}");
+    assert_eq!(sandbox.record(&id)["status"], "awaiting_interview");
+    let prompt = "ship the export as json instead";
+    let out = sandbox.run(
+        &["run", "--graph", "--plan-only", "--json", "-"],
+        prompt,
+        None,
+    );
+    let json = stdout_json(&out);
+    assert_eq!(out.status.code(), Some(8), "{}", describe(&out));
+    assert_eq!(json["ok"], false, "{json}");
+    assert_ne!(json["graph_id"], serde_json::Value::Null, "{json}");
+    let new_id = json["interview_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("new interview id: {json}"))
+        .to_owned();
+    assert_ne!(new_id, id, "{json}");
+    assert!(
+        !json["messages"]
+            .as_array()
+            .unwrap_or(&Vec::new())
+            .iter()
+            .all(|message| message["content"]
+                .as_str()
+                .unwrap_or("")
+                .contains("A grill interview is open")),
+        "must not be a busy no-op: {json}"
+    );
+    assert_eq!(sandbox.record(&id)["status"], "awaiting_interview");
+    assert_eq!(sandbox.record(&new_id)["prompt"], prompt);
+}
+
+fn seeded_interview(id: &str, status: &str, workspace: &std::path::Path) -> String {
+    serde_json::json!({
+        "schema": "dmuxai.interview.v1",
+        "interview_id": id,
+        "run_id": format!("run-{id}"),
+        "conversation_id": format!("conv-{id}"),
+        "workspace": workspace.display().to_string(),
+        "prompt": "a human is waiting on this interview",
+        "language": "en",
+        "runner": "fake",
+        "round": 1,
+        "max_rounds": 3,
+        "status": status,
+        "confirmation_due": false,
+        "rounds": [{
+            "round": 1,
+            "questions": [{
+                "n": 1,
+                "title": "Storage",
+                "body": "Keep the export in CSV?"
+            }],
+            "answers": [],
+            "asked_ms": 1
+        }],
+        "created_ms": 1,
+        "updated_ms": 1
+    })
+    .to_string()
+}
+
+// TC-4702 / FR-4702: a runner that exits during the interview turn is an agent
+// failure (exit 1). The record is not left awaiting_interview, and a retry
+// invokes the runner again. A human-waiting interview and a user-cancelled
+// interview already on disk stay there.
+#[test]
+fn tc_4702_failed_interview_turn_exits_1_and_closes() {
+    let sandbox = Sandbox::new();
+    let dir = sandbox.root.join("state/dmuxai/graph-interview");
+    fs::create_dir_all(&dir).unwrap();
+    let waiting_id = "a11ce00000000001";
+    let cancelled_id = "ca11ce0000000001";
+    let waiting_path = dir.join(format!("{waiting_id}.json"));
+    let cancelled_path = dir.join(format!("{cancelled_id}.json"));
+    fs::write(
+        &waiting_path,
+        seeded_interview(waiting_id, "awaiting_interview", &sandbox.workspace),
+    )
+    .unwrap();
+    fs::write(
+        &cancelled_path,
+        seeded_interview(cancelled_id, "cancelled", &sandbox.workspace),
+    )
+    .unwrap();
+    let counter = sandbox.root.join("fail-count");
+    let script = sandbox.root.join("fake-runner.sh");
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nn=$(cat '{counter}' 2>/dev/null || echo 0)\nn=$((n+1))\necho \"$n\" > '{counter}'\necho boom >&2\nexit 3\n",
+            counter = counter.display(),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    for _ in 0..2 {
+        let out = sandbox.run(
+            &["run", "--graph", "--plan-only", "--json", "-"],
+            PROMPT,
+            None,
+        );
+        let json = stdout_json(&out);
+        assert_eq!(out.status.code(), Some(1), "{}", describe(&out));
+        assert_eq!(json["ok"], false, "{json}");
+        assert_eq!(json["error_kind"], "process_exit", "{json}");
+        let error = json["error"].as_str().unwrap_or("");
+        assert!(error.contains("boom"), "{json}");
+        assert_ne!(json["error_kind"], "interview_required", "{json}");
+        assert!(!error.contains("grill interview paused"), "{json}");
+    }
+    let count: u32 = fs::read_to_string(&counter)
+        .unwrap_or_else(|_| "0".into())
+        .trim()
+        .parse()
+        .unwrap_or(0);
+    assert!(
+        count >= 2,
+        "retry must invoke the runner again, count={count}"
+    );
+
+    let waiting: Value =
+        serde_json::from_slice(&fs::read(&waiting_path).expect("human-waiting file")).unwrap();
+    assert_eq!(
+        waiting["status"], "awaiting_interview",
+        "a failed headless turn must not delete a human-waiting interview: {waiting}"
+    );
+    assert_eq!(waiting["interview_id"], waiting_id);
+    let cancelled: Value =
+        serde_json::from_slice(&fs::read(&cancelled_path).expect("user-cancel file")).unwrap();
+    assert_eq!(
+        cancelled["status"], "cancelled",
+        "a user cancel keeps its interview file: {cancelled}"
+    );
+    assert_eq!(cancelled["interview_id"], cancelled_id);
+
+    let mut records = Vec::new();
+    if dir.is_dir() {
+        for entry in fs::read_dir(&dir).expect("interview dir") {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                continue;
+            }
+            let name = path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .unwrap_or_default()
+                .to_owned();
+            if name == waiting_id || name == cancelled_id {
+                continue;
+            }
+            records.push(serde_json::from_slice::<Value>(&fs::read(&path).unwrap()).unwrap());
+        }
+    }
+    assert!(
+        records.is_empty(),
+        "a failed headless turn must delete its own interview file: {records:?}"
+    );
+}
+
+// TC-4705 / FR-4705: exit 1 tells the caller to run the same command again.
+#[test]
+fn tc_4705_failed_interview_turn_hints_retry() {
+    let sandbox = Sandbox::new();
+    let script = sandbox.root.join("fake-runner.sh");
+    fs::write(&script, "#!/bin/sh\necho boom >&2\nexit 3\n").unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let json_out = sandbox.run(
+        &["run", "--graph", "--plan-only", "--json", "-"],
+        PROMPT,
+        None,
+    );
+    let json = stdout_json(&json_out);
+    assert_eq!(json_out.status.code(), Some(1), "{}", describe(&json_out));
+    assert_eq!(
+        json["hint"], "re-running the same command starts a new interview",
+        "{json}"
+    );
+    assert!(
+        json["error"].as_str().unwrap_or("").contains("boom"),
+        "{json}"
+    );
+
+    let plain = sandbox.run(&["run", "--graph", "--plan-only", "-"], PROMPT, None);
+    assert_eq!(plain.status.code(), Some(1), "{}", describe(&plain));
+    let stderr = String::from_utf8_lossy(&plain.stderr);
+    assert!(stderr.contains("error:"), "{stderr}");
+    assert!(stderr.contains("boom"), "{stderr}");
+    assert!(
+        stderr.contains("hint: re-running the same command starts a new interview"),
+        "{stderr}"
+    );
+}
+
+// TC-4706 / FR-4706: exit 8 names other awaiting interviews of this workspace.
+#[test]
+fn tc_4706_exit_8_names_other_open_interviews() {
+    let sandbox = Sandbox::new();
+    let (id, first) = sandbox.start();
+    let first_hint = first["hint"].as_str().unwrap_or("");
+    assert!(
+        !first_hint.contains("other open interviews"),
+        "the only open interview has no extra note: {first}"
+    );
+    assert_eq!(sandbox.record(&id)["status"], "awaiting_interview");
+
+    let second = sandbox.run(
+        &["run", "--graph", "--plan-only", "--json", "-"],
+        "ship the export as json instead",
+        None,
+    );
+    let json = stdout_json(&second);
+    assert_eq!(second.status.code(), Some(8), "{}", describe(&second));
+    let hint = json["hint"].as_str().unwrap_or("");
+    assert!(
+        hint.contains("dmuxai interview"),
+        "the continue command stays: {json}"
+    );
+    assert!(
+        hint.contains("1 other open interviews; see `dmuxai interview show <id>`"),
+        "{json}"
+    );
+    assert_ne!(json["interview_id"], id.as_str(), "{json}");
+
+    let plain = sandbox.run(
+        &["run", "--graph", "--plan-only", "-"],
+        "ship the export as markdown instead",
+        None,
+    );
+    assert_eq!(plain.status.code(), Some(8), "{}", describe(&plain));
+    let stderr = String::from_utf8_lossy(&plain.stderr);
+    assert!(
+        stderr.contains("hint: 2 other open interviews; see `dmuxai interview show <id>`"),
+        "{stderr}"
+    );
+}

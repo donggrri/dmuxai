@@ -184,12 +184,14 @@ workspace, prompt); it is hidden in view-only `dmuxai serve`. When the planner
 was unavailable, the attached fallback plan is marked
 `planner unavailable — fallback plan`.
 
-In `dmuxai --web`, pressing **Send** (or Ctrl/Cmd+Enter) in the item chat posts
-your message and asks the planner read-only, posting the answer in the thread
-(or use **Ask & revise plan** to generate a revised plan). Check **Note only
-(no planner answer)** to leave a store-only message for a waiting bot
-(`dmuxai board wait`) without running an agent; in view-only `dmuxai serve`,
-**Send** is always store-only.
+In `dmuxai --web`, pressing **보내기** (Send, or Ctrl/Cmd+Enter) in the item chat
+posts your message and asks the planner read-only, posting the answer in the
+thread. With an empty box on a card that has no plan, the same button reads
+**계획 세우기** (Make plan) and drafts a plan from the card title and description;
+on a card with a plan, type feedback and use **계획 수정** (Ask & revise plan) to
+generate a revised plan. Under **옵션**, check **Note only (no planner answer)**
+to leave a store-only message for a waiting bot (`dmuxai board wait`) without
+running an agent; in view-only `dmuxai serve`, **보내기** is always store-only.
 
 In `dmuxai --web`, a Markdown file opened from the item popup (summary, thread
 or Work session links) shows a chat beside the viewer with the item's messages
@@ -975,13 +977,18 @@ ignored (warning once per settings load).
 
 **Headless `dmuxai run`:** same judge/plan path unless `--agent` is set. Without
 `--approve-plan`, a complex plan is printed (JSON or one line per step), the record
-is saved `cancelled` with `approval required (headless)`, exit **7**. With
+is saved `cancelled` with `approval required (headless)`, exit **7**. Text output
+shows the plan hash, one line per step, and
+`approve: dmuxai run <prompt> --graph --approve-plan-id <hash>`; JSON `error_kind`
+is `plan_approval_required`. With
 `--approve-plan`, approve with `decided_by: cli` and run through. Sensitive gates
 save `waiting_gate` and exit **7** unless you pass `--allow-sensitive`, or you set
 `--agent` together with `--approve-plan` on a one-step explicit-agent run (both
 confirm the sensitive gate). `--graph` selects the graph planner (required with
 `--plan-only` and `--approve-plan-id`). JSON output includes `triage`
-and `plan`.
+and `plan`. Questions, greetings, short prompts and read-only requests
+(explain/summarize/list …, 설명/요약/알려줘 …) without a write verb run as one
+plain turn; pass `--no-spec-first` to force a plain turn.
 
 Headless `--model M` (requires `--agent`): validated with the runner/model policy;
 a disallowed model is rejected before any turn starts (exit **5**; usage errors such as

@@ -276,6 +276,19 @@ fn pid_exists(pid: u32) -> bool {
     Path::new(&format!("/proc/{pid}")).exists()
 }
 
+/// True when `output` is in the buffer as the shell's own output line, not only
+/// inside the echoed command (`echo <output>`, with or without a prompt prefix).
+fn shell_output_line(text: &str, output: &str) -> bool {
+    text.split('\n').any(|raw| {
+        let line = raw.trim_end_matches('\r');
+        let Some(at) = line.rfind(output) else {
+            return false;
+        };
+        let prefix = &line[..at];
+        prefix != "echo " && !prefix.ends_with("echo ")
+    })
+}
+
 /// Polls `check` until it returns true, up to `limit`.
 fn poll_until(limit: Duration, mut check: impl FnMut() -> bool) -> bool {
     let started = Instant::now();
@@ -757,15 +770,21 @@ fn tc_2615_wait_without_since_ignores_older_output() {
 
     let (out, _) = sandbox.term_json(&["term", "send", "a", "echo already_there", "--json"]);
     assert_eq!(out.code, 0, "send failed: {out:?}");
+    // The PTY echoes the typed line `echo already_there` before the shell runs
+    // it. That echo contains the substring `already_there`, so a contains()
+    // poll can return before the command's output line exists. `term wait`
+    // then starts at that sequence and matches the real output when it arrives.
+    let mut last = String::new();
     let appeared = poll_until(Duration::from_secs(5), || {
         let (out, read) = sandbox.term_json(&["term", "read", "a", "--json"]);
-        out.code == 0
-            && read["text"]
-                .as_str()
-                .unwrap_or_default()
-                .contains("already_there")
+        let text = read["text"].as_str().unwrap_or_default();
+        last = text.to_owned();
+        out.code == 0 && shell_output_line(text, "already_there")
     });
-    assert!(appeared, "`echo already_there` never reached the buffer");
+    assert!(
+        appeared,
+        "`echo already_there` never reached the buffer: {last:?}"
+    );
 
     let (out, timed) = sandbox.term_json(&[
         "term",
