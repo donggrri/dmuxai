@@ -356,8 +356,11 @@ impl ProgressTracker {
                 if let Some(state) = self.heartbeats.get_mut(agent)
                     && state.active
                 {
+                    // Last-output age and type only. Restarting the heartbeat
+                    // interval here drops `kind:"heartbeat"` rows while stdout
+                    // JSON arrives faster than every 30 s, and the Runs list
+                    // then shows `stalled` (OQ-2801 / FR-4784).
                     state.last_output_ms = now_ms;
-                    state.last_heartbeat_ms = now_ms;
                     if let Some(label) = type_label.as_deref().filter(|label| !label.is_empty()) {
                         state.last_output_type = Some(label.to_owned());
                     }
@@ -587,6 +590,9 @@ mod tests {
 
     // TC-2432 / FR-2432: a running turn gets one heartbeat per interval with
     // turn age, last-output age and the last JSONL type; none after terminal.
+    // OutputLine updates that age and type and does not restart the interval
+    // (FR-4784). From Started at 10_000 the first beat is due at 11_000, not
+    // 1_000 ms after the output line at 10_400.
     #[test]
     fn tc_2432_heartbeat_every_interval_with_last_output_age() {
         let mut tracker = ProgressTracker::with_heartbeat_interval_ms(1_000);
@@ -597,29 +603,29 @@ mod tests {
             &AgentEvent::OutputLine {
                 type_label: Some("step_start".to_owned()),
             },
-            12_000,
+            10_400,
         );
 
-        assert!(tracker.heartbeat("opencode", 12_500).is_none());
+        assert!(tracker.heartbeat("opencode", 10_900).is_none());
         let line = tracker
-            .heartbeat("opencode", 13_000)
-            .expect("first heartbeat is due");
+            .heartbeat("opencode", 11_000)
+            .expect("first heartbeat is due from turn start");
         assert_eq!(line.kind, "heartbeat");
         assert_eq!(
             line.summary,
-            "running 3s; last output 1s ago (type=step_start)"
+            "running 1s; last output 0s ago (type=step_start)"
         );
 
-        assert!(tracker.heartbeat("opencode", 13_500).is_none());
+        assert!(tracker.heartbeat("opencode", 11_900).is_none());
         let second = tracker
-            .heartbeat("opencode", 14_000)
+            .heartbeat("opencode", 12_000)
             .expect("next interval is due");
         assert_eq!(
             second.summary,
-            "running 4s; last output 2s ago (type=step_start)"
+            "running 2s; last output 1s ago (type=step_start)"
         );
 
-        tracker.observe("opencode", &AgentEvent::Completed, 14_100);
+        tracker.observe("opencode", &AgentEvent::Completed, 12_100);
         assert!(
             tracker.heartbeat("opencode", 20_000).is_none(),
             "no heartbeat after completed"
@@ -668,5 +674,49 @@ mod tests {
             .heartbeat("cursor", 10_001)
             .expect("unlabeled output still resets last-output");
         assert_eq!(beat.summary, "running 0s; last output 0s ago");
+    }
+
+    // TC-4784 / FR-4784 / OQ-2801: stdout lines more often than the heartbeat
+    // interval still produce one heartbeat per interval.
+    #[test]
+    fn tc_4784_frequent_output_lines_still_emit_heartbeats() {
+        let mut tracker = ProgressTracker::with_heartbeat_interval_ms(30_000);
+        tracker.observe("cursor", &AgentEvent::Started, 0);
+
+        let mut beats = Vec::new();
+        for step in 1..=12 {
+            let now = step * 10_000;
+            tracker.observe(
+                "cursor",
+                &AgentEvent::OutputLine {
+                    type_label: Some("tool_call:started".to_owned()),
+                },
+                now,
+            );
+            if let Some(line) = tracker.heartbeat("cursor", now) {
+                beats.push((now, line));
+            }
+        }
+
+        assert_eq!(
+            beats.len(),
+            4,
+            "heartbeats at 30s, 60s, 90s, and 120s despite output every 10s"
+        );
+        assert_eq!(beats[0].0, 30_000);
+        assert_eq!(beats[3].0, 120_000);
+        assert_eq!(beats[3].1.kind, "heartbeat");
+        assert_eq!(
+            beats[3].1.summary,
+            "running 120s; last output 0s ago (type=tool_call:started)"
+        );
+
+        let aged = tracker
+            .heartbeat("cursor", 150_000)
+            .expect("heartbeat still due 30s after the previous one");
+        assert_eq!(
+            aged.summary,
+            "running 150s; last output 30s ago (type=tool_call:started)"
+        );
     }
 }
