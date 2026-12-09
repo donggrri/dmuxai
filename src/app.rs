@@ -4165,7 +4165,28 @@ impl App {
         Ok(())
     }
 
+    /// Terminal lifecycle rows for turns still open when the process stops
+    /// (FR-4654). A kill that never reaches this function leaves them running,
+    /// which is the same as a legacy log for that runner.
+    fn record_shutdown_turn_ends(&mut self) {
+        let turns: Vec<(Agent, ActiveTurn)> = self
+            .active_turns
+            .iter()
+            .map(|(key, turn)| (key.agent, turn.clone()))
+            .collect();
+        for (agent, turn) in turns {
+            self.emit_agent_lifecycle_for(
+                agent,
+                &turn,
+                "cancelled",
+                None,
+                Some(AgentErrorKind::Cancelled.as_str().to_owned()),
+            );
+        }
+    }
+
     pub async fn shutdown(&mut self) {
+        self.record_shutdown_turn_ends();
         // Dropping every command sender closes each actor's receiver. Each
         // actor then cleans up the child/process task it exclusively owns.
         let extras: Vec<ExtraSession> = self
@@ -36590,6 +36611,114 @@ out3
             }),
             "the late event must not be tagged with the open conversation: {events:?}"
         );
+    }
+
+    // TC-4654 / FR-4654: cancel, a runner process exit, and shutdown each write
+    // one terminal lifecycle event tagged with that turn's conversation.
+    #[tokio::test]
+    async fn tc_4654_cutoff_writes_terminal_event_with_conversation_id() {
+        use dmuxai::events::{EventLog, EventSink, events_path, read_since};
+        use dmuxai::web::SnapshotSource;
+
+        fn attach(app: &mut App, dir: &std::path::Path) {
+            let log = EventLog::open(dir, dir.display().to_string());
+            let sink = EventSink::new(log, Duration::ZERO, None);
+            let hub =
+                dmuxai::web::DashboardHub::new(SnapshotSource::Tui, dir.display().to_string())
+                    .with_events(sink);
+            app.attach_dashboard(hub);
+        }
+        fn run_state(dir: &std::path::Path, runner: &str) -> String {
+            let val = dmuxai::agent_api::status_json(dir);
+            val["agents"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|agent| agent["id"] == runner)
+                .expect("runner")["run"]["state"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()
+        }
+        fn start(app: &mut App, text: &str) {
+            app.handle_dashboard_submit_prompt(
+                text.to_owned(),
+                Some("codex".to_owned()),
+                None,
+                Some("direct".to_owned()),
+                Vec::new(),
+            )
+            .expect("turn starts");
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _sent, _tx) = test_app_with_event_sender();
+        attach(&mut app, dir.path());
+        start(&mut app, "cancel me");
+        let conversation = app.conversation_id.clone();
+        app.cancel_selected();
+        let events = read_since(&events_path(dir.path()), 0, None);
+        let cancelled = events
+            .iter()
+            .find(|record| record.kind == "agent" && record.to_state == "cancelled")
+            .expect("cancel writes a terminal event");
+        assert_eq!(cancelled.task.as_deref(), Some(conversation.as_str()));
+        let runner = cancelled.runner.clone().unwrap_or_default();
+        assert_ne!(run_state(dir.path(), &runner), "running");
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, sent, _tx) = test_app_with_event_sender();
+        attach(&mut app, dir.path());
+        start(&mut app, "crash me");
+        let conversation = app.conversation_id.clone();
+        let (agent, request) = sent.lock().unwrap()[0].clone();
+        assert!(app.apply_agent_output(AgentOutput {
+            agent,
+            conversation_id: Some(request.conversation_id.clone()),
+            turn_id: Some(request.turn_id.clone()),
+            event: AgentEvent::Error(AgentError::process_exit("runner exited")),
+        }));
+        let events = read_since(&events_path(dir.path()), 0, None);
+        let errored = events
+            .iter()
+            .find(|record| record.kind == "agent" && record.to_state == "error")
+            .expect("process exit writes a terminal event");
+        assert_eq!(errored.task.as_deref(), Some(conversation.as_str()));
+        let runner = errored.runner.clone().unwrap_or_default();
+        assert_ne!(run_state(dir.path(), &runner), "running");
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _sent, _tx) = test_app_with_event_sender();
+        attach(&mut app, dir.path());
+        let conversation_a = app.conversation_id.clone();
+        start(&mut app, "shutdown A");
+        app.create_conversation(Some("conversation B".to_owned()));
+        let conversation_b = app.conversation_id.clone();
+        start(&mut app, "shutdown B");
+        app.shutdown().await;
+        let events = read_since(&events_path(dir.path()), 0, None);
+        let cancelled_tasks: Vec<_> = events
+            .iter()
+            .filter(|record| record.kind == "agent" && record.to_state == "cancelled")
+            .filter_map(|record| record.task.clone())
+            .collect();
+        assert!(
+            cancelled_tasks
+                .iter()
+                .any(|task| task == conversation_a.as_str()),
+            "shutdown ends A: {cancelled_tasks:?}"
+        );
+        assert!(
+            cancelled_tasks
+                .iter()
+                .any(|task| task == conversation_b.as_str()),
+            "shutdown ends B: {cancelled_tasks:?}"
+        );
+        let runner = events
+            .iter()
+            .find_map(|record| record.runner.clone())
+            .unwrap_or_default();
+        assert_ne!(run_state(dir.path(), &runner), "running");
     }
 
     // TC-4781 / FR-2422: a tool-only OutputLine bumps the graph node's

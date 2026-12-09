@@ -283,14 +283,7 @@ struct TrackedRun {
     seq: u64,
     /// `false` when every event for this entry omitted `task` (legacy logs).
     has_task: bool,
-    /// Newest agent or activity timestamp seen for this entry.
-    last_ts: u64,
 }
-
-/// A quiet conversation is still running. One with no event for the default
-/// stall window before a later terminal event of the same runner is abandoned
-/// (FR-4653). Matches `notify::DEFAULT_STALL_AFTER_SECS`.
-const STATUS_ABANDON_GAP_MS: u64 = 600_000;
 
 fn run_state(run: &Value) -> Option<&str> {
     run.get("state").and_then(|state| state.as_str())
@@ -307,33 +300,14 @@ fn fold_agent_status(mut runs: Vec<TrackedRun>) -> Value {
         return runs.pop().expect("one run").run;
     }
     let any_task = runs.iter().any(|tracked| tracked.has_task);
-    let newest_terminal_ts = runs
-        .iter()
-        .filter(|tracked| is_terminal_run(&tracked.run))
-        .filter_map(|tracked| {
-            tracked
-                .run
-                .get("ended_at_ms")
-                .and_then(|value| value.as_u64())
-        })
-        .max();
     let running: Vec<&TrackedRun> = runs
         .iter()
         .filter(|tracked| run_state(&tracked.run) == Some("running"))
         .filter(|tracked| {
             // A no-id `started` must not outlive a later id-bearing turn.
-            if any_task && !tracked.has_task {
-                return false;
-            }
-            // Crash/quit left this conversation without a terminal event.
-            // A newer terminal supersedes it once the stall window has passed.
-            // Activity at or after that terminal, or inside the window, stays.
-            if let Some(terminal_ts) = newest_terminal_ts
-                && terminal_ts.saturating_sub(tracked.last_ts) >= STATUS_ABANDON_GAP_MS
-            {
-                return false;
-            }
-            true
+            // An id-bearing non-terminal entry stays, however old it is:
+            // a silent live turn and an abandoned one look the same in the log.
+            !(any_task && !tracked.has_task)
         })
         .collect();
     if running.is_empty() {
@@ -417,11 +391,10 @@ pub fn status_json(workspace_root: &Path) -> Value {
                 rec.runner = Some(runner.clone());
                 let key = (runner, rec.task.clone());
                 if rec.kind == "activity" {
-                    if let Some(prev) = task_runs.get_mut(&key) {
-                        prev.last_ts = prev.last_ts.max(rec.ts_ms);
-                        if prev.run.get("state").and_then(|s| s.as_str()) == Some("running") {
-                            prev.run["last_output_at_ms"] = json!(rec.ts_ms);
-                        }
+                    if let Some(prev) = task_runs.get_mut(&key)
+                        && prev.run.get("state").and_then(|s| s.as_str()) == Some("running")
+                    {
+                        prev.run["last_output_at_ms"] = json!(rec.ts_ms);
                     }
                     continue;
                 }
@@ -431,17 +404,12 @@ pub fn status_json(workspace_root: &Path) -> Value {
                 let prev = task_runs.get(&key).map(|tracked| tracked.run.clone());
                 let run = apply_agent_status_event(prev.as_ref(), &rec);
                 let has_task = rec.task.is_some();
-                let last_ts = task_runs
-                    .get(&key)
-                    .map(|tracked| tracked.last_ts.max(rec.ts_ms))
-                    .unwrap_or(rec.ts_ms);
                 task_runs.insert(
                     key,
                     TrackedRun {
                         run,
                         seq: rec.seq,
                         has_task,
-                        last_ts,
                     },
                 );
             }
@@ -1456,12 +1424,11 @@ mod tests {
         assert_eq!(done["duration_ms"], 6000);
     }
 
-    // TC-4653 / FR-4653: a no-id start must not outlive an id-bearing completed,
-    // and a conversation that died without a terminal event must not outlive a
-    // later completed once the stall window has passed. A conversation with a
-    // newer event than that completed stays running.
+    // TC-4653 / FR-4653: no-id non-terminals drop out once an id-bearing entry
+    // exists. An id-bearing non-terminal stays running across a long gap, and
+    // a last `stalled` event stays running. A terminal event ends only itself.
     #[test]
-    fn tc_4653_status_drops_legacy_noid_and_abandoned_turns() {
+    fn tc_4653_status_keeps_id_bearing_turns_and_drops_noid_ghosts() {
         let dir = tempfile::tempdir().unwrap();
         let dmux_dir = dir.path().join(".dmuxai");
         std::fs::create_dir_all(&dmux_dir).unwrap();
@@ -1513,33 +1480,46 @@ mod tests {
         );
         assert_eq!(legacy_run["state"], "done");
 
-        let abandoned_done_at = 1_000 + STATUS_ABANDON_GAP_MS;
-        let abandoned = format!(
-            "{}\n{}\n",
-            line(1, Some("conv-a"), "agent", "started", 1_000),
-            line(2, Some("conv-b"), "agent", "completed", abandoned_done_at),
-        );
-        let abandoned_run = cursor_state(&abandoned);
-        assert_ne!(
-            abandoned_run["state"], "running",
-            "abandoned conv-a must not stay running: {abandoned_run}"
-        );
-        assert_eq!(abandoned_run["state"], "done");
-        assert_eq!(abandoned_run["ended_at_ms"], abandoned_done_at);
-
+        let gap_ms = 700_000;
         let concurrent = format!(
             "{}\n{}\n{}\n",
             line(1, Some("conv-a"), "agent", "started", 1_000),
-            line(2, Some("conv-b"), "agent", "completed", 500_000),
-            line(3, Some("conv-a"), "activity", "tool", 900_000),
+            line(2, Some("conv-b"), "agent", "completed", 1_000 + gap_ms),
+            line(
+                3,
+                Some("conv-a"),
+                "activity",
+                "tool",
+                1_000 + gap_ms + 1_000
+            ),
         );
         let concurrent_run = cursor_state(&concurrent);
         assert_eq!(
             concurrent_run["state"], "running",
-            "conv-a activity is newer than conv-b's completed: {concurrent_run}"
+            "a live conversation stays running across a long gap: {concurrent_run}"
         );
-        assert_eq!(concurrent_run["last_output_at_ms"], 900_000);
-        assert_eq!(concurrent_run["started_at_ms"], 1_000);
+        assert_eq!(concurrent_run["last_output_at_ms"], 1_000 + gap_ms + 1_000);
+
+        let stalled = format!(
+            "{}\n{}\n{}\n",
+            line(1, Some("conv-a"), "agent", "started", 1_000),
+            line(2, Some("conv-a"), "agent", "stalled", 2_000),
+            line(3, Some("conv-b"), "agent", "completed", 1_000 + gap_ms),
+        );
+        let stalled_run = cursor_state(&stalled);
+        assert_eq!(
+            stalled_run["state"], "running",
+            "stalled is still a live turn: {stalled_run}"
+        );
+
+        let ended = format!(
+            "{}\n{}\n",
+            line(1, Some("conv-a"), "agent", "started", 1_000),
+            line(2, Some("conv-a"), "agent", "cancelled", 2_000),
+        );
+        let ended_run = cursor_state(&ended);
+        assert_ne!(ended_run["state"], "running", "{ended_run}");
+        assert_eq!(ended_run["state"], "cancelled");
     }
 
     // TC-2839 / FR-2838: status allowed matches headless run admission, graph_allowed reflects graph policy
