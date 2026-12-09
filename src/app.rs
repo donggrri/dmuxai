@@ -6000,13 +6000,30 @@ impl App {
         self.end_run_state(agent, false, false);
         let output_text = self.last_agent_output_text(agent);
         self.note_skill_interview_turn_end(agent, false, Some(&err.to_string()), &output_text);
-        self.note_grill_turn_end(
-            agent,
-            false,
-            Some(&err.to_string()),
-            &output_text,
-            Some(err.kind),
-        );
+        // FR-4702: this hop already started a replacement turn. Closing the
+        // grill here would delete a headless interview before that turn ends.
+        // Point the open interview at the replacement runner; its own end is
+        // what records the reply or, if it fails with no further fallback,
+        // deletes the file.
+        let handed_grill = self
+            .grill
+            .as_ref()
+            .is_some_and(|grill| grill.agent == agent && grill.turn_running);
+        if handed_grill {
+            if let Some(next) = runner_from_str(&target.runner)
+                && let Some(grill) = self.grill.as_mut()
+            {
+                grill.agent = next;
+            }
+        } else {
+            self.note_grill_turn_end(
+                agent,
+                false,
+                Some(&err.to_string()),
+                &output_text,
+                Some(err.kind),
+            );
+        }
         if let Some(active) = removed_active.as_ref()
             && active.conversation_id.as_str() != self.conversation_id.as_str()
             && !active.offscreen_activity.is_empty()
@@ -8204,7 +8221,19 @@ impl App {
             self.pending_display_text = deferred.display_text.clone();
             self.submit_to_agent(deferred.agent, deferred.prompt, true);
         }
+        // FR-4707: reloading this conversation rebuilds messages from the
+        // store, which still has the raw `**Qn**` reply. Resume is skipped
+        // when `grill` is already set, so hide that reply again and put the
+        // formatted Grill round back. Only while the round waits for answers.
+        let hide_waiting_round = self
+            .grill
+            .as_ref()
+            .is_some_and(|grill| grill.record.next_step() == NextStep::AwaitAnswers);
         self.restore_graph_runs_on_startup();
+        if hide_waiting_round {
+            self.hide_resumed_grill_raw_round();
+            self.show_grill_state();
+        }
         self.flush_followup_queue();
         self.publish_dashboard();
     }
@@ -17252,8 +17281,17 @@ impl App {
     }
 
     /// FR-4707: the restored transcript already has the agent's raw `❓ **Qn**`
-    /// round. The formatted `Grill round` block is the one to show.
+    /// round. Hide it only while the formatted `Grill round` block is shown
+    /// (`NextStep::AwaitAnswers`). An answered round (`NextRound`) keeps the
+    /// question text; `show_grill_state` does not repeat that block.
     fn hide_resumed_grill_raw_round(&mut self) {
+        let awaiting = self
+            .grill
+            .as_ref()
+            .is_some_and(|grill| grill.record.next_step() == NextStep::AwaitAnswers);
+        if !awaiting {
+            return;
+        }
         let Some(marker) = self.grill.as_ref().and_then(|grill| {
             grill
                 .record
@@ -48656,6 +48694,82 @@ out3
             .filter(|message| message.content.contains("Grill round"))
             .count();
         assert_eq!(raw, 0, "raw round must not be shown again");
+        assert_eq!(formatted, 1, "formatted round is shown once");
+        assert_eq!(grill_record(&h).interview_id, id);
+        assert_eq!(grill_record(&h).status, InterviewStatus::AwaitingInterview);
+    }
+
+    // TC-4707 / FR-4707: an already answered round stays visible. The formatted
+    // Grill round block is only for AwaitAnswers.
+    #[test]
+    fn tc_4707_resume_keeps_answered_round_text() {
+        let _env = hold_pinned_state_dir();
+        let mut h = grill_harness();
+        h.app.input = "/plan build a login page".to_owned();
+        h.app.submit_prompt();
+        let first = last_grill_request(&h);
+        finish_plain(&mut h, &first, GRILL_ROUND);
+        h.app
+            .grill
+            .as_mut()
+            .expect("grill")
+            .record
+            .record_answers("1 yes, 2 yes", "tui")
+            .expect("answers");
+        assert_eq!(grill_record(&h).next_step(), NextStep::NextRound);
+        h.app.persist_grill();
+        h.app.messages.clear();
+        h.app
+            .messages
+            .push(Message::new(Role::Agent(Agent::Codex), GRILL_ROUND));
+        h.app.grill = None;
+        h.app.last_graph_run = None;
+        h.app.restore_graph_runs_on_startup();
+        let raw = h
+            .app
+            .messages
+            .iter()
+            .filter(|message| message.content.contains("**Q1**"))
+            .count();
+        let formatted = h
+            .app
+            .messages
+            .iter()
+            .filter(|message| message.content.contains("Grill round"))
+            .count();
+        assert_eq!(raw, 1, "an answered round keeps the question text");
+        assert_eq!(formatted, 0, "NextRound does not add a Grill round block");
+        assert_eq!(grill_record(&h).next_step(), NextStep::NextRound);
+        assert_eq!(grill_record(&h).status, InterviewStatus::AwaitingInterview);
+    }
+
+    // TC-4707 / FR-4707: restoring the same conversation again reloads the raw
+    // reply from the store. Hide it and show the formatted round once.
+    #[test]
+    fn tc_4707_same_conversation_restore_hides_raw_round() {
+        let _env = hold_pinned_state_dir();
+        let mut h = grill_harness();
+        h.app.input = "/plan build a login page".to_owned();
+        h.app.submit_prompt();
+        let first = last_grill_request(&h);
+        finish_plain(&mut h, &first, GRILL_ROUND);
+        let id = grill_record(&h).interview_id.clone();
+        assert_eq!(grill_record(&h).next_step(), NextStep::AwaitAnswers);
+        let conversation = h.app.conversation_id.clone();
+        h.app.select_conversation(conversation);
+        let raw = h
+            .app
+            .messages
+            .iter()
+            .filter(|message| message.content.contains("**Q1**"))
+            .count();
+        let formatted = h
+            .app
+            .messages
+            .iter()
+            .filter(|message| message.content.contains("Grill round"))
+            .count();
+        assert_eq!(raw, 0, "reloaded raw round must be hidden");
         assert_eq!(formatted, 1, "formatted round is shown once");
         assert_eq!(grill_record(&h).interview_id, id);
         assert_eq!(grill_record(&h).status, InterviewStatus::AwaitingInterview);

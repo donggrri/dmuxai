@@ -1233,12 +1233,59 @@ fn tc_4701_second_headless_run_does_not_adopt_interview() {
     assert_eq!(sandbox.record(&new_id)["prompt"], prompt);
 }
 
+fn seeded_interview(id: &str, status: &str, workspace: &std::path::Path) -> String {
+    serde_json::json!({
+        "schema": "dmuxai.interview.v1",
+        "interview_id": id,
+        "run_id": format!("run-{id}"),
+        "conversation_id": format!("conv-{id}"),
+        "workspace": workspace.display().to_string(),
+        "prompt": "a human is waiting on this interview",
+        "language": "en",
+        "runner": "fake",
+        "round": 1,
+        "max_rounds": 3,
+        "status": status,
+        "confirmation_due": false,
+        "rounds": [{
+            "round": 1,
+            "questions": [{
+                "n": 1,
+                "title": "Storage",
+                "body": "Keep the export in CSV?"
+            }],
+            "answers": [],
+            "asked_ms": 1
+        }],
+        "created_ms": 1,
+        "updated_ms": 1
+    })
+    .to_string()
+}
+
 // TC-4702 / FR-4702: a runner that exits during the interview turn is an agent
 // failure (exit 1). The record is not left awaiting_interview, and a retry
-// invokes the runner again.
+// invokes the runner again. A human-waiting interview and a user-cancelled
+// interview already on disk stay there.
 #[test]
 fn tc_4702_failed_interview_turn_exits_1_and_closes() {
     let sandbox = Sandbox::new();
+    let dir = sandbox.root.join("state/dmuxai/graph-interview");
+    fs::create_dir_all(&dir).unwrap();
+    let waiting_id = "a11ce00000000001";
+    let cancelled_id = "ca11ce0000000001";
+    let waiting_path = dir.join(format!("{waiting_id}.json"));
+    let cancelled_path = dir.join(format!("{cancelled_id}.json"));
+    fs::write(
+        &waiting_path,
+        seeded_interview(waiting_id, "awaiting_interview", &sandbox.workspace),
+    )
+    .unwrap();
+    fs::write(
+        &cancelled_path,
+        seeded_interview(cancelled_id, "cancelled", &sandbox.workspace),
+    )
+    .unwrap();
     let counter = sandbox.root.join("fail-count");
     let script = sandbox.root.join("fake-runner.sh");
     fs::write(
@@ -1276,7 +1323,21 @@ fn tc_4702_failed_interview_turn_exits_1_and_closes() {
         "retry must invoke the runner again, count={count}"
     );
 
-    let dir = sandbox.root.join("state/dmuxai/graph-interview");
+    let waiting: Value =
+        serde_json::from_slice(&fs::read(&waiting_path).expect("human-waiting file")).unwrap();
+    assert_eq!(
+        waiting["status"], "awaiting_interview",
+        "a failed headless turn must not delete a human-waiting interview: {waiting}"
+    );
+    assert_eq!(waiting["interview_id"], waiting_id);
+    let cancelled: Value =
+        serde_json::from_slice(&fs::read(&cancelled_path).expect("user-cancel file")).unwrap();
+    assert_eq!(
+        cancelled["status"], "cancelled",
+        "a user cancel keeps its interview file: {cancelled}"
+    );
+    assert_eq!(cancelled["interview_id"], cancelled_id);
+
     let mut records = Vec::new();
     if dir.is_dir() {
         for entry in fs::read_dir(&dir).expect("interview dir") {
@@ -1284,12 +1345,20 @@ fn tc_4702_failed_interview_turn_exits_1_and_closes() {
             if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
                 continue;
             }
+            let name = path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .unwrap_or_default()
+                .to_owned();
+            if name == waiting_id || name == cancelled_id {
+                continue;
+            }
             records.push(serde_json::from_slice::<Value>(&fs::read(&path).unwrap()).unwrap());
         }
     }
     assert!(
         records.is_empty(),
-        "a failed headless turn must delete its interview file: {records:?}"
+        "a failed headless turn must delete its own interview file: {records:?}"
     );
 }
 
