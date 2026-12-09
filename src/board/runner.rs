@@ -813,6 +813,27 @@ pub fn build_ask_prompt(item: &BoardItem, question: &str) -> String {
     prompt
 }
 
+/// Owner thread text when a draft ask is sent with no message
+/// (SPEC-board-make-plan FR-4720).
+const DRAFT_PLAN_TEXT: &str = "Draft a plan for this card.";
+
+/// Prompt for drafting a plan on a card that has none (FR-4720). Title,
+/// summary and the recent thread match [`build_ask_prompt`] /
+/// [`format_recent_thread`]; the instruction asks for an implementation plan.
+fn build_draft_prompt(item: &BoardItem) -> String {
+    let mut prompt = format!("Title: {}\n", item.title);
+    if !item.summary.trim().is_empty() {
+        prompt.push_str(&format!("Summary: {}\n", item.summary));
+    }
+    let thread_ctx = format_recent_thread(item);
+    if !thread_ctx.is_empty() {
+        prompt.push_str("\nRecent thread:\n");
+        prompt.push_str(&thread_ctx);
+    }
+    prompt.push_str("\nDraft an implementation plan for this card.\n");
+    prompt
+}
+
 fn build_revise_prompt(original_prompt: &str, item: &BoardItem, feedback: &str) -> String {
     let mut prompt = original_prompt.to_owned();
     prompt.push_str("\n\nOwner feedback:\n");
@@ -872,6 +893,9 @@ pub struct AskExtra {
     pub edit: bool,
     /// Home folder for the FR-3415 home rule.
     pub home: Option<PathBuf>,
+    /// Draft a plan for a planless card (SPEC-board-make-plan FR-4720).
+    /// Default false so [`AskExtra::new`] and [`Default`] stay source-compatible.
+    pub draft: bool,
 }
 
 impl AskExtra {
@@ -880,6 +904,7 @@ impl AskExtra {
             file: file.filter(|f| !f.trim().is_empty()),
             edit,
             home: std::env::var_os("HOME").map(PathBuf::from),
+            draft: false,
         }
     }
 }
@@ -892,12 +917,14 @@ pub struct PreparedAsk {
     pub resume: Option<AskResumePlan>,
     pub file: Option<crate::docs::md_view::MdFileContext>,
     pub edit: bool,
+    /// Plan draft for a planless card (FR-4720). Not an [`AskParams`] field.
+    pub draft: bool,
 }
 
 impl PreparedAsk {
-    /// Resume mode the ask is expected to use; `None` for a plan revision.
+    /// Resume mode the ask is expected to use; `None` for a plan revision or draft.
     pub fn planned_resume(&self) -> Option<ResumeReport> {
-        if self.params.revise {
+        if self.params.revise || self.draft {
             return None;
         }
         Some(match &self.resume {
@@ -1091,11 +1118,23 @@ pub fn ask_item_prepare(store: &BoardStore, params: AskParams) -> Result<Prepare
 /// (SPEC-md-viewer-chat FR-3841..FR-3844).
 pub fn ask_item_prepare_with(
     store: &BoardStore,
-    params: AskParams,
+    mut params: AskParams,
     extra: AskExtra,
 ) -> Result<PreparedAsk, BoardError> {
     validate_item_id_early(&params.id)?;
+    if extra.draft && params.text.trim().is_empty() {
+        params.text = DRAFT_PLAN_TEXT.to_owned();
+    }
     validate_message(&params.text)?;
+    if extra.draft
+        && (extra.edit
+            || extra.file.as_deref().is_some_and(|f| !f.trim().is_empty())
+            || params.revise)
+    {
+        return Err(BoardError::Usage(
+            "draft cannot be used with edit, file or revise".to_owned(),
+        ));
+    }
     if params.revise && (extra.edit || extra.file.is_some()) {
         return Err(BoardError::Usage(
             "--revise cannot be used with --edit or --file".to_owned(),
@@ -1123,6 +1162,19 @@ pub fn ask_item_prepare_with(
         ),
         None => None,
     };
+    if extra.draft && existing.plan.is_some() {
+        return Err(BoardError::Usage(
+            "cannot draft a plan for an item that already has one".to_owned(),
+        ));
+    }
+    if extra.draft
+        && (existing.lane == Lane::InProgress
+            || BoardLockGuard::is_active(store.base(), "runs", &params.id))
+    {
+        return Err(BoardError::Conflict(
+            "cannot draft a plan while a run is in progress for this item".to_owned(),
+        ));
+    }
     if params.revise && existing.plan.is_none() {
         return Err(BoardError::Usage(
             "cannot --revise an item without a plan".to_owned(),
@@ -1136,7 +1188,11 @@ pub fn ask_item_prepare_with(
             "cannot --revise while a run is in progress for this item".to_owned(),
         ));
     }
-    let resume = plan_ask_resume(store, &existing, &params)?;
+    let resume = if extra.draft {
+        None
+    } else {
+        plan_ask_resume(store, &existing, &params)?
+    };
     let guard = BoardLockGuard::acquire(
         store.base(),
         "asks",
@@ -1159,6 +1215,7 @@ pub fn ask_item_prepare_with(
         resume,
         file,
         edit: extra.edit,
+        draft: extra.draft,
     })
 }
 
@@ -1314,9 +1371,13 @@ pub fn ask_item_execute_report(
         resume,
         file,
         edit,
+        draft,
     } = prepared;
     if edit {
         return execute_edit_turn(store, item, workspace, guard, params, resume, file);
+    }
+    if draft {
+        return execute_draft_plan(store, item, workspace, guard, params);
     }
     let ws_str = workspace.to_string_lossy().into_owned();
     let timeout = child_timeout();
@@ -1472,6 +1533,87 @@ pub fn ask_item_execute_report(
         msg.push_str(&clipped);
     }
     // FR-3132: release the ask lock before posting the answer so an immediate run is not refused
+    drop(guard);
+    store
+        .say(
+            &params.id,
+            SayRequest {
+                text: msg,
+                from: "planner".to_owned(),
+            },
+        )
+        .map(|item| AskAnswer::new(item, None))
+}
+
+/// Draft a plan for a planless card (SPEC-board-make-plan FR-4720, FR-4725).
+/// Same child as revise (`run --graph --json -` plus [`revise_child_env`]),
+/// then [`BoardStore::attach_plan`]. Does not decide, approve, or start a run.
+fn execute_draft_plan(
+    store: &BoardStore,
+    item: BoardItem,
+    workspace: PathBuf,
+    guard: BoardLockGuard,
+    params: AskParams,
+) -> Result<AskAnswer, BoardError> {
+    let ws_str = workspace.to_string_lossy().into_owned();
+    let timeout = child_timeout();
+    let started_ms = session::now_ms();
+    let prompt = build_draft_prompt(&item);
+    let args = vec![
+        "-C".to_owned(),
+        ws_str,
+        "run".to_owned(),
+        "--graph".to_owned(),
+        "--json".to_owned(),
+        "-".to_owned(),
+    ];
+    let extra_env = revise_child_env(params.agent.as_deref());
+    let outcome = spawn_child_dmuxai_with_env(
+        &workspace,
+        &args,
+        &prompt,
+        timeout,
+        &params.state_root,
+        &extra_env,
+    )?;
+    append_ask_link(
+        store,
+        &params.id,
+        &workspace,
+        started_ms,
+        &outcome,
+        params.agent.as_deref(),
+        params.model.as_deref(),
+    );
+    if outcome.exit_code == 7
+        && let Some(new_hash) = outcome.plan_hash
+    {
+        let updated = store.attach_plan(&params.id, &new_hash, &params.state_root, "planner")?;
+        let rev = updated.plan.as_ref().map(|p| p.revision).unwrap_or(0);
+        let steps = updated.plan.as_ref().map(|p| p.steps.len()).unwrap_or(0);
+        let msg = format!("Drafted plan (revision {rev}, {new_hash}, {steps} steps).");
+        drop(guard);
+        return store
+            .say(
+                &params.id,
+                SayRequest {
+                    text: msg,
+                    from: "planner".to_owned(),
+                },
+            )
+            .map(|item| AskAnswer::new(item, None));
+    }
+
+    let mut msg = format!(
+        "Plan draft failed (exit {}); no plan attached.",
+        outcome.exit_code
+    );
+    if let Some(summary) = outcome.summary.as_deref().filter(|s| !s.trim().is_empty()) {
+        let masked = mask_sensitive_tokens(summary);
+        let clipped: String = masked.chars().take(2000).collect();
+        msg.push(' ');
+        msg.push_str(&clipped);
+    }
     drop(guard);
     store
         .say(
@@ -2948,6 +3090,458 @@ exit 1
             parse_child_json(r#"{"ok":true,"run_id":"not-hex","error":null,"text":"ok"}"#);
         assert_eq!(rid, None);
         assert_eq!(sum.as_deref(), Some("ok"));
+    }
+
+    fn planless_card(
+        dir: &Path,
+        title: &str,
+        summary: &str,
+    ) -> (BoardStore, PathBuf, PathBuf, BoardItem) {
+        let state = dir.join("state");
+        let board_base = state.join("board");
+        let workspace = dir.join("ws");
+        fs::create_dir_all(&workspace).unwrap();
+        ensure_dir(&board_base).unwrap();
+        let store = BoardStore::open(board_base).unwrap();
+        let item = store
+            .add(AddItemRequest {
+                title: title.to_owned(),
+                summary: summary.to_owned(),
+                kind: Kind::Feature,
+                grade: None,
+                lane: Some(Lane::NeedsDecision),
+                source_bot: Some("bot".to_owned()),
+                source_channel: None,
+                source_ref: None,
+                workspace: Some(workspace.clone()),
+                recommendation: None,
+                options: vec![],
+                plan_hash: None,
+                key: None,
+                by: "bot:test".to_owned(),
+                state_root: state.clone(),
+            })
+            .unwrap();
+        (store, state, workspace, item)
+    }
+
+    fn draft_params(id: &str, text: &str, state: &Path) -> AskParams {
+        AskParams {
+            id: id.to_owned(),
+            text: text.to_owned(),
+            revise: false,
+            agent: Some("cursor".to_owned()),
+            model: Some("gpt-test".to_owned()),
+            by: "owner".to_owned(),
+            state_root: state.to_path_buf(),
+            resume: ResumeMode::Native,
+        }
+    }
+
+    fn draft_extra_only() -> AskExtra {
+        AskExtra {
+            draft: true,
+            ..AskExtra::default()
+        }
+    }
+
+    // TC-4720 / FR-4720: a draft ask on a planless card runs the revise child
+    // (`run --graph --json -`) and attaches the exit-7 plan. A non-7 exit
+    // posts the failure message and leaves the plan unset.
+    #[test]
+    fn tc_4720_draft_ask_attaches_plan_with_fake_runner() {
+        let _guard = crate::state_path::test_env_lock();
+        let dir = tempdir().unwrap();
+        let (store, state, workspace, item) =
+            planless_card(dir.path(), "Add feature", "Need details");
+        let (_, hash) = edit_plan_from_json(
+            &workspace,
+            &state,
+            "draft prompt",
+            &sample_plan_json(),
+            None,
+        )
+        .unwrap();
+        let argv_file = dir.path().join("draft_argv.txt");
+        let stdin_file = dir.path().join("draft_stdin.txt");
+        let env_file = dir.path().join("draft_env.txt");
+        let ok_bin = write_fake_runner(
+            dir.path(),
+            "fake-draft-ok.sh",
+            &format!(
+                r#"#!/bin/sh
+printf '%s\n' "$@" > "{argv}"
+cat > "{stdin}"
+printf 'DMUXAI_ROUTING_DEFAULT_AGENT=%s\n' "$DMUXAI_ROUTING_DEFAULT_AGENT" > "{env}"
+printf '{{"ok":false,"exit_code":7,"plan_hash":"{hash}"}}\n'
+exit 7
+"#,
+                argv = argv_file.display(),
+                stdin = stdin_file.display(),
+                env = env_file.display(),
+            ),
+        );
+        unsafe { std::env::set_var("DMUXAI_BOARD_CHILD_BIN", &ok_bin) };
+        let drafted = ask_item_report_with(
+            &store,
+            draft_params(&item.id, "  ", &state),
+            draft_extra_only(),
+        )
+        .unwrap()
+        .item;
+        let argv = fs::read_to_string(&argv_file).unwrap();
+        assert!(argv.contains("run\n"), "{argv}");
+        assert!(argv.contains("--graph\n"), "{argv}");
+        assert!(argv.contains("--json\n"), "{argv}");
+        assert!(!argv.contains("--allow-sensitive"), "{argv}");
+        assert!(!argv.contains("--trust-workspace-config"), "{argv}");
+        assert!(!argv.contains("--approve-plan"), "{argv}");
+        assert!(!argv.contains("--read-only"), "{argv}");
+        assert!(!argv.contains("--conversation"), "{argv}");
+        assert!(!argv.contains("--model"), "{argv}");
+        assert!(!argv.contains("gpt-test"), "{argv}");
+        let env_txt = fs::read_to_string(&env_file).unwrap();
+        assert!(
+            env_txt.contains("DMUXAI_ROUTING_DEFAULT_AGENT=cursor"),
+            "{env_txt}"
+        );
+        let stdin_txt = fs::read_to_string(&stdin_file).unwrap();
+        assert!(stdin_txt.contains("Title: Add feature"), "{stdin_txt}");
+        assert!(stdin_txt.contains("Summary: Need details"), "{stdin_txt}");
+        assert!(
+            stdin_txt.contains("- [owner]: Draft a plan for this card."),
+            "{stdin_txt}"
+        );
+        assert!(
+            stdin_txt.contains("Draft an implementation plan for this card."),
+            "{stdin_txt}"
+        );
+        assert_eq!(drafted.thread[0].from, "owner");
+        assert_eq!(drafted.thread[0].text, "Draft a plan for this card.");
+        let plan = drafted.plan.as_ref().unwrap();
+        assert_eq!(plan.hash, hash);
+        assert!(!plan.steps.is_empty());
+        assert_eq!(
+            drafted.thread.last().unwrap().text,
+            format!(
+                "Drafted plan (revision {}, {hash}, {} steps).",
+                plan.revision,
+                plan.steps.len()
+            )
+        );
+        assert_eq!(drafted.thread.last().unwrap().from, "planner");
+
+        let focused = store
+            .add(AddItemRequest {
+                title: "Focus".to_owned(),
+                summary: String::new(),
+                kind: Kind::Feature,
+                grade: None,
+                lane: Some(Lane::NeedsDecision),
+                source_bot: Some("bot".to_owned()),
+                source_channel: None,
+                source_ref: None,
+                workspace: Some(workspace.clone()),
+                recommendation: None,
+                options: vec![],
+                plan_hash: None,
+                key: None,
+                by: "bot:test".to_owned(),
+                state_root: state.clone(),
+            })
+            .unwrap();
+        let focused = ask_item_report_with(
+            &store,
+            draft_params(&focused.id, "Focus the API", &state),
+            draft_extra_only(),
+        )
+        .unwrap()
+        .item;
+        assert_eq!(focused.thread[0].text, "Focus the API");
+        let focused_stdin = fs::read_to_string(&stdin_file).unwrap();
+        assert!(focused_stdin.contains("Title: Focus"), "{focused_stdin}");
+        assert!(!focused_stdin.contains("Summary:"), "{focused_stdin}");
+        assert!(
+            focused_stdin.contains("- [owner]: Focus the API"),
+            "{focused_stdin}"
+        );
+
+        let fail_bin = write_fake_runner(
+            dir.path(),
+            "fake-draft-fail.sh",
+            "#!/bin/sh\ncat > /dev/null\nprintf '{\"ok\":false,\"exit_code\":2,\"summary\":\"Bearer sk-secret-9999abcd and then a long note\"}\\n'\nexit 2\n",
+        );
+        unsafe { std::env::set_var("DMUXAI_BOARD_CHILD_BIN", &fail_bin) };
+        let failed_item = store
+            .add(AddItemRequest {
+                title: "Fail draft".to_owned(),
+                summary: "x".to_owned(),
+                kind: Kind::Feature,
+                grade: None,
+                lane: Some(Lane::NeedsDecision),
+                source_bot: None,
+                source_channel: None,
+                source_ref: None,
+                workspace: Some(workspace.clone()),
+                recommendation: None,
+                options: vec![],
+                plan_hash: None,
+                key: None,
+                by: "bot:test".to_owned(),
+                state_root: state.clone(),
+            })
+            .unwrap();
+        let failed = ask_item_report_with(
+            &store,
+            draft_params(&failed_item.id, "", &state),
+            draft_extra_only(),
+        )
+        .unwrap()
+        .item;
+        let fail_text = &failed.thread.last().unwrap().text;
+        assert!(
+            fail_text.starts_with("Plan draft failed (exit 2); no plan attached. "),
+            "{fail_text}"
+        );
+        assert!(!fail_text.contains("sk-secret-9999abcd"), "{fail_text}");
+        assert!(fail_text.contains("[REDACTED]"), "{fail_text}");
+        assert!(failed.plan.is_none());
+        assert_eq!(failed.lane, Lane::NeedsDecision);
+
+        let nohash_bin = write_fake_runner(
+            dir.path(),
+            "fake-draft-nohash.sh",
+            "#!/bin/sh\ncat > /dev/null\nprintf '{\"ok\":false,\"exit_code\":7}\\n'\nexit 7\n",
+        );
+        unsafe { std::env::set_var("DMUXAI_BOARD_CHILD_BIN", &nohash_bin) };
+        let nohash_item = store
+            .add(AddItemRequest {
+                title: "No hash".to_owned(),
+                summary: String::new(),
+                kind: Kind::Feature,
+                grade: None,
+                lane: Some(Lane::NeedsDecision),
+                source_bot: None,
+                source_channel: None,
+                source_ref: None,
+                workspace: Some(workspace),
+                recommendation: None,
+                options: vec![],
+                plan_hash: None,
+                key: None,
+                by: "bot:test".to_owned(),
+                state_root: state.clone(),
+            })
+            .unwrap();
+        let nohash = ask_item_report_with(
+            &store,
+            draft_params(&nohash_item.id, "", &state),
+            draft_extra_only(),
+        )
+        .unwrap()
+        .item;
+        assert!(
+            nohash
+                .thread
+                .last()
+                .unwrap()
+                .text
+                .starts_with("Plan draft failed (exit 7); no plan attached."),
+            "{}",
+            nohash.thread.last().unwrap().text
+        );
+        assert!(nohash.plan.is_none());
+        unsafe { std::env::remove_var("DMUXAI_BOARD_CHILD_BIN") };
+    }
+
+    // TC-4721 / FR-4721: draft is refused, with no thread write and no child,
+    // when a plan exists, when combined with edit/file/revise, or while a run
+    // or ask is in progress.
+    #[test]
+    fn tc_4721_draft_refused_when_plan_exists_or_combined_or_run_active() {
+        let _guard = crate::state_path::test_env_lock();
+        let dir = tempdir().unwrap();
+        let (store, state, workspace, item) = planless_card(dir.path(), "Refuse", "Still none");
+        let marker = dir.path().join("child-started");
+        let bin = write_fake_runner(
+            dir.path(),
+            "fake-draft-should-not-run.sh",
+            &format!("#!/bin/sh\ntouch \"{}\"\nexit 1\n", marker.display()),
+        );
+        unsafe { std::env::set_var("DMUXAI_BOARD_CHILD_BIN", &bin) };
+        fs::write(workspace.join("notes.md"), "# Notes\n").unwrap();
+
+        let before = store.get(&item.id).unwrap();
+        for (label, extra, revise) in [
+            (
+                "edit",
+                AskExtra {
+                    draft: true,
+                    edit: true,
+                    ..AskExtra::default()
+                },
+                false,
+            ),
+            (
+                "file",
+                AskExtra {
+                    draft: true,
+                    file: Some("notes.md".to_owned()),
+                    ..AskExtra::default()
+                },
+                false,
+            ),
+            ("revise", draft_extra_only(), true),
+        ] {
+            let mut params = draft_params(&item.id, "hello", &state);
+            params.revise = revise;
+            let err = ask_item_report_with(&store, params, extra).unwrap_err();
+            assert!(
+                matches!(err, BoardError::Usage(ref m) if m == "draft cannot be used with edit, file or revise"),
+                "{label}: {err}"
+            );
+        }
+        let after_combo = store.get(&item.id).unwrap();
+        assert_eq!(after_combo.thread.len(), before.thread.len());
+        assert!(after_combo.plan.is_none());
+        assert_eq!(after_combo.lane, Lane::NeedsDecision);
+        assert!(!marker.exists(), "refused draft must not spawn a child");
+
+        {
+            let _run = BoardLockGuard::acquire(store.base(), "runs", &item.id, "busy").unwrap();
+            let err = ask_item_report_with(
+                &store,
+                draft_params(&item.id, "", &state),
+                draft_extra_only(),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, BoardError::Conflict(ref m) if m == "cannot draft a plan while a run is in progress for this item"),
+                "{err}"
+            );
+        }
+        {
+            let _ask = BoardLockGuard::acquire(
+                store.base(),
+                "asks",
+                &item.id,
+                "an ask is already running for this item",
+            )
+            .unwrap();
+            let err = ask_item_report_with(
+                &store,
+                draft_params(&item.id, "", &state),
+                draft_extra_only(),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, BoardError::Conflict(ref m) if m == "an ask is already running for this item"),
+                "{err}"
+            );
+        }
+        assert!(!marker.exists());
+        assert!(store.get(&item.id).unwrap().thread.is_empty());
+
+        let running = store
+            .move_lane(&item.id, Lane::InProgress, "owner", None)
+            .unwrap();
+        let err = ask_item_report_with(
+            &store,
+            draft_params(&running.id, "", &state),
+            draft_extra_only(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, BoardError::Conflict(ref m) if m == "cannot draft a plan while a run is in progress for this item"),
+            "{err}"
+        );
+        let still = store.get(&item.id).unwrap();
+        assert_eq!(still.lane, Lane::InProgress);
+        assert!(still.plan.is_none());
+        assert!(still.thread.is_empty());
+
+        let planned = store
+            .add(AddItemRequest {
+                title: "Has plan".to_owned(),
+                summary: String::new(),
+                kind: Kind::Feature,
+                grade: None,
+                lane: Some(Lane::NeedsDecision),
+                source_bot: None,
+                source_channel: None,
+                source_ref: None,
+                workspace: Some(workspace.clone()),
+                recommendation: None,
+                options: vec![],
+                plan_hash: None,
+                key: None,
+                by: "bot:test".to_owned(),
+                state_root: state.clone(),
+            })
+            .unwrap();
+        let (_, hash) =
+            edit_plan_from_json(&workspace, &state, "already", &sample_plan_json(), None).unwrap();
+        store
+            .attach_plan(&planned.id, &hash, &state, "bot:test")
+            .unwrap();
+        let err = ask_item_report_with(
+            &store,
+            draft_params(&planned.id, "", &state),
+            draft_extra_only(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, BoardError::Usage(ref m) if m == "cannot draft a plan for an item that already has one"),
+            "{err}"
+        );
+        let unchanged = store.get(&planned.id).unwrap();
+        assert_eq!(unchanged.plan.as_ref().unwrap().hash, hash);
+        assert!(unchanged.thread.is_empty());
+        assert!(!marker.exists());
+        unsafe { std::env::remove_var("DMUXAI_BOARD_CHILD_BIN") };
+    }
+
+    // TC-4725 / FR-4725: a successful draft does not record a decision, move
+    // the lane, or start a run.
+    #[test]
+    fn tc_4725_draft_does_not_record_decision_or_move_lane() {
+        let _guard = crate::state_path::test_env_lock();
+        let dir = tempdir().unwrap();
+        let (store, state, workspace, item) = planless_card(dir.path(), "Stay put", "No decision");
+        assert_eq!(item.lane, Lane::NeedsDecision);
+        assert!(item.decision.is_none());
+        let (_, hash) =
+            edit_plan_from_json(&workspace, &state, "stay", &sample_plan_json(), None).unwrap();
+        let bin = write_fake_runner(
+            dir.path(),
+            "fake-draft-stay.sh",
+            &format!(
+                "#!/bin/sh\ncat > /dev/null\nprintf '{{\"ok\":false,\"exit_code\":7,\"plan_hash\":\"{hash}\"}}\\n'\nexit 7\n"
+            ),
+        );
+        unsafe { std::env::set_var("DMUXAI_BOARD_CHILD_BIN", &bin) };
+        let drafted = ask_item_report_with(
+            &store,
+            draft_params(&item.id, "", &state),
+            draft_extra_only(),
+        )
+        .unwrap()
+        .item;
+        unsafe { std::env::remove_var("DMUXAI_BOARD_CHILD_BIN") };
+        assert_eq!(drafted.lane, Lane::NeedsDecision);
+        assert!(drafted.decision.is_none());
+        assert!(drafted.checked.is_none());
+        assert!(drafted.run_ids.is_empty());
+        assert_eq!(drafted.plan.as_ref().unwrap().hash, hash);
+        let kinds: Vec<String> = store
+            .list_events(0)
+            .unwrap()
+            .into_iter()
+            .filter(|event| event.item_id == item.id)
+            .map(|event| event.kind)
+            .collect();
+        assert!(!kinds.iter().any(|kind| kind == "decision"), "{kinds:?}");
+        assert!(!kinds.iter().any(|kind| kind == "run_started"), "{kinds:?}");
     }
 
     #[test]
@@ -5405,6 +5999,7 @@ exit 0
             file: file.map(str::to_owned),
             edit: true,
             home: None,
+            draft: false,
         }
     }
 

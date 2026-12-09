@@ -690,6 +690,7 @@ pub fn all_api_get_routes() -> Vec<&'static str> {
         "/api/docs/diff",
         "/api/docs/render",
         "/api/docs/changes",
+        "/api/docs/changes/patch",
         "/api/events",
         "/api/events/log",
         "/api/runs",

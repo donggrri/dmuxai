@@ -6,13 +6,13 @@
 //!   For files smaller than 256 KiB, `content_fingerprint` is an FNV-1a hash of the first 4 KiB;
 //!   larger files use `0` for the fingerprint slot.
 //! - `#[serde(rename_all="snake_case")] pub enum ChangeKind { Created, Modified, Deleted }`
-//! - `pub struct FileChange { pub path: String, pub change: ChangeKind }`
+//! - `pub struct FileChange { pub path: String, pub change: ChangeKind, pub insertions: Option<u32>,
+//!    pub deletions: Option<u32>, pub binary: bool }` (counts omitted when unknown, FR-4801)
 //! - `pub fn diff_scans(before: &WorkspaceScan, after: &WorkspaceScan, max: usize) -> (Vec<FileChange>, bool)`
-//! - `pub struct TurnChanges { pub id: String, pub agent: String, pub graph_id: Option<String>,
-//!    pub node_id: Option<String>, pub started_ms: u64, pub finished_ms: u64,
-//!    pub files: Vec<FileChange>, pub truncated: bool, pub output_tail: Vec<String>, pub links: Vec<String> }`
-//! - `#[derive(Clone, Default)] pub struct ChangeLog(Arc<Mutex<VecDeque<TurnChanges>>>)` with
-//!   `push(TurnChanges)` (keep newest 50), `list(node: Option<&str>) -> Vec<TurnChanges>` newest first.
+//! - `pub struct TurnChanges` gains optional `insertions`, `deletions`, `patch_truncated` (FR-4801).
+//!   The masked patch is not serialized; `ChangeLog` keeps it beside the turn and drops it on eviction.
+//! - `#[derive(Clone, Default)] pub struct ChangeLog` with `push` (keep newest 50),
+//!   `list(node) -> Vec<TurnChanges>` newest first, and `patch_for(turn, path)`.
 //! - `pub fn output_tail(text: &str) -> Vec<String>` last 40 lines, each <= 500 chars on a char boundary.
 
 use std::collections::{HashMap, VecDeque};
@@ -135,11 +135,36 @@ pub enum ChangeKind {
     Deleted,
 }
 
-/// One changed file in a turn (FR-748).
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// One changed file in a turn (FR-748, FR-4801).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct FileChange {
     pub path: String,
     pub change: ChangeKind,
+    /// Lines added by this turn's git diff. Omitted when the turn diff has no count for the path.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub insertions: Option<u32>,
+    /// Lines removed by this turn's git diff. Omitted when the turn diff has no count for the path.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deletions: Option<u32>,
+    /// Git reported the path as binary. Omitted when false.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub binary: bool,
+}
+
+impl FileChange {
+    pub(crate) fn from_scan(path: String, change: ChangeKind) -> Self {
+        Self {
+            path,
+            change,
+            insertions: None,
+            deletions: None,
+            binary: false,
+        }
+    }
 }
 
 /// Diffs two scans, sorted by path and capped at `max` (FR-748, NFR-752).
@@ -151,23 +176,16 @@ pub fn diff_scans(
     let mut changes = Vec::new();
     for (path, current) in &after.files {
         match before.files.get(path) {
-            None => changes.push(FileChange {
-                path: path.clone(),
-                change: ChangeKind::Created,
-            }),
-            Some(previous) if previous != current => changes.push(FileChange {
-                path: path.clone(),
-                change: ChangeKind::Modified,
-            }),
+            None => changes.push(FileChange::from_scan(path.clone(), ChangeKind::Created)),
+            Some(previous) if previous != current => {
+                changes.push(FileChange::from_scan(path.clone(), ChangeKind::Modified))
+            }
             Some(_) => {}
         }
     }
     for path in before.files.keys() {
         if !after.files.contains_key(path) {
-            changes.push(FileChange {
-                path: path.clone(),
-                change: ChangeKind::Deleted,
-            });
+            changes.push(FileChange::from_scan(path.clone(), ChangeKind::Deleted));
         }
     }
     changes.sort_by(|a, b| a.path.cmp(&b.path));
@@ -198,36 +216,117 @@ pub struct TurnChanges {
     /// again (SPEC-dashboard-fullwidth FR-1209).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message_id: Option<String>,
+    /// Sum of `insertions` over listed files that the turn diff matched (FR-4801).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub insertions: Option<u32>,
+    /// Sum of `deletions` over listed files that the turn diff matched (FR-4801).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deletions: Option<u32>,
+    /// The stored patch was cut at 256 KiB (FR-4802). Omitted when no turn diff was captured.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub patch_truncated: Option<bool>,
+    /// Masked unified diff for this turn. Not part of `/api/docs/changes` (FR-4802).
+    #[serde(skip)]
+    pub patch: String,
 }
 
-/// In-memory turn history shared with the web API (FR-748).
+/// One file's slice of a stored turn patch (FR-4803).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnFilePatch {
+    pub path: String,
+    pub patch: String,
+    pub truncated: bool,
+    pub binary: bool,
+}
+
+#[derive(Default)]
+struct ChangeLogStore {
+    turns: VecDeque<TurnChanges>,
+    patches: HashMap<String, String>,
+}
+
+/// In-memory turn history shared with the web API (FR-748, FR-4802).
 #[derive(Clone, Default)]
-pub struct ChangeLog(Arc<Mutex<VecDeque<TurnChanges>>>);
+pub struct ChangeLog(Arc<Mutex<ChangeLogStore>>);
 
 impl ChangeLog {
     /// Appends a turn, keeping only the newest [`MAX_TURNS`] records.
-    pub fn push(&self, turn: TurnChanges) {
+    /// A non-empty `turn.patch` is stored beside the record and dropped with it.
+    pub fn push(&self, mut turn: TurnChanges) {
+        let patch = std::mem::take(&mut turn.patch);
         let mut log = self
             .0
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        log.push_back(turn);
-        while log.len() > MAX_TURNS {
-            log.pop_front();
+        let id = turn.id.clone();
+        if patch.is_empty() {
+            log.patches.remove(&id);
+        } else {
+            log.patches.insert(id, patch);
+        }
+        log.turns.push_back(turn);
+        while log.turns.len() > MAX_TURNS {
+            if let Some(old) = log.turns.pop_front() {
+                log.patches.remove(&old.id);
+            }
         }
     }
 
     /// The turns newest-first, optionally filtered to one graph node.
+    /// The stored patch text is not cloned onto the returned records.
     pub fn list(&self, node: Option<&str>) -> Vec<TurnChanges> {
         let log = self
             .0
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        log.iter()
+        log.turns
+            .iter()
             .rev()
             .filter(|turn| node.is_none_or(|node| turn.node_id.as_deref() == Some(node)))
             .cloned()
             .collect()
+    }
+
+    /// One file's section of the turn patch (FR-4803).
+    ///
+    /// `None` when the turn is unknown or `path` is not in that turn's file list.
+    /// A binary file returns an empty patch. A file whose header fell past the
+    /// cap returns an empty patch with `truncated: true`.
+    pub fn patch_for(&self, turn_id: &str, path: &str) -> Option<TurnFilePatch> {
+        let log = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let turn = log.turns.iter().find(|turn| turn.id == turn_id)?;
+        let file = turn.files.iter().find(|file| file.path == path)?;
+        if file.binary {
+            return Some(TurnFilePatch {
+                path: path.to_owned(),
+                patch: String::new(),
+                truncated: false,
+                binary: true,
+            });
+        }
+        let stored = log.patches.get(turn_id).map(String::as_str).unwrap_or("");
+        let turn_truncated = turn.patch_truncated.unwrap_or(false);
+        match crate::run_diff::patch_file_section(stored, path) {
+            Some(section) => {
+                let truncated =
+                    turn_truncated && crate::run_diff::patch_section_is_tail(stored, &section);
+                Some(TurnFilePatch {
+                    path: path.to_owned(),
+                    patch: section,
+                    truncated,
+                    binary: false,
+                })
+            }
+            None => Some(TurnFilePatch {
+                path: path.to_owned(),
+                patch: String::new(),
+                truncated: turn_truncated,
+                binary: false,
+            }),
+        }
     }
 }
 
@@ -259,6 +358,10 @@ mod tests {
             output_tail: Vec::new(),
             links: Vec::new(),
             message_id: None,
+            insertions: None,
+            deletions: None,
+            patch_truncated: None,
+            patch: String::new(),
         }
     }
 
@@ -355,6 +458,49 @@ mod tests {
         assert_eq!(node_a.last().unwrap().id, "10");
 
         assert!(log.list(Some("missing")).is_empty());
+
+        // FR-4802: a patch stored on an evicted turn is dropped with the record.
+        let patched = ChangeLog::default();
+        for index in 0..60usize {
+            let mut item = turn(index, None);
+            item.patch = format!("patch-{index}");
+            patched.push(item);
+        }
+        let store = patched
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert_eq!(store.patches.len(), MAX_TURNS);
+        assert!(!store.patches.contains_key("0"));
+        assert!(store.patches.contains_key("59"));
+        drop(store);
+    }
+
+    // FR-4801 / FR-4803: a C-quoted `diff --git` header still slices to the scan path.
+    #[test]
+    fn patch_for_decodes_octal_quoted_header() {
+        let log = ChangeLog::default();
+        let mut item = turn(1, None);
+        item.files.push(FileChange::from_scan(
+            "docs/한글.md".to_owned(),
+            ChangeKind::Modified,
+        ));
+        item.patch =
+            r#"diff --git "a/docs/\355\225\234\352\270\200.md" "b/docs/\355\225\234\352\270\200.md"
+--- "a/docs/\355\225\234\352\270\200.md"
++++ "b/docs/\355\225\234\352\270\200.md"
+@@ -1 +1,2 @@
+ 가
++나
+"#
+            .to_owned();
+        item.patch_truncated = Some(false);
+        log.push(item);
+        let slice = log.patch_for("1", "docs/한글.md").expect("slice");
+        assert!(!slice.patch.is_empty());
+        assert!(slice.patch.contains("+나"), "{}", slice.patch);
+        assert!(!slice.truncated);
+        assert!(!slice.binary);
     }
 
     #[test]

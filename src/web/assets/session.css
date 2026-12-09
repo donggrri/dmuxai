@@ -77,6 +77,22 @@
 .msg-doc-card-path { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 .msg-doc-card-more { color: var(--faint); font-size: .75rem; }
 .msg-doc-card-open { grid-column: 2; grid-row: 1 / span 2; }
+/* FR-4804 / UX-4800: GitHub-style turn diff on the chat document card. */
+.msg-doc-card-summary { display: flex; gap: .35rem; align-items: baseline; margin: 0 0 .15rem; color: var(--muted); font-size: .8rem; }
+.msg-doc-card-file-line { display: flex; align-items: center; gap: .35rem; min-width: 0; }
+.msg-doc-card-file-line > .msg-doc-card-file-btn { flex: 1 1 auto; width: auto; }
+.msg-doc-card-diff-toggle { flex: none; border: 0; background: none; color: var(--muted); font: inherit; cursor: pointer; padding: 0 .15rem; }
+.msg-doc-card .msg-diff-add { color: var(--ok); font-weight: 600; }
+.msg-doc-card .msg-diff-del { color: var(--err); font-weight: 600; }
+.msg-doc-card .msg-diff-bin { color: var(--muted); font-style: italic; }
+.msg-turn-diff { box-sizing: border-box; max-width: 100%; max-height: 400px; margin: .2rem 0 .35rem; padding: .35rem .5rem; overflow-x: auto; overflow-y: auto; white-space: pre; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: .75rem; line-height: 1.45; background: var(--bg); border: 1px solid var(--line); border-radius: .4rem; }
+.msg-turn-diff span { display: block; white-space: pre; }
+.msg-turn-diff .msg-diff-add { color: var(--ok); font-weight: 400; background: color-mix(in srgb, var(--ok) 18%, transparent); }
+.msg-turn-diff .msg-diff-del { color: var(--err); font-weight: 400; background: color-mix(in srgb, var(--err) 18%, transparent); }
+.msg-turn-diff .msg-diff-hunk,
+.msg-turn-diff .msg-diff-meta { color: var(--muted); font-weight: 400; background: none; }
+.msg-doc-card-diff-note, .msg-doc-card-diff-error { margin: .15rem 0 .3rem; font-size: .75rem; color: var(--muted); }
+.msg-doc-card-diff-error { color: var(--err); }
 .session-subtitle { font-size: .85rem; margin: 0 0 .4rem; color: var(--muted); }
 .session .btn-small { padding: .1rem .45rem; font-size: .75rem; }
 .session-notice { flex: none; box-sizing: border-box; width: 100%; max-width: var(--chat-col); margin: .4rem auto 0; padding: 0 1rem; font-size: .85rem; color: var(--muted); }

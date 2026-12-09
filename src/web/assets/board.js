@@ -52,6 +52,12 @@ var BOARD_ASK_FAILED_RE = /ask failed|error:/i;
 var BOARD_ASK_QUOTA_HINT = 'Agent unavailable (quota or login). Pick another agent and send again.';
 var boardAskRunners = null;
 var boardAskRunnersFetched = false;
+var boardRequestFlight = 0;
+var boardRequestInFlightId = null;
+var boardRequestHeldDraft = {};
+var boardInterviewMovedDraft = {};
+var boardRequestFlightNotice = {};
+var boardInterviewEpoch = 0;
 var BOARD_SPEC_VERDICT_LABELS = {
   approved: 'Spec approved',
   changes_requested: 'Changes requested',
@@ -310,8 +316,29 @@ function boardRenderInterview(drawer, item) {
   notice.hidden = true;
   section.appendChild(notice);
   drawer.appendChild(section);
+  var itemId = item && item.id ? item.id : '';
+  var epoch = ++boardInterviewEpoch;
+  /* FR-4730: a late interview response must not paint another card or
+     rewrite that card's draft. */
+  function interviewStillCurrent() {
+    if (epoch !== boardInterviewEpoch) { return false; }
+    if (!section.isConnected) { return false; }
+    if (boardSelectedId !== itemId) { return false; }
+    var open = boardSelectedItem;
+    if (open && open.id === itemId) {
+      var planningNow = open.planning;
+      var openInterview = planningNow && planningNow.interview_id ? String(planningNow.interview_id) : '';
+      if (openInterview !== id) { return false; }
+    }
+    return true;
+  }
   function say(text) { notice.textContent = text; notice.hidden = false; }
   function render(record) {
+    if (!interviewStillCurrent()) { return; }
+    var previousAnswer = section.querySelector('#board-interview-answer');
+    if (previousAnswer && itemId) {
+      boardRememberInterviewAnswer(itemId, previousAnswer.value);
+    }
     body.textContent = '';
     var nextEnum = window.DMUXAI_INTERVIEW_NEXT || {
       ANSWERS: 'answers', CONFIRM: 'confirm', WRITE_DOCS: 'write_docs', DONE: 'done', CANCELLED: 'cancelled'
@@ -347,6 +374,10 @@ function boardRenderInterview(drawer, item) {
       ta.rows = 2;
       ta.placeholder = '1 yes, 2 the second option, 3 no, because \u2026';
       ta.setAttribute('aria-label', 'Interview answers');
+      boardApplyInterviewAnswerDraft(ta, item);
+      ta.addEventListener('input', function () {
+        if (itemId) { boardRememberInterviewAnswer(itemId, ta.value); }
+      });
       body.appendChild(ta);
     }
     var actions = boardEl('div', 'board-spec-review-actions');
@@ -377,10 +408,33 @@ function boardRenderInterview(drawer, item) {
         }
         boardFetchJson('POST', '/api/interviews/' + encodeURIComponent(id) + '/' + action, payload, true)
           .then(function (updated) {
+            /* FR-4730: a moved-on drawer must not change that other item's
+               draft, and the generation token blocks DOM writes from this
+               callback. FR-4731: a successful answer for the interview still
+               on screen clears the held draft even when a same-card
+               re-render bumped the token. Blank those boxes so the next
+               render cannot copy the submitted text back. Accept-all,
+               wrap-up, and cancel do not clear a held draft. */
+            var openItem = boardSelectedItem;
+            var sameItem = !!(itemId && boardSelectedId === itemId && openItem && String(openItem.id) === String(itemId));
+            var openInterview = sameItem && openItem.planning && openItem.planning.interview_id
+              ? String(openItem.planning.interview_id) : '';
+            var sameInterview = sameItem && (!openInterview || openInterview === id);
+            if (action === 'answer' && payload.text && sameInterview) {
+              delete boardRequestHeldDraft[itemId];
+              delete boardInterviewMovedDraft[itemId];
+              var sections = document.querySelectorAll('#board-interview');
+              for (var si = 0; si < sections.length; si++) {
+                var box = sections[si].querySelector('#board-interview-answer');
+                if (box) { box.value = ''; }
+              }
+            }
+            if (!interviewStillCurrent()) { return; }
             if (updated) { render(updated); }
             say(action === 'cancel' ? 'Interview cancelled.' : 'Saved. Continue planning with: dmuxai interview continue ' + id);
           })
           .catch(function (err) {
+            if (!interviewStillCurrent()) { return; }
             say(err && err.status === 403 ? 'Refused (403): answer with a click in the dashboard.'
               : (err && err.message) || 'Interview answer failed');
           });
@@ -391,8 +445,12 @@ function boardRenderInterview(drawer, item) {
     if (record.hint) { body.appendChild(boardEl('p', 'board-interview-hint', 'Next: ' + record.hint)); }
   }
   boardFetchJson('GET', '/api/interviews/' + encodeURIComponent(id))
-    .then(function (record) { if (record) { render(record); } })
+    .then(function (record) {
+      if (!record || !interviewStillCurrent()) { return; }
+      render(record);
+    })
     .catch(function () {
+      if (!interviewStillCurrent()) { return; }
       body.textContent = 'Open the interview with: dmuxai interview show ' + id;
     });
 }
@@ -1204,6 +1262,9 @@ function boardCloseDrawer() {
   boardSelectedId = null;
   boardSelectedItem = null;
   boardPlanConflictId = null;
+  boardRequestFlight += 1;
+  boardRequestInFlightId = null;
+  boardRequestFlightNotice = {};
   boardAskRunnersFetched = false;
   boardAskRunners = null;
   if (focusTarget && focusTarget.isConnected && typeof focusTarget.focus === 'function') {
@@ -1325,9 +1386,56 @@ function boardSessionMdPath(link, rel) {
   return ws.replace(/[\\/]+$/, '') + '/' + rel;
 }
 
+/* FR-4726: the header Open in Chat button has no work-session error node.
+   A missing errEl must not throw; the drawer status line or a note beside
+   the button carries the message instead. */
+function boardShowSessionChatError(errEl, message) {
+  var text = message || '';
+  if (errEl) {
+    errEl.textContent = text;
+    return;
+  }
+  var busy = document.getElementById('board-ask-busy');
+  if (busy) {
+    if (!text) {
+      if (busy.getAttribute('data-open-chat-error') === '1') {
+        busy.textContent = '';
+        busy.hidden = true;
+        busy.classList.remove('board-ask-error');
+        busy.removeAttribute('data-open-chat-error');
+      }
+      return;
+    }
+    busy.hidden = false;
+    busy.classList.add('board-ask-error');
+    busy.setAttribute('data-open-chat-error', '1');
+    busy.textContent = text;
+    return;
+  }
+  var note = document.getElementById('board-drawer-open-chat-error');
+  if (!text) {
+    if (note) {
+      note.textContent = '';
+      note.hidden = true;
+    }
+    return;
+  }
+  var btn = document.getElementById('board-drawer-open-chat');
+  if (!note && btn && btn.parentNode) {
+    note = boardEl('span', 'board-open-chat-error', '');
+    note.id = 'board-drawer-open-chat-error';
+    note.setAttribute('role', 'status');
+    btn.insertAdjacentElement('afterend', note);
+  }
+  if (note) {
+    note.hidden = false;
+    note.textContent = text;
+  }
+}
+
 function boardOpenSessionChat(link, errEl) {
-  if (!boardLaunchAllowed || !link.conversation_id) { return; }
-  errEl.textContent = '';
+  if (!boardLaunchAllowed || !link || !link.conversation_id) { return; }
+  boardShowSessionChatError(errEl, '');
   var conversation = String(link.conversation_id);
   var workspace = String(link.workspace_path || '');
   boardFetchJson('GET', '/api/workspace').then(function (info) {
@@ -1351,7 +1459,7 @@ function boardOpenSessionChat(link, errEl) {
       }
     });
   }).catch(function (err) {
-    errEl.textContent = (err && err.message) || 'Could not open the conversation.';
+    boardShowSessionChatError(errEl, (err && err.message) || 'Could not open the conversation.');
   });
 }
 
@@ -1453,6 +1561,302 @@ function boardRenderWorkSession(drawer, item) {
   drawer.appendChild(section);
 }
 
+function boardDrawerMenuOpen() {
+  var more = document.getElementById('board-drawer-more');
+  return !!(more && more.getAttribute('aria-expanded') === 'true');
+}
+
+function boardPlaceDrawerMenu() {
+  var menu = document.getElementById('board-drawer-menu');
+  var more = document.getElementById('board-drawer-more');
+  if (!menu || !more) { return; }
+  var rect = more.getBoundingClientRect();
+  var width = Math.max(220, Math.round(rect.width));
+  var left = Math.round(rect.left);
+  if (left + width > window.innerWidth - 8) {
+    left = Math.max(8, window.innerWidth - 8 - width);
+  }
+  menu.style.inset = 'auto';
+  menu.style.position = 'fixed';
+  menu.style.margin = '0';
+  menu.style.width = width + 'px';
+  menu.style.left = left + 'px';
+  menu.style.top = Math.round(rect.bottom + 4) + 'px';
+  menu.style.zIndex = '40';
+  var menuRect = menu.getBoundingClientRect();
+  if (menuRect.bottom > window.innerHeight - 8) {
+    var flipped = Math.round(rect.top - menuRect.height - 4);
+    if (flipped < 8) { flipped = 8; }
+    menu.style.top = flipped + 'px';
+  }
+}
+
+function boardCloseDrawerMenu() {
+  var menu = document.getElementById('board-drawer-menu');
+  var more = document.getElementById('board-drawer-more');
+  if (menu && typeof menu.hidePopover === 'function' && menu.matches && menu.matches(':popover-open')) {
+    try { menu.hidePopover(); } catch (err) { /* ignore */ }
+  }
+  if (menu) {
+    menu.hidden = true;
+    menu.style.display = '';
+  }
+  if (more) { more.setAttribute('aria-expanded', 'false'); }
+}
+
+function boardOpenDrawerMenu() {
+  var menu = document.getElementById('board-drawer-menu');
+  var more = document.getElementById('board-drawer-more');
+  if (!menu || !more) { return; }
+  menu.hidden = false;
+  if (typeof menu.showPopover === 'function') {
+    try {
+      if (!(menu.matches && menu.matches(':popover-open'))) { menu.showPopover(); }
+    } catch (err) { /* stay in place when popover is unavailable */ }
+  }
+  menu.style.display = 'flex';
+  boardPlaceDrawerMenu();
+  more.setAttribute('aria-expanded', 'true');
+}
+
+function boardToggleDrawerMenu() {
+  if (boardDrawerMenuOpen()) { boardCloseDrawerMenu(); }
+  else { boardOpenDrawerMenu(); }
+}
+
+function boardRemoveRequestBox() {
+  var box = document.getElementById('board-request-box');
+  if (box && box.parentNode) { box.parentNode.removeChild(box); }
+}
+
+function boardDismissRequestBox() {
+  boardRequestFlight += 1;
+  boardRequestInFlightId = null;
+  boardRemoveRequestBox();
+}
+
+function boardShowRequestNotice(message) {
+  var notice = document.getElementById('board-request-notice');
+  if (!notice) { return; }
+  notice.textContent = message ? String(message) : '';
+  notice.hidden = !message;
+}
+
+function boardBuildRequestBox(item, text, noticeText, sendDisabled) {
+  var box = boardEl('div', 'board-request-box');
+  box.id = 'board-request-box';
+  var area = document.createElement('textarea');
+  area.id = 'board-request-text';
+  area.className = 'board-spec-feedback board-request-feedback';
+  area.rows = 3;
+  area.placeholder = '무엇을 바꿀지 적어줘 (Request changes)';
+  area.setAttribute('aria-label', 'Change request');
+  area.value = text || '';
+  area.addEventListener('input', function () { boardShowRequestNotice(''); });
+  box.appendChild(area);
+  var actions = boardEl('div', 'board-request-actions');
+  var send = boardEl('button', 'btn btn-small btn-primary', '요청 보내기');
+  send.type = 'button';
+  send.id = 'board-request-send';
+  send.disabled = !!sendDisabled;
+  send.addEventListener('click', function () { boardSubmitRequestChanges(item); });
+  actions.appendChild(send);
+  var cancel = boardEl('button', 'btn btn-small', '취소');
+  cancel.type = 'button';
+  cancel.id = 'board-request-cancel';
+  cancel.addEventListener('click', function () { boardDismissRequestBox(); });
+  actions.appendChild(cancel);
+  box.appendChild(actions);
+  var notice = boardEl('p', '', noticeText || '');
+  notice.id = 'board-request-notice';
+  notice.setAttribute('role', 'status');
+  notice.setAttribute('aria-live', 'polite');
+  notice.hidden = !noticeText;
+  box.appendChild(notice);
+  return box;
+}
+
+function boardSubmitRequestChanges(item) {
+  var area = document.getElementById('board-request-text');
+  var raw = area && area.value ? area.value : '';
+  var text = raw.trim();
+  if (!text) {
+    boardShowRequestNotice('변경 요청 내용을 적어줘.');
+    return;
+  }
+  var send = document.getElementById('board-request-send');
+  if (send) { send.disabled = true; }
+  var flight = ++boardRequestFlight;
+  boardRequestInFlightId = item.id;
+  boardDecide(item.id, 'request_changes', { text: text }).then(function () {
+    if (flight !== boardRequestFlight) { return; }
+    boardRequestInFlightId = null;
+    boardClearRequestFlightNotice(item.id);
+    boardRemoveRequestBox();
+  }).catch(function (err) {
+    if (flight !== boardRequestFlight) { return; }
+    boardRequestInFlightId = null;
+    var message = (err && err.message) ? err.message : 'Request failed';
+    var notice = document.getElementById('board-request-notice');
+    if (notice) {
+      var btn = document.getElementById('board-request-send');
+      if (btn) { btn.disabled = false; }
+      boardShowRequestNotice(message);
+      return;
+    }
+    /* FR-4732: the box is already gone, so the drawer status line keeps the error. */
+    if (boardSelectedId === item.id) {
+      boardRequestFlightNotice[item.id] = message;
+      boardApplyRequestFlightNotice(item.id);
+    }
+  });
+}
+
+function boardClearRequestFlightNotice(itemId) {
+  var message = boardRequestFlightNotice[itemId];
+  if (!message) { return; }
+  delete boardRequestFlightNotice[itemId];
+  if (boardSelectedId !== itemId) { return; }
+  var busy = document.getElementById('board-ask-busy');
+  if (busy && busy.textContent === message) {
+    busy.textContent = '';
+    busy.hidden = true;
+    busy.classList.remove('board-ask-error');
+  }
+}
+
+function boardApplyRequestFlightNotice(itemId) {
+  var message = boardRequestFlightNotice[itemId];
+  if (!message || boardSelectedId !== itemId) { return; }
+  var busy = document.getElementById('board-ask-busy');
+  if (!busy || busy.textContent === 'Asking planner\u2026') { return; }
+  busy.hidden = false;
+  busy.classList.add('board-ask-error');
+  busy.textContent = message;
+}
+
+/* FR-4729: the only pending-question rule. (a) grill interview is open.
+   (b) the latest thread entry is from the planner or a bot, so the owner
+   has not replied yet. */
+function boardPendingAnswerId(item) {
+  if (!item) { return ''; }
+  var planning = item.planning;
+  if (planning && planning.state === 'interviewing' && planning.interview_id) {
+    return 'board-interview-answer';
+  }
+  if (!Array.isArray(item.thread) || item.thread.length === 0) { return ''; }
+  var last = item.thread[item.thread.length - 1];
+  var from = last && typeof last.from === 'string' ? last.from : '';
+  if (from === 'planner' || from.indexOf('bot:') === 0) {
+    return 'board-chat-input';
+  }
+  return '';
+}
+
+function boardItemHasPendingQuestion(item) {
+  return boardPendingAnswerId(item) !== '';
+}
+
+function boardRememberInterviewAnswer(id, value) {
+  if (!id) { return; }
+  if (value) {
+    boardInterviewMovedDraft[id] = value;
+    boardRequestHeldDraft[id] = value;
+  } else {
+    delete boardInterviewMovedDraft[id];
+    delete boardRequestHeldDraft[id];
+  }
+}
+
+function boardApplyInterviewAnswerDraft(ta, item) {
+  if (!ta || ta.value !== '' || !item || !item.id) { return; }
+  if (boardInterviewMovedDraft[item.id]) {
+    ta.value = boardInterviewMovedDraft[item.id];
+    return;
+  }
+  if (boardRequestHeldDraft[item.id]) {
+    ta.value = boardRequestHeldDraft[item.id];
+    boardInterviewMovedDraft[item.id] = ta.value;
+  }
+}
+
+function boardParkRequestDraft(item, requestText, chatDraft) {
+  if (!item || !item.id || requestText === '') { return chatDraft; }
+  var answerId = boardPendingAnswerId(item);
+  var answer = null;
+  if (answerId === 'board-interview-answer') {
+    var section = document.getElementById('board-interview');
+    answer = section ? section.querySelector('#board-interview-answer') : null;
+  } else if (answerId) {
+    answer = document.getElementById(answerId);
+  }
+  if (answer && answer.value === '') {
+    if (answerId === 'board-interview-answer') {
+      answer.value = requestText;
+      boardInterviewMovedDraft[item.id] = requestText;
+      boardRequestHeldDraft[item.id] = requestText;
+      return chatDraft;
+    }
+    delete boardRequestHeldDraft[item.id];
+    return requestText;
+  }
+  boardRequestHeldDraft[item.id] = requestText;
+  return chatDraft;
+}
+
+function boardOpenRequestBox(item, anchor) {
+  if (boardItemHasPendingQuestion(item)) {
+    boardCloseDrawerMenu();
+    return;
+  }
+  boardCloseDrawerMenu();
+  var area = document.getElementById('board-request-text');
+  if (area) {
+    try { area.focus(); } catch (err) { /* ignore */ }
+    return;
+  }
+  if (!anchor) { return; }
+  var seeded = '';
+  if (item && item.id && boardRequestHeldDraft[item.id]) {
+    seeded = boardRequestHeldDraft[item.id];
+    delete boardRequestHeldDraft[item.id];
+  }
+  anchor.insertAdjacentElement('afterend', boardBuildRequestBox(item, seeded, '', false));
+  var opened = document.getElementById('board-request-text');
+  if (opened) {
+    try { opened.focus(); } catch (err) { /* ignore */ }
+  }
+}
+
+function boardSyncChatPrimary(item) {
+  var send = document.getElementById('board-chat-send');
+  if (!send || !item) { return; }
+  var revise = document.getElementById('board-ask-revise');
+  var ta = document.getElementById('board-chat-input');
+  var text = ta && ta.value ? ta.value.trim() : '';
+  var pending = boardAskPending[item.id];
+  var isBusy = !!(boardLaunchAllowed && pending && !pending.error);
+  var mode = 'send';
+  var label = '보내기';
+  if (boardLaunchAllowed && !item.plan && !text) {
+    mode = 'draft';
+    label = '계획 세우기';
+  }
+  send.textContent = label;
+  send.setAttribute('data-mode', mode);
+  if (!boardLaunchAllowed) {
+    send.disabled = false;
+  } else if (isBusy || (item.plan && !text)) {
+    send.disabled = true;
+  } else {
+    send.disabled = false;
+  }
+  if (revise) {
+    revise.hidden = !(boardLaunchAllowed && !!item.plan && !!text);
+    revise.disabled = revise.hidden || isBusy;
+  }
+}
+
 function boardRenderDrawer(item) {
   var wrap = document.getElementById('board-drawer-wrap');
   var drawer = document.getElementById('board-drawer');
@@ -1470,6 +1874,25 @@ function boardRenderDrawer(item) {
   var existingResume = document.getElementById('board-chat-resume');
   var draftResume = preserveDraft && existingResume ? existingResume.value : 'auto';
   var focusWasInput = preserveDraft && document.activeElement === existingInput;
+  var existingRequest = document.getElementById('board-request-box');
+  if (prevItemId && prevItemId !== item.id) {
+    boardRequestFlight += 1;
+    boardRequestInFlightId = null;
+    delete boardRequestFlightNotice[prevItemId];
+  }
+  var preserveRequest = !!(existingRequest && prevItemId === item.id);
+  var requestDraft = '';
+  var requestNotice = '';
+  var focusWasRequest = false;
+  if (preserveRequest) {
+    var existingRequestText = document.getElementById('board-request-text');
+    var existingRequestNotice = document.getElementById('board-request-notice');
+    requestDraft = existingRequestText ? existingRequestText.value : '';
+    if (existingRequestNotice && !existingRequestNotice.hidden) {
+      requestNotice = existingRequestNotice.textContent || '';
+    }
+    focusWasRequest = existingRequest.contains(document.activeElement);
+  }
   var existingSpecFeedback = document.getElementById('board-spec-feedback');
   var specDraft = existingSpecFeedback && prevItemId === item.id ? existingSpecFeedback.value : '';
 
@@ -1504,11 +1927,50 @@ function boardRenderDrawer(item) {
       boardStartAskPoll(item.id);
     }
   }
+  var interviewRoot = document.getElementById('board-interview');
+  var existingInterview = interviewRoot ? interviewRoot.querySelector('#board-interview-answer') : null;
+  if (prevItemId === item.id && existingInterview && item.id) {
+    boardRememberInterviewAnswer(item.id, existingInterview.value);
+  }
+  if (preserveRequest && prevItemId === item.id && boardItemHasPendingQuestion(item)) {
+    draftText = boardParkRequestDraft(item, requestDraft, draftText);
+    preserveRequest = false;
+    focusWasRequest = false;
+  }
   drawer.textContent = '';
   var header = boardEl('div', 'board-modal-header');
+  var heading = boardEl('div', 'board-drawer-heading');
   var titleEl = boardEl('h3', 'board-drawer-title', item.title);
   titleEl.id = 'board-drawer-title';
-  header.appendChild(titleEl);
+  heading.appendChild(titleEl);
+  if (item.lane !== 'done' && item.lane !== 'rejected') {
+    var dChat = boardEl('button', 'btn btn-primary board-open-chat-btn', 'Open in Chat');
+    dChat.type = 'button';
+    dChat.id = 'board-drawer-open-chat';
+    dChat.addEventListener('click', function () {
+      var sessions = Array.isArray(item.sessions) ? item.sessions : [];
+      var withConv = null;
+      for (var si = sessions.length - 1; si >= 0; si--) {
+        if (sessions[si] && sessions[si].conversation_id) { withConv = sessions[si]; break; }
+      }
+      if (boardLaunchAllowed && withConv && typeof boardOpenSessionChat === 'function') {
+        boardOpenSessionChat(withConv, null);
+      } else {
+        boardCloseDrawer();
+        var chatBtn = document.querySelector('[data-view="chat"]');
+        if (chatBtn) {
+          chatBtn.click();
+        } else if (typeof window.dmuxaiShowChat === 'function') {
+          window.dmuxaiShowChat();
+        } else {
+          var chatToggle = document.getElementById('chat-toggle');
+          if (chatToggle) { chatToggle.click(); }
+        }
+      }
+    });
+    heading.appendChild(dChat);
+  }
+  header.appendChild(heading);
   var closeBtn = boardEl('button', 'btn sidebar-close board-modal-close', '\u00D7');
   closeBtn.type = 'button';
   closeBtn.id = 'board-modal-close';
@@ -1667,23 +2129,42 @@ function boardRenderDrawer(item) {
       dApprove.addEventListener('click', function () { boardDecide(item.id, 'approve'); });
       drawerActions.appendChild(dApprove);
     }
-    var dChanges = boardEl('button', 'btn btn-small', 'Request changes');
-    dChanges.type = 'button';
-    dChanges.id = 'board-drawer-request-changes';
-    dChanges.addEventListener('click', function () {
-      var note = window.prompt('What should change?');
-      if (note && note.trim()) { boardDecide(item.id, 'request_changes', { text: note.trim() }); }
+    var dMore = boardEl('button', 'btn btn-small', '\u22EF');
+    dMore.type = 'button';
+    dMore.id = 'board-drawer-more';
+    dMore.setAttribute('aria-label', 'More actions');
+    dMore.setAttribute('aria-haspopup', 'menu');
+    dMore.setAttribute('aria-expanded', 'false');
+    dMore.setAttribute('aria-controls', 'board-drawer-menu');
+    dMore.addEventListener('click', function (e) {
+      e.stopPropagation();
+      boardToggleDrawerMenu();
     });
-    drawerActions.appendChild(dChanges);
+    drawerActions.appendChild(dMore);
+    var dMenu = boardEl('div', 'board-drawer-menu');
+    dMenu.id = 'board-drawer-menu';
+    dMenu.setAttribute('role', 'menu');
+    dMenu.setAttribute('popover', 'manual');
+    dMenu.hidden = true;
+    if (!boardItemHasPendingQuestion(item)) {
+      var dChanges = boardEl('button', 'btn btn-small', 'Request changes');
+      dChanges.type = 'button';
+      dChanges.id = 'board-drawer-request-changes';
+      dChanges.addEventListener('click', function () {
+        boardOpenRequestBox(item, drawerActions);
+      });
+      dMenu.appendChild(dChanges);
+    }
     if (!planReview) {
       var dReject = boardEl('button', 'btn btn-small btn-danger', 'Reject');
       dReject.type = 'button';
       dReject.id = 'board-drawer-reject';
       dReject.addEventListener('click', function () {
+        boardCloseDrawerMenu();
         if (!window.confirm('Reject this item?')) { return; }
         boardDecide(item.id, 'reject');
       });
-      drawerActions.appendChild(dReject);
+      dMenu.appendChild(dReject);
     }
     var laneSel = document.createElement('select');
     laneSel.className = 'board-lane-menu board-drawer-lane';
@@ -1712,30 +2193,30 @@ function boardRenderDrawer(item) {
     laneSel.addEventListener('change', function (ev) {
       var sel = ev.target;
       if (!sel.value) { return; }
+      boardCloseDrawerMenu();
       boardFetchJson('POST', '/api/board/' + encodeURIComponent(item.id) + '/lane', { lane: sel.value }, true)
         .then(function () { boardRefreshList(); boardOpenDrawer(item.id, true); })
         .catch(function () { /* ignore */ });
     });
-    drawerActions.appendChild(laneSel);
-    var dChat = boardEl('button', 'btn btn-small', 'Open in Chat');
-    dChat.type = 'button';
-    dChat.id = 'board-drawer-open-chat';
-    dChat.addEventListener('click', function () {
-      var sessions = Array.isArray(item.sessions) ? item.sessions : [];
-      var withConv = null;
-      for (var si = sessions.length - 1; si >= 0; si--) {
-        if (sessions[si] && sessions[si].conversation_id) { withConv = sessions[si]; break; }
-      }
-      if (withConv && typeof boardOpenSessionChat === 'function') {
-        boardOpenSessionChat(withConv, null);
-      } else {
-        boardCloseDrawer();
-        var chatBtn = document.querySelector('[data-view="chat"]');
-        if (chatBtn) { chatBtn.click(); }
-      }
-    });
-    drawerActions.appendChild(dChat);
+    dMenu.appendChild(laneSel);
+    var menuShown = false;
+    for (var mvi = 0; mvi < dMenu.children.length; mvi++) {
+      if (!dMenu.children[mvi].hidden) { menuShown = true; break; }
+    }
+    if (!menuShown) { dMore.hidden = true; }
+    drawerActions.appendChild(dMenu);
     drawer.appendChild(drawerActions);
+    if (preserveRequest) {
+      drawerActions.insertAdjacentElement(
+        'afterend',
+        boardBuildRequestBox(
+          item,
+          requestDraft,
+          requestNotice,
+          boardRequestInFlightId === item.id
+        )
+      );
+    }
   }
   if ((item.lane === 'done' || item.lane === 'unknown') && !item.checked) {
     var checkWrap = boardEl('div', 'board-check-actions');
@@ -1806,9 +2287,10 @@ function boardRenderDrawer(item) {
   chat.appendChild(ta);
 
   var chatActions = boardEl('div', 'board-chat-actions');
-  var send = boardEl('button', 'btn btn-small btn-primary', 'Send');
+  var send = boardEl('button', 'btn btn-small btn-primary', '보내기');
   send.type = 'button';
   send.id = 'board-chat-send';
+  send.setAttribute('data-mode', 'send');
   chatActions.appendChild(send);
 
   var savedAskAgent = boardLoadAskAgent(item);
@@ -1818,7 +2300,6 @@ function boardRenderDrawer(item) {
   agentSel.setAttribute('aria-label', 'Agent');
   boardPopulateAskAgentSelect(agentSel, boardAskRunners, savedAskAgent.agent);
   agentSel.hidden = !boardLaunchAllowed;
-  chatActions.appendChild(agentSel);
 
   var modelInput = document.createElement('input');
   modelInput.type = 'text';
@@ -1828,7 +2309,6 @@ function boardRenderDrawer(item) {
   modelInput.setAttribute('aria-label', 'Model');
   modelInput.value = savedAskAgent.model || '';
   modelInput.hidden = !boardLaunchAllowed;
-  chatActions.appendChild(modelInput);
 
   agentSel.addEventListener('change', function () {
     boardSaveAskAgent(item, agentSel.value, modelInput.value.trim());
@@ -1849,12 +2329,10 @@ function boardRenderDrawer(item) {
   });
   resumeSel.value = draftResume;
   resumeSel.hidden = !(boardLaunchAllowed && boardHasWorkSession(item));
-  chatActions.appendChild(resumeSel);
 
-  var reviseBtn = boardEl('button', 'btn btn-small', 'Ask & revise plan');
+  var reviseBtn = boardEl('button', 'btn btn-small', '계획 수정');
   reviseBtn.type = 'button';
   reviseBtn.id = 'board-ask-revise';
-  reviseBtn.hidden = !boardLaunchAllowed;
   chatActions.appendChild(reviseBtn);
 
   var noteLabel = boardEl('label', 'board-chat-note-only');
@@ -1865,30 +2343,39 @@ function boardRenderDrawer(item) {
   noteChk.checked = draftNoteOnly;
   noteLabel.appendChild(noteChk);
   noteLabel.appendChild(document.createTextNode('Note only (no planner answer)'));
-  chatActions.appendChild(noteLabel);
+
+  var options = document.createElement('details');
+  options.id = 'board-chat-options';
+  options.className = 'board-chat-options';
+  var optionsSummary = document.createElement('summary');
+  optionsSummary.textContent = '옵션';
+  options.appendChild(optionsSummary);
+  options.appendChild(agentSel);
+  options.appendChild(modelInput);
+  options.appendChild(resumeSel);
+  options.appendChild(noteLabel);
   chat.appendChild(chatActions);
+  chat.appendChild(options);
 
   var isBusy = !!(boardLaunchAllowed && pendingAsk && !pendingAsk.error);
-  if (isBusy) {
-    send.disabled = true;
-    reviseBtn.disabled = true;
-  } else if (!item.plan) {
-    reviseBtn.disabled = true;
-  }
 
   var askBusy = boardEl('div', 'board-ask-busy');
   askBusy.id = 'board-ask-busy';
   askBusy.setAttribute('aria-live', 'polite');
   askBusy.setAttribute('role', 'status');
-  if (!boardLaunchAllowed) {
+  if (isBusy) {
+    askBusy.hidden = false;
+    askBusy.textContent = 'Asking planner\u2026';
+  } else if (boardRequestFlightNotice[item.id]) {
+    askBusy.hidden = false;
+    askBusy.classList.add('board-ask-error');
+    askBusy.textContent = boardRequestFlightNotice[item.id];
+  } else if (!boardLaunchAllowed) {
     askBusy.hidden = true;
   } else if (pendingAsk && pendingAsk.error) {
     askBusy.hidden = false;
     askBusy.classList.add('board-ask-error');
     askBusy.textContent = pendingAsk.error;
-  } else if (isBusy) {
-    askBusy.hidden = false;
-    askBusy.textContent = 'Asking planner\u2026';
   } else {
     askBusy.hidden = true;
   }
@@ -1900,9 +2387,20 @@ function boardRenderDrawer(item) {
     drawerBody.appendChild(drawer.children[1]);
   }
   drawer.appendChild(drawerBody);
+  drawerBody.addEventListener('scroll', function () {
+    if (boardDrawerMenuOpen()) { boardPlaceDrawerMenu(); }
+  });
+  boardSyncChatPrimary(item);
 
-  send.addEventListener('click', function () { boardSendChat(item.id); });
+  send.addEventListener('click', function () {
+    if (send.getAttribute('data-mode') === 'draft') {
+      boardAskPlanner(item.id, false, true);
+    } else {
+      boardSendChat(item.id);
+    }
+  });
   reviseBtn.addEventListener('click', function () { boardAskPlanner(item.id, true); });
+  ta.addEventListener('input', function () { boardSyncChatPrimary(item); });
   ta.addEventListener('keydown', function (e) {
     if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
       e.preventDefault();
@@ -1917,15 +2415,20 @@ function boardRenderDrawer(item) {
     }
   } else if (focusWasInput) {
     try { ta.focus(); } catch (err) { /* ignore */ }
+  } else if (focusWasRequest) {
+    var keptRequest = document.getElementById('board-request-text');
+    if (keptRequest) {
+      try { keptRequest.focus(); } catch (err) { /* ignore */ }
+    }
   }
 }
 
-function boardAskPlanner(id, revise) {
+function boardAskPlanner(id, revise, draft) {
   if (!boardLaunchAllowed) { return; }
   if (boardAskPending[id] && !boardAskPending[id].error) { return; }
   var ta = document.getElementById('board-chat-input');
-  if (!ta || !ta.value.trim()) { return; }
-  var text = ta.value.trim();
+  var text = ta && ta.value ? ta.value.trim() : '';
+  if (!draft && !text) { return; }
   var item = boardFindItem(id);
   var baselineCount = boardCountPlannerMessages(item);
   boardAskPending[id] = {
@@ -1933,18 +2436,15 @@ function boardAskPlanner(id, revise) {
     error: null,
     startedAtMs: Date.now()
   };
+  boardSyncChatPrimary(item || { id: id });
   var busy = document.getElementById('board-ask-busy');
-  var sendBtn = document.getElementById('board-chat-send');
-  var reviseBtn = document.getElementById('board-ask-revise');
-  if (sendBtn) { sendBtn.disabled = true; }
-  if (reviseBtn) { reviseBtn.disabled = true; }
   if (busy) {
     busy.classList.remove('board-ask-error');
     busy.hidden = false;
     busy.textContent = 'Asking planner\u2026';
   }
   boardStartAskPoll(id);
-  var askBody = { text: text, revise: !!revise };
+  var askBody = draft ? { draft: true } : { text: text, revise: !!revise };
   var agentSel = document.getElementById('board-chat-agent');
   var modelInput = document.getElementById('board-chat-model');
   var chosenAgent = agentSel && !agentSel.hidden ? agentSel.value : '';
@@ -1955,7 +2455,7 @@ function boardAskPlanner(id, revise) {
   }
   if (item) { boardSaveAskAgent(item, chosenAgent, chosenModel); }
   var resumeSel = document.getElementById('board-chat-resume');
-  if (!revise && resumeSel && !resumeSel.hidden) { askBody.resume = resumeSel.value; }
+  if (!draft && !revise && resumeSel && !resumeSel.hidden) { askBody.resume = resumeSel.value; }
   boardFetchJson('POST', '/api/board/' + encodeURIComponent(id) + '/ask', askBody).then(function () {
     var curTa = document.getElementById('board-chat-input');
     if (curTa) { curTa.value = ''; }
@@ -1971,13 +2471,8 @@ function boardAskPlanner(id, revise) {
       startedAtMs: Date.now()
     };
     var curBusy = document.getElementById('board-ask-busy');
-    var curSend = document.getElementById('board-chat-send');
-    var curRevise = document.getElementById('board-ask-revise');
-    if (curSend) { curSend.disabled = false; }
-    if (curRevise) {
-      var curItem = boardFindItem(id);
-      curRevise.disabled = !(curItem && curItem.plan);
-    }
+    var curItem = boardFindItem(id);
+    boardSyncChatPrimary(curItem || { id: id });
     if (curBusy) {
       curBusy.classList.add('board-ask-error');
       curBusy.hidden = false;
@@ -2183,7 +2678,7 @@ function boardDecide(id, verdict, extra) {
   if (src && src.plan && src.plan.hash) {
     body.plan_hash = src.plan.hash;
   }
-  return boardFetchJson('POST', '/api/board/' + encodeURIComponent(id) + '/decision', body, true)
+  var pending = boardFetchJson('POST', '/api/board/' + encodeURIComponent(id) + '/decision', body, true)
     .then(function (data) {
       if (boardPlanConflictId === id) {
         boardPlanConflictId = null;
@@ -2192,16 +2687,17 @@ function boardDecide(id, verdict, extra) {
         boardShowDecisionNotice(data && data.auto_run);
       }
       boardRefreshList();
-    })
-    .catch(function (err) {
-      if (err.status === 409) {
-        /* FR-3814: reload the item in the modal and keep the notice until a
-           new decision, closing the modal, or opening another item. */
-        boardPlanConflictId = id;
-        boardOpenDrawer(id, boardSelectedId === id);
-        boardRefreshList();
-      }
     });
+  pending.catch(function (err) {
+    if (err.status === 409) {
+      /* FR-3814: reload the item in the modal and keep the notice until a
+         new decision, closing the modal, or opening another item. */
+      boardPlanConflictId = id;
+      boardOpenDrawer(id, boardSelectedId === id);
+      boardRefreshList();
+    }
+  });
+  return pending;
 }
 
 function boardBindToolbar() {
@@ -2448,7 +2944,11 @@ function boardInit() {
   if (drawer) {
     drawer.addEventListener('click', function (e) {
       e._boardInsideDrawer = true;
-      var btn = e.target && e.target.closest ? e.target.closest('[data-board-remove-step]') : null;
+      var t = e.target;
+      var inMenu = t && t.closest && t.closest('#board-drawer-menu');
+      var onMore = t && t.closest && t.closest('#board-drawer-more');
+      if (!inMenu && !onMore) { boardCloseDrawerMenu(); }
+      var btn = t && t.closest ? t.closest('[data-board-remove-step]') : null;
       if (btn) {
         boardRemovePlanStep(btn.getAttribute('data-board-remove-step'));
       }
@@ -2474,6 +2974,25 @@ function boardInit() {
     if (e.key !== 'Escape') { return; }
     var mdBackdrop = document.getElementById('md-viewer-backdrop');
     if (mdBackdrop && !mdBackdrop.hidden) { return; }
+    var requestBox = document.getElementById('board-request-box');
+    if (requestBox && requestBox.contains(document.activeElement)) {
+      e.preventDefault();
+      e.stopPropagation();
+      boardDismissRequestBox();
+      return;
+    }
+    if (boardDrawerMenuOpen()) {
+      e.preventDefault();
+      e.stopPropagation();
+      boardCloseDrawerMenu();
+      return;
+    }
+    if (requestBox) {
+      e.preventDefault();
+      e.stopPropagation();
+      boardDismissRequestBox();
+      return;
+    }
     var wrap = document.getElementById('board-drawer-wrap');
     if (wrap && !wrap.hidden && wrap.classList.contains('open')) {
       e.preventDefault();
