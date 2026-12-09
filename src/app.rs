@@ -177,6 +177,8 @@ const PLAN_AWAITING_APPROVAL_MSG: &str =
 pub const PLAN_WAITING_APPROVAL_TRANSCRIPT: &str = "Plan waiting for approval — approve or reject in the dashboard (or POST the graph approve command)";
 
 const HEADLESS_APPROVAL_NOTE: &str = "approval required (headless)";
+/// JSON `error_kind` for the graph plan gate only (FR-4763). Not an `AgentErrorKind`.
+const PLAN_APPROVAL_ERROR_KIND: &str = "plan_approval_required";
 const HEADLESS_GATE_NOTE: &str = "sensitive step needs approval: rerun with --allow-sensitive (or --agent <name> --approve-plan)";
 /// FR-2121: the agent replied with a plan and made no file edits.
 const HEADLESS_PLAN_ONLY_NOTE: &str = "AGY replied with a plan and made no file edits. If you wanted changes applied, re-run with --approve-plan; if this was a question, the reply is in \"text\".";
@@ -19028,6 +19030,9 @@ impl App {
                     outcome.planner_error = saved.planner_error;
                     outcome = outcome.with_plan_hash(Some(saved.hash));
                 }
+                // FR-4763: this arm only. Sensitive gate and the agent's own
+                // plan review set their kinds on other paths.
+                outcome = outcome.with_error_kind(PLAN_APPROVAL_ERROR_KIND);
                 outcome.interview = interview;
                 return HeadlessIdleAction::Exit(Box::new(outcome));
             }

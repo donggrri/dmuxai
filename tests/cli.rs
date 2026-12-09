@@ -538,3 +538,110 @@ fn tc_1661_allow_sensitive_bypasses_headless_gate() {
     let run = dmuxai::graph::load_run(sandbox.workspace(), graph_id).expect("run");
     assert_ne!(run.phase, GraphRunPhase::WaitingGate);
 }
+
+#[cfg(unix)]
+const PLAN_GATE_PROMPT: &str = "ship the whole feature across several steps";
+
+#[cfg(unix)]
+fn plan_gate_text_run() -> std::process::Output {
+    use plan_gate::{Sandbox, plan_gate_config};
+    let sandbox = Sandbox::new(&plan_gate_config("plan"));
+    sandbox.run(&["run", PLAN_GATE_PROMPT, "--graph", "--plan-only"])
+}
+
+/// TC-4760 / FR-4760: text mode prints the plan hash and the approve command.
+#[cfg(unix)]
+#[test]
+fn tc_4760_plan_gate_text_prints_hash_and_approve() {
+    let output = plan_gate_text_run();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(7),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert!(lines.len() >= 2, "{stdout}");
+    let hash = lines[0]
+        .strip_prefix("plan ")
+        .and_then(|rest| {
+            rest.strip_suffix(" steps)")
+                .and_then(|rest| rest.rsplit_once(" ("))
+        })
+        .map(|(hash, _n)| hash)
+        .unwrap_or_else(|| panic!("plan line: {stdout}"));
+    assert_eq!(hash.len(), 16, "{hash}");
+    assert!(stdout.contains(&format!("plan {hash} (")), "{stdout}");
+    assert!(
+        stdout.contains(&format!(
+            "approve: dmuxai run <prompt> --graph --approve-plan-id {hash}"
+        )),
+        "{stdout}"
+    );
+    assert!(
+        !stdout.contains(PLAN_GATE_PROMPT),
+        "prompt must not be echoed: {stdout}"
+    );
+    assert!(
+        stderr.contains("error: approval required (headless)"),
+        "{stderr}"
+    );
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let readme = std::fs::read_to_string(root.join("README.md")).unwrap();
+    let readme_flat = readme.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        readme_flat.contains(
+            "Text output shows the plan hash, one line per step, and `approve: dmuxai run <prompt> --graph --approve-plan-id <hash>`; JSON `error_kind` is `plan_approval_required`."
+        ),
+        "README headless paragraph"
+    );
+    let changelog = std::fs::read_to_string(root.join("CHANGELOG.md")).unwrap();
+    assert!(
+        changelog.contains(
+            "Headless plan gate (exit 7) text output now shows the plan hash, step ids/runners, the approve command and a warning for fallback plans; JSON sets error_kind `plan_approval_required` (#481)."
+        ),
+        "CHANGELOG"
+    );
+}
+
+/// TC-4761 / FR-4761: step lines show id, role, and runner/model.
+#[cfg(unix)]
+#[test]
+fn tc_4761_plan_gate_step_lines_show_id_role_runner() {
+    let output = plan_gate_text_run();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(7), "{stdout}");
+    assert!(
+        stdout.contains("step-1  research  fake/-  Gather context for the request"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("step-2  implement  fake/-  Apply the requested change"),
+        "{stdout}"
+    );
+}
+
+/// TC-4763 / FR-4763: JSON plan gate sets error_kind and keeps the other fields.
+#[cfg(unix)]
+#[test]
+fn tc_4763_plan_gate_json_error_kind() {
+    use plan_gate::{Sandbox, plan_gate_config, stdout_json};
+
+    let sandbox = Sandbox::new(&plan_gate_config("plan"));
+    let output = sandbox.run(&["run", PLAN_GATE_PROMPT, "--graph", "--plan-only", "--json"]);
+    let json = stdout_json(&output);
+    assert_eq!(output.status.code(), Some(7), "{json}");
+    assert_eq!(json["ok"], false);
+    assert_eq!(json["exit_code"], 7);
+    assert_eq!(json["error"].as_str(), Some("approval required (headless)"));
+    assert_eq!(json["error_kind"], "plan_approval_required");
+    let hash = json["plan_hash"].as_str().expect("plan_hash");
+    assert_eq!(hash.len(), 16, "{hash}");
+    assert_eq!(json["plan_source"], "planner");
+    assert!(json.get("planner_error").is_none(), "{json}");
+    let steps = json["plan"]["steps"].as_array().expect("steps");
+    assert!(steps.len() >= 2, "{json}");
+    assert_eq!(steps[0]["id"], "step-1");
+    assert_eq!(steps[0]["role"], "research");
+}

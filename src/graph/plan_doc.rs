@@ -1146,6 +1146,90 @@ fn cycle_step(doc: &PlanDoc) -> Option<String> {
     }
 }
 
+/// Text-mode plan gate (SPEC-headless-plan-gate-output FR-4760..FR-4762).
+/// `stdout` is the plan block. `warning` is the fallback diagnostic, if any.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanGateText {
+    pub warning: Option<String>,
+    pub stdout: String,
+}
+
+const PLAN_GATE_JOB_MAX: usize = 120;
+
+/// Formats the non-JSON plan-gate block. Does not echo the saved prompt.
+pub fn format_plan_gate_text(
+    hash: &str,
+    steps: &[PlanStep],
+    plan_source: Option<&str>,
+    planner_error: Option<&str>,
+) -> PlanGateText {
+    let warning = (plan_source == Some("fallback")).then(|| fallback_plan_warning(planner_error));
+    let mut stdout = format!("plan {hash} ({} steps)", steps.len());
+    for step in steps {
+        stdout.push('\n');
+        stdout.push_str(&format_plan_gate_step(step));
+    }
+    stdout.push('\n');
+    stdout.push_str(&format!(
+        "approve: dmuxai run <prompt> --graph --approve-plan-id {hash}"
+    ));
+    PlanGateText { warning, stdout }
+}
+
+fn fallback_plan_warning(planner_error: Option<&str>) -> String {
+    match planner_error
+        .map(flatten_plan_gate_line)
+        .filter(|text| !text.is_empty())
+    {
+        Some(error) => {
+            format!("warning: planner failed; this is a one-step fallback plan: {error}")
+        }
+        None => "warning: planner failed; this is a one-step fallback plan".to_owned(),
+    }
+}
+
+fn format_plan_gate_step(step: &PlanStep) -> String {
+    let model = step
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+        .unwrap_or("-");
+    let job = clip_plan_gate_job(&crate::run_journal::mask_sensitive_tokens(&step.job));
+    format!(
+        "{}  {}  {}/{}  {job}",
+        step.id, step.role, step.runner, model
+    )
+}
+
+fn flatten_plan_gate_line(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push(' ');
+            }
+            '\n' | '\t' => out.push(' '),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn clip_plan_gate_job(job: &str) -> String {
+    let flat = flatten_plan_gate_line(job);
+    if flat.chars().count() <= PLAN_GATE_JOB_MAX {
+        return flat;
+    }
+    let mut clipped: String = flat.chars().take(PLAN_GATE_JOB_MAX - 1).collect();
+    clipped.push('\u{2026}');
+    clipped
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2025,6 +2109,64 @@ DATA-nonce1>>>>
         assert_eq!(
             pinned.plan.nodes[0].runner,
             crate::runner_id::CURSOR_RUNNER_ID
+        );
+    }
+
+    // TC-4761 / FR-4761: a job stays one line, secrets are masked, and a long
+    // job is cut to 120 scalar values ending with an ellipsis.
+    #[test]
+    fn tc_4761_plan_gate_line_clips_job_and_masks_secrets() {
+        let secret = "sk-ant-secret1234567890abcdef";
+        let steps = [
+            PlanStep {
+                id: "s-nl".to_owned(),
+                role: "implement".to_owned(),
+                runner: "fake".to_owned(),
+                job: format!("hello\nworld {secret}"),
+                ..PlanStep::default()
+            },
+            PlanStep {
+                id: "s-long".to_owned(),
+                role: "test".to_owned(),
+                runner: "fake".to_owned(),
+                model: Some("m".to_owned()),
+                job: "y".repeat(121),
+                ..PlanStep::default()
+            },
+        ];
+        let text = format_plan_gate_text("abcdef0123456789", &steps, Some("planner"), None);
+        assert!(text.warning.is_none());
+        let lines: Vec<&str> = text.stdout.lines().collect();
+        assert_eq!(
+            lines,
+            vec![
+                "plan abcdef0123456789 (2 steps)",
+                "s-nl  implement  fake/-  hello world [REDACTED]",
+                &format!("s-long  test  fake/m  {}…", "y".repeat(119)),
+                "approve: dmuxai run <prompt> --graph --approve-plan-id abcdef0123456789",
+            ]
+        );
+        assert!(!text.stdout.contains(secret));
+        assert!(!lines[1].contains('\n'));
+        let long_job = lines[2]
+            .strip_prefix("s-long  test  fake/m  ")
+            .expect("long step");
+        assert_eq!(long_job.chars().count(), 120);
+
+        let warned = format_plan_gate_text(
+            "abcdef0123456789",
+            &[],
+            Some("fallback"),
+            Some("boom\nnext"),
+        );
+        assert_eq!(
+            warned.warning.as_deref(),
+            Some("warning: planner failed; this is a one-step fallback plan: boom next")
+        );
+        let bare = format_plan_gate_text("abcdef0123456789", &[], Some("fallback"), None);
+        assert_eq!(
+            bare.warning.as_deref(),
+            Some("warning: planner failed; this is a one-step fallback plan")
         );
     }
 }
