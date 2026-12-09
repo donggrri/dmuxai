@@ -445,6 +445,27 @@ fn is_plugin_slash(text: &str) -> bool {
     )
 }
 
+/// Whether slash-shaped dashboard text would start an agent turn.
+///
+/// Uses [`input_command::classify`], the same split as `submit_text`. True for
+/// `/plan`, `/direct`, `/debug`, `/summarize`, `/compact`, `/plugin new|edit`,
+/// `/skills done`, `/interview`, and for text that is not a slash command
+/// (a path such as `/tmp/a.png …`, which dispatch sends as a prompt).
+/// Unknown names (`/help`, `/model`) and other non-agent commands stay false
+/// so they still run at the session cap and while the agent is busy (FR-783).
+fn dashboard_slash_starts_turn(text: &str) -> bool {
+    match input_command::classify(text.trim()) {
+        InputKind::Escaped(_) => false,
+        InputKind::Plain => true,
+        InputKind::Slash { cmd, rest } => match cmd {
+            "/plan" | "/direct" | "/debug" | "/summarize" | "/compact" | "/interview" => true,
+            "/plugin" => matches!(rest.split_whitespace().next(), Some("new" | "edit")),
+            "/skills" => rest.split_whitespace().next() == Some("done"),
+            _ => false,
+        },
+    }
+}
+
 fn session_ref_to_todo_error(error: dmuxai::session_ref::SessionRefError) -> RunTodoError {
     match error {
         dmuxai::session_ref::SessionRefError::NotFound(message) => RunTodoError::Missing(message),
@@ -4351,21 +4372,23 @@ impl App {
             );
         }
 
-        // Slash commands (except the `//` escape) are allowed while the agent
-        // works, exactly like typing them in the TUI (SPEC-dashboard-parity FR-783).
-        // The typed text decides: a route turns a prompt into `/plan …` or
-        // `/direct …`, which is still a prompt and still waits for the agent.
-        // A literal `/plan` or `/direct` is refused at the cap in slash dispatch.
-        if !display_is_slash {
+        // FR-783: non-agent slash commands still run while this agent is busy
+        // and at the session cap. Slash text that would start a turn is refused
+        // on the graph block or the session cap before images, turn policy, or
+        // the runner pin change (FR-4644). The same-conversation busy check
+        // stays skipped for every slash text. A route prefix is not a typed
+        // slash: `route=direct` still takes the busy check.
+        let slash_starts_turn = display_is_slash && dashboard_slash_starts_turn(&text);
+        if !display_is_slash || slash_starts_turn {
             if let Some(message) = self.graph_cross_conversation_block(target_agent) {
                 return Err(RunTodoError::Busy(message));
             }
             if let Some(message) = self.session_cap_refusal(target_agent) {
                 return Err(RunTodoError::Busy(message));
             }
-            if self.turn_busy_here(target_agent) {
-                return Err(RunTodoError::Busy(format!("agent '{runner_id}' is busy")));
-            }
+        }
+        if !display_is_slash && self.turn_busy_here(target_agent) {
+            return Err(RunTodoError::Busy(format!("agent '{runner_id}' is busy")));
         }
 
         if let Some(mode_str) = mode.as_ref().map(|s| s.trim()).filter(|s| !s.is_empty()) {
@@ -45815,8 +45838,8 @@ out3
     }
 
     // TC-4644 / FR-783, FR-4644: at the cap a non-agent slash command in another
-    // conversation is still accepted. A literal `/direct` starts a turn, so
-    // slash dispatch refuses it with the cap notice and spawns nothing.
+    // conversation is still accepted. A literal turn-starting slash is Busy
+    // before images, turn policy, or the runner pin are touched.
     #[test]
     fn tc_4644_dashboard_slash_at_cap_allows_new_and_refuses_direct() {
         let mut h = plan_gate_test_app();
@@ -45845,30 +45868,51 @@ out3
         assert_eq!(h.app.extra_sessions.len(), before_sessions);
         assert_eq!(h.app.running_conversation_count(Agent::Codex), 2);
 
-        h.app.select_conversation(third);
-        let before_sent = h.sent.lock().unwrap().len();
-        let before_sessions = h.app.extra_sessions.len();
-        let refused = h.app.submit_dashboard_prompt(
-            "/direct run x".to_owned(),
-            Some("codex".to_owned()),
-            None,
-            None,
-            Vec::new(),
-            true,
-            None,
-            true,
-        );
-        assert!(refused.is_ok(), "{refused:?}");
-        assert_eq!(
-            last_system(&h.app),
-            "agent 'codex' is already running in 2 conversations (\"run A\", \"conversation B\"); wait for one to finish or pick another agent"
-        );
-        assert_eq!(h.sent.lock().unwrap().len(), before_sent);
-        assert_eq!(h.app.extra_sessions.len(), before_sessions);
-        assert_eq!(h.app.running_conversation_count(Agent::Codex), 2);
-        assert!(!h.app.messages.iter().any(|message| {
-            matches!(message.role, Role::User) && message.content.contains("run x")
-        }));
+        h.app.select_conversation(third.clone());
+        let image_path = h.app.workspace_root.join("shot.png");
+        std::fs::write(&image_path, b"\x89PNG\r\n\x1a\n").unwrap();
+        let cap = "agent 'codex' is already running in 2 conversations (\"run A\", \"conversation B\"); wait for one to finish or pick another agent";
+        let mut expect_busy = |text: &str, images: Vec<std::path::PathBuf>| {
+            let before_sent = h.sent.lock().unwrap().len();
+            let before_sessions = h.app.extra_sessions.len();
+            let before_messages = h.app.messages.len();
+            let pin = h.app.turn_runner_pin.clone();
+            let policy = h.app.pending_turn_policy;
+            let selected = h.app.selected;
+            let refused = h.app.submit_dashboard_prompt(
+                text.to_owned(),
+                Some("codex".to_owned()),
+                Some("implement".to_owned()),
+                None,
+                images,
+                true,
+                None,
+                true,
+            );
+            let message = match refused {
+                Err(RunTodoError::Busy(message)) => message,
+                other => panic!("expected cap refusal for {text}, got {other:?}"),
+            };
+            assert_eq!(message, cap, "{text}");
+            assert_eq!(h.sent.lock().unwrap().len(), before_sent, "{text}");
+            assert_eq!(h.app.extra_sessions.len(), before_sessions, "{text}");
+            assert_eq!(h.app.running_conversation_count(Agent::Codex), 2, "{text}");
+            assert_eq!(h.app.messages.len(), before_messages, "{text}");
+            assert!(
+                !h.app.messages.iter().any(|message| {
+                    matches!(message.role, Role::User) && message.content.contains(text)
+                }),
+                "{text}"
+            );
+            assert!(h.app.pending_images.is_empty(), "{text}");
+            assert_eq!(h.app.turn_runner_pin, pin, "{text}");
+            assert_eq!(h.app.pending_turn_policy, policy, "{text}");
+            assert_eq!(h.app.selected, selected, "{text}");
+            assert_eq!(h.app.conversation_id, third, "{text}");
+        };
+        expect_busy("/direct run x", vec![image_path.clone()]);
+        expect_busy("/plan x", Vec::new());
+        expect_busy("/tmp/a.png look at this", vec![image_path]);
     }
 
     // TC-4644 / FR-4644: titles cut to 40 characters, then `+K more`.
