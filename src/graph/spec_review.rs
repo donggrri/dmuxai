@@ -811,6 +811,18 @@ pub enum StopReason {
     TimedOut,
 }
 
+impl StopReason {
+    /// Headless JSON and run-journal `error_kind` for this stop (FR-4740..FR-4742).
+    /// Distinct from agent kinds `timeout` and `cancelled`.
+    pub const fn error_kind(self) -> &'static str {
+        match self {
+            Self::Rejected => "spec_rejected",
+            Self::TimedOut => "spec_review_timeout",
+            Self::Cancelled => "spec_review_cancelled",
+        }
+    }
+}
+
 /// What one [`SpecReviewGate::poll`] observed.
 #[derive(Debug)]
 pub enum GateOutcome {
@@ -1337,6 +1349,7 @@ pub fn render_feedback_block(round: u32, feedback: &str, spec_dir: &str) -> Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use crate::graph::types::{
         GraphEdge, GraphLimits, GraphNode, GraphNodeStatus, GraphPlan, GraphRun, GraphRunPhase,
         NodeRole, WorkflowSnapshot,
@@ -1344,6 +1357,16 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     const SPEC_PATH: &str = "docs/specs/SPEC-x.md";
+
+    // TC-4742 / FR-4742: cancelled maps to spec_review_cancelled. Headless JSON
+    // and the run journal call this same function.
+    #[test]
+    fn tc_4742_cancelled_maps_to_spec_review_cancelled() {
+        assert_eq!(StopReason::Cancelled.error_kind(), "spec_review_cancelled");
+        assert_ne!(StopReason::Cancelled.error_kind(), "cancelled");
+        assert_eq!(StopReason::Rejected.error_kind(), "spec_rejected");
+        assert_eq!(StopReason::TimedOut.error_kind(), "spec_review_timeout");
+    }
 
     fn node(id: &str, role: NodeRole, runner: &str) -> GraphNode {
         GraphNode {
