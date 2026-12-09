@@ -796,9 +796,9 @@ const MAX_SESSIONS_PER_AGENT_MIN: u8 = 1;
 const MAX_SESSIONS_PER_AGENT_MAX: u8 = 8;
 
 /// Parses `[agents] max_sessions_per_agent` (FR-4645, OQ-4641). Integers outside
-/// 1..=8 are clamped. Anything else is a config error and does not change the
-/// previous value.
-fn parse_max_sessions_per_agent(value: &toml::Value) -> Result<u8, String> {
+/// 1..=8 are clamped; the `Ok` warning is the one-line config notice. Anything
+/// else is a config error and does not change the previous value.
+fn parse_max_sessions_per_agent(value: &toml::Value) -> Result<(u8, Option<String>), String> {
     let Some(raw) = value.as_integer() else {
         return Err(format!(
             "[agents] max_sessions_per_agent: expected an integer, got {value}"
@@ -807,8 +807,11 @@ fn parse_max_sessions_per_agent(value: &toml::Value) -> Result<u8, String> {
     let clamped = raw.clamp(
         i64::from(MAX_SESSIONS_PER_AGENT_MIN),
         i64::from(MAX_SESSIONS_PER_AGENT_MAX),
-    );
-    Ok(clamped as u8)
+    ) as u8;
+    let warning = (raw < i64::from(MAX_SESSIONS_PER_AGENT_MIN)
+        || raw > i64::from(MAX_SESSIONS_PER_AGENT_MAX))
+    .then(|| format!("[agents] max_sessions_per_agent = {raw} is outside 1..8; using {clamped}"));
+    Ok((clamped, warning))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1669,7 +1672,12 @@ impl DmuxSettings {
             }
             if let Some(value) = agents.max_sessions_per_agent {
                 match parse_max_sessions_per_agent(&value) {
-                    Ok(limit) => self.max_sessions_per_agent = limit,
+                    Ok((limit, warning)) => {
+                        self.max_sessions_per_agent = limit;
+                        if let Some(warning) = warning {
+                            self.config_warnings.push(warning);
+                        }
+                    }
                     Err(message) => self.config_warnings.push(message),
                 }
             }
@@ -8732,7 +8740,8 @@ mod max_sessions_per_agent_tests {
         )
     }
 
-    // TC-4645 / FR-4645: default 3, clamp 1..=8, repo wins, non-integer is an error.
+    // TC-4645 / FR-4645, OQ-4641: default 3, clamp 1..=8 with a warning, repo wins,
+    // non-integer is an error. In-range values, including 3, do not warn.
     #[test]
     fn tc_4645_max_sessions_per_agent_default_clamp_and_type_error() {
         let missing = load_pair(None, None);
@@ -8750,11 +8759,27 @@ mod max_sessions_per_agent_tests {
         assert_eq!(two.max_sessions_per_agent, 2);
         assert!(two.config_warnings.is_empty(), "{:?}", two.config_warnings);
 
+        let three = load_pair(Some("[agents]\nmax_sessions_per_agent = 3\n"), None);
+        assert_eq!(three.max_sessions_per_agent, 3);
+        assert!(
+            three.config_warnings.is_empty(),
+            "{:?}",
+            three.config_warnings
+        );
+
         let zero = load_pair(Some("[agents]\nmax_sessions_per_agent = 0\n"), None);
         assert_eq!(zero.max_sessions_per_agent, 1);
+        assert_eq!(
+            zero.config_warnings,
+            vec!["[agents] max_sessions_per_agent = 0 is outside 1..8; using 1".to_owned()]
+        );
 
         let high = load_pair(Some("[agents]\nmax_sessions_per_agent = 20\n"), None);
         assert_eq!(high.max_sessions_per_agent, 8);
+        assert_eq!(
+            high.config_warnings,
+            vec!["[agents] max_sessions_per_agent = 20 is outside 1..8; using 8".to_owned()]
+        );
 
         let repo = load_pair(
             Some("[agents]\nmax_sessions_per_agent = 2\n"),

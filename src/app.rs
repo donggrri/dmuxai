@@ -2325,6 +2325,33 @@ fn tag_session_events(
     tx
 }
 
+/// FR-4644: at most three quoted titles, each cut to 40 characters with `…`
+/// when the title is longer, then `+K more` for the rest.
+fn format_session_cap_titles<'a>(titles: impl Iterator<Item = &'a str>) -> String {
+    const SHOWN: usize = 3;
+    const MAX_CHARS: usize = 40;
+    let titles: Vec<&str> = titles.collect();
+    let mut parts: Vec<String> = titles
+        .iter()
+        .take(SHOWN)
+        .map(|title| {
+            let mut chars = title.chars();
+            let prefix: String = chars.by_ref().take(MAX_CHARS).collect();
+            let shown = if chars.next().is_some() {
+                format!("{prefix}…")
+            } else {
+                prefix
+            };
+            format!("\"{shown}\"")
+        })
+        .collect();
+    let hidden = titles.len().saturating_sub(SHOWN);
+    if hidden > 0 {
+        parts.push(format!("+{hidden} more"));
+    }
+    parts.join(", ")
+}
+
 impl App {
     fn clock(&self) -> Instant {
         self.injected_now.unwrap_or_else(Instant::now)
@@ -2450,16 +2477,32 @@ impl App {
         if self.turn_busy_here(agent) {
             return None;
         }
-        let running = self.running_conversation_count(agent);
         let limit = usize::from(self.settings.max_sessions_per_agent);
-        if running >= limit {
-            let runner_id = runner_name(agent);
-            Some(format!(
-                "agent '{runner_id}' already runs in {running} conversations (limit {limit}, [agents] max_sessions_per_agent); wait or pick another agent"
-            ))
-        } else {
-            None
+        let mut running: Vec<(u64, String, String)> = self
+            .active_turns
+            .iter()
+            .filter(|(key, _)| key.agent == agent)
+            .map(|(key, turn)| {
+                let id = key.conversation_id.as_str().to_owned();
+                let title = self.conversation_title_for(&id);
+                (turn.started_ms, id, title)
+            })
+            .collect();
+        if running.len() < limit {
+            return None;
         }
+        running.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
+        let n = running.len();
+        let runner_id = runner_name(agent);
+        let noun = if n == 1 {
+            "conversation"
+        } else {
+            "conversations"
+        };
+        let titles = format_session_cap_titles(running.iter().map(|(_, _, title)| title.as_str()));
+        Some(format!(
+            "agent '{runner_id}' is already running in {n} {noun} ({titles}); wait for one to finish or pick another agent"
+        ))
     }
 
     /// A real (non-quiet) graph still owns the primary and blocks other sends.
@@ -45713,6 +45756,26 @@ out3
         );
     }
 
+    /// Pins start times so the cap message lists titles in `titles` order even
+    /// when two turns begin in the same millisecond.
+    fn stamp_cap_title_order(app: &mut App, agent: Agent, titles: &[&str]) {
+        let keys: Vec<TurnKey> = app
+            .active_turns
+            .keys()
+            .filter(|key| key.agent == agent)
+            .cloned()
+            .collect();
+        for key in keys {
+            let title = app.conversation_title_for(key.conversation_id.as_str());
+            let Some(rank) = titles.iter().position(|wanted| *wanted == title) else {
+                continue;
+            };
+            if let Some(turn) = app.active_turns.get_mut(&key) {
+                turn.started_ms = (rank as u64).saturating_add(1);
+            }
+        }
+    }
+
     // TC-4644 / FR-4644: at the cap a new conversation is refused and nothing is written.
     #[test]
     fn tc_4644_cap_refuses_another_conversation() {
@@ -45722,6 +45785,7 @@ out3
         h.app.create_conversation(Some("conversation B".to_owned()));
         submit_direct_agent(&mut h.app, "codex", "run B");
         h.app.create_conversation(Some("conversation C".to_owned()));
+        stamp_cap_title_order(&mut h.app, Agent::Codex, &["run A", "conversation B"]);
         let before_messages = h.app.messages.len();
         let before_sent = h.sent.lock().unwrap().len();
         let before_sessions = h.app.extra_sessions.len();
@@ -45741,12 +45805,64 @@ out3
         };
         assert_eq!(
             message,
-            "agent 'codex' already runs in 2 conversations (limit 2, [agents] max_sessions_per_agent); wait or pick another agent"
+            "agent 'codex' is already running in 2 conversations (\"run A\", \"conversation B\"); wait for one to finish or pick another agent"
         );
         assert_eq!(h.sent.lock().unwrap().len(), before_sent);
         assert_eq!(h.app.extra_sessions.len(), before_sessions);
         assert_eq!(h.app.messages.len(), before_messages);
         assert!(!h.app.messages.iter().any(|m| m.content.contains("run C")));
+    }
+
+    // TC-4644 / FR-4644: titles cut to 40 characters, then `+K more`.
+    #[test]
+    fn tc_4644_cap_message_truncates_titles_and_counts_the_rest() {
+        let mut h = plan_gate_test_app();
+        h.app.settings.max_sessions_per_agent = 5;
+        let long_a = "a".repeat(45);
+        let long_b = "b".repeat(50);
+        let exact = "c".repeat(40);
+        submit_direct_agent(&mut h.app, "codex", &long_a);
+        assert_eq!(h.app.conversation_title, long_a);
+        h.app.create_conversation(Some(long_b.clone()));
+        submit_direct_agent(&mut h.app, "codex", "run b");
+        h.app.create_conversation(Some(exact.clone()));
+        submit_direct_agent(&mut h.app, "codex", "run c");
+        h.app.create_conversation(Some("delta".to_owned()));
+        submit_direct_agent(&mut h.app, "codex", "run d");
+        h.app.create_conversation(Some("echo".to_owned()));
+        submit_direct_agent(&mut h.app, "codex", "run e");
+        h.app.create_conversation(Some("foxtrot".to_owned()));
+        stamp_cap_title_order(
+            &mut h.app,
+            Agent::Codex,
+            &[&long_a, &long_b, &exact, "delta", "echo"],
+        );
+        let before_sent = h.sent.lock().unwrap().len();
+        let refused = h.app.submit_dashboard_prompt(
+            "run f".to_owned(),
+            Some("codex".to_owned()),
+            None,
+            Some("direct".to_owned()),
+            Vec::new(),
+            true,
+            None,
+            true,
+        );
+        let message = match refused {
+            Err(RunTodoError::Busy(message)) => message,
+            other => panic!("expected cap refusal, got {other:?}"),
+        };
+        let shown_a = format!("\"{}\u{2026}\"", "a".repeat(40));
+        let shown_b = format!("\"{}\u{2026}\"", "b".repeat(40));
+        let shown_c = format!("\"{exact}\"");
+        assert_eq!(
+            message,
+            format!(
+                "agent 'codex' is already running in 5 conversations ({shown_a}, {shown_b}, {shown_c}, +2 more); wait for one to finish or pick another agent"
+            )
+        );
+        assert_eq!(h.sent.lock().unwrap().len(), before_sent);
+        assert!(!message.contains("max_sessions_per_agent"));
     }
 
     // TC-1623 / FR-4644: limit 1 restores one conversation per agent, with the cap text.
@@ -45773,7 +45889,7 @@ out3
         };
         assert_eq!(
             message,
-            "agent 'codex' already runs in 1 conversations (limit 1, [agents] max_sessions_per_agent); wait or pick another agent"
+            "agent 'codex' is already running in 1 conversation (\"first in A\"); wait for one to finish or pick another agent"
         );
         assert_eq!(h.sent.lock().unwrap().len(), 1);
         h.app.select_conversation(a);
