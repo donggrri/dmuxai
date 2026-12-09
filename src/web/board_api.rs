@@ -793,6 +793,8 @@ fn validate_board_ask_agent_and_model(
 
 #[derive(Deserialize)]
 struct AskBody {
+    /// Omitted or blank on a draft ask (SPEC-board-make-plan FR-4720).
+    #[serde(default)]
     text: String,
     #[serde(default)]
     revise: bool,
@@ -810,6 +812,9 @@ struct AskBody {
     /// `ask` (default) or `edit` (FR-3842; human browser headers required).
     #[serde(default)]
     mode: Option<String>,
+    /// Draft a plan for a planless card (SPEC-board-make-plan FR-4720).
+    #[serde(default)]
+    draft: bool,
 }
 
 async fn board_ask(
@@ -830,7 +835,13 @@ async fn board_ask(
         Some("edit") => true,
         Some(_) => return error_json(StatusCode::BAD_REQUEST, "mode must be ask or edit"),
     };
-    if edit && let Some(resp) = human_browser_rejection(&state, &headers, &peer) {
+    // Draft is not an edit turn and must not require human-browser headers
+    // (FR-4720, FR-4722). A draft combined with edit is a usage error from
+    // ask_item_prepare_with, not a 403.
+    if edit
+        && !body.draft
+        && let Some(resp) = human_browser_rejection(&state, &headers, &peer)
+    {
         return resp;
     }
     if !valid_item_id(&id) {
@@ -864,7 +875,8 @@ async fn board_ask(
         state_root,
         resume,
     };
-    let extra = crate::board::runner::AskExtra::new(body.file, edit);
+    let mut extra = crate::board::runner::AskExtra::new(body.file, edit);
+    extra.draft = body.draft;
     match with_store(board_base.clone(), move |store| {
         validate_board_ask_agent_and_model(
             store,
@@ -3737,5 +3749,71 @@ mod tests {
         let body: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
         assert!(body["error"].as_str().is_some(), "{body}");
         assert!(store.get(&item.id).unwrap().thread.is_empty());
+    }
+
+    // TC-4722 / FR-4722: view-only serve refuses a draft ask with the same 403
+    // as any ask. A launch-capable dashboard accepts `{"draft":true}` without
+    // human-browser headers (202, not the human-browser 403).
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn tc_4722_view_only_dashboard_cannot_draft() {
+        let _guard = crate::state_path::test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let board = state.join("board");
+        let ws = dir.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let store = BoardStore::open(board.clone()).unwrap();
+        let item = add_ws_item(&store, &state, &ws, "draft me");
+        let before = store.get(&item.id).unwrap();
+        let token = "boardtesttoken";
+        let view_only = test_router(board.clone(), state.clone(), token);
+        let resp = view_only
+            .oneshot(ask_request(&item.id, token, r#"{"draft":true}"#, false))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let body: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+        assert_eq!(body["error"], "view-only dashboard cannot run board asks");
+        let unchanged = store.get(&item.id).unwrap();
+        assert_eq!(unchanged.thread.len(), before.thread.len());
+        assert!(unchanged.plan.is_none());
+        assert_eq!(unchanged.lane, before.lane);
+
+        let child = dir.path().join("fake-draft.sh");
+        fs::write(
+            &child,
+            "#!/bin/sh\ncat > /dev/null\nprintf '{\"ok\":false,\"exit_code\":1,\"summary\":\"nope\"}\\n'\nexit 1\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&child).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&child, perms).unwrap();
+        }
+        unsafe { std::env::set_var("DMUXAI_BOARD_CHILD_BIN", &child) };
+        let web = web_ask_router(board, state, token);
+        let resp = web
+            .oneshot(ask_request(&item.id, token, r#"{"draft":true}"#, false))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+        let accepted: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+        assert!(accepted.get("error").is_none(), "{accepted}");
+        assert_eq!(accepted["thread"][0]["text"], "Draft a plan for this card.");
+        let finished = wait_for_planner(&store, &item.id, 1).await;
+        assert!(
+            finished
+                .thread
+                .last()
+                .unwrap()
+                .text
+                .starts_with("Plan draft failed (exit 1); no plan attached."),
+            "{}",
+            finished.thread.last().unwrap().text
+        );
+        unsafe { std::env::remove_var("DMUXAI_BOARD_CHILD_BIN") };
     }
 }

@@ -96,6 +96,186 @@ pub fn is_trivial_prompt(text: &str) -> bool {
     trimmed.split_whitespace().count() <= 3 && trimmed.chars().count() <= 40
 }
 
+/// True when the user text is a question or a read-only request with no write
+/// verb (FR-4680, parent FR-3507). A question stays read intent even when it
+/// mentions a write verb (D-4681). This does not change turn policy.
+pub fn is_read_intent_prompt(text: &str) -> bool {
+    if is_question_prompt(text) {
+        return true;
+    }
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    read_intent_opener(&lower, trimmed) && !prompt_has_write_verb(&lower)
+}
+
+fn read_intent_opener(lower: &str, trimmed: &str) -> bool {
+    // `explain` / `list` are whole words so `listen` and `explained` do not match.
+    const BOUNDED: &[&str] = &["can you explain", "could you explain", "explain", "list"];
+    if BOUNDED
+        .iter()
+        .any(|prefix| starts_with_bounded(lower, prefix))
+    {
+        return true;
+    }
+    const PHRASES: &[&str] = &[
+        "show me",
+        "tell me",
+        "summarize",
+        "summarise",
+        "describe",
+        "what's",
+    ];
+    if PHRASES.iter().any(|prefix| lower.starts_with(prefix)) {
+        return true;
+    }
+    if modal_question_opener(lower) {
+        return true;
+    }
+    const KOREAN: &[&str] = &[
+        "설명",
+        "요약",
+        "알려",
+        "뭐야",
+        "뭐지",
+        "무엇",
+        "어떻게",
+        "왜",
+    ];
+    KOREAN.iter().any(|needle| trimmed.contains(needle))
+}
+
+fn starts_with_bounded(text: &str, prefix: &str) -> bool {
+    text.starts_with(prefix) && ascii_word_bounded(text, 0, prefix.len())
+}
+
+/// `do` / `can` / `should` / `could` / `did` open a read intent only as a
+/// question (`do we`, `can this`, `did it`), not as an imperative
+/// (`do the implementation`, `can you commit this`).
+fn modal_question_opener(lower: &str) -> bool {
+    const MODALS: &[&str] = &["should ", "could ", "can ", "did ", "do "];
+    for modal in MODALS {
+        let Some(rest) = lower.strip_prefix(modal) else {
+            continue;
+        };
+        let Some(next) = rest.split_whitespace().next() else {
+            continue;
+        };
+        if question_subject(modal, next) {
+            return true;
+        }
+    }
+    false
+}
+
+fn question_subject(modal: &str, next: &str) -> bool {
+    const PEOPLE: &[&str] = &["we", "you", "i", "they", "he", "she"];
+    const INANIMATE: &[&str] = &["it", "this", "that", "there"];
+    // `can you` / `could you` are requests. `can you explain` is a phrase opener.
+    const CAN_SUBJECTS: &[&str] = &[
+        "we", "i", "they", "he", "she", "it", "this", "that", "there",
+    ];
+    match modal {
+        "do " => PEOPLE.contains(&next),
+        "did " | "should " => PEOPLE.contains(&next) || INANIMATE.contains(&next),
+        "can " | "could " => CAN_SUBJECTS.contains(&next),
+        _ => false,
+    }
+}
+
+/// Case-insensitive write-verb check used by [`is_read_intent_prompt`] and the
+/// trivial-prompt spec-first exemption (D-4683). English verbs match ASCII
+/// whole words. A whole-word English verb does not count when the previous
+/// whitespace-separated word is `the`, `a`, `an`, `this`, or `that`. Korean
+/// verbs match as substrings after the noun/adverb forms `저장소`, `변경사항`,
+/// and `추가로` are removed.
+pub fn prompt_has_write_verb(text: &str) -> bool {
+    let lower = text.trim().to_ascii_lowercase();
+    const ENGLISH: &[&str] = &[
+        "write",
+        "create",
+        "fix",
+        "implement",
+        "edit",
+        "change",
+        "update",
+        "refactor",
+        "delete",
+        "remove",
+        "rename",
+        "save",
+        "generate",
+        "build",
+        "code",
+        "draft",
+        "add",
+    ];
+    ENGLISH.iter().any(|verb| english_write_verb(&lower, verb)) || korean_write_stem(&lower)
+}
+
+fn korean_write_stem(lower: &str) -> bool {
+    const EXCLUDED: &[&str] = &["변경사항", "저장소", "추가로"];
+    const KOREAN: &[&str] = &[
+        "수정",
+        "구현",
+        "추가",
+        "고쳐",
+        "고치",
+        "만들",
+        "삭제",
+        "저장",
+        "작성",
+        "바꿔",
+        "변경",
+        "리팩터",
+    ];
+    let mut scrubbed = lower.to_owned();
+    for word in EXCLUDED {
+        scrubbed = scrubbed.replace(word, " ");
+    }
+    KOREAN.iter().any(|verb| scrubbed.contains(verb))
+}
+
+fn english_write_verb(lower: &str, verb: &str) -> bool {
+    let mut start = 0usize;
+    while let Some(rel) = lower[start..].find(verb) {
+        let at = start + rel;
+        if ascii_word_bounded(lower, at, verb.len()) && !preceded_by_determiner(lower, at) {
+            return true;
+        }
+        start = at + 1;
+    }
+    false
+}
+
+fn ascii_word_bounded(text: &str, at: usize, len: usize) -> bool {
+    let bytes = text.as_bytes();
+    let before_ok = at == 0 || !is_ascii_word_byte(bytes[at - 1]);
+    let after = at + len;
+    let after_ok = after >= bytes.len() || !is_ascii_word_byte(bytes[after]);
+    before_ok && after_ok
+}
+
+fn is_ascii_word_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+/// Noun use such as "the add function" or "explain the code". The previous
+/// word is a whitespace token, so a multi-byte word (`함수 add`) is not sliced
+/// on a byte index. Imperative `add function …` has no determiner and stays a
+/// write verb.
+fn preceded_by_determiner(lower: &str, at: usize) -> bool {
+    let Some(before) = lower.get(..at) else {
+        return false;
+    };
+    let Some(prev) = before.split_whitespace().next_back() else {
+        return false;
+    };
+    matches!(prev, "the" | "a" | "an" | "this" | "that")
+}
+
 /// Why the judge result was discarded and the heuristic ran.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -394,5 +574,166 @@ DATA-nonce1>>>>
         assert!(is_question_prompt("괜찮을까"));
         assert!(!is_question_prompt("fix the typo"));
         assert!(!is_question_prompt("implement the feature"));
+    }
+
+    // TC-4680 / FR-4680: read-intent prompts, including Korean, and write-verb negatives.
+    #[test]
+    fn tc_4680_read_intent_prompt_positives_and_negatives() {
+        for prompt in [
+            "What is this?",
+            "how does it work",
+            "이거 뭐야?",
+            "괜찮을까",
+            "why should I fix this?",
+            "explain calc.py",
+            "summarize this repo",
+            "summarise the diff",
+            "describe the module",
+            "show me the files",
+            "tell me about main",
+            "list the tests",
+            "what's going on",
+            "can you explain this",
+            "could you explain this",
+            "can this wait",
+            "could this wait",
+            "do we know",
+            "did it land",
+            "should we know",
+            "이 코드 설명해줘",
+            "핵심만 요약해줘",
+            "사용법 알려줘",
+            "이게 뭐야",
+            "이거 뭐지",
+            "이것은 무엇",
+            "어떻게 동작해",
+            "왜 그래",
+            "summarize how the add function works",
+            "explain the address",
+            "summarize the changes",
+            "explain the changelog",
+            "list the prefixes",
+        ] {
+            assert!(is_read_intent_prompt(prompt), "{prompt}");
+        }
+
+        for prompt in [
+            "summarize this repo into docs/summary.md and save it",
+            "explain and fix the bug",
+            "list files then delete tmp",
+            "explain and add tests",
+            "can you add function foo",
+            "can you code it",
+            "can you draft it",
+            "설명하고 리팩터해",
+            "implement x",
+            "fix the typo",
+            "hi",
+            "안녕하세요",
+            "",
+            "   ",
+            "요약하고 수정해",
+        ] {
+            assert!(!is_read_intent_prompt(prompt), "{prompt}");
+        }
+    }
+
+    // TC-4680 / FR-4680: a multi-byte word before `add` must not panic.
+    #[test]
+    fn tc_4680_multibyte_word_before_add_does_not_panic() {
+        for prompt in ["함수 add", "요약 add", "요약해줘 add"] {
+            assert!(
+                prompt_has_write_verb(prompt),
+                "{prompt} counts as a write verb"
+            );
+            assert!(!is_read_intent_prompt(prompt), "{prompt}");
+        }
+    }
+
+    // TC-4680 / FR-4680: determiners make the following English write verb a noun.
+    #[test]
+    fn tc_4680_determiner_nouns_are_not_write_verbs() {
+        for prompt in [
+            "explain the code",
+            "explain the build",
+            "explain the change",
+            "explain the fix",
+            "explain the update",
+            "explain the draft",
+            "describe a build",
+            "list an update",
+            "show me this code",
+            "tell me that change",
+            "summarize how the add function works",
+        ] {
+            assert!(!prompt_has_write_verb(prompt), "{prompt}");
+            assert!(is_read_intent_prompt(prompt), "{prompt}");
+        }
+        for prompt in [
+            "fix the code",
+            "build the draft",
+            "code the change",
+            "explain and fix the bug",
+            "explain the code and fix it",
+            "add function foo",
+        ] {
+            assert!(prompt_has_write_verb(prompt), "{prompt}");
+            assert!(!is_read_intent_prompt(prompt), "{prompt}");
+        }
+    }
+
+    // TC-4680 / FR-4680: 저장소 / 변경사항 / 추가로 are nouns, not write stems.
+    #[test]
+    fn tc_4680_korean_nouns_are_not_write_stems() {
+        for prompt in [
+            "이 저장소 요약해줘",
+            "변경사항 요약해줘",
+            "추가로 요약해줘",
+            "이 저장소의 변경사항을 요약",
+        ] {
+            assert!(!prompt_has_write_verb(prompt), "{prompt}");
+            assert!(is_read_intent_prompt(prompt), "{prompt}");
+        }
+        for prompt in [
+            "저장해줘",
+            "변경해줘",
+            "추가해줘",
+            "이 저장소에 저장해",
+            "변경사항을 변경해",
+            "추가로 함수를 추가해",
+            "요약하고 저장해",
+        ] {
+            assert!(prompt_has_write_verb(prompt), "{prompt}");
+            assert!(!is_read_intent_prompt(prompt), "{prompt}");
+        }
+    }
+
+    // TC-4680 / FR-4680: modal openers are question forms; `list`/`explain` are words.
+    #[test]
+    fn tc_4680_modal_openers_are_question_forms() {
+        for prompt in [
+            "do we know",
+            "do you know",
+            "can you explain this",
+            "could you explain this",
+            "can this wait",
+            "could this wait",
+            "should we know",
+            "did it land",
+            "explain calc.py",
+            "list the tests",
+        ] {
+            assert!(is_read_intent_prompt(prompt), "{prompt}");
+        }
+        for prompt in [
+            "do the implementation",
+            "can you commit this",
+            "could you commit this",
+            "listen",
+            "listen to this",
+            "explained the module",
+        ] {
+            assert!(!is_read_intent_prompt(prompt), "{prompt}");
+        }
     }
 }

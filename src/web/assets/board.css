@@ -253,9 +253,11 @@ body.board-modal-open #board.center-view.open {
 
 .board-modal-header {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
+  flex-wrap: nowrap;
   gap: 0.75rem;
+  min-width: 0;
 }
 
 .board-modal-close {
@@ -265,6 +267,97 @@ body.board-modal-open #board.center-view.open {
 .board-drawer-title {
   margin: 0;
   color: var(--text);
+}
+
+.board-drawer-heading {
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.board-drawer-heading .board-drawer-title {
+  min-width: 0;
+  flex: 0 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* FR-4726: large primary Open in Chat beside the title. */
+.board-drawer-heading .board-open-chat-btn {
+  flex: 0 0 auto;
+  font-size: 1rem;
+  font-weight: 600;
+  line-height: 1.2;
+  padding: 0.55rem 1.1rem;
+  min-height: 40px;
+  white-space: nowrap;
+}
+
+.board-drawer-actions {
+  position: relative;
+}
+
+.board-request-box {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  margin: 0.4rem 0;
+}
+
+.board-request-actions {
+  display: flex;
+  gap: 0.4rem;
+  align-items: center;
+  justify-content: flex-start;
+}
+
+.board-request-actions > .btn {
+  width: auto;
+  flex: none;
+}
+
+.board-request-feedback {
+  font: inherit;
+  padding: 0.4rem 0.5rem;
+  resize: vertical;
+}
+
+#board-request-notice {
+  color: var(--muted);
+  font-size: 0.85rem;
+  margin: 0;
+}
+
+.board-drawer-menu {
+  position: fixed;
+  inset: auto;
+  width: auto;
+  height: auto;
+  margin: 0;
+  overflow: visible;
+  z-index: 40;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 0.35rem;
+  padding: 0.45rem;
+  color: var(--text);
+  background: var(--bg-panel);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+}
+
+.board-drawer-menu[hidden] {
+  display: none !important;
+}
+
+.board-drawer-menu .board-drawer-lane {
+  width: 100%;
+  max-width: none;
 }
 
 .board-drawer-summary {
@@ -729,6 +822,23 @@ body.board-modal-open #board.center-view.open {
   flex-wrap: wrap;
   align-items: center;
   gap: 0.5rem;
+}
+
+.board-chat-options {
+  margin-top: 0.35rem;
+  font-size: 0.8rem;
+}
+
+.board-chat-options summary {
+  cursor: pointer;
+  color: var(--muted);
+}
+
+.board-chat-options[open] {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.4rem;
 }
 
 .board-chat-note-only {

@@ -2183,6 +2183,53 @@ mod tests {
         assert!(SESSION_CSS.contains("@media (prefers-reduced-motion: reduce) { .chat-aux-caret"));
     }
 
+    // TC-4805 / FR-4804, FR-4805, UX-4800: chat card summary, counts, toggle, patch route.
+    #[test]
+    fn tc_4805_chat_turn_diff_assets() {
+        let diff_js = js_between(DOCS_JS, "function renderTurnFileDiff", "function docCard");
+        assert!(!diff_js.contains("innerHTML"));
+        assert!(diff_js.contains("createTextNode"));
+        assert!(diff_js.contains("textContent") || diff_js.contains("el('p'"));
+        assert!(DOCS_JS.contains("files changed"));
+        assert!(DOCS_JS.contains("msg-diff-add"));
+        assert!(DOCS_JS.contains("msg-diff-del"));
+        assert!(DOCS_JS.contains("\\u2212"));
+        assert!(DOCS_JS.contains("aria-expanded"));
+        assert!(DOCS_JS.contains("Show diff for "));
+        assert!(DOCS_JS.contains("/api/docs/changes/patch?turn="));
+        assert!(
+            DOCS_JS.contains("Diff truncated (256 KiB limit). Open in Diff for the full file.")
+        );
+        assert!(DOCS_JS.contains("Binary file, no diff shown."));
+        assert!(DOCS_JS.contains("Could not load diff"));
+        assert!(DOCS_JS.contains("function revealFile(turnId, path)"));
+        let css = SESSION_CSS
+            .split("/* FR-4804")
+            .nth(1)
+            .expect("turn diff css");
+        assert!(css.contains(".msg-diff-add"));
+        assert!(css.contains("var(--ok)"));
+        assert!(css.contains(".msg-diff-del"));
+        assert!(css.contains("var(--err)"));
+        assert!(css.contains(".msg-diff-hunk"));
+        assert!(css.contains("var(--muted)"));
+        assert!(css.contains("overflow-x: auto"));
+        assert!(css.contains("max-height: 400px"));
+        assert!(css.contains("white-space: pre"));
+        // FR-4805: `---` / `+++` are muted only before the first hunk of a section.
+        // Inside a hunk, `----x` is a removed line (red) and `+++x` is added (green).
+        let color_js = js_between(DOCS_JS, "function turnDiffLineClass", "function docCard");
+        assert!(color_js.contains("turnDiffLineClass(line, inHunk)"));
+        assert!(
+            color_js
+                .contains("!inHunk && (line.indexOf('---') === 0 || line.indexOf('+++') === 0)")
+        );
+        assert!(color_js.contains("if (line.indexOf('diff --git') === 0) { inHunk = false; }"));
+        assert!(color_js.contains("else if (line.indexOf('@@') === 0) { inHunk = true; }"));
+        assert!(color_js.contains("msg-diff-del"));
+        assert!(color_js.contains("msg-diff-add"));
+    }
+
     // TC-1219 (SPEC-dashboard-fullwidth FR-1223, FR-1224): one run row per
     // exchange from the turn bands; older runs open through `show_graph_run`.
     #[test]
@@ -2871,7 +2918,7 @@ mod tests {
         );
         assert!(BOARD_JS.contains("link.kind === 'run' && !!link.conversation_id"));
         assert!(BOARD_JS.contains(
-            "if (!revise && resumeSel && !resumeSel.hidden) { askBody.resume = resumeSel.value; }"
+            "if (!draft && !revise && resumeSel && !resumeSel.hidden) { askBody.resume = resumeSel.value; }"
         ));
         assert!(BOARD_JS.contains("(native|summary) resume"));
         assert!(BOARD_JS.contains("'board-chat-mode'"));
@@ -3091,10 +3138,12 @@ mod tests {
         assert!(BOARD_JS.contains("board-ask-revise"));
         assert!(BOARD_JS.contains("board-ask-busy"));
         assert!(BOARD_JS.contains("aria-live"));
-        assert!(BOARD_JS.contains("Ask & revise plan"));
+        assert!(BOARD_JS.contains("계획 수정"));
+        assert!(
+            BOARD_JS.contains("revise.hidden = !(boardLaunchAllowed && !!item.plan && !!text)")
+        );
         assert!(BOARD_JS.contains("board-run"));
         assert!(BOARD_JS.contains("boardLaunchAllowed"));
-        assert!(BOARD_JS.contains("reviseBtn.hidden = !boardLaunchAllowed"));
         assert!(BOARD_JS.contains("noteLabel.hidden = !boardLaunchAllowed"));
         assert!(BOARD_JS.contains("boardIsItemRunnable"));
         assert!(BOARD_JS.contains("item.lane === 'auto'"));
@@ -3162,7 +3211,10 @@ mod tests {
         assert!(send_chat_fn.contains("boardAskPlanner(id, false)"));
         assert!(send_chat_fn.contains("/messages"));
 
-        assert!(BOARD_JS.contains("reviseBtn.hidden = !boardLaunchAllowed"));
+        assert!(BOARD_JS.contains("계획 수정"));
+        assert!(
+            BOARD_JS.contains("revise.hidden = !(boardLaunchAllowed && !!item.plan && !!text)")
+        );
         assert!(BOARD_JS.contains("noteLabel.hidden = !boardLaunchAllowed"));
         assert!(BOARD_JS.contains("boardAskPlanner(item.id, true)"));
     }

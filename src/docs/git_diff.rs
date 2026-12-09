@@ -257,7 +257,7 @@ pub fn working_tree_changes(root: &Path) -> WorkingTreeChanges {
             crate::docs::changes::ChangeKind::Modified
         };
 
-        files.push(crate::docs::changes::FileChange { path, change });
+        files.push(crate::docs::changes::FileChange::from_scan(path, change));
     }
 
     WorkingTreeChanges { files, truncated }
