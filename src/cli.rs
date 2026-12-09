@@ -7616,6 +7616,16 @@ async fn run_and_report(
                     value["request_note"] = json!(note);
                 }
                 print_json(&value);
+            } else if let Some(block) = headless_plan_gate_text(&outcome) {
+                // FR-4760: diagnostics on stderr, plan block on stdout.
+                // Replaces the job-only `outcome.text` for this gate.
+                if let Some(warning) = block.warning {
+                    eprintln!("{warning}");
+                }
+                println!("{}", block.stdout);
+                if let Some(error) = &outcome.error {
+                    eprintln!("error: {error}");
+                }
             } else {
                 if !outcome.text.is_empty() {
                     println!("{}", outcome.text);
@@ -7630,6 +7640,26 @@ async fn run_and_report(
         }
         Err(error) => fail(error, json_out),
     }
+}
+
+/// Plan-gate text block when this exit is waiting on `--approve-plan-id` (FR-4760).
+/// Sensitive-gate and agent plan-review exits do not set `plan_hash` with this error.
+fn headless_plan_gate_text(outcome: &HeadlessOutcome) -> Option<dmuxai::graph::PlanGateText> {
+    if outcome.ok || outcome.error.as_deref() != Some("approval required (headless)") {
+        return None;
+    }
+    let hash = outcome.plan_hash.as_deref()?;
+    let steps = outcome
+        .plan
+        .as_ref()
+        .map(|plan| plan.steps.as_slice())
+        .unwrap_or(&[]);
+    Some(dmuxai::graph::format_plan_gate_text(
+        hash,
+        steps,
+        outcome.plan_source.as_deref(),
+        outcome.planner_error.as_deref(),
+    ))
 }
 
 fn headless_dashboard_hub(workspace: String, sink: Arc<EventSink>) -> DashboardHub {
