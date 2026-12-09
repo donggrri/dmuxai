@@ -33,6 +33,7 @@ All notable changes to dmuxai are listed here. Versions follow
 
 ### Fixed
 
+- cursor-agent tool calls now count as runner output, so busy runs are no longer reported stalled; Run detail collapses consecutive heartbeat rows (#479).
 - Headless runs stopped by a spec review now report error_kind `spec_rejected`, `spec_review_timeout` or `spec_review_cancelled` (#482).
 - Graph runs no longer start a replan for failures a new plan cannot fix (runner not installed, runner not allowed, spec gate violations) (#483).
 - Headless plan gate (exit 7) text output now shows the plan hash, step ids/runners, the approve command and a warning for fallback plans; JSON sets error_kind `plan_approval_required` (#481).

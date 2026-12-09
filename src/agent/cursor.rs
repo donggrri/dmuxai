@@ -1003,6 +1003,9 @@ async fn stream_child(
                 let message: Value = serde_json::from_str(&line).map_err(|error| {
                     AgentError::provider(format!("invalid Cursor NDJSON: {error}"))
                 })?;
+                // FR-4780: every parsed stdout JSON line counts as runner output.
+                // Transcript events stay in `normalize_event` (FR-3892/FR-3893).
+                send_event(event_tx, Some(context), cursor_output_line(&message)).await;
                 let events = normalize_event(&message, &mut state);
                 if state.terminal {
                     terminal_seen.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1255,6 +1258,30 @@ impl CursorStreamState {
         }
         text.strip_prefix(partials.as_str()).unwrap_or("")
     }
+}
+
+/// FR-4780: one parsed cursor stdout JSON object is runner output.
+/// `tool_call` with a non-empty subtype is `tool_call:<subtype>`.
+fn cursor_output_line(message: &Value) -> AgentEvent {
+    let type_name = message
+        .get("type")
+        .and_then(Value::as_str)
+        .filter(|label| !label.is_empty());
+    let type_label = match type_name {
+        Some("tool_call") => {
+            let subtype = message
+                .get("subtype")
+                .and_then(Value::as_str)
+                .filter(|label| !label.is_empty());
+            match subtype {
+                Some(subtype) => Some(format!("tool_call:{subtype}")),
+                None => Some("tool_call".to_owned()),
+            }
+        }
+        Some(type_name) => Some(type_name.to_owned()),
+        None => None,
+    };
+    AgentEvent::OutputLine { type_label }
 }
 
 fn normalize_event(message: &Value, state: &mut CursorStreamState) -> Vec<AgentEvent> {
@@ -2171,6 +2198,101 @@ pub(crate) mod tests {
         }
         assert_eq!(activities, vec!["I".to_owned()]);
         assert_eq!(text, "I will");
+    }
+
+    // TC-4780 / FR-4780: parsed cursor stdout lines emit OutputLine labels.
+    #[test]
+    fn tc_4780_cursor_tool_call_emits_output_line() {
+        let cases = [
+            (
+                json!({"type": "tool_call", "subtype": "started"}),
+                Some("tool_call:started"),
+            ),
+            (
+                json!({"type": "tool_call", "subtype": "completed"}),
+                Some("tool_call:completed"),
+            ),
+            (json!({"type": "tool_call"}), Some("tool_call")),
+            (json!({"type": "thinking"}), Some("thinking")),
+            (json!({"type": "assistant"}), Some("assistant")),
+            (json!({"type": "system"}), Some("system")),
+            (json!({"type": "user"}), Some("user")),
+            (json!({"subtype": "started"}), None),
+        ];
+        for (message, label) in cases {
+            assert_eq!(
+                cursor_output_line(&message),
+                AgentEvent::OutputLine {
+                    type_label: label.map(str::to_owned),
+                },
+                "{message}"
+            );
+        }
+    }
+
+    // TC-4782 / FR-4782: tool-call streams keep FR-3892 text and activity.
+    #[test]
+    fn tc_4782_tool_call_stream_transcript_unchanged() {
+        let messages = [
+            json!({
+                "type": "assistant",
+                "timestamp_ms": 10,
+                "message": {"content": [{"type": "text", "text": "Step 1."}]}
+            }),
+            json!({"type": "tool_call", "subtype": "started", "call_id": "c2"}),
+            json!({"type": "tool_call", "subtype": "completed", "call_id": "c2"}),
+            json!({
+                "type": "assistant",
+                "timestamp_ms": 20,
+                "message": {"content": [{"type": "text", "text": "Final "}]}
+            }),
+            json!({
+                "type": "assistant",
+                "message": {"content": [{"type": "text", "text": "Step 1.Final answer."}]}
+            }),
+            json!({
+                "type": "result",
+                "subtype": "success",
+                "is_error": false,
+                "result": "Step 1.Final answer."
+            }),
+        ];
+        let mut state = CursorStreamState::default();
+        let mut text = String::new();
+        let mut activities = Vec::new();
+        let mut labels = Vec::new();
+        for message in &messages {
+            match cursor_output_line(message) {
+                AgentEvent::OutputLine { type_label } => labels.push(type_label),
+                other => panic!("output line helper must not emit transcript events: {other:?}"),
+            }
+            for event in normalize_event(message, &mut state) {
+                match event {
+                    AgentEvent::TextDelta(delta) => text.push_str(&delta),
+                    AgentEvent::Activity(dmuxai::activity::ActivityItem::Thinking {
+                        text: item,
+                        ..
+                    }) => activities.push(item),
+                    AgentEvent::OutputLine { .. } => {
+                        panic!("normalize_event must not emit OutputLine")
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(text, "Final answer.");
+        assert_eq!(activities, vec!["Step 1.".to_owned()]);
+        assert_eq!(
+            labels,
+            vec![
+                Some("assistant".to_owned()),
+                Some("tool_call:started".to_owned()),
+                Some("tool_call:completed".to_owned()),
+                Some("assistant".to_owned()),
+                Some("assistant".to_owned()),
+                Some("result".to_owned()),
+            ]
+        );
     }
 
     // TC-3892 / FR-3892, FR-3893 (#377): recorded-shape fixture with

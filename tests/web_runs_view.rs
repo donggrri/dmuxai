@@ -2333,3 +2333,113 @@ fn tc_2846_stale_runs_not_live() {
         );
     }
 }
+
+// TC-4783 / FR-4783: consecutive Run detail heartbeat rows collapse to the latest text.
+#[test]
+#[ignore]
+fn tc_4783_run_detail_collapses_consecutive_heartbeats() {
+    let chrome_bin = find_chrome_binary();
+    if chrome_bin.is_none() {
+        println!(
+            "skipping tc_4783_run_detail_collapses_consecutive_heartbeats: chrome binary not found"
+        );
+        return;
+    }
+
+    let fixture = ServeFixture::new();
+    let runs = fixture.runs_dir();
+    let run_id = "4783aaaaaaaaaaaa";
+    let manifest = base_manifest(run_id, 10_000, "completed");
+    write_manifest(&runs.join(run_id), &manifest);
+
+    let mut progress = String::new();
+    for i in 1..=12 {
+        progress.push_str(&format!(
+            "{{\"type\":\"progress\",\"ts_ms\":{},\"kind\":\"heartbeat\",\"summary\":\"running {i}s; last output 30s ago\"}}\n",
+            10_000 + i * 1_000
+        ));
+    }
+    progress.push_str(
+        "{\"type\":\"progress\",\"ts_ms\":25000,\"kind\":\"heartbeat\",\"summary\":\"running 13s; last output 1s ago\"}\n",
+    );
+    progress.push_str(
+        "{\"type\":\"progress\",\"ts_ms\":26000,\"kind\":\"heartbeat\",\"summary\":\"running 14s; last output 1s ago\"}\n",
+    );
+    progress.push_str(
+        "{\"type\":\"progress\",\"ts_ms\":27000,\"kind\":\"text\",\"summary\":\"keep me\"}\n",
+    );
+    progress.push_str(
+        "{\"type\":\"progress\",\"ts_ms\":28000,\"kind\":\"heartbeat\",\"summary\":\"running 15s; last output 0s ago\"}\n",
+    );
+    fs::write(runs.join(run_id).join("progress.jsonl"), progress).expect("write progress");
+    write_event_line(
+        &fixture,
+        1,
+        23_000,
+        "activity",
+        "activity",
+        Some("cargo test"),
+        run_id,
+    );
+    write_event_line(
+        &fixture,
+        2,
+        24_000,
+        "agent",
+        "stalled",
+        Some("no runner output for 600s"),
+        run_id,
+    );
+
+    let mut session = open_dashboard_in_chrome(&fixture.dashboard_url).expect("open chrome");
+    wait_for_runs_open(&mut session);
+
+    let mut rows: Vec<Value> = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(150));
+        if let Ok(val) = session.cdp.eval(
+            "Array.from(document.querySelectorAll('#runs-stream li:not([hidden])')).map(li => ({ \
+                kind: li.querySelector('.runs-stream-kind')?.textContent || '', \
+                text: li.querySelector('.runs-stream-text')?.textContent || '' \
+            }))",
+        ) && let Some(arr) = val.as_array()
+            && arr.len() == 6
+            && arr
+                .first()
+                .and_then(|row| row.get("kind"))
+                .and_then(|v| v.as_str())
+                == Some("heartbeat ×12")
+        {
+            rows = arr.clone();
+            break;
+        }
+    }
+    assert_eq!(
+        rows.len(),
+        6,
+        "expected six visible stream rows, got {rows:?}"
+    );
+    let cell = |row: &Value, key: &str| -> String {
+        row.get(key)
+            .and_then(|value| value.as_str())
+            .unwrap_or("")
+            .to_owned()
+    };
+    assert_eq!(cell(&rows[0], "kind"), "heartbeat ×12");
+    assert_eq!(cell(&rows[0], "text"), "running 12s; last output 30s ago");
+    assert_eq!(cell(&rows[1], "kind"), "activity");
+    assert_eq!(cell(&rows[1], "text"), "cargo test");
+    assert_eq!(cell(&rows[2], "kind"), "Stalled");
+    assert_eq!(cell(&rows[2], "text"), "no runner output for 600s");
+    assert_eq!(cell(&rows[3], "kind"), "heartbeat ×2");
+    assert_eq!(cell(&rows[3], "text"), "running 14s; last output 1s ago");
+    assert_eq!(cell(&rows[4], "kind"), "text");
+    assert_eq!(cell(&rows[4], "text"), "keep me");
+    assert_eq!(cell(&rows[5], "kind"), "heartbeat");
+    assert_eq!(cell(&rows[5], "text"), "running 15s; last output 0s ago");
+    assert!(
+        rows.iter().all(|row| cell(row, "kind") != "heartbeat ×1"),
+        "a single heartbeat must not show ×1: {rows:?}"
+    );
+}

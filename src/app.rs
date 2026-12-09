@@ -5263,6 +5263,14 @@ impl App {
                     self.busy_agents.remove(&output.agent);
                     self.active_turns.remove(&output.agent);
                 }
+                // Tool-only fan-out legs emit OutputLine and return here, before
+                // the shared note_runner_activity call (FR-4781).
+                if matches!(output.event, AgentEvent::OutputLine { .. }) {
+                    let runner = self.agent_runner_name(output.agent);
+                    if let Some(hub) = &self.dashboard {
+                        hub.note_runner_activity(&runner);
+                    }
+                }
                 return true;
             }
         }
@@ -13964,6 +13972,11 @@ impl App {
                 }
                 AgentEvent::ToolProgress { summary, .. } if summary.starts_with("File changes") => {
                     tracker.record_file_change(summary, &self.workspace_root);
+                }
+                // Tool-only phases emit OutputLine without text or activity.
+                // That still counts as output for the FR-2422 stall marker.
+                AgentEvent::OutputLine { .. } => {
+                    tracker.last_update_ms = Some(unix_ms_now());
                 }
                 _ => {}
             }
@@ -34471,6 +34484,183 @@ out3
                 .unwrap()
                 .contains("src/main.rs")
         );
+    }
+
+    // TC-4781 / FR-4781: a fan-out OutputLine reaches note_activity and does not
+    // append an events.jsonl row. A direct StallDetector::activity call would
+    // stay green if this return path stopped calling note_runner_activity.
+    #[test]
+    fn tc_4781_fanout_output_line_reaches_note_activity() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dmuxai::events::EventLog::open(dir.path(), "ws".to_string());
+        let sink = dmuxai::events::EventSink::new(log, Duration::from_secs(10), None);
+        let hub = dmuxai::web::DashboardHub::new(
+            dmuxai::web::SnapshotSource::Tui,
+            dir.path().display().to_string(),
+        )
+        .with_events(sink.clone());
+
+        let (mut app, _sent, event_tx) = test_app_with_event_sender();
+        app.attach_dashboard(hub.clone());
+        app.in_fanout_run = true;
+        let turn_id = "turn-tool";
+        app.fanout_trackers.insert(
+            Agent::Cursor,
+            FanoutLegTracker {
+                runner: dmuxai::runner_id::CURSOR_RUNNER_ID.to_owned(),
+                conversation_id: app.conversation_id.clone(),
+                turn_id: StoredTurnId::new(turn_id),
+                buffer: TurnBuffer::new(),
+                started: Instant::now(),
+                model: None,
+                finished: false,
+                ok: false,
+                error: None,
+                error_kind: None,
+                worktree: None,
+                diff_stat: None,
+                patch_path: None,
+                worktree_path: None,
+                changed: None,
+            },
+        );
+
+        let runner = dmuxai::runner_id::CURSOR_RUNNER_ID;
+        hub.emit_event(dmuxai::events::EventDraft {
+            kind: "agent".to_owned(),
+            runner: Some(runner.to_owned()),
+            to_state: "started".to_owned(),
+            ..Default::default()
+        });
+        let before = sink
+            .stall_last_activity(runner)
+            .expect("started event marks the runner busy");
+        let seq = sink.log().last_seq();
+        std::thread::sleep(Duration::from_millis(5));
+
+        event_tx
+            .try_send(AgentOutput {
+                agent: Agent::Cursor,
+                conversation_id: Some(ConversationId::new(app.conversation_id.as_str())),
+                turn_id: Some(TurnId::new(turn_id)),
+                event: AgentEvent::OutputLine {
+                    type_label: Some("tool_call:started".to_owned()),
+                },
+            })
+            .unwrap();
+        assert!(app.drain_agent_events().changed);
+
+        let after = sink
+            .stall_last_activity(runner)
+            .expect("runner stays tracked");
+        assert!(
+            after > before,
+            "fan-out OutputLine must reach note_activity"
+        );
+        assert_eq!(
+            sink.log().last_seq(),
+            seq,
+            "OutputLine must not append an events.jsonl row"
+        );
+    }
+
+    // TC-4781 / FR-4781: a normal (non-fan-out) turn's OutputLine drain also
+    // reaches note_activity. The fan-out path returns early; this path goes
+    // through the shared active-turn match.
+    #[test]
+    fn tc_4781_normal_turn_output_line_reaches_note_activity() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dmuxai::events::EventLog::open(dir.path(), "ws".to_string());
+        let sink = dmuxai::events::EventSink::new(log, Duration::from_secs(10), None);
+        let hub = dmuxai::web::DashboardHub::new(
+            dmuxai::web::SnapshotSource::Tui,
+            dir.path().display().to_string(),
+        )
+        .with_events(sink.clone());
+
+        let (mut app, _sent, event_tx) = test_app_with_event_sender();
+        app.attach_dashboard(hub.clone());
+        assert!(!app.in_fanout_run);
+        let turn_id = "turn-normal";
+        app.active_turns.insert(
+            Agent::Cursor,
+            ActiveTurn {
+                conversation_id: app.conversation_id.clone(),
+                turn_id: StoredTurnId::new(turn_id),
+                started_ms: 0,
+                workspace_scan: Arc::new(Mutex::new(None)),
+                start_tree: Arc::new(Mutex::new(None)),
+                graph_node_id: None,
+                offscreen_activity: Vec::new(),
+                model_catalog_hint: None,
+                fallback_original_prompt: String::new(),
+                fallback_display_text: None,
+                fallback_policy: None,
+                fallback_chain: None,
+                retry_fresh_request: None,
+                fanout_worktree: None,
+            },
+        );
+
+        let runner = dmuxai::runner_id::CURSOR_RUNNER_ID;
+        hub.emit_event(dmuxai::events::EventDraft {
+            kind: "agent".to_owned(),
+            runner: Some(runner.to_owned()),
+            to_state: "started".to_owned(),
+            ..Default::default()
+        });
+        let before = sink
+            .stall_last_activity(runner)
+            .expect("started event marks the runner busy");
+        let seq = sink.log().last_seq();
+        std::thread::sleep(Duration::from_millis(5));
+
+        event_tx
+            .try_send(AgentOutput {
+                agent: Agent::Cursor,
+                conversation_id: Some(ConversationId::new(app.conversation_id.as_str())),
+                turn_id: Some(TurnId::new(turn_id)),
+                event: AgentEvent::OutputLine {
+                    type_label: Some("tool_call:started".to_owned()),
+                },
+            })
+            .unwrap();
+        assert!(app.drain_agent_events().changed);
+
+        let after = sink
+            .stall_last_activity(runner)
+            .expect("runner stays tracked");
+        assert!(
+            after > before,
+            "normal-turn OutputLine must reach note_activity"
+        );
+        assert_eq!(
+            sink.log().last_seq(),
+            seq,
+            "OutputLine must not append an events.jsonl row"
+        );
+    }
+
+    // TC-4781 / FR-2422: a tool-only OutputLine bumps the graph node's
+    // last-update timestamp without adding transcript text.
+    #[test]
+    fn tc_4781_output_line_bumps_graph_last_update() {
+        let (mut app, _sent) = test_app();
+        app.graph_agent_nodes
+            .insert(Agent::Cursor, "step-1".to_owned());
+        app.apply_agent_event(
+            Agent::Cursor,
+            AgentEvent::OutputLine {
+                type_label: Some("tool_call:started".to_owned()),
+            },
+        );
+        let tracker = app
+            .graph_node_details
+            .get("step-1")
+            .expect("graph node tracker");
+        assert!(tracker.last_update_ms.is_some());
+        assert!(tracker.lines.is_empty());
+        assert!(tracker.current_line.is_empty());
     }
 
     // TC-1765 / FR-1765: explicit agent error is reported once directly without graph failure notices.

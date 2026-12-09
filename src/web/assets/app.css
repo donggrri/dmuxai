@@ -2991,7 +2991,7 @@ main {
 .runs-stream li {
   display: grid;
   /* fixed time and kind columns so text lines up across rows (FR-2844) */
-  grid-template-columns: 8ch 10ch minmax(0, 1fr);
+  grid-template-columns: 8ch 16ch minmax(0, 1fr);
   gap: 0 8px;
   align-items: baseline;
   margin: 0 0 2px;
