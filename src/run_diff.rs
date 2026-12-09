@@ -411,6 +411,18 @@ fn create_temp_index_at(path: &Path, source_index: Option<&Path>) -> Result<(), 
     Ok(())
 }
 
+fn restore_index_mtime(tmp_index: &Path, source: &Path) -> Result<(), GitRunError> {
+    let modified = fs::metadata(source)
+        .and_then(|meta| meta.modified())
+        .map_err(|err| GitRunError::Failed(err.to_string()))?;
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .open(tmp_index)
+        .map_err(|err| GitRunError::Failed(err.to_string()))?;
+    file.set_modified(modified)
+        .map_err(|err| GitRunError::Failed(err.to_string()))
+}
+
 fn snapshot_tree(workspace: &Path, opts: &GitCaptureOptions) -> Result<String, GitRunError> {
     let top = repo_toplevel(workspace, opts)?;
     let git_dir = resolve_git_dir(workspace, opts)?;
@@ -425,6 +437,15 @@ fn snapshot_tree(workspace: &Path, opts: &GitCaptureOptions) -> Result<String, G
         None
     };
     create_temp_index_at(&tmp_index, source)?;
+    // `fs::copy` stamps the temporary index with "now". When that mtime is a
+    // later whole second than a tracked file, `git add -A` ignores sub-second
+    // stat differences and keeps the cached blob. A same-length edit in the
+    // same second as the previous index update (`b0` -> `b1`) is then visible
+    // to one snapshot and invisible to the next, so an unchanged workspace
+    // reports a changed file. Keep the source index mtime.
+    if let Some(src) = source {
+        restore_index_mtime(&tmp_index, src)?;
+    }
     let _guard = TempIndexGuard(tmp_index.clone());
     let index_key = tmp_index.to_string_lossy();
     let env = [("GIT_INDEX_FILE", index_key.as_ref())];
