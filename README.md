@@ -983,7 +983,7 @@ confirm the sensitive gate). `--graph` selects the graph planner (required with
 `--plan-only` and `--approve-plan-id`). JSON output includes `triage`
 and `plan`. Questions, greetings, short prompts and read-only requests
 (explain/summarize/list …, 설명/요약/알려줘 …) without a write verb run as one
-plain turn; pass `--no-spec-first` to force a plain turn.
+plain turn; pass `--no-spec-first` to force a plain turn. A spec review that is rejected, times out, or is cancelled still exits 1, with `error_kind` `spec_rejected`, `spec_review_timeout`, or `spec_review_cancelled`.
 
 Headless `--model M` (requires `--agent`): validated with the runner/model policy;
 a disallowed model is rejected before any turn starts (exit **5**; usage errors such as

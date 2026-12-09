@@ -1979,6 +1979,9 @@ pub struct App {
     spec_review_journal: Option<SpecReviewJournal>,
     /// FR-3717: last spec review summary of the headless run.
     headless_spec_review: Option<SpecReviewSummary>,
+    /// FR-4740: `StopReason::error_kind` when a spec review stop ended this run.
+    /// Wins over an earlier agent `error_kind` on the headless failure.
+    headless_spec_review_stop_kind: Option<&'static str>,
     /// SPEC-board-ask-resume FR-3830: headless `run --conversation`.
     headless_continuation: Option<HeadlessContinuation>,
     /// FR-3830: `native` or `summary` for the continuation turn that was sent.
@@ -2306,16 +2309,18 @@ impl App {
     /// Polls the review record at most twice per second while a run waits
     /// (FR-3704, NFR-3700); never starts an agent turn.
     fn poll_spec_review(&mut self) {
-        let Some(gate) = self.spec_review_gate.as_mut() else {
-            return;
+        let outcome = {
+            let Some(gate) = self.spec_review_gate.as_mut() else {
+                return;
+            };
+            if !gate.is_waiting() {
+                return;
+            }
+            let Some(session) = self.graph_session.as_mut() else {
+                return;
+            };
+            gate.poll(session, Instant::now())
         };
-        if !gate.is_waiting() {
-            return;
-        }
-        let Some(session) = self.graph_session.as_mut() else {
-            return;
-        };
-        let outcome = gate.poll(session, Instant::now());
         match outcome {
             GateOutcome::Idle => {}
             GateOutcome::Heartbeat(text) => self.emit_spec_review_progress("heartbeat", &text),
@@ -2337,7 +2342,10 @@ impl App {
                 );
                 self.dispatch_graph_actions(actions);
             }
-            GateOutcome::Stopped { message, .. } => {
+            GateOutcome::Stopped { reason, message } => {
+                // FR-4740: keep the stop reason; the headless result reads it
+                // instead of an agent error kind.
+                self.headless_spec_review_stop_kind = Some(reason.error_kind());
                 self.remember_spec_review_summary();
                 self.dispatch_graph_actions(vec![GraphAction::Failed(message.clone())]);
                 self.push_system(message);
@@ -2834,6 +2842,7 @@ impl App {
             spec_review_panel: None,
             spec_review_journal: None,
             headless_spec_review: None,
+            headless_spec_review_stop_kind: None,
             headless_last_graph_id: None,
             skip_judge_for_tests: false,
             last_group_expanded: false,
@@ -20032,6 +20041,7 @@ impl App {
         self.headless_grill_runner_failure = None;
         self.headless_approved = req.approve_plan;
         self.headless_spec_review = None;
+        self.headless_spec_review_stop_kind = None;
         self.spec_review_gate = None;
         let read_only_workspace_before = if read_only_run {
             dmuxai::workspace::git_worktree_fingerprint(&self.workspace_root).await
@@ -20441,13 +20451,21 @@ impl App {
         } else if had_agent_error || graph_failed || self.headless_grill_runner_failure.is_some() {
             // SPEC-headless-interview-busy FR-4702: the runner's own text and
             // kind, not the interview-paused wrapper.
+            // FR-4740: a spec-review stop is the terminal failure, so its kind
+            // replaces any earlier agent error kind. Other graph failures keep
+            // the agent kind.
             let (error, error_kind) =
                 if let Some((text, kind)) = self.headless_grill_runner_failure.clone() {
                     (Some(text), Some(kind))
                 } else {
+                    let error_kind = self
+                        .headless_spec_review_stop_kind
+                        .filter(|_| graph_failed)
+                        .map(str::to_owned)
+                        .or(last_error_kind);
                     (
                         last_system_error.or_else(|| Some("run failed".to_owned())),
-                        last_error_kind,
+                        error_kind,
                     )
                 };
             (false, dmuxai::agent_api::exit::FAILED, error, error_kind)
