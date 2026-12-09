@@ -342,6 +342,22 @@ fn board_cli(env: &Env, args: &[&str]) -> Output {
     cmd.output().expect("board cli")
 }
 
+fn attach_conversation(env: &Env, id: &str, conversation_id: &str) {
+    let item_path = env.state.join("board/items").join(format!("{id}.json"));
+    let mut raw: serde_json::Value =
+        serde_json::from_slice(&fs::read(&item_path).expect("item json")).expect("item");
+    let ws = raw["workspace"]["path"].as_str().unwrap_or("").to_owned();
+    raw["sessions"] = serde_json::json!([{
+        "kind": "run",
+        "conversation_id": conversation_id,
+        "workspace_path": ws,
+        "status": "completed",
+        "started_ms": 1,
+        "ended_ms": 2
+    }]);
+    fs::write(&item_path, serde_json::to_vec_pretty(&raw).unwrap()).expect("write session");
+}
+
 fn board_add(env: &Env, title: &str, summary: &str, lane: &str) -> serde_json::Value {
     let out = board_cli(
         env,
@@ -717,6 +733,7 @@ with sync_playwright() as p:
     open_board(page)
     open_item(page)
     page.fill("#board-chat-input", "store this note only")
+    page.locator("#board-chat-options").evaluate("el => el.open = true")
     page.check("#board-chat-note-only")
     page.locator('#board-chat-send').click(force=True)
     page.wait_for_function(
@@ -1788,6 +1805,1565 @@ print(json.dumps(result))
         Some(true),
         "{result}"
     );
+}
+
+// TC-4723 / TC-4724 (SPEC-board-make-plan FR-4723, FR-4724): a planless card
+// on a launch-capable dashboard shows `#board-chat-send` as `계획 세우기` /
+// `draft`. A card with a plan is not `draft`. View-only `serve` stays
+// `보내기` / `send`. The draft click posts `{draft:true}` with no typed text,
+// disables the button while the ask is pending, and the fake graph child
+// attaches a plan so the button leaves `draft` mode. There is no
+// `#board-make-plan` element.
+#[test]
+#[ignore = "needs Chrome and playwright; run with --ignored"]
+fn tc_4723_4724_make_plan_button_for_planless_card() {
+    let Some((chrome, python)) = prepare() else {
+        return;
+    };
+    let env = setup_env();
+    let planless = board_add(&env, "Planless card", "Needs a plan", "needs_decision");
+    let planned = board_add(&env, "Planned card", "Already planned", "needs_decision");
+    let serve_item = board_add(&env, "Serve planless", "View only", "needs_decision");
+    let planless_id = planless["id"].as_str().expect("id").to_owned();
+    let planned_id = planned["id"].as_str().expect("id").to_owned();
+    let serve_id = serve_item["id"].as_str().expect("id").to_owned();
+    board_plan_edit(&env, &planned_id, "ship it", BOARD_PLAN_JSON);
+    let (_, hash) = dmuxai::board::edit_plan_from_json(
+        &env.workspace,
+        &env.state,
+        "draft prompt",
+        BOARD_PLAN_JSON,
+        None,
+    )
+    .expect("pending plan");
+    let child = env.fake_bin.join("draft-plan.sh");
+    write_executable(
+        &child,
+        &format!(
+            r#"#!/bin/sh
+if [ -n "${{FAKE_ARGV_LOG:-}}" ]; then
+  printf '%s\n' "$*" >> "${{FAKE_ARGV_LOG}}"
+fi
+cat > /dev/null
+if [ -n "${{FAKE_GRAPH_SLEEP:-}}" ]; then sleep "${{FAKE_GRAPH_SLEEP}}"; fi
+printf '{{"ok":false,"exit_code":7,"plan_hash":"{hash}"}}\n'
+exit 7
+"#,
+        ),
+    );
+    let child_bin = child.to_string_lossy().into_owned();
+
+    let script = format!(
+        r##"{OPEN_BOARD}
+planned_id = sys.argv[4]
+result = {{}}
+stage = 'launch'
+with sync_playwright() as p:
+    browser = p.chromium.launch(
+        executable_path=chrome, headless=True, args=["--no-sandbox"])
+    try:
+        page = browser.new_page(viewport={{"width": 1280, "height": 800}})
+        stage = 'open_planless'
+        open_board(page)
+        open_item(page)
+        stage = 'planless_button'
+        result.update(page.evaluate("""() => {{
+          const send = document.getElementById('board-chat-send');
+          const revise = document.getElementById('board-ask-revise');
+          const make = document.getElementById('board-make-plan');
+          return {{
+            shown: !!(send && send.getAttribute('data-mode') === 'draft' && !send.disabled),
+            text: send ? send.textContent : '',
+            mode: send ? (send.getAttribute('data-mode') || '') : '',
+            class_name: send ? send.className : '',
+            make_absent: !make,
+            revise_hidden: !revise || revise.hidden,
+            has_send: !!send,
+          }};
+        }}"""))
+        stage = 'close_for_planned'
+        page.locator('#board-modal-close').click(force=True)
+        page.wait_for_function(
+            "() => !document.getElementById('board-drawer-wrap').classList.contains('open')",
+            timeout=10000)
+        stage = 'open_planned'
+        page.evaluate("""(id) => {{
+          const dec = document.querySelector(
+            '.board-decision-card[data-item-id="' + id + '"] .board-decision-title');
+          if (dec) {{ dec.click(); return; }}
+          const card = document.querySelector(
+            '.board-card[data-item-id="' + id + '"] .board-card-title');
+          if (card) card.click();
+        }}""", planned_id)
+        page.wait_for_function("""() => {{
+          const title = document.getElementById('board-drawer-title');
+          const send = document.getElementById('board-chat-send');
+          const make = document.getElementById('board-make-plan');
+          return !!(title && title.textContent.includes('Planned card') && !make
+            && send && send.getAttribute('data-mode') === 'send');
+        }}""", timeout=20000)
+        result['planned_hidden'] = True
+        stage = 'reopen_planless'
+        page.locator('#board-modal-close').click(force=True)
+        page.wait_for_function(
+            "() => !document.getElementById('board-drawer-wrap').classList.contains('open')",
+            timeout=10000)
+        open_item(page)
+        page.wait_for_function(
+            """() => document.getElementById('board-chat-send')?.getAttribute('data-mode') === 'draft'""",
+            timeout=10000)
+        stage = 'click'
+        with page.expect_request('**/api/board/**/ask') as req:
+            page.locator('#board-chat-send').click(force=True)
+        body = json.loads(req.value.post_data or '{{}}')
+        result['draft'] = body.get('draft') is True
+        result['no_text'] = 'text' not in body
+        result['no_revise'] = 'revise' not in body
+        result['no_file'] = 'file' not in body
+        result['no_mode'] = 'mode' not in body
+        pending = page.evaluate("""() => {{
+          const send = document.getElementById('board-chat-send');
+          const busy = document.getElementById('board-ask-busy');
+          return {{
+            send_disabled: !!(send && send.disabled),
+            busy: busy ? (busy.textContent || '') : '',
+          }};
+        }}""")
+        result.update(pending)
+        stage = 'plan_attached'
+        page.wait_for_function("""() => {{
+          const send = document.getElementById('board-chat-send');
+          const plan = document.getElementById('board-plan-steps');
+          const make = document.getElementById('board-make-plan');
+          return !make && !!plan && !!send && send.getAttribute('data-mode') !== 'draft';
+        }}""", timeout=20000)
+        result['button_gone'] = True
+        stage = 'done'
+    except Exception as e:
+        result['error'] = stage + ': ' + repr(e)
+    finally:
+        try:
+            browser.close()
+        except Exception:
+            pass
+print(json.dumps(result))
+"##
+    );
+    let result = {
+        let (_guard, url) = start_web(
+            &env,
+            &[
+                ("DMUXAI_BOARD_CHILD_BIN", child_bin.as_str()),
+                ("FAKE_GRAPH_SLEEP", "2"),
+            ],
+        );
+        run_probe_for(
+            &python,
+            &chrome,
+            &script,
+            &[&url, &planless_id, &planned_id],
+            Duration::from_secs(90),
+        )
+    };
+    assert!(result.get("error").is_none(), "probe failed: {result}");
+    assert_eq!(result["shown"], true, "{result}");
+    assert_eq!(result["text"], "계획 세우기", "{result}");
+    assert_eq!(result["mode"], "draft", "{result}");
+    assert_eq!(
+        result["class_name"], "btn btn-small btn-primary",
+        "{result}"
+    );
+    assert_eq!(result["make_absent"], true, "{result}");
+    assert_eq!(result["revise_hidden"], true, "{result}");
+    assert_eq!(result["has_send"], true, "{result}");
+    assert_eq!(result["planned_hidden"], true, "{result}");
+    assert_eq!(result["draft"], true, "{result}");
+    assert_eq!(result["no_text"], true, "{result}");
+    assert_eq!(result["no_revise"], true, "{result}");
+    assert_eq!(result["no_file"], true, "{result}");
+    assert_eq!(result["no_mode"], true, "{result}");
+    assert_eq!(result["send_disabled"], true, "{result}");
+    let busy = result["busy"].as_str().unwrap_or("");
+    assert!(busy.contains("Asking planner"), "{result}");
+    assert_eq!(result["button_gone"], true, "{result}");
+    let shown = board_show(&env, &planless_id);
+    assert_eq!(shown["plan"]["hash"], hash);
+    assert_eq!(shown["lane"], "needs_decision");
+    assert!(shown["decision"].is_null(), "{shown}");
+
+    let serve_script = format!(
+        r##"{OPEN_BOARD}
+result = {{}}
+stage = 'launch'
+with sync_playwright() as p:
+    browser = p.chromium.launch(
+        executable_path=chrome, headless=True, args=["--no-sandbox"])
+    try:
+        page = browser.new_page(viewport={{"width": 1280, "height": 800}})
+        stage = 'open'
+        open_board(page)
+        open_item(page)
+        stage = 'controls'
+        result.update(page.evaluate("""() => {{
+          const send = document.getElementById('board-chat-send');
+          const revise = document.getElementById('board-ask-revise');
+          const make = document.getElementById('board-make-plan');
+          return {{
+            mode: send ? (send.getAttribute('data-mode') || '') : '',
+            text: send ? send.textContent : '',
+            make_absent: !make,
+            revise_hidden: !revise || revise.hidden,
+          }};
+        }}"""))
+        stage = 'done'
+    except Exception as e:
+        result['error'] = stage + ': ' + repr(e)
+    finally:
+        try:
+            browser.close()
+        except Exception:
+            pass
+print(json.dumps(result))
+"##
+    );
+    let serve_result = {
+        let (_guard, url) = start_serve(&env, &[]);
+        run_probe(&python, &chrome, &serve_script, &[&url, &serve_id])
+    };
+    assert!(
+        serve_result.get("error").is_none(),
+        "serve probe failed: {serve_result}"
+    );
+    assert_eq!(serve_result["mode"], "send", "{serve_result}");
+    assert_eq!(serve_result["text"], "보내기", "{serve_result}");
+    assert_eq!(serve_result["make_absent"], true, "{serve_result}");
+    assert_eq!(serve_result["revise_hidden"], true, "{serve_result}");
+    let serve_shown = board_show(&env, &serve_id);
+    assert!(serve_shown["plan"].is_null(), "{serve_shown}");
+}
+
+// TC-4726 / TC-4727 (SPEC-board-make-plan FR-4726, FR-4727): the card modal
+// keeps Approve plus a ⋯ menu (Request changes, Reject, lane), a large
+// primary Open in Chat beside the title, one adaptive composer button, and a closed
+// 옵션 disclosure. The open menu is hit-testable, and Escape closes only the
+// menu.
+#[test]
+#[ignore = "needs Chrome and playwright; run with --ignored"]
+fn tc_4726_4727_simplified_modal() {
+    let Some((chrome, python)) = prepare() else {
+        return;
+    };
+    let env = setup_env();
+    let planless = board_add(&env, "Menu planless", "Needs a plan", "needs_decision");
+    let planned = board_add(&env, "Menu planned", "Has a plan", "needs_decision");
+    let serve_item = board_add(&env, "Menu serve", "View only", "needs_decision");
+    let planless_id = planless["id"].as_str().expect("id").to_owned();
+    let planned_id = planned["id"].as_str().expect("id").to_owned();
+    let serve_id = serve_item["id"].as_str().expect("id").to_owned();
+    board_plan_edit(&env, &planned_id, "ship it", BOARD_PLAN_JSON);
+
+    let script = format!(
+        r##"{OPEN_BOARD}
+planned_id = sys.argv[4]
+result = {{}}
+stage = 'launch'
+
+def primary():
+    return page.evaluate("""() => {{
+      const send = document.getElementById('board-chat-send');
+      const revise = document.getElementById('board-ask-revise');
+      const opts = document.getElementById('board-chat-options');
+      const agent = document.getElementById('board-chat-agent');
+      return {{
+        text: send ? send.textContent : '',
+        mode: send ? (send.getAttribute('data-mode') || '') : '',
+        disabled: !!(send && send.disabled),
+        revise_hidden: !revise || revise.hidden,
+        revise_text: revise ? revise.textContent : '',
+        options_closed: !!(opts && opts.open === false),
+        agent_inside: !!(opts && agent && opts.contains(agent)),
+        make_absent: !document.getElementById('board-make-plan'),
+      }};
+    }}""")
+
+with sync_playwright() as p:
+    browser = p.chromium.launch(
+        executable_path=chrome, headless=True, args=["--no-sandbox"])
+    try:
+        page = browser.new_page(viewport={{"width": 1280, "height": 800}})
+        stage = 'open_planless'
+        open_board(page)
+        open_item(page)
+        stage = 'empty'
+        result['empty'] = primary()
+        stage = 'typed'
+        page.fill('#board-chat-input', 'hello plan')
+        result['typed'] = primary()
+        page.fill('#board-chat-input', '')
+        result['cleared'] = primary()
+        stage = 'chrome'
+        result['chrome'] = page.evaluate("""() => {{
+          const approve = document.getElementById('board-drawer-approve');
+          const more = document.getElementById('board-drawer-more');
+          const actions = document.getElementById('board-drawer-actions');
+          const chat = document.getElementById('board-drawer-open-chat');
+          const header = document.querySelector('.board-modal-header');
+          const title = document.getElementById('board-drawer-title');
+          const close = document.getElementById('board-modal-close');
+          const modal = document.getElementById('board-drawer');
+          function box(el) {{
+            if (!el) return null;
+            const r = el.getBoundingClientRect();
+            return {{
+              top: r.top, left: r.left, right: r.right, bottom: r.bottom,
+              width: r.width, height: r.height
+            }};
+          }}
+          const cr = box(chat);
+          const ar = box(approve);
+          const tr = box(title);
+          const xr = box(close);
+          const mr = box(modal);
+          const hr = box(header);
+          const style = chat ? getComputedStyle(chat) : null;
+          const mid = (r) => r.top + r.height / 2;
+          const inside = (inner, outer) => !!(inner && outer
+            && inner.top >= outer.top - 1 && inner.bottom <= outer.bottom + 1
+            && inner.left >= outer.left - 1 && inner.right <= outer.right + 1);
+          return {{
+            more_after_approve: !!(approve && more && approve.nextElementSibling === more),
+            more_in_actions: !!(actions && more && actions.contains(more)),
+            label: more ? (more.getAttribute('aria-label') || '') : '',
+            haspopup: more ? (more.getAttribute('aria-haspopup') || '') : '',
+            expanded: more ? (more.getAttribute('aria-expanded') || '') : '',
+            chat_in_header: !!(header && chat && header.contains(chat)),
+            chat_class: chat ? chat.className : '',
+            chat_text: chat ? chat.textContent : '',
+            chat_in_actions: !!(actions && chat && actions.contains(chat)),
+            chat_visible: !!(chat && style && !chat.hidden
+              && style.display !== 'none' && style.visibility !== 'hidden'
+              && cr && cr.width > 1 && cr.height > 1),
+            chat_h: cr ? cr.height : 0,
+            approve_h: ar ? ar.height : 0,
+            chat_taller: !!(cr && ar && cr.height > ar.height),
+            centers_close: !!(cr && tr && Math.abs(mid(cr) - mid(tr)) <= 20),
+            chat_in_header_rect: inside(cr, hr),
+            close_inside_right: !!(xr && mr && cr && inside(xr, mr)
+              && xr.left > cr.right && xr.right > mr.left + mr.width * 0.6),
+          }};
+        }}""")
+        stage = 'open_menu'
+        page.locator('#board-drawer-more').click()
+        result['open'] = page.evaluate("""() => {{
+          function hit(el) {{
+            if (!el) return false;
+            const r = el.getBoundingClientRect();
+            if (r.width < 2 || r.height < 2) return false;
+            const node = document.elementFromPoint(
+              r.left + r.width / 2, r.top + r.height / 2);
+            return !!(node && el.contains(node));
+          }}
+          const more = document.getElementById('board-drawer-more');
+          const menu = document.getElementById('board-drawer-menu');
+          const changes = document.getElementById('board-drawer-request-changes');
+          const reject = document.getElementById('board-drawer-reject');
+          const lane = document.getElementById('board-drawer-lane');
+          return {{
+            expanded: more ? (more.getAttribute('aria-expanded') || '') : '',
+            role: menu ? (menu.getAttribute('role') || '') : '',
+            changes_in: !!(menu && changes && menu.contains(changes)),
+            reject_in: !!(menu && reject && menu.contains(reject)),
+            lane_in: !!(menu && lane && menu.contains(lane)),
+            hit_changes: hit(changes),
+            hit_reject: hit(reject),
+            hit_lane: hit(lane),
+          }};
+        }}""")
+        stage = 'escape'
+        page.keyboard.press('Escape')
+        result['escape'] = page.evaluate("""() => {{
+          const more = document.getElementById('board-drawer-more');
+          const wrap = document.getElementById('board-drawer-wrap');
+          return {{
+            expanded: more ? (more.getAttribute('aria-expanded') || '') : '',
+            modal_open: !!(wrap && !wrap.hidden && wrap.classList.contains('open')),
+          }};
+        }}""")
+        stage = 'outside'
+        page.locator('#board-drawer-more').click()
+        page.locator('.board-drawer-summary').click()
+        result['outside'] = page.evaluate("""() => {{
+          const more = document.getElementById('board-drawer-more');
+          const wrap = document.getElementById('board-drawer-wrap');
+          return {{
+            expanded: more ? (more.getAttribute('aria-expanded') || '') : '',
+            modal_open: !!(wrap && !wrap.hidden && wrap.classList.contains('open')),
+          }};
+        }}""")
+        stage = 'open_planned'
+        page.locator('#board-modal-close').click(force=True)
+        page.wait_for_function(
+            "() => !document.getElementById('board-drawer-wrap').classList.contains('open')",
+            timeout=10000)
+        page.evaluate("""(id) => {{
+          const dec = document.querySelector(
+            '.board-decision-card[data-item-id="' + id + '"] .board-decision-title');
+          if (dec) {{ dec.click(); return; }}
+          const card = document.querySelector(
+            '.board-card[data-item-id="' + id + '"] .board-card-title');
+          if (card) card.click();
+        }}""", planned_id)
+        page.wait_for_function("""() => {{
+          const title = document.getElementById('board-drawer-title');
+          return !!(title && title.textContent.includes('Menu planned'));
+        }}""", timeout=20000)
+        stage = 'plan_empty'
+        result['plan_empty'] = primary()
+        result['plan_review'] = page.evaluate("""() => {{
+          return {{
+            approve: !!document.getElementById('board-drawer-approve'),
+            reject: !!document.getElementById('board-drawer-reject'),
+            changes: !!document.getElementById('board-drawer-request-changes'),
+            lane: !!document.getElementById('board-drawer-lane'),
+          }};
+        }}""")
+        stage = 'plan_text'
+        page.fill('#board-chat-input', 'revise this')
+        result['plan_text'] = primary()
+        stage = 'plain_chat'
+        page_errors = []
+        page.on('pageerror', lambda exc: page_errors.append(str(exc)))
+        page.locator('#board-drawer-open-chat').click()
+        page.wait_for_function("""() => {{
+          const board = document.getElementById('board');
+          const chat = document.getElementById('chat-toggle');
+          return !!(board && board.hidden && chat && chat.classList.contains('active'));
+        }}""", timeout=10000)
+        result['plain_chat'] = page.evaluate("""() => {{
+          const board = document.getElementById('board');
+          const chat = document.getElementById('chat-toggle');
+          return {{
+            board_hidden: !!(board && board.hidden),
+            chat_active: !!(chat && chat.classList.contains('active')),
+          }};
+        }}""")
+        result['plain_chat']['pageerrors'] = list(page_errors)
+        stage = 'session_chat'
+        if not page.locator('#sessions-sidebar.open').count():
+            page.click('#sessions-toggle')
+        page.click('#board-toggle')
+        page.wait_for_selector('#board:not([hidden])', timeout=20000)
+        if page.locator('#sessions-sidebar.open').count():
+            page.click('#sessions-close')
+        page.wait_for_selector('.board-decision-card[data-item-id="' + item_id + '"]', timeout=20000)
+        page.evaluate("""(id) => {{
+          const dec = document.querySelector(
+            '.board-decision-card[data-item-id="' + id + '"] .board-decision-title');
+          if (dec) {{ dec.click(); return; }}
+          const card = document.querySelector(
+            '.board-card[data-item-id="' + id + '"] .board-card-title');
+          if (card) card.click();
+        }}""", item_id)
+        page.wait_for_function("""() => {{
+          const title = document.getElementById('board-drawer-title');
+          const chat = document.getElementById('board-drawer-open-chat');
+          return !!(title && title.textContent.includes('Menu planless') && chat);
+        }}""", timeout=20000)
+        commands = []
+        def on_command(route):
+            raw = route.request.post_data or '{{}}'
+            try:
+                body = json.loads(raw)
+            except Exception:
+                body = {{}}
+            commands.append(body)
+            if body.get('command') in ('load_conversation', 'prepare_open_conversation'):
+                route.fulfill(status=200, content_type='application/json', body='{{}}')
+                return
+            route.continue_()
+        page.route('**/api/command', on_command)
+        current = page.evaluate("""async () => {{
+          const info = await boardFetchJson('GET', '/api/workspace');
+          return (info && info.current) || '';
+        }}""")
+        page.evaluate("""(current) => {{
+          const item = boardSelectedItem;
+          const sessions = item && Array.isArray(item.sessions) ? item.sessions : [];
+          sessions.forEach(function (link) {{
+            if (link && link.conversation_id) link.workspace_path = current;
+          }});
+          const btn = document.getElementById('board-drawer-open-chat');
+          if (btn) btn.click();
+        }}""", current)
+        page.wait_for_function("""() => {{
+          const board = document.getElementById('board');
+          const chat = document.getElementById('chat-toggle');
+          return !!(board && board.hidden && chat && chat.classList.contains('active'));
+        }}""", timeout=10000)
+        result['session_chat'] = {{
+            'commands': commands,
+            'pageerrors': page_errors,
+            'board_hidden': page.evaluate("() => !!document.getElementById('board').hidden"),
+            'chat_active': page.evaluate("() => document.getElementById('chat-toggle').classList.contains('active')"),
+        }}
+        stage = 'done'
+    except Exception as e:
+        result['error'] = stage + ': ' + repr(e)
+    finally:
+        try:
+            browser.close()
+        except Exception:
+            pass
+print(json.dumps(result))
+"##
+    );
+    attach_conversation(&env, &planless_id, "conv-planless");
+    let result = {
+        let (_guard, url) = start_web(&env, &[]);
+        run_probe_for(
+            &python,
+            &chrome,
+            &script,
+            &[&url, &planless_id, &planned_id],
+            Duration::from_secs(90),
+        )
+    };
+    assert!(result.get("error").is_none(), "probe failed: {result}");
+    assert_eq!(result["empty"]["text"], "계획 세우기", "{result}");
+    assert_eq!(result["empty"]["mode"], "draft", "{result}");
+    assert_eq!(result["empty"]["disabled"], false, "{result}");
+    assert_eq!(result["empty"]["revise_hidden"], true, "{result}");
+    assert_eq!(result["empty"]["options_closed"], true, "{result}");
+    assert_eq!(result["empty"]["agent_inside"], true, "{result}");
+    assert_eq!(result["empty"]["make_absent"], true, "{result}");
+    assert_eq!(result["typed"]["text"], "보내기", "{result}");
+    assert_eq!(result["typed"]["mode"], "send", "{result}");
+    assert_eq!(result["typed"]["disabled"], false, "{result}");
+    assert_eq!(result["typed"]["revise_hidden"], true, "{result}");
+    assert_eq!(result["cleared"]["mode"], "draft", "{result}");
+    assert_eq!(result["chrome"]["more_after_approve"], true, "{result}");
+    assert_eq!(result["chrome"]["more_in_actions"], true, "{result}");
+    assert_eq!(result["chrome"]["label"], "More actions", "{result}");
+    assert_eq!(result["chrome"]["haspopup"], "menu", "{result}");
+    assert_eq!(result["chrome"]["expanded"], "false", "{result}");
+    assert_eq!(result["chrome"]["chat_in_header"], true, "{result}");
+    assert_eq!(result["chrome"]["chat_text"], "Open in Chat", "{result}");
+    assert!(
+        result["chrome"]["chat_class"]
+            .as_str()
+            .unwrap_or("")
+            .split_whitespace()
+            .any(|c| c == "btn-primary"),
+        "{result}"
+    );
+    assert_eq!(result["chrome"]["chat_visible"], true, "{result}");
+    let chat_h = result["chrome"]["chat_h"].as_f64().unwrap_or(0.0);
+    assert!(chat_h >= 36.0, "{result}");
+    assert_eq!(result["chrome"]["chat_taller"], true, "{result}");
+    assert_eq!(result["chrome"]["chat_in_header_rect"], true, "{result}");
+    assert_eq!(result["chrome"]["centers_close"], true, "{result}");
+    assert_eq!(result["chrome"]["close_inside_right"], true, "{result}");
+    assert_eq!(result["chrome"]["chat_in_actions"], false, "{result}");
+    assert_eq!(result["open"]["expanded"], "true", "{result}");
+    assert_eq!(result["open"]["role"], "menu", "{result}");
+    assert_eq!(result["open"]["changes_in"], true, "{result}");
+    assert_eq!(result["open"]["reject_in"], true, "{result}");
+    assert_eq!(result["open"]["lane_in"], true, "{result}");
+    assert_eq!(result["open"]["hit_changes"], true, "{result}");
+    assert_eq!(result["open"]["hit_reject"], true, "{result}");
+    assert_eq!(result["open"]["hit_lane"], true, "{result}");
+    assert_eq!(result["escape"]["expanded"], "false", "{result}");
+    assert_eq!(result["escape"]["modal_open"], true, "{result}");
+    assert_eq!(result["outside"]["expanded"], "false", "{result}");
+    assert_eq!(result["outside"]["modal_open"], true, "{result}");
+    assert_eq!(result["plan_empty"]["text"], "보내기", "{result}");
+    assert_eq!(result["plan_empty"]["mode"], "send", "{result}");
+    assert_eq!(result["plan_empty"]["disabled"], true, "{result}");
+    assert_eq!(result["plan_empty"]["revise_hidden"], true, "{result}");
+    assert_eq!(result["plan_review"]["approve"], false, "{result}");
+    assert_eq!(result["plan_review"]["reject"], false, "{result}");
+    assert_eq!(result["plan_review"]["changes"], true, "{result}");
+    assert_eq!(result["plan_review"]["lane"], true, "{result}");
+    assert_eq!(result["plan_text"]["text"], "보내기", "{result}");
+    assert_eq!(result["plan_text"]["mode"], "send", "{result}");
+    assert_eq!(result["plan_text"]["disabled"], false, "{result}");
+    assert_eq!(result["plan_text"]["revise_hidden"], false, "{result}");
+    assert_eq!(result["plan_text"]["revise_text"], "계획 수정", "{result}");
+    assert_eq!(result["plain_chat"]["board_hidden"], true, "{result}");
+    assert_eq!(result["plain_chat"]["chat_active"], true, "{result}");
+    assert!(
+        result["plain_chat"]["pageerrors"]
+            .as_array()
+            .is_some_and(|errors| errors.is_empty()),
+        "{result}"
+    );
+    assert_eq!(result["session_chat"]["board_hidden"], true, "{result}");
+    assert_eq!(result["session_chat"]["chat_active"], true, "{result}");
+    assert!(
+        result["session_chat"]["pageerrors"]
+            .as_array()
+            .is_some_and(|errors| errors.is_empty()),
+        "{result}"
+    );
+    let session_commands = result["session_chat"]["commands"]
+        .as_array()
+        .expect("session commands");
+    assert!(
+        session_commands
+            .iter()
+            .any(|cmd| { cmd["command"] == "load_conversation" && cmd["id"] == "conv-planless" }),
+        "{result}"
+    );
+
+    let serve_script = format!(
+        r##"{OPEN_BOARD}
+result = {{}}
+stage = 'launch'
+with sync_playwright() as p:
+    browser = p.chromium.launch(
+        executable_path=chrome, headless=True, args=["--no-sandbox"])
+    try:
+        page = browser.new_page(viewport={{"width": 1280, "height": 800}})
+        stage = 'open'
+        open_board(page)
+        open_item(page)
+        stage = 'empty'
+        result['empty'] = page.evaluate("""() => {{
+          const send = document.getElementById('board-chat-send');
+          const revise = document.getElementById('board-ask-revise');
+          const opts = document.getElementById('board-chat-options');
+          const agent = document.getElementById('board-chat-agent');
+          return {{
+            text: send ? send.textContent : '',
+            mode: send ? (send.getAttribute('data-mode') || '') : '',
+            disabled: !!(send && send.disabled),
+            revise_hidden: !revise || revise.hidden,
+            options_closed: !!(opts && opts.open === false),
+            agent_inside: !!(opts && agent && opts.contains(agent)),
+            agent_hidden: !agent || agent.hidden,
+          }};
+        }}""")
+        stage = 'typed'
+        page.fill('#board-chat-input', 'note in serve')
+        result['typed'] = page.evaluate("""() => {{
+          const send = document.getElementById('board-chat-send');
+          const revise = document.getElementById('board-ask-revise');
+          return {{
+            text: send ? send.textContent : '',
+            mode: send ? (send.getAttribute('data-mode') || '') : '',
+            revise_hidden: !revise || revise.hidden,
+          }};
+        }}""")
+        stage = 'open_chat'
+        page_errors = []
+        commands = []
+        page.on('pageerror', lambda exc: page_errors.append(str(exc)))
+        def on_request(request):
+            if request.method != 'POST':
+                return
+            path = request.url.split('?')[0].rstrip('/')
+            if not path.endswith('/api/command'):
+                return
+            try:
+                commands.append(json.loads(request.post_data or '{{}}'))
+            except Exception:
+                commands.append({{}})
+        page.on('request', on_request)
+        page.locator('#board-drawer-open-chat').click()
+        page.wait_for_function("""() => {{
+          const board = document.getElementById('board');
+          const chat = document.getElementById('chat-toggle');
+          return !!(board && board.hidden && chat && chat.classList.contains('active'));
+        }}""", timeout=10000)
+        result['open_chat'] = {{
+            'pageerrors': page_errors,
+            'commands': commands,
+            'board_hidden': page.evaluate("() => !!document.getElementById('board').hidden"),
+            'chat_active': page.evaluate("() => document.getElementById('chat-toggle').classList.contains('active')"),
+        }}
+        stage = 'done'
+    except Exception as e:
+        result['error'] = stage + ': ' + repr(e)
+    finally:
+        try:
+            browser.close()
+        except Exception:
+            pass
+print(json.dumps(result))
+"##
+    );
+    attach_conversation(&env, &serve_id, "conv-serve");
+    let serve_result = {
+        let (_guard, url) = start_serve(&env, &[]);
+        run_probe(&python, &chrome, &serve_script, &[&url, &serve_id])
+    };
+    assert!(
+        serve_result.get("error").is_none(),
+        "serve probe failed: {serve_result}"
+    );
+    assert_eq!(serve_result["empty"]["text"], "보내기", "{serve_result}");
+    assert_eq!(serve_result["empty"]["mode"], "send", "{serve_result}");
+    assert_eq!(serve_result["empty"]["disabled"], false, "{serve_result}");
+    assert_eq!(
+        serve_result["empty"]["revise_hidden"], true,
+        "{serve_result}"
+    );
+    assert_eq!(
+        serve_result["empty"]["options_closed"], true,
+        "{serve_result}"
+    );
+    assert_eq!(
+        serve_result["empty"]["agent_inside"], true,
+        "{serve_result}"
+    );
+    assert_eq!(
+        serve_result["empty"]["agent_hidden"], true,
+        "{serve_result}"
+    );
+    assert_eq!(serve_result["typed"]["text"], "보내기", "{serve_result}");
+    assert_eq!(serve_result["typed"]["mode"], "send", "{serve_result}");
+    assert_eq!(
+        serve_result["typed"]["revise_hidden"], true,
+        "{serve_result}"
+    );
+    assert_eq!(
+        serve_result["open_chat"]["board_hidden"], true,
+        "{serve_result}"
+    );
+    assert_eq!(
+        serve_result["open_chat"]["chat_active"], true,
+        "{serve_result}"
+    );
+    assert!(
+        serve_result["open_chat"]["pageerrors"]
+            .as_array()
+            .is_some_and(|errors| errors.is_empty()),
+        "{serve_result}"
+    );
+    let serve_commands = serve_result["open_chat"]["commands"]
+        .as_array()
+        .expect("serve commands");
+    assert!(
+        serve_commands
+            .iter()
+            .all(|cmd| cmd["command"] != "load_conversation"),
+        "{serve_result}"
+    );
+}
+
+// TC-4728 (SPEC-board-make-plan FR-4728): Request changes opens an inline box
+// instead of window.prompt. Empty send and a rejected decision do not record
+// a verdict; Escape and 취소 close only the box.
+#[test]
+#[ignore = "needs Chrome and playwright; run with --ignored"]
+fn tc_4728_request_changes_inline_box() {
+    let Some((chrome, python)) = prepare() else {
+        return;
+    };
+    let env = setup_env();
+    let item = board_add(
+        &env,
+        "Request changes box",
+        "Needs a note",
+        "needs_decision",
+    );
+    let id = item["id"].as_str().expect("id").to_owned();
+    let bin = env!("CARGO_BIN_EXE_dmuxai");
+    let script = format!(
+        r##"{OPEN_BOARD}
+import os, subprocess
+bin_path, workspace, state_dir, config_dir, home_dir = sys.argv[4:9]
+
+def show_item():
+    env = os.environ.copy()
+    env['DMUXAI_STATE_DIR'] = state_dir
+    env['XDG_STATE_HOME'] = state_dir
+    env['XDG_CONFIG_HOME'] = config_dir
+    env['HOME'] = home_dir
+    env.pop('DMUXAI_WEB_TOKEN', None)
+    env.pop('DMUXAI_WEB_REQUIRE_TOKEN', None)
+    env.pop('DMUXAI_WEB_TOKEN_REQUIRED', None)
+    raw = subprocess.check_output(
+        [bin_path, '-C', workspace, 'board', 'show', item_id, '--json'],
+        env=env,
+    )
+    return json.loads(raw)
+
+def snap():
+    return page.evaluate("""() => {{
+      const box = document.getElementById('board-request-box');
+      const text = document.getElementById('board-request-text');
+      const notice = document.getElementById('board-request-notice');
+      const send = document.getElementById('board-request-send');
+      const cancel = document.getElementById('board-request-cancel');
+      const more = document.getElementById('board-drawer-more');
+      const actions = document.getElementById('board-drawer-actions');
+      const wrap = document.getElementById('board-drawer-wrap');
+      function shown(el) {{
+        if (!el || el.hidden) return false;
+        const r = el.getBoundingClientRect();
+        return r.width > 1 && r.height > 1;
+      }}
+      return {{
+        box: shown(box),
+        textarea: shown(text),
+        focused: !!(text && document.activeElement === text),
+        after_actions: !!(box && actions && actions.nextElementSibling === box),
+        menu_closed: !!(more && more.getAttribute('aria-expanded') === 'false'),
+        notice: notice ? (notice.textContent || '') : '',
+        notice_hidden: !notice || !!notice.hidden,
+        value: text ? text.value : '',
+        send_disabled: !!(send && send.disabled),
+        send_top: send ? send.getBoundingClientRect().top : null,
+        cancel_top: cancel ? cancel.getBoundingClientRect().top : null,
+        modal_open: !!(wrap && !wrap.hidden && wrap.classList.contains('open')),
+        box_count: document.querySelectorAll('#board-request-box').length,
+      }};
+    }}""")
+
+def open_changes():
+    page.locator('#board-drawer-more').click()
+    page.locator('#board-drawer-request-changes').click()
+    page.wait_for_selector('#board-request-text', state='visible', timeout=5000)
+
+result = {{}}
+stage = 'launch'
+dialogs = []
+
+def on_dialog(dialog):
+    dialogs.append(dialog.message)
+    dialog.dismiss()
+
+with sync_playwright() as p:
+    browser = p.chromium.launch(
+        executable_path=chrome, headless=True, args=['--no-sandbox'])
+    try:
+        page = browser.new_page(viewport={{'width': 1280, 'height': 800}})
+        page.on('dialog', on_dialog)
+        stage = 'open'
+        open_board(page)
+        open_item(page)
+        stage = 'changes'
+        open_changes()
+        result['opened'] = snap()
+        stage = 'again'
+        open_changes()
+        result['again'] = snap()
+        stage = 'empty'
+        page.locator('#board-request-send').click()
+        result['empty'] = snap()
+        result['show_empty'] = show_item()
+        stage = 'type'
+        page.fill('#board-request-text', 'a')
+        result['typed'] = snap()
+        stage = 'cancel'
+        page.locator('#board-request-cancel').click()
+        result['cancel'] = snap()
+        stage = 'escape'
+        open_changes()
+        page.keyboard.press('Escape')
+        result['escape'] = snap()
+        stage = 'fail'
+        open_changes()
+        page.fill('#board-request-text', '  add a test  ')
+        def fail_decision(route):
+            route.fulfill(
+                status=400,
+                content_type='application/json',
+                body='{{"error":"nope"}}')
+        page.route('**/api/board/*/decision', fail_decision)
+        page.locator('#board-request-send').click()
+        page.wait_for_function(
+            "() => {{ const n = document.getElementById('board-request-notice'); return !!(n && !n.hidden && n.textContent === 'nope'); }}",
+            timeout=10000)
+        result['failed'] = snap()
+        result['show_failed'] = show_item()
+        page.unroute('**/api/board/*/decision', fail_decision)
+        stage = 'send'
+        page.locator('#board-request-send').click()
+        page.wait_for_function(
+            "() => !document.getElementById('board-request-box')",
+            timeout=10000)
+        result['sent'] = snap()
+        result['dialogs'] = dialogs
+        stage = 'done'
+    except Exception as e:
+        result['error'] = stage + ': ' + repr(e)
+        result['dialogs'] = dialogs
+    finally:
+        try:
+            browser.close()
+        except Exception:
+            pass
+print(json.dumps(result))
+"##
+    );
+    let result = {
+        let (_guard, url) = start_web(&env, &[]);
+        run_probe(
+            &python,
+            &chrome,
+            &script,
+            &[
+                &url,
+                &id,
+                bin,
+                env.workspace.to_str().expect("workspace"),
+                env.state.to_str().expect("state"),
+                env.config.to_str().expect("config"),
+                env.home.to_str().expect("home"),
+            ],
+        )
+    };
+    assert!(result.get("error").is_none(), "probe failed: {result}");
+    assert_eq!(
+        result["dialogs"].as_array().map(|d| d.len()),
+        Some(0),
+        "{result}"
+    );
+    assert_eq!(result["opened"]["box"], true, "{result}");
+    assert_eq!(result["opened"]["textarea"], true, "{result}");
+    assert_eq!(result["opened"]["focused"], true, "{result}");
+    assert_eq!(result["opened"]["after_actions"], true, "{result}");
+    assert_eq!(result["opened"]["menu_closed"], true, "{result}");
+    assert_eq!(result["again"]["box_count"], 1, "{result}");
+    assert_eq!(result["again"]["focused"], true, "{result}");
+    assert_eq!(
+        result["empty"]["notice"], "변경 요청 내용을 적어줘.",
+        "{result}"
+    );
+    assert_eq!(result["empty"]["notice_hidden"], false, "{result}");
+    let send_top = result["opened"]["send_top"].as_f64().expect("send top");
+    let cancel_top = result["opened"]["cancel_top"].as_f64().expect("cancel top");
+    assert!(
+        (send_top - cancel_top).abs() <= 4.0,
+        "request buttons not on one row ({send_top} vs {cancel_top}): {result}"
+    );
+    assert_eq!(result["typed"]["notice_hidden"], true, "{result}");
+    assert!(result["show_empty"]["decision"].is_null(), "{result}");
+    assert_eq!(result["show_empty"]["lane"], "needs_decision", "{result}");
+    assert_eq!(result["cancel"]["box_count"], 0, "{result}");
+    assert_eq!(result["cancel"]["modal_open"], true, "{result}");
+    assert_eq!(result["escape"]["box_count"], 0, "{result}");
+    assert_eq!(result["escape"]["modal_open"], true, "{result}");
+    assert_eq!(result["failed"]["box"], true, "{result}");
+    assert_eq!(result["failed"]["value"], "  add a test  ", "{result}");
+    assert_eq!(result["failed"]["notice"], "nope", "{result}");
+    assert_eq!(result["failed"]["send_disabled"], false, "{result}");
+    assert!(result["show_failed"]["decision"].is_null(), "{result}");
+    assert_eq!(result["sent"]["box_count"], 0, "{result}");
+    let shown = board_show(&env, &id);
+    assert_eq!(shown["decision"]["verdict"], "request_changes", "{shown}");
+    assert_eq!(shown["decision"]["text"], "add a test", "{shown}");
+    assert_eq!(shown["lane"], "needs_decision", "{shown}");
+}
+
+// TC-4729 / TC-4730 / TC-4731 / TC-4732 (SPEC-board-make-plan FR-4729..FR-4732):
+// a pending bot question hides Request changes. A typed request draft moves
+// into the empty chat composer when the question arrives, and Request changes
+// returns after the owner replies. The same probe checks a stale interview
+// response, a held interview draft, and an in-flight decision failure.
+// `board say --from owner` is refused off a TTY, so the reply uses the composer.
+#[test]
+#[ignore = "needs Chrome and playwright; run with --ignored"]
+fn tc_4729_4730_4731_4732_request_changes_hidden_while_question_pending() {
+    let Some((chrome, python)) = prepare() else {
+        return;
+    };
+    let env = setup_env();
+    let pending = board_add(
+        &env,
+        "Bot question",
+        "Waiting on the owner",
+        "needs_decision",
+    );
+    let pending_id = pending["id"].as_str().expect("id").to_owned();
+    let said = board_cli(
+        &env,
+        &[
+            "board",
+            "say",
+            &pending_id,
+            "--text",
+            "what should change?",
+            "--from",
+            "bot:test",
+            "--json",
+        ],
+    );
+    assert!(
+        said.status.success(),
+        "bot say failed: {}",
+        String::from_utf8_lossy(&said.stderr)
+    );
+    let clear = board_add(
+        &env,
+        "No question",
+        "Request changes stays",
+        "needs_decision",
+    );
+    let clear_id = clear["id"].as_str().expect("id").to_owned();
+    let flight = board_add(
+        &env,
+        "In flight",
+        "Decision still running",
+        "needs_decision",
+    );
+    let flight_id = flight["id"].as_str().expect("id").to_owned();
+    let bin = env!("CARGO_BIN_EXE_dmuxai");
+    let script = OPEN_BOARD.to_string()
+        + r#"
+import os, subprocess
+pending_id = item_id
+clear_id, flight_id, bin_path, workspace, state_dir, config_dir, home_dir = sys.argv[4:11]
+DRAFT = 'keep this draft'
+FLIGHT_DRAFT = 'flight draft'
+
+def cli_env():
+    env = os.environ.copy()
+    env['DMUXAI_STATE_DIR'] = state_dir
+    env['XDG_STATE_HOME'] = state_dir
+    env['XDG_CONFIG_HOME'] = config_dir
+    env['HOME'] = home_dir
+    for key in ('DMUXAI_WEB_TOKEN', 'DMUXAI_WEB_REQUIRE_TOKEN', 'DMUXAI_WEB_TOKEN_REQUIRED'):
+        env.pop(key, None)
+    return env
+
+def say(card, sender, text):
+    subprocess.check_call(
+        [bin_path, '-C', workspace, 'board', 'say', card, '--text', text, '--from', sender, '--json'],
+        env=cli_env(),
+        stdout=subprocess.DEVNULL,
+    )
+
+def click_card(page, card_id):
+    page.evaluate("""(id) => {
+      const dec = document.querySelector('.board-decision-card[data-item-id="' + id + '"] .board-decision-title');
+      if (dec) { dec.click(); return; }
+      const card = document.querySelector('.board-card[data-item-id="' + id + '"] .board-card-title');
+      if (card) { card.click(); }
+    }""", card_id)
+
+def open_card(page, card_id, title):
+    def is_item_get(response):
+        path = response.url.split('?')[0].rstrip('/')
+        return response.request.method == 'GET' and path.endswith('/api/board/' + card_id)
+    with page.expect_response(is_item_get, timeout=10000):
+        click_card(page, card_id)
+    page.wait_for_function(
+        "(title) => document.getElementById('board-drawer-title') && document.getElementById('board-drawer-title').textContent === title",
+        arg=title,
+        timeout=10000,
+    )
+    page.wait_for_selector('#board-chat-input', timeout=10000)
+    page.wait_for_function(
+        """(id) => {
+          const more = document.getElementById('board-drawer-more');
+          return !!(more && more.isConnected && boardSelectedId === id);
+        }""",
+        arg=card_id,
+        timeout=10000,
+    )
+
+def menu_state(page, card_id):
+    page.wait_for_function(
+        """(id) => {
+          const more = document.getElementById('board-drawer-more');
+          if (!more || !more.isConnected || boardSelectedId !== id) return false;
+          if (more.getAttribute('aria-expanded') === 'true') return true;
+          more.click();
+          return false;
+        }""",
+        arg=card_id,
+        timeout=10000,
+    )
+    return page.evaluate("""() => {
+      const changes = document.getElementById('board-drawer-request-changes');
+      const reject = document.getElementById('board-drawer-reject');
+      function shown(el) {
+        if (!el || el.hidden) return false;
+        const r = el.getBoundingClientRect();
+        return r.width > 1 && r.height > 1;
+      }
+      return {
+        changes_absent: !changes,
+        changes_hidden: !!(changes && (changes.hidden || !shown(changes))),
+        changes_shown: shown(changes),
+        reject_shown: shown(reject),
+      };
+    }""")
+
+def close_menu(page):
+    page.evaluate("""() => {
+      const more = document.getElementById('board-drawer-more');
+      if (more && more.getAttribute('aria-expanded') === 'true') more.click();
+    }""")
+
+result = {}
+stage = 'launch'
+with sync_playwright() as p:
+    browser = p.chromium.launch(
+        executable_path=chrome, headless=True, args=['--no-sandbox'])
+    try:
+        page = browser.new_page(viewport={'width': 1280, 'height': 800})
+        stage = 'open'
+        open_board(page)
+        open_card(page, pending_id, 'Bot question')
+        stage = 'pending'
+        result['pending'] = menu_state(page, pending_id)
+        close_menu(page)
+        stage = 'clear'
+        open_card(page, clear_id, 'No question')
+        result['chat_before'] = page.locator('#board-chat-input').input_value()
+        result['clear'] = menu_state(page, clear_id)
+        stage = 'type'
+        page.locator('#board-drawer-request-changes').click()
+        page.wait_for_selector('#board-request-text', state='visible', timeout=5000)
+        page.fill('#board-request-text', DRAFT)
+        stage = 'bot'
+        say(clear_id, 'bot:test', 'need a decision')
+        page.wait_for_function(
+            """(draft) => {
+              const box = document.getElementById('board-request-box');
+              const chat = document.getElementById('board-chat-input');
+              return !box && !!chat && chat.value === draft;
+            }""",
+            arg=DRAFT,
+            timeout=10000,
+        )
+        result['moved'] = page.evaluate(
+            """(draft) => ({
+              box_count: document.querySelectorAll('#board-request-box').length,
+              chat: (document.getElementById('board-chat-input') || {}).value || '',
+            })""",
+            DRAFT,
+        )
+        stage = 'after_bot'
+        result['after_bot'] = menu_state(page, clear_id)
+        close_menu(page)
+        stage = 'owner'
+        page.evaluate("""() => {
+          const note = document.getElementById('board-chat-note-only');
+          if (note) note.checked = true;
+          const send = document.getElementById('board-chat-send');
+          if (send) send.click();
+        }""")
+        page.wait_for_function(
+            """(draft) => {
+              const thread = document.getElementById('board-chat-thread');
+              return !!(thread && (thread.innerText || '').includes(draft));
+            }""",
+            arg=DRAFT,
+            timeout=10000,
+        )
+        result['after_owner'] = menu_state(page, clear_id)
+        close_menu(page)
+        stage = 'stale'
+        result['stale'] = page.evaluate("""async () => {
+          const titleB = (document.getElementById('board-drawer-title') || {}).textContent || '';
+          const cardBId = boardSelectedId;
+          const cardBItem = boardSelectedItem;
+          const cardA = { id: 'card-a-probe', title: 'A', planning: { state: 'interviewing', interview_id: 'int-a' } };
+          boardRequestHeldDraft[cardA.id] = 'keep-a';
+          boardInterviewMovedDraft[cardA.id] = 'keep-a';
+          let release;
+          let lateReads = 0;
+          const gate = new Promise((resolve) => { release = resolve; });
+          const orig = window.fetch;
+          window.fetch = function (url, init) {
+            if (String(url).indexOf('/api/interviews/int-a') !== -1) {
+              return gate.then(() => {
+                const resp = new Response(JSON.stringify({ next: 'answers', questions: [{ title: 'From A' }] }), {
+                  status: 200,
+                  headers: { 'Content-Type': 'application/json' }
+                });
+                const read = resp.text.bind(resp);
+                resp.text = function () {
+                  return read().then((body) => {
+                    lateReads += 1;
+                    return body;
+                  });
+                };
+                return resp;
+              });
+            }
+            return orig.apply(this, arguments);
+          };
+          const host = document.createElement('div');
+          document.body.appendChild(host);
+          const empty = document.createElement('textarea');
+          empty.id = 'board-interview-answer';
+          empty.value = '';
+          try {
+            boardSelectedItem = cardA;
+            boardSelectedId = cardA.id;
+            boardRenderInterview(host, cardA);
+            document.body.appendChild(empty);
+            boardSelectedItem = cardBItem;
+            boardSelectedId = cardBId;
+            release();
+            const waitStarted = Date.now();
+            while (lateReads < 1 && Date.now() - waitStarted < 5000) {
+              await new Promise((resolve) => setTimeout(resolve, 0));
+            }
+            return {
+              held: boardRequestHeldDraft[cardA.id] || '',
+              moved: boardInterviewMovedDraft[cardA.id] || '',
+              empty: empty.value,
+              title: (document.getElementById('board-drawer-title') || {}).textContent || '',
+              titleB: titleB,
+              painted: !!host.querySelector('.board-interview-questions'),
+              late: lateReads,
+            };
+          } finally {
+            window.fetch = orig;
+            host.remove();
+            if (empty.parentNode) empty.remove();
+            boardSelectedItem = cardBItem;
+            boardSelectedId = cardBId;
+          }
+        }""")
+        stage = 'held'
+        result['held'] = page.evaluate("""() => {
+          function cleanup(node) { if (node && node.parentNode) node.remove(); }
+          function restore(itemId) {
+            const old = document.getElementById('board-request-box');
+            cleanup(old);
+            const anchor = document.createElement('div');
+            document.body.appendChild(anchor);
+            boardOpenRequestBox({ id: itemId, lane: 'needs_decision', thread: [] }, anchor);
+            const area = document.getElementById('board-request-text');
+            const value = area ? area.value : null;
+            cleanup(document.getElementById('board-request-box'));
+            cleanup(anchor);
+            return value;
+          }
+          function park(itemId, text) {
+            const section = document.createElement('section');
+            section.id = 'board-interview';
+            const ta = document.createElement('textarea');
+            ta.id = 'board-interview-answer';
+            ta.value = '';
+            section.appendChild(ta);
+            document.body.appendChild(section);
+            const item = { id: itemId, lane: 'needs_decision', planning: { state: 'interviewing', interview_id: 'int-probe' } };
+            boardParkRequestDraft(item, text, '');
+            return { section: section, ta: ta };
+          }
+          const kept = park('probe-kept', 'parked draft');
+          cleanup(kept.section);
+          const keptValue = restore('probe-kept');
+          const edited = park('probe-edited', 'parked draft');
+          edited.ta.value = 'edited draft';
+          boardRememberInterviewAnswer('probe-edited', edited.ta.value);
+          cleanup(edited.section);
+          const editedValue = restore('probe-edited');
+          const cleared = park('probe-cleared', 'parked draft');
+          cleared.ta.value = '';
+          boardRememberInterviewAnswer('probe-cleared', '');
+          cleanup(cleared.section);
+          const clearedValue = restore('probe-cleared');
+          return { kept: keptValue, edited: editedValue, cleared: clearedValue };
+        }""")
+        stage = 'submit'
+        result['submit'] = page.evaluate("""async () => {
+          const savedItem = boardSelectedItem;
+          const savedId = boardSelectedId;
+          const item = { id: 'probe-submit', title: 'Probe', lane: 'needs_decision', planning: { state: 'interviewing', interview_id: 'int-submit' } };
+          const host = document.createElement('div');
+          const drawer = document.getElementById('board-drawer') || document.body;
+          drawer.appendChild(host);
+          const orig = window.fetch;
+          const savedOpen = boardOpenDrawer;
+          const savedRefresh = boardRefreshList;
+          const savedRender = boardRenderDrawer;
+          boardOpenDrawer = function () {};
+          boardRefreshList = function () {};
+          boardRenderDrawer = function () {};
+          window.fetch = function (url, init) {
+            const u = String(url);
+            const method = (init && init.method) || 'GET';
+            if (u.indexOf('/api/interviews/int-submit') === -1) return orig.apply(this, arguments);
+            const body = method === 'GET'
+              ? { next: 'answers', questions: [{ title: 'Q1' }] }
+              : { next: 'confirm', decisions: ['kept'] };
+            return Promise.resolve(new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+          };
+          try {
+            boardSelectedItem = item;
+            boardSelectedId = item.id;
+            boardRenderInterview(host, item);
+            let ta = null;
+            for (let i = 0; i < 20 && !ta; i++) {
+              ta = host.querySelector('#board-interview-answer');
+              if (!ta) await new Promise((resolve) => setTimeout(resolve, 10));
+            }
+            if (!ta) return { error: 'no answer box' };
+            ta.value = 'submitted text';
+            ta.dispatchEvent(new Event('input'));
+            const buttons = host.querySelectorAll('button');
+            let sendBtn = null;
+            for (let b = 0; b < buttons.length; b++) {
+              if (buttons[b].textContent === 'Send answers') sendBtn = buttons[b];
+            }
+            if (!sendBtn) return { error: 'no send button' };
+            sendBtn.click();
+            for (let i = 0; i < 40; i++) {
+              if (!boardRequestHeldDraft[item.id] && !boardInterviewMovedDraft[item.id]) break;
+              await new Promise((resolve) => setTimeout(resolve, 25));
+            }
+            const old = document.getElementById('board-request-box');
+            if (old) old.remove();
+            const anchor = document.createElement('div');
+            document.body.appendChild(anchor);
+            boardOpenRequestBox({ id: item.id, lane: 'needs_decision', thread: [] }, anchor);
+            const area = document.getElementById('board-request-text');
+            const value = area ? area.value : null;
+            const box = document.getElementById('board-request-box');
+            if (box) box.remove();
+            anchor.remove();
+            return { value: value };
+          } finally {
+            window.fetch = orig;
+            boardOpenDrawer = savedOpen;
+            boardRefreshList = savedRefresh;
+            boardRenderDrawer = savedRender;
+            host.remove();
+            boardSelectedItem = savedItem;
+            boardSelectedId = savedId;
+          }
+        }""")
+        stage = 'submit_epoch'
+        result['submit_epoch'] = page.evaluate("""async () => {
+          const savedItem = boardSelectedItem;
+          const savedId = boardSelectedId;
+          const item = { id: 'probe-epoch', title: 'Epoch', lane: 'needs_decision', planning: { state: 'interviewing', interview_id: 'int-epoch' } };
+          const host = document.createElement('div');
+          const drawer = document.getElementById('board-drawer') || document.body;
+          drawer.appendChild(host);
+          const orig = window.fetch;
+          let releasePost;
+          const postGate = new Promise((resolve) => { releasePost = resolve; });
+          const savedOpen = boardOpenDrawer;
+          const savedRefresh = boardRefreshList;
+          const savedRender = boardRenderDrawer;
+          boardOpenDrawer = function () {};
+          boardRefreshList = function () {};
+          boardRenderDrawer = function () {};
+          window.fetch = function (url, init) {
+            const u = String(url);
+            const method = (init && init.method) || 'GET';
+            if (u.indexOf('/api/interviews/int-epoch') === -1) return orig.apply(this, arguments);
+            if (method === 'GET') {
+              return Promise.resolve(new Response(JSON.stringify({ next: 'answers', questions: [{ title: 'Q1' }] }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+            }
+            return postGate.then(() => new Response(JSON.stringify({ next: 'confirm', decisions: ['kept'] }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+          };
+          const host3 = document.createElement('div');
+          try {
+            boardSelectedItem = item;
+            boardSelectedId = item.id;
+            boardRenderInterview(host, item);
+            let ta = null;
+            for (let i = 0; i < 30 && !ta; i++) {
+              ta = host.querySelector('#board-interview-answer');
+              if (!ta) await new Promise((resolve) => setTimeout(resolve, 10));
+            }
+            if (!ta) return { error: 'no answer box' };
+            ta.value = 'stale epoch text';
+            ta.dispatchEvent(new Event('input'));
+            let sendBtn = null;
+            const buttons = host.querySelectorAll('button');
+            for (let b = 0; b < buttons.length; b++) {
+              if (buttons[b].textContent === 'Send answers') sendBtn = buttons[b];
+            }
+            if (!sendBtn) return { error: 'no send button' };
+            const epochBefore = boardInterviewEpoch;
+            sendBtn.click();
+            const host2 = document.createElement('div');
+            host.appendChild(host2);
+            boardRenderInterview(host2, item);
+            const bumped = boardInterviewEpoch !== epochBefore;
+            releasePost();
+            for (let i = 0; i < 40; i++) {
+              if (!boardRequestHeldDraft[item.id] && !boardInterviewMovedDraft[item.id]) break;
+              await new Promise((resolve) => setTimeout(resolve, 25));
+            }
+            document.body.appendChild(host3);
+            boardRenderInterview(host3, item);
+            let ta3 = null;
+            for (let i = 0; i < 30 && !ta3; i++) {
+              ta3 = host3.querySelector('#board-interview-answer');
+              if (!ta3) await new Promise((resolve) => setTimeout(resolve, 10));
+            }
+            const restored = ta3 ? ta3.value : '';
+            const old = document.getElementById('board-request-box');
+            if (old) old.remove();
+            const anchor = document.createElement('div');
+            document.body.appendChild(anchor);
+            boardOpenRequestBox({ id: item.id, lane: 'needs_decision', thread: [] }, anchor);
+            const area = document.getElementById('board-request-text');
+            const value = area ? area.value : null;
+            const box = document.getElementById('board-request-box');
+            if (box) box.remove();
+            anchor.remove();
+            return {
+              held: boardRequestHeldDraft[item.id] || '',
+              moved: boardInterviewMovedDraft[item.id] || '',
+              restored: restored,
+              value: value,
+              bumped: bumped,
+            };
+          } finally {
+            window.fetch = orig;
+            boardOpenDrawer = savedOpen;
+            boardRefreshList = savedRefresh;
+            boardRenderDrawer = savedRender;
+            host.remove();
+            if (host3.parentNode) host3.remove();
+            boardSelectedItem = savedItem;
+            boardSelectedId = savedId;
+          }
+        }""")
+        stage = 'flight'
+        open_card(page, flight_id, 'In flight')
+        menu_state(page, flight_id)
+        page.locator('#board-drawer-request-changes').click()
+        page.wait_for_selector('#board-request-text', state='visible', timeout=5000)
+        page.fill('#board-request-text', FLIGHT_DRAFT)
+        flight_routes = []
+        def hold_decision(route):
+            flight_routes.append(route)
+        page.route('**/api/board/' + flight_id + '/decision', hold_decision)
+        with page.expect_request(lambda r: r.method == 'POST' and flight_id in r.url and r.url.split('?')[0].rstrip('/').endswith('/decision')):
+            page.locator('#board-request-send').click()
+        if not flight_routes:
+            raise RuntimeError('decision route was not held')
+        say(flight_id, 'bot:test', 'question while deciding')
+        page.wait_for_function(
+            """(draft) => {
+              const box = document.getElementById('board-request-box');
+              const chat = document.getElementById('board-chat-input');
+              return !box && !!chat && chat.value === draft;
+            }""",
+            arg=FLIGHT_DRAFT,
+            timeout=10000,
+        )
+        flight_routes[0].fulfill(status=400, content_type='application/json', body='{"error":"nope"}')
+        page.wait_for_function(
+            """() => {
+              const busy = document.getElementById('board-ask-busy');
+              return !!(busy && !busy.hidden && busy.classList.contains('board-ask-error') && busy.textContent === 'nope');
+            }""",
+            timeout=10000,
+        )
+        result['flight'] = page.evaluate(
+            """(draft) => {
+              const busy = document.getElementById('board-ask-busy');
+              const chat = document.getElementById('board-chat-input');
+              return {
+                hidden: !busy || !!busy.hidden,
+                error: !!(busy && busy.classList.contains('board-ask-error')),
+                text: busy ? (busy.textContent || '') : '',
+                chat: chat ? chat.value : '',
+                box: !!document.getElementById('board-request-box'),
+              };
+            }""",
+            FLIGHT_DRAFT,
+        )
+        page.evaluate("""() => { if (boardSelectedItem) boardRenderDrawer(boardSelectedItem); }""")
+        result['flight_redraw'] = page.evaluate(
+            """(draft) => {
+              const busy = document.getElementById('board-ask-busy');
+              const chat = document.getElementById('board-chat-input');
+              return {
+                hidden: !busy || !!busy.hidden,
+                error: !!(busy && busy.classList.contains('board-ask-error')),
+                text: busy ? (busy.textContent || '') : '',
+                chat: chat ? chat.value : '',
+                box: !!document.getElementById('board-request-box'),
+              };
+            }""",
+            FLIGHT_DRAFT,
+        )
+        stage = 'done'
+    except Exception as e:
+        result['error'] = stage + ': ' + repr(e)
+    finally:
+        try:
+            browser.close()
+        except Exception:
+            pass
+print(json.dumps(result))
+"#;
+    let result = {
+        let (_guard, url) = start_web(&env, &[]);
+        run_probe_for(
+            &python,
+            &chrome,
+            &script,
+            &[
+                &url,
+                &pending_id,
+                &clear_id,
+                &flight_id,
+                bin,
+                env.workspace.to_str().expect("workspace"),
+                env.state.to_str().expect("state"),
+                env.config.to_str().expect("config"),
+                env.home.to_str().expect("home"),
+            ],
+            Duration::from_secs(120),
+        )
+    };
+    assert!(result.get("error").is_none(), "probe failed: {result}");
+    let pending_menu = &result["pending"];
+    assert!(
+        pending_menu["changes_absent"].as_bool() == Some(true)
+            || pending_menu["changes_hidden"].as_bool() == Some(true),
+        "{result}"
+    );
+    assert_eq!(pending_menu["changes_shown"], false, "{result}");
+    assert_eq!(pending_menu["reject_shown"], true, "{result}");
+    assert_eq!(result["chat_before"], "", "{result}");
+    assert_eq!(result["clear"]["changes_shown"], true, "{result}");
+    assert_eq!(result["moved"]["box_count"], 0, "{result}");
+    assert_eq!(result["moved"]["chat"], "keep this draft", "{result}");
+    let after_bot = &result["after_bot"];
+    assert!(
+        after_bot["changes_absent"].as_bool() == Some(true)
+            || after_bot["changes_hidden"].as_bool() == Some(true),
+        "{result}"
+    );
+    assert_eq!(after_bot["changes_shown"], false, "{result}");
+    assert_eq!(after_bot["reject_shown"], true, "{result}");
+    assert_eq!(result["after_owner"]["changes_shown"], true, "{result}");
+    let stale = &result["stale"];
+    assert_eq!(stale["held"], "keep-a", "{result}");
+    assert_eq!(stale["moved"], "keep-a", "{result}");
+    assert_eq!(stale["empty"], "", "{result}");
+    assert_eq!(stale["title"], stale["titleB"], "{result}");
+    assert_eq!(stale["painted"], false, "{result}");
+    assert!(stale["late"].as_u64().unwrap_or(0) >= 1, "{result}");
+    assert_eq!(result["held"]["kept"], "parked draft", "{result}");
+    assert_eq!(result["held"]["edited"], "edited draft", "{result}");
+    assert_eq!(result["held"]["cleared"], "", "{result}");
+    assert_eq!(result["submit"]["value"], "", "{result}");
+    assert!(result["submit"].get("error").is_none(), "{result}");
+    assert!(result["submit_epoch"].get("error").is_none(), "{result}");
+    assert_eq!(result["submit_epoch"]["bumped"], true, "{result}");
+    assert_eq!(result["submit_epoch"]["held"], "", "{result}");
+    assert_eq!(result["submit_epoch"]["moved"], "", "{result}");
+    assert_eq!(result["submit_epoch"]["restored"], "", "{result}");
+    assert_eq!(result["submit_epoch"]["value"], "", "{result}");
+    for key in ["flight", "flight_redraw"] {
+        let snap = &result[key];
+        assert_eq!(snap["hidden"], false, "{result}");
+        assert_eq!(snap["error"], true, "{result}");
+        assert_eq!(snap["text"], "nope", "{result}");
+        assert_eq!(snap["chat"], "flight draft", "{result}");
+        assert_eq!(snap["box"], false, "{result}");
+    }
 }
 
 // --- SPEC-spec-review-gate FR-3714, FR-3715 (real board child) ---
@@ -3018,6 +4594,7 @@ with sync_playwright() as p:
       return {{ hidden: s.hidden, value: s.value,
                options: [...s.options].map(o => [o.value, o.textContent]) }};
     }}""")
+    page.locator("#board-chat-options").evaluate("el => el.open = true")
     page.select_option('#board-chat-resume', 'fresh')
     page.fill("#board-chat-input", "what changed?")
     page.locator('#board-chat-send').click(force=True)

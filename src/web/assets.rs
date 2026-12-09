@@ -2918,7 +2918,7 @@ mod tests {
         );
         assert!(BOARD_JS.contains("link.kind === 'run' && !!link.conversation_id"));
         assert!(BOARD_JS.contains(
-            "if (!revise && resumeSel && !resumeSel.hidden) { askBody.resume = resumeSel.value; }"
+            "if (!draft && !revise && resumeSel && !resumeSel.hidden) { askBody.resume = resumeSel.value; }"
         ));
         assert!(BOARD_JS.contains("(native|summary) resume"));
         assert!(BOARD_JS.contains("'board-chat-mode'"));
@@ -3138,10 +3138,12 @@ mod tests {
         assert!(BOARD_JS.contains("board-ask-revise"));
         assert!(BOARD_JS.contains("board-ask-busy"));
         assert!(BOARD_JS.contains("aria-live"));
-        assert!(BOARD_JS.contains("Ask & revise plan"));
+        assert!(BOARD_JS.contains("계획 수정"));
+        assert!(
+            BOARD_JS.contains("revise.hidden = !(boardLaunchAllowed && !!item.plan && !!text)")
+        );
         assert!(BOARD_JS.contains("board-run"));
         assert!(BOARD_JS.contains("boardLaunchAllowed"));
-        assert!(BOARD_JS.contains("reviseBtn.hidden = !boardLaunchAllowed"));
         assert!(BOARD_JS.contains("noteLabel.hidden = !boardLaunchAllowed"));
         assert!(BOARD_JS.contains("boardIsItemRunnable"));
         assert!(BOARD_JS.contains("item.lane === 'auto'"));
@@ -3209,7 +3211,10 @@ mod tests {
         assert!(send_chat_fn.contains("boardAskPlanner(id, false)"));
         assert!(send_chat_fn.contains("/messages"));
 
-        assert!(BOARD_JS.contains("reviseBtn.hidden = !boardLaunchAllowed"));
+        assert!(BOARD_JS.contains("계획 수정"));
+        assert!(
+            BOARD_JS.contains("revise.hidden = !(boardLaunchAllowed && !!item.plan && !!text)")
+        );
         assert!(BOARD_JS.contains("noteLabel.hidden = !boardLaunchAllowed"));
         assert!(BOARD_JS.contains("boardAskPlanner(item.id, true)"));
     }
