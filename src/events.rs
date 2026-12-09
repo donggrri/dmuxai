@@ -827,6 +827,16 @@ impl EventSink {
         &self.log
     }
 
+    /// Last stall-timer activity instant for `runner`, when that runner is tracked.
+    pub fn stall_last_activity(&self, runner: &str) -> Option<Instant> {
+        self.stall
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .runners
+            .get(runner)
+            .map(|entry| entry.last_activity)
+    }
+
     pub fn emit(&self, drafts: Vec<EventDraft>) {
         if drafts.is_empty() {
             return;
@@ -1336,7 +1346,9 @@ mod tests {
     }
 
     // TC-4781 / FR-4781: tool-line activity keeps a busy runner out of stall,
-    // and the note-activity path does not append an events.jsonl record.
+    // and note_activity does not append an events.jsonl record. The clock is
+    // driven here; OutputLine wiring through the app is
+    // `tc_4781_fanout_output_line_reaches_note_activity` in src/app.rs.
     #[test]
     fn tc_4781_stall_quiet_while_tool_lines_arrive() {
         let after = Duration::from_secs(10);
@@ -1369,7 +1381,7 @@ mod tests {
         assert_eq!(
             sink.log().last_seq(),
             0,
-            "OutputLine resets stall through note_activity and must not append a log line"
+            "note_activity resets stall and must not append a log line"
         );
     }
 
