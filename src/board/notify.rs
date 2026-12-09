@@ -543,7 +543,7 @@ mod tests {
         std::fs::write(
             &script,
             format!(
-                "#!/bin/sh\nsleep 0.2\nbody=$(cat)\nprintf '%s\\n' \"$body\" >> \"{}\"\n",
+                "#!/bin/sh\nsleep 1.5\nbody=$(cat)\nprintf '%s\\n' \"$body\" >> \"{}\"\n",
                 out_file.display()
             ),
         )
@@ -594,7 +594,7 @@ mod tests {
             })
             .unwrap();
         assert!(
-            start.elapsed() < Duration::from_millis(150),
+            start.elapsed() < Duration::from_millis(1000),
             "dispatch_board_event must not block on slow hook"
         );
 
