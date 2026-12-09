@@ -972,7 +972,10 @@ ignored (warning once per settings load).
 
 **Headless `dmuxai run`:** same judge/plan path unless `--agent` is set. Without
 `--approve-plan`, a complex plan is printed (JSON or one line per step), the record
-is saved `cancelled` with `approval required (headless)`, exit **7**. With
+is saved `cancelled` with `approval required (headless)`, exit **7**. Text output
+shows the plan hash, one line per step, and
+`approve: dmuxai run <prompt> --graph --approve-plan-id <hash>`; JSON `error_kind`
+is `plan_approval_required`. With
 `--approve-plan`, approve with `decided_by: cli` and run through. Sensitive gates
 save `waiting_gate` and exit **7** unless you pass `--allow-sensitive`, or you set
 `--agent` together with `--approve-plan` on a one-step explicit-agent run (both

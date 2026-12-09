@@ -286,3 +286,43 @@ fn tc_3866_plan_only_never_executes() {
     }
     assert!(sandbox.executed().is_empty(), "{}", sandbox.executed());
 }
+
+// TC-4762 / FR-4762: a fallback plan warns on stderr; a planner plan does not.
+#[test]
+fn tc_4762_fallback_plan_text_warns() {
+    let sandbox = Sandbox::new(FAIL_FAST, FAIL_FAST);
+    let parked = sandbox.run(&["run", "--graph", "--json", "-"], COMPLEX_PROMPT);
+    assert_eq!(parked.status.code(), Some(7), "{}", describe(&parked));
+    let json = stdout_json(&parked);
+    let planner_error = json["planner_error"]
+        .as_str()
+        .unwrap_or_else(|| panic!("planner_error missing: {json}"))
+        .to_owned();
+    assert!(!planner_error.contains("sk-ant-secret1234567890abcdef"));
+
+    let text = sandbox.run(&["run", "--graph", "-"], COMPLEX_PROMPT);
+    assert_eq!(text.status.code(), Some(7), "{}", describe(&text));
+    let stderr = String::from_utf8_lossy(&text.stderr);
+    let warning =
+        format!("warning: planner failed; this is a one-step fallback plan: {planner_error}");
+    let warn_at = stderr
+        .find(&warning)
+        .unwrap_or_else(|| panic!("warning missing: {stderr}"));
+    let err_at = stderr
+        .find("error: approval required (headless)")
+        .unwrap_or_else(|| panic!("error line missing: {stderr}"));
+    assert!(warn_at < err_at, "{stderr}");
+    assert!(
+        !stderr.contains("sk-ant-secret1234567890abcdef"),
+        "{stderr}"
+    );
+
+    let planner = Sandbox::new(
+        "echo '{\"route\":\"complex\",\"reason\":\"multi-step\"}'",
+        &format!("echo '{PLAN_JSON}'"),
+    );
+    let planned = planner.run(&["run", "--graph", "-"], COMPLEX_PROMPT);
+    assert_eq!(planned.status.code(), Some(7), "{}", describe(&planned));
+    let stderr = String::from_utf8_lossy(&planned.stderr);
+    assert!(!stderr.contains("planner failed"), "{stderr}");
+}
