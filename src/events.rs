@@ -863,29 +863,41 @@ impl EventSink {
         if drafts.is_empty() {
             return;
         }
-        let records = match self.log.append(drafts) {
-            Ok(records) => records,
-            Err(error) => {
-                log_append_failure(self.log.path(), &error);
-                return;
+        let records = {
+            // Same lock as `tick`, so a `cancelled` append cannot land between
+            // the stall check and the `stalled` append.
+            let mut stall = self.stall.lock().unwrap_or_else(|p| p.into_inner());
+            let records = match self.log.append(drafts) {
+                Ok(records) => records,
+                Err(error) => {
+                    log_append_failure(self.log.path(), &error);
+                    return;
+                }
+            };
+            for record in &records {
+                Self::feed_stall_in(&mut stall, record);
             }
+            records
         };
         for record in &records {
             let _ = self.broadcaster.send(record.clone());
             if let Some(notifier) = &self.notifier {
                 notifier.notify(record);
             }
-            self.feed_stall(record);
         }
     }
 
     fn feed_stall(&self, record: &EventRecord) {
+        let mut stall = self.stall.lock().unwrap_or_else(|p| p.into_inner());
+        Self::feed_stall_in(&mut stall, record);
+    }
+
+    fn feed_stall_in(stall: &mut StallDetector, record: &EventRecord) {
         let Some(runner) = record.runner.as_deref() else {
             return;
         };
         let task = record.task.as_deref();
         let now = Instant::now();
-        let mut stall = self.stall.lock().unwrap_or_else(|p| p.into_inner());
         if record.kind == "activity" {
             stall.activity(runner, task, now);
             return;
@@ -918,12 +930,42 @@ impl EventSink {
     }
 
     pub fn tick(&self) {
-        let drafts = self
-            .stall
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .tick(Instant::now());
-        self.emit(drafts);
+        let records = {
+            let mut stall = self.stall.lock().unwrap_or_else(|p| p.into_inner());
+            let drafts = stall.tick(Instant::now());
+            // Re-check under the same lock, then append before releasing it.
+            // A shutdown `cancelled` takes this lock before it writes, so it
+            // cannot land first and then be overwritten by this `stalled`.
+            let drafts: Vec<_> = drafts
+                .into_iter()
+                .filter(|draft| {
+                    let Some(runner) = draft.runner.as_deref() else {
+                        return false;
+                    };
+                    stall
+                        .runners
+                        .get(&stall_key(runner, draft.task.as_deref()))
+                        .is_some_and(|entry| entry.busy)
+                })
+                .collect();
+            if drafts.is_empty() {
+                return;
+            }
+            match self.log.append(drafts) {
+                Ok(records) => records,
+                Err(error) => {
+                    log_append_failure(self.log.path(), &error);
+                    return;
+                }
+            }
+        };
+        for record in &records {
+            let _ = self.broadcaster.send(record.clone());
+            if let Some(notifier) = &self.notifier {
+                notifier.notify(record);
+            }
+            self.feed_stall(record);
+        }
     }
 
     /// Starts a 5 s background tick holding only a `Weak` reference. Each tick

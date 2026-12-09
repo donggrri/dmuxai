@@ -16184,6 +16184,32 @@ impl App {
         }
     }
 
+    /// A parallel graph node that is still running when the run ends (FR-4655).
+    /// `completed` and `cancelled` close the turn as `cancelled`; `error` is a
+    /// graph failure. The event carries that turn's conversation id.
+    fn emit_open_graph_turn_terminal(&mut self, agent: Agent, to_state: &str) {
+        let Some(active) = self.active_turn_for(agent).cloned() else {
+            return;
+        };
+        if to_state == "error" {
+            self.emit_agent_lifecycle_for(
+                agent,
+                &active,
+                "error",
+                Some("graph failed".to_owned()),
+                Some(AgentErrorKind::Provider.as_str().to_owned()),
+            );
+        } else {
+            self.emit_agent_lifecycle_for(
+                agent,
+                &active,
+                "cancelled",
+                None,
+                Some(AgentErrorKind::Cancelled.as_str().to_owned()),
+            );
+        }
+    }
+
     fn dispatch_graph_actions(&mut self, actions: Vec<GraphAction>) {
         let actions = self.filter_graph_actions_for_replan(actions);
         for action in actions {
@@ -16227,6 +16253,7 @@ impl App {
                         .map(|(agent, _node_id)| agent)
                         .collect();
                     for agent in agents {
+                        self.emit_open_graph_turn_terminal(agent, "cancelled");
                         if let Some(active) = self.take_active_turn(agent) {
                             let stored_output = TurnOutput {
                                 conversation_id: active.conversation_id,
@@ -16284,6 +16311,7 @@ impl App {
                         .collect();
                     for agent in drained_agents {
                         let _ = self.adapters[adapter_index(agent)].cancel();
+                        self.emit_open_graph_turn_terminal(agent, "cancelled");
                         if let Some(active) = self.take_active_turn(agent) {
                             let stored_output = TurnOutput {
                                 conversation_id: active.conversation_id,
@@ -16342,6 +16370,7 @@ impl App {
                         .collect();
                     for agent in drained_agents {
                         let _ = self.adapters[adapter_index(agent)].cancel();
+                        self.emit_open_graph_turn_terminal(agent, "error");
                         if let Some(active) = self.take_active_turn(agent) {
                             let stored_output = TurnOutput {
                                 conversation_id: active.conversation_id,
@@ -36640,6 +36669,19 @@ out3
                 .unwrap_or_default()
                 .to_owned()
         }
+        fn terminal_events(events: &[dmuxai::events::EventRecord], task: &str) -> usize {
+            events
+                .iter()
+                .filter(|record| {
+                    record.kind == "agent"
+                        && record.task.as_deref() == Some(task)
+                        && matches!(
+                            record.to_state.as_str(),
+                            "completed" | "error" | "cancelled"
+                        )
+                })
+                .count()
+        }
         fn start(app: &mut App, text: &str) {
             app.handle_dashboard_submit_prompt(
                 text.to_owned(),
@@ -36663,6 +36705,11 @@ out3
             .find(|record| record.kind == "agent" && record.to_state == "cancelled")
             .expect("cancel writes a terminal event");
         assert_eq!(cancelled.task.as_deref(), Some(conversation.as_str()));
+        assert_eq!(
+            terminal_events(&events, conversation.as_str()),
+            1,
+            "exactly one terminal event: {events:?}"
+        );
         let runner = cancelled.runner.clone().unwrap_or_default();
         assert_ne!(run_state(dir.path(), &runner), "running");
 
@@ -36684,6 +36731,11 @@ out3
             .find(|record| record.kind == "agent" && record.to_state == "error")
             .expect("process exit writes a terminal event");
         assert_eq!(errored.task.as_deref(), Some(conversation.as_str()));
+        assert_eq!(
+            terminal_events(&events, conversation.as_str()),
+            1,
+            "exactly one terminal event: {events:?}"
+        );
         let runner = errored.runner.clone().unwrap_or_default();
         assert_ne!(run_state(dir.path(), &runner), "running");
 
@@ -36714,11 +36766,104 @@ out3
                 .any(|task| task == conversation_b.as_str()),
             "shutdown ends B: {cancelled_tasks:?}"
         );
+        assert_eq!(
+            terminal_events(&events, conversation_a.as_str()),
+            1,
+            "A has one terminal event: {events:?}"
+        );
+        assert_eq!(
+            terminal_events(&events, conversation_b.as_str()),
+            1,
+            "B has one terminal event: {events:?}"
+        );
         let runner = events
             .iter()
             .find_map(|record| record.runner.clone())
             .unwrap_or_default();
         assert_ne!(run_state(dir.path(), &runner), "running");
+    }
+
+    // TC-4655 / FR-4655: ending a graph writes a terminal lifecycle event for
+    // each still-running node turn before that turn is dropped.
+    #[test]
+    fn tc_4655_graph_end_writes_terminal_for_open_node_turns() {
+        use dmuxai::events::{EventLog, EventSink, events_path, read_since};
+        use dmuxai::web::SnapshotSource;
+
+        fn plant(app: &mut App, agent: Agent, turn: &str) {
+            app.graph_agent_nodes.insert(agent, format!("node-{turn}"));
+            app.insert_active_turn(
+                agent,
+                ActiveTurn {
+                    conversation_id: app.conversation_id.clone(),
+                    turn_id: StoredTurnId::new(turn),
+                    started_ms: 0,
+                    workspace_scan: Arc::new(Mutex::new(None)),
+                    start_tree: Arc::new(Mutex::new(None)),
+                    graph_node_id: Some(format!("node-{turn}")),
+                    offscreen_activity: Vec::new(),
+                    output_text: String::new(),
+                    model_catalog_hint: None,
+                    fallback_original_prompt: String::new(),
+                    fallback_display_text: None,
+                    fallback_policy: None,
+                    fallback_chain: None,
+                    retry_fresh_request: None,
+                    fanout_worktree: None,
+                },
+            );
+        }
+        fn finish(action: GraphAction, to_state: &str) {
+            let dir = tempfile::tempdir().unwrap();
+            let log = EventLog::open(dir.path(), dir.path().display().to_string());
+            let sink = EventSink::new(log, Duration::ZERO, None);
+            let hub = dmuxai::web::DashboardHub::new(
+                SnapshotSource::Tui,
+                dir.path().display().to_string(),
+            )
+            .with_events(sink);
+            let (mut app, _sent, _tx) = test_app_with_event_sender();
+            app.attach_dashboard(hub);
+            app.quiet_graph_run = true;
+            app.start_graph_run(two_step_cursor_chain_plan("tc-4655", 0));
+            app.graph_agent_nodes.clear();
+            app.active_turns.clear();
+            let conversation = app.conversation_id.as_str().to_owned();
+            plant(&mut app, Agent::Cursor, "cursor-step");
+            plant(&mut app, Agent::Codex, "codex-step");
+            app.dispatch_graph_actions(vec![action]);
+            assert!(app.active_turns.is_empty(), "open node turns are removed");
+            let events = read_since(&events_path(dir.path()), 0, None);
+            let terminals: Vec<_> = events
+                .iter()
+                .filter(|record| {
+                    record.kind == "agent"
+                        && record.to_state == to_state
+                        && record.task.as_deref() == Some(conversation.as_str())
+                })
+                .collect();
+            assert_eq!(
+                terminals.len(),
+                2,
+                "one {to_state} per running node: {events:?}"
+            );
+            let runners: Vec<_> = terminals
+                .iter()
+                .filter_map(|record| record.runner.as_deref())
+                .collect();
+            assert!(runners.contains(&"codex"), "{runners:?}");
+            assert!(
+                runners.iter().any(|runner| *runner != "codex"),
+                "cursor node is included: {runners:?}"
+            );
+        }
+
+        finish(GraphAction::Completed, "cancelled");
+        finish(
+            GraphAction::Cancelled("cancelled by user".to_owned()),
+            "cancelled",
+        );
+        finish(GraphAction::Failed("graph failed".to_owned()), "error");
     }
 
     // TC-4781 / FR-2422: a tool-only OutputLine bumps the graph node's

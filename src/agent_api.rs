@@ -1480,6 +1480,17 @@ mod tests {
         );
         assert_eq!(legacy_run["state"], "done");
 
+        let quiet = format!(
+            "{}\n{}\n",
+            line(1, Some("conv-a"), "agent", "started", 1_000),
+            line(2, Some("conv-b"), "agent", "completed", 1_000 + 700_000),
+        );
+        let quiet_run = cursor_state(&quiet);
+        assert_eq!(
+            quiet_run["state"], "running",
+            "a turn that only started stays running across a 700s gap: {quiet_run}"
+        );
+
         let gap_ms = 700_000;
         let concurrent = format!(
             "{}\n{}\n{}\n",
