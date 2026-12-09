@@ -838,6 +838,54 @@ function runsRemoveMatchingOutputs(ol, summary) {
       ol.removeChild(outputs[i]);
     }
   }
+  runsRefreshHeartbeatCollapse(ol);
+}
+
+// FR-4783: adjacent heartbeat rows are one row. The latest summary stays,
+// and a lone heartbeat is not labeled ×1. Hidden members keep their own
+// timestamps so a later non-heartbeat row can split the group.
+function runsRefreshHeartbeatCollapse(ol) {
+  if (!ol) { return; }
+  var children = ol.children;
+  var i = 0;
+  while (i < children.length) {
+    if (children[i].getAttribute('data-heartbeat') !== '1') {
+      i += 1;
+      continue;
+    }
+    var start = i;
+    while (i < children.length && children[i].getAttribute('data-heartbeat') === '1') {
+      i += 1;
+    }
+    var latest = children[start];
+    var latestTs = runsStreamLiTs(latest);
+    var latestAt = start;
+    var j;
+    for (j = start; j < i; j++) {
+      var row = children[j];
+      var ts = runsStreamLiTs(row);
+      if (ts > latestTs || (ts === latestTs && j >= latestAt)) {
+        latest = row;
+        latestTs = ts;
+        latestAt = j;
+      }
+      row.hidden = false;
+      var kindEl = row.querySelector('.runs-stream-kind');
+      var textEl = row.querySelector('.runs-stream-text');
+      if (kindEl) { kindEl.textContent = 'heartbeat'; }
+      if (textEl) { textEl.textContent = row.getAttribute('data-hb-summary') || ''; }
+    }
+    var count = i - start;
+    if (count >= 2) {
+      for (j = start; j < i; j++) {
+        if (children[j] !== latest) { children[j].hidden = true; }
+      }
+      var shownKind = latest.querySelector('.runs-stream-kind');
+      var shownText = latest.querySelector('.runs-stream-text');
+      if (shownKind) { shownKind.textContent = 'heartbeat \u00d7' + count; }
+      if (shownText) { shownText.textContent = latest.getAttribute('data-hb-summary') || ''; }
+    }
+  }
 }
 
 function runsAppendStreamLine(className, tsMs, kindLabel, text, opts) {
@@ -858,9 +906,14 @@ function runsAppendStreamLine(className, tsMs, kindLabel, text, opts) {
   li.appendChild(runsEl('span', 'runs-stream-time', timeStr));
   li.appendChild(runsEl('span', 'runs-stream-kind', kindStr));
   li.appendChild(runsEl('span', 'runs-stream-text', textStr));
+  if (opts && opts.heartbeat) {
+    li.setAttribute('data-heartbeat', '1');
+    li.setAttribute('data-hb-summary', textStr);
+  }
 
   runsInsertStreamLi(ol, li, tsMs);
   runsTrimStream();
+  runsRefreshHeartbeatCollapse(ol);
   if (runsStreamStickBottom) {
     var wrap = document.getElementById('runs-stream-wrap');
     if (wrap) { wrap.scrollTop = wrap.scrollHeight; }
@@ -890,7 +943,8 @@ function runsRenderProgressItem(item) {
     }
     runsRemoveMatchingOutputs(runsStreamOl(), summary);
   }
-  runsAppendStreamLine('runs-stream-progress', tsMs, kind, summary);
+  var opts = kind === 'heartbeat' ? { heartbeat: true } : null;
+  runsAppendStreamLine('runs-stream-progress', tsMs, kind, summary, opts);
 }
 
 function runsConnectStream(id) {

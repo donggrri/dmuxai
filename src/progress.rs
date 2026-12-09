@@ -632,4 +632,41 @@ mod tests {
         assert_eq!(lines[0].agent, dmuxai::runner_id::CURSOR_RUNNER_ID);
         assert_eq!(lines[0].summary, "running 1s; last output 1s ago");
     }
+
+    // TC-4780 / FR-4780: OutputLine resets last-output and adds no progress line.
+    #[test]
+    fn tc_4780_output_line_resets_last_output() {
+        let mut tracker = ProgressTracker::with_heartbeat_interval_ms(1);
+
+        tracker.observe("cursor", &AgentEvent::Started, 10_000);
+        let lines = tracker.observe(
+            "cursor",
+            &AgentEvent::OutputLine {
+                type_label: Some("tool_call:started".to_owned()),
+            },
+            10_000,
+        );
+        assert!(lines.is_empty(), "OutputLine emits no progress line");
+        let beat = tracker
+            .heartbeat("cursor", 10_001)
+            .expect("heartbeat is due one millisecond later");
+        assert_eq!(beat.kind, "heartbeat");
+        assert_eq!(
+            beat.summary,
+            "running 0s; last output 0s ago (type=tool_call:started)"
+        );
+
+        let mut unlabeled = ProgressTracker::with_heartbeat_interval_ms(1);
+        unlabeled.observe("cursor", &AgentEvent::Started, 10_000);
+        let lines = unlabeled.observe(
+            "cursor",
+            &AgentEvent::OutputLine { type_label: None },
+            10_000,
+        );
+        assert!(lines.is_empty());
+        let beat = unlabeled
+            .heartbeat("cursor", 10_001)
+            .expect("unlabeled output still resets last-output");
+        assert_eq!(beat.summary, "running 0s; last output 0s ago");
+    }
 }

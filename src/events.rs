@@ -1335,6 +1335,44 @@ mod tests {
         assert!(disabled.tick(start + Duration::from_secs(999)).is_empty());
     }
 
+    // TC-4781 / FR-4781: tool-line activity keeps a busy runner out of stall,
+    // and the note-activity path does not append an events.jsonl record.
+    #[test]
+    fn tc_4781_stall_quiet_while_tool_lines_arrive() {
+        let after = Duration::from_secs(10);
+        let mut detector = StallDetector::new(after);
+        let start = Instant::now();
+        detector.busy("cursor", Some("model-1".to_string()), start);
+        detector.activity("cursor", start + Duration::from_secs(9));
+        assert!(
+            detector.tick(start + Duration::from_secs(15)).is_empty(),
+            "activity at 9s keeps the 15s tick inside the window"
+        );
+        let drafts = detector.tick(start + Duration::from_secs(19));
+        assert_eq!(drafts.len(), 1);
+        assert_eq!(drafts[0].to_state, "stalled");
+        assert_eq!(
+            drafts[0].message.as_deref(),
+            Some("no runner output for 10s")
+        );
+
+        let mut disabled = StallDetector::new(Duration::ZERO);
+        disabled.busy("cursor", None, start);
+        disabled.activity("cursor", start);
+        assert!(disabled.tick(start + Duration::from_secs(999)).is_empty());
+
+        let dir = tempfile::tempdir().unwrap();
+        let log = EventLog::open(dir.path(), "ws".to_string());
+        let sink = EventSink::new(log, after, None);
+        assert_eq!(sink.log().last_seq(), 0);
+        sink.note_activity("cursor");
+        assert_eq!(
+            sink.log().last_seq(),
+            0,
+            "OutputLine resets stall through note_activity and must not append a log line"
+        );
+    }
+
     // TC-3214 / FR-3208
     #[test]
     fn tc_3214_legacy_event_agent_normalizes() {
