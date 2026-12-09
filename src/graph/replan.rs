@@ -854,6 +854,41 @@ pub fn cap_replan_step_summary(text: &str) -> String {
     cut_with_ellipsis(text.trim(), SUMMARY_MAX_CHARS)
 }
 
+/// Whether a failure replan cannot fix this node failure (FR-4720..FR-4723).
+///
+/// `kind` is the agent error kind string (`runner_not_installed`, `auth`,
+/// `policy`, …) or `None` when the failure is a gate message rather than an
+/// agent error. Spec-gate sentences and allow-list denials are matched on
+/// `message`. A test-command exit, including 127, stays recoverable.
+pub fn failure_replan_unrecoverable(kind: Option<&str>, message: &str) -> bool {
+    if spec_gate_failure_message(message) {
+        return true;
+    }
+    match kind {
+        Some("runner_not_installed" | "auth") => true,
+        Some("policy") => policy_denies_runner_or_model(message),
+        _ => false,
+    }
+}
+
+fn spec_gate_failure_message(message: &str) -> bool {
+    message.contains("spec step did not write a spec under ")
+        || message.contains("spec step changed files outside ")
+}
+
+fn policy_denies_runner_or_model(message: &str) -> bool {
+    message.contains("runner is not allowed")
+        || message.contains("is not allowed by graph.allowed_runners")
+        || model_not_allowed(message)
+}
+
+fn model_not_allowed(message: &str) -> bool {
+    let Some(start) = message.find("model ") else {
+        return false;
+    };
+    message[start..].contains(" is not allowed")
+}
+
 fn unix_now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -865,6 +900,59 @@ fn unix_now_ms() -> u64 {
 mod tests {
     use super::*;
     use crate::graph::types::{GraphEdge, GraphLimits, PlanTask, TaskSize};
+
+    // TC-4723 / FR-4723: allow-list and spec-gate failures are unrecoverable.
+    // A disallowed runner or model is rejected in plan preflight (FR-939,
+    // FR-957) before a node starts, so this classifier is the evidence.
+    #[test]
+    fn tc_4723_unrecoverable_failure_classifier() {
+        assert!(failure_replan_unrecoverable(
+            Some("runner_not_installed"),
+            "opencode not found on PATH"
+        ));
+        assert!(failure_replan_unrecoverable(
+            Some("auth"),
+            "Run `grok login`"
+        ));
+        assert!(failure_replan_unrecoverable(
+            Some("policy"),
+            "step spec-1: runner is not allowed"
+        ));
+        assert!(failure_replan_unrecoverable(
+            Some("policy"),
+            "Runner 'cursor' is not allowed by graph.allowed_runners"
+        ));
+        assert!(failure_replan_unrecoverable(
+            Some("policy"),
+            "model x is not allowed for agy; only grok and cursor runners accept grok models"
+        ));
+        assert!(failure_replan_unrecoverable(
+            None,
+            "spec step did not write a spec under docs/specs"
+        ));
+        assert!(failure_replan_unrecoverable(
+            None,
+            "spec step changed files outside docs/specs: src/a.rs"
+        ));
+
+        assert!(!failure_replan_unrecoverable(
+            Some("policy"),
+            "permission denied"
+        ));
+        assert!(!failure_replan_unrecoverable(
+            Some("provider"),
+            "step failed"
+        ));
+        assert!(!failure_replan_unrecoverable(Some("timeout"), "timed out"));
+        assert!(!failure_replan_unrecoverable(
+            None,
+            "test_command failed (exit 127)"
+        ));
+        assert!(!failure_replan_unrecoverable(
+            Some("process_exit"),
+            "test_command failed (exit 1)"
+        ));
+    }
 
     type RunnerAllowed = Box<dyn Fn(&str) -> bool>;
     type EffectiveModel = Box<dyn Fn(&str) -> Option<String>>;

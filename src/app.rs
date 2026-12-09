@@ -13234,6 +13234,7 @@ impl App {
         mut success: bool,
         output_text: &str,
         error: Option<&str>,
+        error_kind: Option<&str>,
     ) {
         let mut policy_error = error.map(str::to_owned);
         if success
@@ -13303,6 +13304,22 @@ impl App {
             }
         }
         let error = policy_error.as_deref().or(error);
+        // FR-4720..FR-4723: exhaust retries the same way a read-only workspace
+        // write does, then fail the graph without a replanner turn.
+        let skip_failure_replan = !success
+            && dmuxai::graph::failure_replan_unrecoverable(error_kind, error.unwrap_or(""));
+        if skip_failure_replan && let Some(session) = self.graph_session.as_mut() {
+            let max_retries = session.run().plan.limits.max_retries;
+            if let Some(node) = session
+                .run_mut()
+                .plan
+                .nodes
+                .iter_mut()
+                .find(|node| node.id == node_id)
+            {
+                node.attempt = max_retries.saturating_sub(1);
+            }
+        }
         let mut spec_review_hint: Option<String> = None;
         let mut spec_review_error: Option<String> = None;
         let (actions, failed_message, run_snapshot) = {
@@ -13351,6 +13368,14 @@ impl App {
         if let Some(message) = failed_message
             && self.graph_session_is_multi_step()
         {
+            if skip_failure_replan {
+                let detailed = match error {
+                    Some(err) => format!("graph node {node_id} failed: {err}"),
+                    None => message,
+                };
+                self.dispatch_graph_actions(vec![GraphAction::Failed(detailed)]);
+                return;
+            }
             if let Some(session) = self.graph_session.as_mut() {
                 session.run_mut().phase = GraphRunPhase::Active;
             }
@@ -14493,6 +14518,7 @@ impl App {
                     success,
                     &output_text,
                     error_string.as_deref(),
+                    error.as_ref().map(|err| err.kind.as_str()),
                 );
             } else if let Some(conversation_id) = finished_conversation.as_ref() {
                 self.complete_background_graph_node(
@@ -23776,6 +23802,16 @@ mod tests {
                 .as_deref(),
             Some("composer-2.5")
         );
+    }
+
+    fn fail_sent_graph_node(app: &mut App, sent: &SentRequests, index: usize, error: AgentError) {
+        let (agent, request) = sent.lock().unwrap()[index].clone();
+        assert!(app.apply_agent_output(AgentOutput {
+            agent,
+            conversation_id: Some(ConversationId::new(request.conversation_id.as_str())),
+            turn_id: Some(TurnId::new(request.turn_id.as_str())),
+            event: AgentEvent::Error(error),
+        }));
     }
 
     fn complete_sent_graph_turn(app: &mut App, sent: &SentRequests, index: usize) {
@@ -39618,6 +39654,199 @@ out3
                 .any(|node| node.role == NodeRole::Orchestrate)
         );
         assert_eq!(plan_id, active.plan.id);
+    }
+
+    fn approve_three_step_codex(h: &mut PlanGateHarness) {
+        reach_awaiting_approval_with_plan(h, three_step_codex_plan_json());
+        let plan_id = h.app.last_graph_run.as_ref().unwrap().plan.id.clone();
+        h.app
+            .decide_plan(PlanDecisionKind::Approve, plan_id, 1, DecisionBy::Tui)
+            .unwrap();
+    }
+
+    // TC-4720 / FR-4720: a missing runner fails the graph once, with its kind.
+    #[test]
+    fn tc_4720_runner_not_installed_skips_replan() {
+        let mut h = plan_gate_test_app();
+        h.app.settings.graph_max_retries = 2;
+        approve_three_step_codex(&mut h);
+        let before = graph_node_requests(&h.sent).len();
+        let error = AgentError::runner_not_installed(
+            "opencode-glm: opencode not found on PATH; install opencode CLI",
+        );
+        assert_eq!(error.kind, AgentErrorKind::RunnerNotInstalled);
+        let index = last_graph_node_request_index(&h.sent);
+        fail_sent_graph_node(&mut h.app, &h.sent, index, error);
+        assert_eq!(graph_node_requests(&h.sent).len(), before);
+        assert!(replan_requests(&h.sent).is_empty());
+        assert!(
+            !h.app
+                .messages
+                .iter()
+                .any(|message| message.content.contains("Replan requested")
+                    || message.content.contains("Replan rev"))
+        );
+        let path_lines = h
+            .app
+            .messages
+            .iter()
+            .filter(|message| message.content.contains("not found on PATH"))
+            .count();
+        assert_eq!(path_lines, 2, "node error line plus Graph failed only");
+        let failed = system_containing(&h.app, "Graph failed");
+        assert!(
+            failed.contains("graph node step-1 failed: opencode-glm: opencode not found on PATH"),
+            "{failed}"
+        );
+        assert_eq!(
+            h.app.last_graph_run.as_ref().map(|run| run.phase),
+            Some(GraphRunPhase::Failed)
+        );
+        assert_eq!(
+            h.app.last_graph_run.as_ref().map(|run| run.replans_used),
+            Some(0)
+        );
+        let node = h
+            .app
+            .last_graph_run
+            .as_ref()
+            .and_then(|run| run.plan.nodes.iter().find(|node| node.id == "step-1"))
+            .expect("step-1");
+        assert_eq!(node.status, GraphNodeStatus::Failed);
+    }
+
+    // TC-4721 / FR-4721: spec-gate failures do not start a replanner turn.
+    #[test]
+    fn tc_4721_spec_gate_failure_skips_replan() {
+        fn git_workspace() -> tempfile::TempDir {
+            let dir = tempfile::tempdir().unwrap();
+            assert!(
+                std::process::Command::new("git")
+                    .args(["init", "-q"])
+                    .current_dir(dir.path())
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            dir
+        }
+        fn start(dir: &std::path::Path) -> PlanGateHarness {
+            let mut h = plan_gate_harness_in_workspace(dir.to_path_buf(), &[]);
+            h.app.settings.workflow.spec_first = SpecFirstMode::Full;
+            h.app.settings.workflow.spec_review = Some(false);
+            h.app.settings.workflow.test_command = "true".to_owned();
+            h.app.settings.graph_max_retries = 2;
+            h.app
+                .submit_direct_run("fix the bug".into(), Agent::Codex, OverrideKind::Direct);
+            h
+        }
+
+        let missing = git_workspace();
+        let mut h = start(missing.path());
+        complete_sent_graph_turn(&mut h.app, &h.sent, 0);
+        assert!(replan_requests(&h.sent).is_empty());
+        assert!(
+            !h.app
+                .messages
+                .iter()
+                .any(|message| message.content.contains("Replan requested"))
+        );
+        let failed = system_containing(&h.app, "Graph failed");
+        assert!(
+            failed.contains("spec step did not write a spec under docs/specs"),
+            "{failed}"
+        );
+        assert_eq!(graph_node_requests(&h.sent).len(), 1);
+        assert_eq!(
+            h.app.last_graph_run.as_ref().map(|run| run.replans_used),
+            Some(0)
+        );
+
+        let outside = git_workspace();
+        let mut h = start(outside.path());
+        let spec = outside.path().join("docs/specs/x.md");
+        std::fs::create_dir_all(spec.parent().unwrap()).unwrap();
+        std::fs::write(&spec, "spec").unwrap();
+        let src = outside.path().join("src/a.rs");
+        std::fs::create_dir_all(src.parent().unwrap()).unwrap();
+        std::fs::write(&src, "x").unwrap();
+        complete_sent_graph_turn(&mut h.app, &h.sent, 0);
+        assert!(replan_requests(&h.sent).is_empty());
+        let failed = system_containing(&h.app, "Graph failed");
+        assert!(
+            failed.contains("spec step changed files outside docs/specs:"),
+            "{failed}"
+        );
+        assert_eq!(graph_node_requests(&h.sent).len(), 1);
+    }
+
+    // TC-4722 / FR-4722: ordinary failures still retry, then replan, and a
+    // rejected replan keeps the original node error on Graph failed.
+    #[test]
+    fn tc_4722_ordinary_node_failure_still_retries_and_replans() {
+        let mut h = plan_gate_test_app();
+        h.app.settings.graph_max_retries = 2;
+        approve_three_step_codex(&mut h);
+        let started = graph_node_requests(&h.sent).len();
+        let index = last_graph_node_request_index(&h.sent);
+        fail_sent_graph_node(
+            &mut h.app,
+            &h.sent,
+            index,
+            AgentError::provider("step failed"),
+        );
+        assert!(replan_requests(&h.sent).is_empty());
+        assert_eq!(graph_node_requests(&h.sent).len(), started + 1);
+        assert_ne!(
+            h.app
+                .graph_session
+                .as_ref()
+                .map(|session| session.run().phase),
+            Some(GraphRunPhase::Failed)
+        );
+
+        let index = last_graph_node_request_index(&h.sent);
+        fail_sent_graph_node(
+            &mut h.app,
+            &h.sent,
+            index,
+            AgentError::provider("step failed"),
+        );
+        assert_eq!(replan_requests(&h.sent).len(), 1);
+        assert!(
+            h.app
+                .messages
+                .iter()
+                .any(|message| message.content.contains("Replan requested"))
+        );
+        assert_eq!(
+            h.app
+                .graph_session
+                .as_ref()
+                .map(|session| session.run().replans_used),
+            Some(1)
+        );
+
+        let req = h.sent.lock().unwrap().last().unwrap().1.clone();
+        assert!(h.app.apply_agent_output(triage_output(
+            Agent::Codex,
+            &req,
+            AgentEvent::TextDelta("not a replan".to_owned()),
+        )));
+        assert!(
+            h.app
+                .apply_agent_output(triage_output(Agent::Codex, &req, AgentEvent::Completed))
+        );
+        let rejected = system_containing(&h.app, "Replan rev");
+        assert!(
+            rejected.contains("replan JSON has no keep:true or steps array"),
+            "{rejected}"
+        );
+        let failed = system_containing(&h.app, "Graph failed");
+        assert!(
+            failed.contains("graph node step-1 failed: step failed"),
+            "{failed}"
+        );
     }
 
     // TC-973 / FR-956: replan turns only on failure, marker, or user request.

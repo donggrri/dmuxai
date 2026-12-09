@@ -31,6 +31,7 @@ All notable changes to dmuxai are listed here. Versions follow
 
 ### Fixed
 
+- Graph runs no longer start a replan for failures a new plan cannot fix (runner not installed, runner not allowed, spec gate violations) (#483).
 - Pending spec reviews now show on the dashboard Board (My decisions) whatever the workspace or graph phase, with Approve / Request changes / Reject, a Board nav count badge that updates while the Board is closed, and an `Open in Board` link in the Runs detail. A review whose run is gone is marked Orphaned and can only be dismissed (`cancelled`); a dead run is never resumed. `GET`/`POST /api/spec-reviews` take `?scope=all` and the `dismiss` verdict (#472, SPEC-spec-review-gate FR-4600..FR-4602, UX-4600).
 - Request changes on a pending spec review (Board card or chat card) now opens the Chat view and uses the main composer in a spec-change-request mode (chip with cancel, multi-line, confirmation in chat) instead of a small inline textarea; Approve and Reject are unchanged (#472, SPEC-spec-review-gate FR-4603, UX-4601).
 - Board item modal no longer hides under the open sessions sidebar (#467).
