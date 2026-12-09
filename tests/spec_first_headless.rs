@@ -99,6 +99,7 @@ timeout_secs = 60
         .env("XDG_CONFIG_HOME", self.root.join("cfg"))
         .env("HOME", self.root.join("home"))
         .env("DMUXAI_TRUST_WORKSPACE_CONFIG", "1")
+        .env_remove("DMUXAI_DATA_DIR")
         .env("DMUXAI_SPEC_REVIEW_POLL_MS", "50")
         .env("DMUXAI_SPEC_REVIEW_HEARTBEAT_MS", "600000")
         .env("SPEC_AGENT_LOG", &self.log)
@@ -121,6 +122,31 @@ timeout_secs = 60
         fs::read_to_string(&self.log)
             .map(|text| text.lines().count())
             .unwrap_or(0)
+    }
+
+    /// `dmuxai runs list` for this sandbox (same data dir as the run).
+    fn runs_list(&self) -> String {
+        let output = Command::new(env!("CARGO_BIN_EXE_dmuxai"))
+            .args(["runs", "list"])
+            .current_dir(&self.workspace)
+            .env("DMUXAI_WORKSPACE", &self.workspace)
+            .env("DMUXAI_STATE_DIR", &self.state)
+            .env("XDG_DATA_HOME", self.root.join("data"))
+            .env("XDG_CONFIG_HOME", self.root.join("cfg"))
+            .env("HOME", self.root.join("home"))
+            .env("DMUXAI_TRUST_WORKSPACE_CONFIG", "1")
+            .env_remove("DMUXAI_RUN_ID")
+            .env_remove("DMUXAI_WEB_TOKEN")
+            .env_remove("DMUXAI_DATA_DIR")
+            .output()
+            .expect("runs list");
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        assert!(
+            output.status.success(),
+            "runs list failed: {}\n{stdout}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        stdout
     }
 
     /// Waits for the single review record to reach `round` in `pending`.
@@ -293,5 +319,50 @@ fn tc_3704_interrupt_while_waiting_cancels_record() {
     let stored = sandbox.store().load(&record.review_id).unwrap();
     assert_eq!(stored.status, ReviewStatus::Cancelled);
     assert_eq!(json["spec_review"]["status"], "cancelled");
+    assert_eq!(json["error_kind"], "cancelled", "{json}");
     assert_eq!(sandbox.calls(), 1);
+}
+
+fn assert_journal_kind(list: &str, kind: &str) {
+    let found = list.lines().any(|line| {
+        let fields: Vec<&str> = line.split('\t').collect();
+        fields.len() >= 8 && fields[1] == "failed" && fields[6] == "exit=1" && fields[7] == kind
+    });
+    assert!(found, "runs list missing {kind} (failed, exit=1):\n{list}");
+}
+
+// TC-4740 / FR-4740: a rejected spec review reports error_kind spec_rejected
+// in the headless JSON and the run journal, and still exits 1.
+#[test]
+fn tc_4740_reject_sets_spec_rejected_error_kind() {
+    let sandbox = Sandbox::new();
+    let mut child = sandbox.spawn(&["--approve-plan"], &[]);
+    let record = sandbox.wait_pending(1, &mut child);
+    sandbox.decide(&record.review_id, Verdict::Reject, Some("wrong direction"));
+    let (code, json, _stderr) = finish(child);
+    assert_eq!(code, Some(1), "{json}");
+    assert_eq!(json["ok"], false);
+    assert_eq!(json["error"], "spec rejected by reviewer", "{json}");
+    assert_eq!(json["error_kind"], "spec_rejected", "{json}");
+    assert_eq!(json["spec_review"]["status"], "rejected");
+    assert_eq!(json["spec_review"]["review_id"], record.review_id);
+    assert_journal_kind(&sandbox.runs_list(), "spec_rejected");
+}
+
+// TC-4741 / FR-4741: an expired spec review reports error_kind spec_review_timeout.
+#[test]
+fn tc_4741_timeout_sets_spec_review_timeout_error_kind() {
+    let sandbox = Sandbox::new();
+    let child = sandbox.spawn(
+        &["--approve-plan"],
+        &[("DMUXAI_SPEC_REVIEW_TIMEOUT_MS", "600")],
+    );
+    let (code, json, _stderr) = finish(child);
+    assert_eq!(code, Some(1), "{json}");
+    assert_eq!(json["ok"], false);
+    let error = json["error"].as_str().unwrap_or_default();
+    assert!(error.starts_with("spec review timed out after"), "{json}");
+    assert_eq!(json["error_kind"], "spec_review_timeout", "{json}");
+    assert_eq!(json["spec_review"]["status"], "expired");
+    assert_journal_kind(&sandbox.runs_list(), "spec_review_timeout");
 }
