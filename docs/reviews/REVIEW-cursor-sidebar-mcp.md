@@ -46,6 +46,10 @@ The Linux verifier's full `cargo test --locked --all-targets --no-fail-fast` fai
 - Review round 2 (all fixes 1-4): `opencode/seaglass-alpha-free` and `opencode/tidepool-alpha-free` were unavailable (server error); stand-in `cursor` / `grok-4.7-xhigh` failed (invalid API key); `opencode/big-pickle` produced no output for 1200s and was stopped by the idle timeout, and a retry was stopped because opencode use was paused. So round 2 was skipped: fixes 4 and the later asset-name and WSL quoting fixes have no independent model review.
 - Checks instead: `node --test editors/vscode/test/cursor-sidebar.test.js` 27 passed; `cargo test --locked --test editor_cursor` 13 passed, 1 ignored; `python3 scripts/check-spec.py --all` 148 specs pass. Live smoke against the real v0.5.2 release installed the musl binary on both the Linux and the WSL install path, and its SHA-256 matched `SHA256SUMS`.
 
+## Follow-up: TC-5014 traceability
+
+CI on `a8f7c83` failed `tc_4563_doc_example` and `tc_1803_tc_links_have_tests_or_allowlist` because `TC-5014` had no Rust test function. `tests/editor_cursor.rs` now has `tc_5014_binary_resolve_and_install`, which runs the `tc_binary_` node cases.
+
 ## Residual risk
 
 - TC-5013 is ignored: this environment has no Cursor GUI, and WSL still needs a reboot before a local Windows Cursor session can start DmuxAI.

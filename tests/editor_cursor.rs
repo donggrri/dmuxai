@@ -205,3 +205,9 @@ fn tc_5013_cursor_sidebar_shares_web_chat() {
         "manual Cursor smoke: send from the sidebar, then confirm the web Chat shows the same conversation"
     );
 }
+
+// TC-5014 / FR-5014 / FR-5002 / INT-5006 / FR-5008: resolve or install dmuxai.
+#[test]
+fn tc_5014_binary_resolve_and_install() {
+    run_node_case("tc_binary_");
+}

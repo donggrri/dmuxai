@@ -100,7 +100,7 @@ separate process.
 | TC-5011 | NFR-5011 | unit | Token-required discovery | Build request headers | `X-Dmuxai-Client: 1` and bearer token are set; webview markup has no dashboard origin fetch | `tc_5011_host_sends_client_and_token` |
 | TC-5012 | NFR-5012 | unit | `src/mcp_server.rs` tool list | Compare to the documented shipped names | No new tool name is introduced by this change | `tc_5012_mcp_tool_list_unchanged` |
 | TC-5013 | FR-5001, FR-5003 | manual | Cursor with the extension and a live dashboard | Send from the sidebar, then open the web Chat | Both show the same conversation. Manual: this VM has no Cursor GUI and WSL needs a reboot | manual Cursor smoke |
-| TC-5014 | FR-5014, FR-5002, INT-5006, FR-5008 | unit | Mocked fs/network/exec and mocked release metadata/assets | Resolve/install on Linux and WSL | PATH/explicit paths are respected, auto-install verifies checksum and installs atomically, checksum mismatch/unsupported arch/offline are actionable, WSL resolves inside distro, MCP/launch use absolute path, native Windows never downloads, generated WSL sh parses compact release JSON | `node --test editors/vscode/test/cursor-sidebar.test.js` (`tc_binary_*`, including `tc_binary_wsl_install_script_quotes_compact_release_json`) |
+| TC-5014 | FR-5014, FR-5002, INT-5006, FR-5008 | unit | Mocked fs/network/exec and mocked release metadata/assets | Resolve/install on Linux and WSL | PATH/explicit paths are respected, auto-install verifies checksum and installs atomically, checksum mismatch/unsupported arch/offline are actionable, WSL resolves inside distro, MCP/launch use absolute path, native Windows never downloads, generated WSL sh parses compact release JSON | `cargo test --test editor_cursor tc_5014_binary_resolve_and_install` |
 
 ## 6. Data, integration, and safety contracts
 
@@ -120,7 +120,7 @@ See [PLAN-cursor-sidebar-mcp.md](../plans/PLAN-cursor-sidebar-mcp.md) and
 | --- | --- | --- | --- | --- |
 | 1 | Spec, plan, tasks | `docs/specs`, `docs/plans`, `docs/tasks` | all | `python3 scripts/check-spec.py docs/specs/SPEC-cursor-sidebar-mcp.md` |
 | 2 | Extension runtime, session, MCP config, sidebar, binary resolution/install | `editors/vscode` | FR-5000..UX-5009, NFR-5011, FR-5014 | `node --test editors/vscode/test` |
-| 3 | Cursor MCP handshake against the real binary | `tests/editor_cursor.rs` | INT-5007, BR-5010, NFR-5012 | `cargo test --test editor_cursor` |
+| 3 | Cursor MCP handshake against the real binary, and TC-5014 link to the binary install tests | `tests/editor_cursor.rs` | INT-5007, BR-5010, NFR-5012, FR-5014 | `cargo test --test editor_cursor` |
 | 4 | Docs | README, `docs/API.md`, CHANGELOG | INT-5006 | spec gate |
 
 ## 8. Review and test exit criteria
