@@ -13,10 +13,13 @@ extension that is only a client.
 
 1. Spec artifacts and the spec gate.
 2. `editors/vscode` runtime, session client, MCP config writer, sidebar UI.
-3. Node tests with a fake dashboard and a fake MCP stdio server.
-4. Rust integration test that starts the real `dmuxai mcp` binary.
-5. README / API / CHANGELOG.
-6. Review and gates.
+3. Binary resolver/auto-installer (Linux PATH/common/install-dir + WSL in-distro resolution/install, SHA-256 verified, absolute path) with injectable deps.
+4. Node tests with a fake dashboard, fake MCP stdio server, and mocked binary install flows.
+5. Rust integration test that starts the real `dmuxai mcp` binary.
+6. README / spec / plan / review updates.
+7. Review and gates.
+8. Follow-up: correct generated WSL sh quoting for compact GitHub release JSON
+   and add a POSIX `sh` execution test.
 
 ## Risks
 

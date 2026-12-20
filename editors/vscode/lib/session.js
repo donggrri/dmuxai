@@ -99,6 +99,12 @@ function createSessionClient(options) {
     selectModel(agent, model) {
       return request('POST', '/api/command', { command: 'select_model', agent, model });
     },
+    loadModels(agent) {
+      if (!agent) {
+        return Promise.resolve({ skipped: true });
+      }
+      return request('POST', '/api/command', { command: 'load_models', agent });
+    },
     cancel() {
       return request('POST', '/api/command', { command: 'cancel' });
     },
@@ -150,6 +156,79 @@ function planGate(snapshot) {
   };
 }
 
+function createModelLoadTracker(options) {
+  const maxFailures = (options && options.maxFailures) || 1;
+  const requested = new Set();
+  const inFlight = new Set();
+  const failures = new Map();
+
+  function failureCount(agentId) {
+    return failures.get(agentId) || 0;
+  }
+
+  return {
+    shouldRequest(agent) {
+      if (!agent || !agent.id) {
+        return false;
+      }
+      if (agent.models_loading) {
+        return false;
+      }
+      if (Array.isArray(agent.models) && agent.models.length > 0) {
+        return false;
+      }
+      if (inFlight.has(agent.id)) {
+        return false;
+      }
+      if (requested.has(agent.id)) {
+        return false;
+      }
+      if (failureCount(agent.id) > maxFailures) {
+        return false;
+      }
+      return true;
+    },
+    markRequested(agentId) {
+      if (!agentId) {
+        return;
+      }
+      inFlight.add(agentId);
+      requested.add(agentId);
+    },
+    markLoaded(agentId) {
+      if (!agentId) {
+        return;
+      }
+      inFlight.delete(agentId);
+      requested.add(agentId);
+      failures.delete(agentId);
+    },
+    markFailed(agentId) {
+      if (!agentId) {
+        return;
+      }
+      inFlight.delete(agentId);
+      requested.delete(agentId);
+      failures.set(agentId, failureCount(agentId) + 1);
+      if (failureCount(agentId) > maxFailures) {
+        requested.add(agentId);
+      }
+    },
+    reset() {
+      requested.clear();
+      inFlight.clear();
+      failures.clear();
+    },
+    state() {
+      return {
+        requested: Array.from(requested),
+        inFlight: Array.from(inFlight),
+        failures: Object.fromEntries(failures.entries()),
+      };
+    },
+  };
+}
+
 module.exports = {
   requestHeaders,
   dashboardBaseUrl,
@@ -157,4 +236,5 @@ module.exports = {
   createSessionClient,
   transcriptLines,
   planGate,
+  createModelLoadTracker,
 };

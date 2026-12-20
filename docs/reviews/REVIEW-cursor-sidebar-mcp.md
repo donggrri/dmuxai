@@ -29,6 +29,23 @@ Commit under review: `8a74ac4` plus the rustfmt follow-up on `cursor/cursor-side
 
 The Linux verifier's full `cargo test --locked --all-targets --no-fail-fast` failed 8 pre-existing `--bin dmuxai` TUI/slash tests because that VM mounts the workspace at `/agent`, so `/agent ...` is treated as a path. Those files are unchanged. `editor_cursor` still passed in that run.
 
+## Follow-up: WSL install script quoting
+
+- FR-5014, FR-5008, TC-5014: the generated WSL install script now uses fixed-string `grep` checks with correctly escaped/quoted patterns. A captured-script regression test runs `sh -n` and executes the full install under `/bin/sh` with a fake `curl` and compact `{"name":"SHA256SUMS"}` JSON. The test failed with `NO_SUMS` before the fix and passes after it.
+- No MCP tools, runtime selection, persistence, or provider boundaries changed.
+
+| Command | Result |
+| --- | --- |
+| `node --test editors/vscode/test/cursor-sidebar.test.js` | 27 passed, 0 failed |
+| `python3 scripts/check-spec.py --all` | 148 specs, 148 pass |
+
+## Follow-up: SQA fixes 1-4 review status (2026-12-20)
+
+- Scope: CSP placeholder replacement, sidebar `load_models`, Linux runtime refusal of `/mnt/<drive>`/Windows paths, and dmuxai binary auto-install with absolute-path MCP/launch.
+- Review round 1 (uncommitted fixes 1-3, before fix 4): read-only `opencode-pickle` / `opencode/big-pickle`, verdict PASS. Findings were minor/nit only: models appear on the next 1s poll after `load_models`; no test of the `ChatViewProvider` wiring to `maybeLoadModels`; forward-slash UNC `//server/share` is not treated as Windows-mounted.
+- Review round 2 (all fixes 1-4): `opencode/seaglass-alpha-free` and `opencode/tidepool-alpha-free` were unavailable (server error); stand-in `cursor` / `grok-4.7-xhigh` failed (invalid API key); `opencode/big-pickle` produced no output for 1200s and was stopped by the idle timeout, and a retry was stopped because opencode use was paused. So round 2 was skipped: fixes 4 and the later asset-name and WSL quoting fixes have no independent model review.
+- Checks instead: `node --test editors/vscode/test/cursor-sidebar.test.js` 27 passed; `cargo test --locked --test editor_cursor` 13 passed, 1 ignored; `python3 scripts/check-spec.py --all` 148 specs pass. Live smoke against the real v0.5.2 release installed the musl binary on both the Linux and the WSL install path, and its SHA-256 matched `SHA256SUMS`.
+
 ## Residual risk
 
 - TC-5013 is ignored: this environment has no Cursor GUI, and WSL still needs a reboot before a local Windows Cursor session can start DmuxAI.

@@ -59,8 +59,13 @@ function refuseWorkspace(runtime, workspacePath) {
   if (!workspacePath) {
     return 'Open a folder before starting DmuxAI.';
   }
-  if (runtime === 'wsl' && windowsDrivePath(workspacePath)) {
-    return 'This folder is on a Windows drive. Open the project from the WSL filesystem, for example /home/<user>/project.';
+  if (windowsDrivePath(workspacePath)) {
+    if (runtime === 'wsl') {
+      return 'This folder is on a Windows drive. Open the project from the WSL filesystem, for example /home/<user>/project.';
+    }
+    if (runtime === 'linux') {
+      return 'This folder is a Windows-mounted path. Open the project from a Linux filesystem path.';
+    }
   }
   return null;
 }

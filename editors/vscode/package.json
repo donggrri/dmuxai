@@ -85,7 +85,12 @@
         "dmuxai.binary": {
           "type": "string",
           "default": "dmuxai",
-          "description": "DmuxAI executable name or path inside the Linux/WSL runtime."
+          "description": "DmuxAI executable name or absolute path. If a name is used, the extension searches PATH/common locations, then may auto-install a verified Linux release binary into the Linux/WSL runtime. Explicit paths are never replaced automatically."
+        },
+        "dmuxai.autoInstallBinary": {
+          "type": "boolean",
+          "default": true,
+          "description": "When dmuxai is not found, automatically download and verify a matching Linux release binary into ~/.local/share/dmuxai/bin inside the Linux/WSL runtime."
         }
       }
     }

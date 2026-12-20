@@ -6,8 +6,10 @@ const fs = require('fs');
 const path = require('path');
 const { resolveRuntime, runtimeCommand, toLinuxWorkspace, settingsModel } = require('./lib/runtime');
 const { attachSession } = require('./lib/attach');
-const { transcriptLines, planGate } = require('./lib/session');
+const { transcriptLines, planGate, createModelLoadTracker } = require('./lib/session');
 const { cursorMcpServer, registerCursorMcp } = require('./lib/mcpConfig');
+const { renderSidebarHtml } = require('./lib/sidebarHtml');
+const { createBinaryResolver } = require('./lib/binaryInstall');
 
 function workspaceFolder() {
   const folders = vscode.workspace.workspaceFolders;
@@ -20,6 +22,27 @@ function config() {
 
 function currentRuntime() {
   return resolveRuntime(process.platform, config().get('runtime') || 'auto');
+}
+
+const binaryResolvers = new Map();
+
+function binaryResolverFor(runtime, distro) {
+  const binarySetting = config().get('binary') || 'dmuxai';
+  const autoInstall = config().get('autoInstallBinary') !== false;
+  const key = [runtime.runtime, distro, binarySetting, autoInstall].join('|');
+  if (!binaryResolvers.has(key)) {
+    binaryResolvers.set(key, createBinaryResolver({
+      runtime: runtime.runtime,
+      binary: binarySetting,
+      distro,
+      autoInstall,
+    }));
+  }
+  return binaryResolvers.get(key);
+}
+
+function resolveBinaryForConfig(runtime, distro) {
+  return binaryResolverFor(runtime, distro).resolve();
 }
 
 function wslExec(distro, args) {
@@ -57,16 +80,16 @@ function wslEnv(distro, name) {
   }
 }
 
-function startDashboard(runtime, workspacePath) {
+async function startDashboard(runtime, workspacePath, binary) {
   const built = runtimeCommand({
     runtime: runtime.runtime,
     workspacePath,
-    binary: config().get('binary') || 'dmuxai',
+    binary: binary || config().get('binary') || 'dmuxai',
     distro: config().get('wslDistro') || 'Ubuntu',
     args: ['--web'],
   });
   if (!built.ok) {
-    return Promise.resolve(built);
+    return built;
   }
   return new Promise(function (resolve) {
     const child = spawn(built.spec.command, built.spec.args, {
@@ -109,6 +132,8 @@ class ChatViewProvider {
     this.snapshot = null;
     this.error = '';
     this.status = 'Idle';
+    this.modelLoads = createModelLoadTracker({ maxFailures: 1 });
+    this.binaryResolvers = new Map();
   }
 
   resolveWebviewView(webviewView) {
@@ -128,10 +153,11 @@ class ChatViewProvider {
     const styleUri = webview.asWebviewUri(vscode.Uri.joinPath(this.context.extensionUri, 'media', 'sidebar.css'));
     const scriptUri = webview.asWebviewUri(vscode.Uri.joinPath(this.context.extensionUri, 'media', 'sidebar.js'));
     const raw = fs.readFileSync(path.join(this.context.extensionPath, 'media', 'sidebar.html'), 'utf8');
-    return raw
-      .replace('{{cspSource}}', webview.cspSource)
-      .replace('{{styleUri}}', styleUri.toString())
-      .replace('{{scriptUri}}', scriptUri.toString());
+    return renderSidebarHtml(raw, {
+      cspSource: webview.cspSource,
+      styleUri: styleUri.toString(),
+      scriptUri: scriptUri.toString(),
+    });
   }
 
   post(message) {
@@ -156,6 +182,25 @@ class ChatViewProvider {
     this.post({ type: 'view', view: this.viewModel() });
   }
 
+  binaryResolver(runtime, distro) {
+    const binarySetting = config().get('binary') || 'dmuxai';
+    const autoInstall = config().get('autoInstallBinary') !== false;
+    const key = [runtime.runtime, distro, binarySetting, autoInstall].join('|');
+    if (!this.binaryResolvers.has(key)) {
+      this.binaryResolvers.set(key, createBinaryResolver({
+        runtime: runtime.runtime,
+        binary: binarySetting,
+        distro,
+        autoInstall,
+      }));
+    }
+    return this.binaryResolvers.get(key);
+  }
+
+  async resolveBinary(runtime, distro) {
+    return this.binaryResolver(runtime, distro).resolve();
+  }
+
   async connect() {
     const folder = workspaceFolder();
     if (!folder) {
@@ -173,9 +218,20 @@ class ChatViewProvider {
     }
     this.status = 'Connecting';
     this.error = '';
+    this.modelLoads.reset();
     this.render();
     const distro = config().get('wslDistro') || 'Ubuntu';
     const linuxWorkspace = toLinuxWorkspace(folder);
+    let binary;
+    try {
+      binary = await this.resolveBinary(runtime, distro);
+    } catch (error) {
+      this.status = 'Error';
+      this.error = error && error.message ? error.message : String(error);
+      this.client = null;
+      this.render();
+      return;
+    }
     const result = await attachSession({
       workspacePath: folder,
       discoveryRoot: runtime.runtime === 'wsl' ? linuxWorkspace : folder,
@@ -188,7 +244,7 @@ class ChatViewProvider {
         : undefined,
       userDiscoveryPath: runtime.runtime === 'wsl' ? wslUserDiscoveryPath(distro) : undefined,
       posix: runtime.runtime === 'wsl',
-      startDashboard: () => startDashboard(runtime, folder),
+      startDashboard: () => startDashboard(runtime, folder, binary),
     });
     if (!result.ok) {
       this.status = 'Error';
@@ -203,6 +259,36 @@ class ChatViewProvider {
     this.startPoll();
   }
 
+  selectedAgent() {
+    const session = this.snapshot && this.snapshot.session;
+    const agents = (session && session.agents) || [];
+    if (!agents.length) {
+      return null;
+    }
+    return agents.find((agent) => agent.id === session.selected_agent) || agents[0];
+  }
+
+  async maybeLoadModels(agentId) {
+    if (!this.client || !agentId) {
+      return;
+    }
+    const session = this.snapshot && this.snapshot.session;
+    const agents = (session && session.agents) || [];
+    const agent = agents.find((item) => item.id === agentId);
+    if (!this.modelLoads.shouldRequest(agent)) {
+      return;
+    }
+    this.modelLoads.markRequested(agentId);
+    try {
+      await this.client.loadModels(agentId);
+      this.modelLoads.markLoaded(agentId);
+    } catch (error) {
+      this.modelLoads.markFailed(agentId);
+      this.error = error.message;
+      this.render();
+    }
+  }
+
   async refresh() {
     if (!this.client) {
       return;
@@ -210,7 +296,11 @@ class ChatViewProvider {
     try {
       this.snapshot = await this.client.state();
       this.error = '';
+      const selected = this.selectedAgent();
       this.render();
+      if (selected) {
+        await this.maybeLoadModels(selected.id);
+      }
     } catch (error) {
       this.status = 'Connecting';
       this.error = error.message;
@@ -255,6 +345,10 @@ class ChatViewProvider {
         this.post({ type: 'clearInput' });
       } else if (message.type === 'selectAgent') {
         await this.client.selectAgent(message.agent);
+        this.modelLoads.reset();
+        if (message.agent) {
+          await this.maybeLoadModels(message.agent);
+        }
       } else if (message.type === 'selectModel') {
         await this.client.selectModel(message.agent, message.model);
       } else if (message.type === 'cancel') {
@@ -291,11 +385,22 @@ async function registerMcpForWorkspace(show) {
     }
     return;
   }
+  const distro = config().get('wslDistro') || 'Ubuntu';
+  let binary;
+  try {
+    binary = await resolveBinaryForConfig(runtime, distro);
+  } catch (error) {
+    const message = error && error.message ? error.message : String(error);
+    if (show) {
+      vscode.window.showErrorMessage(message);
+    }
+    return;
+  }
   const built = cursorMcpServer({
     runtime: runtime.runtime,
     workspacePath: folder,
-    binary: config().get('binary') || 'dmuxai',
-    distro: config().get('wslDistro') || 'Ubuntu',
+    binary,
+    distro,
   });
   if (!built.ok) {
     if (show) {

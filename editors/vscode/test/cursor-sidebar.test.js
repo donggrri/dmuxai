@@ -6,6 +6,7 @@ const fs = require('fs');
 const http = require('http');
 const os = require('os');
 const path = require('path');
+const { spawnSync } = require('child_process');
 
 const root = path.join(__dirname, '..');
 const { settingsModel, resolveRuntime, runtimeCommand, windowsDrivePath } = require('../lib/runtime');
@@ -16,8 +17,18 @@ const {
   requestHeaders,
   transcriptLines,
   planGate,
+  createModelLoadTracker,
 } = require('../lib/session');
 const { handshake } = require('../lib/mcpClient');
+const { renderSidebarHtml } = require('../lib/sidebarHtml');
+const {
+  resolveBinary,
+  createBinaryResolver,
+  parseSha256Sums,
+  selectReleaseAsset,
+  installLinuxBinary,
+  resolveBinaryWsl,
+} = require('../lib/binaryInstall');
 
 function tempDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'dmuxai-editor-'));
@@ -134,6 +145,24 @@ describe('cursor sidebar and mcp', () => {
     assert.doesNotMatch(html, /fetch\(/);
   });
 
+  it('tc_sidebar_html_replaces_all_csp_placeholders', () => {
+    // Bug 1: CSP placeholders must be fully replaced for both style-src and script-src.
+    const template = fs.readFileSync(path.join(root, 'media', 'sidebar.html'), 'utf8');
+    const rendered = renderSidebarHtml(template, {
+      cspSource: 'vscode-webview://nonce',
+      styleUri: 'vscode-resource:/media/sidebar.css',
+      scriptUri: 'vscode-resource:/media/sidebar.js',
+    });
+    assert.doesNotMatch(rendered, /{{[^}]+}}/);
+    assert.doesNotMatch(rendered, /{{cspSource}}/);
+    assert.match(
+      rendered,
+      /Content-Security-Policy" content="default-src 'none'; style-src vscode-webview:\/\/nonce 'unsafe-inline'; script-src vscode-webview:\/\/nonce;"/
+    );
+    assert.match(rendered, /href="vscode-resource:\/media\/sidebar.css"/);
+    assert.match(rendered, /src="vscode-resource:\/media\/sidebar.js"/);
+  });
+
   it('tc_5001_attaches_to_live_dashboard', async () => {
     // TC-5001 / FR-5001
     const workspace = tempDir();
@@ -196,6 +225,52 @@ describe('cursor sidebar and mcp', () => {
     await mock.close();
   });
 
+  it('tc_sidebar_load_models_command_and_dedupe', async () => {
+    // Bug 2: sidebar must request load_models for the selected agent without poll spam.
+    const requests = [];
+    const client = createSessionClient({
+      discovery: { base_url: 'http://example.test', token_required: false },
+      platform: 'linux',
+      fetchImpl: async (url, init) => {
+        requests.push({ url, method: init.method, body: JSON.parse(init.body) });
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({ ok: true, session: {} }),
+        };
+      },
+    });
+    await client.loadModels('codex');
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].url, 'http://example.test/api/command');
+    assert.deepEqual(requests[0].body, { command: 'load_models', agent: 'codex' });
+
+    const tracker = createModelLoadTracker({ maxFailures: 1 });
+    const noModels = { id: 'codex', models: [], models_loading: false };
+    const loading = { id: 'codex', models: [], models_loading: true };
+    const loaded = { id: 'codex', models: [{ id: 'gpt', label: 'gpt' }], models_loading: false };
+
+    assert.equal(tracker.shouldRequest(noModels), true);
+    tracker.markRequested('codex');
+    assert.equal(tracker.shouldRequest(noModels), false); // in-flight dedupe
+    tracker.markLoaded('codex');
+    assert.equal(tracker.shouldRequest(noModels), false); // already requested
+
+    tracker.reset();
+    assert.equal(tracker.shouldRequest(loading), false);
+
+    tracker.reset();
+    tracker.markRequested('codex');
+    tracker.markFailed('codex');
+    assert.equal(tracker.shouldRequest(noModels), true); // bounded retry after failure
+    tracker.markRequested('codex');
+    tracker.markFailed('codex');
+    assert.equal(tracker.shouldRequest(noModels), false); // do not loop forever
+
+    tracker.reset();
+    assert.equal(tracker.shouldRequest(loaded), false);
+  });
+
   it('tc_5004_session_commands_and_busy', async () => {
     // TC-5004 / FR-5004
     const mock = await startMockDashboard({ snapshot: sampleSnapshot() });
@@ -256,15 +331,27 @@ describe('cursor sidebar and mcp', () => {
     const built = cursorMcpServer({
       runtime: 'linux',
       workspacePath: workspace,
-      binary: 'dmuxai',
+      binary: '/home/me/.local/share/dmuxai/bin/dmuxai',
     });
     assert.equal(built.ok, true);
     const written = registerCursorMcp(workspace, built.server);
     assert.equal(written.ok, true);
     const config = JSON.parse(fs.readFileSync(written.path, 'utf8'));
     assert.equal(config.mcpServers.other.command, 'other-mcp');
-    assert.equal(config.mcpServers.dmuxai.command, 'dmuxai');
+    assert.equal(config.mcpServers.dmuxai.command, '/home/me/.local/share/dmuxai/bin/dmuxai');
     assert.deepEqual(config.mcpServers.dmuxai.args, ['mcp']);
+
+    const wsl = cursorMcpServer({
+      runtime: 'wsl',
+      workspacePath: '/home/me/proj',
+      distro: 'Ubuntu',
+      binary: '/home/me/.local/share/dmuxai/bin/dmuxai',
+    });
+    assert.equal(wsl.ok, true);
+    assert.equal(wsl.server.command, 'wsl.exe');
+    assert.deepEqual(wsl.server.args, [
+      '-d', 'Ubuntu', '--cd', '/home/me/proj', '--', '/home/me/.local/share/dmuxai/bin/dmuxai', 'mcp',
+    ]);
 
     const broken = tempDir();
     fs.mkdirSync(path.join(broken, '.cursor'));
@@ -306,6 +393,90 @@ describe('cursor sidebar and mcp', () => {
     assert.equal(windowsDrivePath('/mnt/c/agent/repos/dmuxai'), true);
   });
 
+  it('tc_runtime_linux_refuses_windows_mounted_paths', () => {
+    // Bug 3: Linux/Remote-WSL runtime must not run for /mnt/<drive> or Windows paths.
+    const mnt = runtimeCommand({
+      runtime: 'linux',
+      workspacePath: '/mnt/c/agent/repos/dmuxai',
+      args: ['mcp'],
+    });
+    assert.equal(mnt.ok, false);
+    assert.match(mnt.error, /Windows-mounted|Linux filesystem/);
+
+    const win = runtimeCommand({
+      runtime: 'linux',
+      workspacePath: 'C:\\agent\\repos\\dmuxai',
+      args: ['mcp'],
+    });
+    assert.equal(win.ok, false);
+
+    const unc = runtimeCommand({
+      runtime: 'linux',
+      workspacePath: '\\\\server\\share\\proj',
+      args: ['mcp'],
+    });
+    assert.equal(unc.ok, false);
+
+    const wslUnc = runtimeCommand({
+      runtime: 'linux',
+      workspacePath: '\\\\wsl$\\Ubuntu\\home\\me\\proj',
+      binary: 'dmuxai',
+      args: ['mcp'],
+    });
+    assert.equal(wslUnc.ok, true);
+    assert.equal(wslUnc.spec.cwd, '/home/me/proj');
+
+    const normal = runtimeCommand({
+      runtime: 'linux',
+      workspacePath: '/home/me/proj',
+      binary: 'dmuxai',
+      args: ['mcp'],
+    });
+    assert.equal(normal.ok, true);
+    assert.equal(normal.spec.command, 'dmuxai');
+    assert.equal(normal.spec.cwd, '/home/me/proj');
+  });
+
+  it('tc_runtime_linux_attach_refuses_windows_mounted_paths', async () => {
+    // Bug 3: attachSession must refuse Windows-mounted paths for the Linux runtime too.
+    const refusal = 'This folder is a Windows-mounted path. Open the project from a Linux filesystem path.';
+    for (const workspacePath of [
+      '/mnt/c/agent/repos/dmuxai',
+      'C:\\agent\\repos\\dmuxai',
+      '\\\\server\\share\\proj',
+    ]) {
+      let starts = 0;
+      const result = await attachSession({
+        runtime: 'linux',
+        platform: 'linux',
+        workspacePath,
+        startDashboard: async () => {
+          starts += 1;
+          return { ok: true };
+        },
+      });
+      assert.equal(result.ok, false);
+      assert.equal(result.error, refusal);
+      assert.equal(starts, 0);
+    }
+
+    let normalStarts = 0;
+    const normal = await attachSession({
+      runtime: 'linux',
+      platform: 'linux',
+      workspacePath: '/home/me/proj',
+      readFile: () => {
+        throw new Error('no discovery');
+      },
+      startDashboard: async () => {
+        normalStarts += 1;
+        return { ok: true };
+      },
+    });
+    assert.equal(normalStarts, 1);
+    assert.notEqual(normal.error, refusal);
+  });
+
   it('tc_5009_settings_defaults', () => {
     // TC-5009 / UX-5009
     const windows = settingsModel('win32', 'auto');
@@ -324,9 +495,10 @@ describe('cursor sidebar and mcp', () => {
     const built = cursorMcpServer({
       runtime: 'linux',
       workspacePath: '/home/me/proj',
-      binary: 'dmuxai',
+      binary: '/abs/path/dmuxai',
     });
     assert.deepEqual(built.server.args, ['mcp']);
+    assert.equal(built.server.command, '/abs/path/dmuxai');
     assert.equal(configAddsApproveTool(built.server), false);
     const extension = fs.readFileSync(path.join(root, 'extension.js'), 'utf8');
     assert.doesNotMatch(extension, /approve_plan/);
@@ -398,5 +570,337 @@ describe('cursor sidebar and mcp', () => {
     assert.equal(names.includes('board_decide'), false);
     assert.equal(result.status.result.structuredContent.ok, true);
     assert.equal(result.unknown.error.code, -32602);
+  });
+
+  it('tc_binary_resolve_uses_path_absolute', async () => {
+    // FR-5008/Req4: PATH lookup returns an absolute executable path.
+    const dir = tempDir();
+    const bin = path.join(dir, 'dmuxai');
+    fs.writeFileSync(bin, '#!/bin/sh\nexit 0\n');
+    fs.chmodSync(bin, 0o755);
+    const resolved = await resolveBinary(
+      { runtime: 'linux', binary: 'dmuxai', autoInstall: true },
+      { env: { PATH: dir }, platform: 'linux', homedir: () => dir }
+    );
+    assert.equal(resolved, path.resolve(bin));
+  });
+
+  it('tc_binary_resolve_reuses_auto_installed_copy', async () => {
+    // Req4: previously auto-installed copy is reused without download.
+    const home = tempDir();
+    const installed = path.join(home, '.local', 'share', 'dmuxai', 'bin', 'dmuxai');
+    fs.mkdirSync(path.dirname(installed), { recursive: true });
+    fs.writeFileSync(installed, '#!/bin/sh\nexit 0\n');
+    fs.chmodSync(installed, 0o755);
+    let downloads = 0;
+    const resolved = await resolveBinary(
+      { runtime: 'linux', binary: 'dmuxai', autoInstall: true },
+      {
+        env: { PATH: '/definitely/missing' },
+        platform: 'linux',
+        homedir: () => home,
+        download: async () => { downloads += 1; throw new Error('should not download'); },
+      }
+    );
+    assert.equal(resolved, path.resolve(installed));
+    assert.equal(downloads, 0);
+  });
+
+  it('tc_binary_auto_install_downloads_verifies_and_installs', async () => {
+    // Req4: download+verify+install when missing (mocked network).
+    const home = tempDir();
+    const tag = 'v0.5.2';
+    const asset = 'dmuxai-0.5.2-x86_64-linux-musl';
+    const gnuAsset = 'dmuxai-0.5.2-x86_64-linux-gnu';
+    const payload = Buffer.from('fake-dmuxai-binary');
+    const sums = `${require('crypto').createHash('sha256').update(payload).digest('hex')}  ${asset}\n${'b'.repeat(64)}  ${gnuAsset}\n`;
+    const calls = [];
+    const resolved = await resolveBinary(
+      { runtime: 'linux', binary: 'dmuxai', autoInstall: true },
+      {
+        env: { PATH: '/missing' },
+        platform: 'linux',
+        arch: 'x64',
+        homedir: () => home,
+        download: async (url) => {
+          calls.push(url);
+          if (url.endsWith('/releases/latest')) {
+            return Buffer.from(JSON.stringify({
+              tag_name: tag,
+              assets: [
+                { name: asset, browser_download_url: `https://github.com/donggrri/dmuxai/releases/download/${tag}/${asset}` },
+                { name: gnuAsset, browser_download_url: `https://github.com/donggrri/dmuxai/releases/download/${tag}/${gnuAsset}` },
+                { name: 'SHA256SUMS', browser_download_url: `https://github.com/donggrri/dmuxai/releases/download/${tag}/SHA256SUMS` },
+              ],
+            }));
+          }
+          if (url.endsWith('/SHA256SUMS')) {
+            return Buffer.from(sums);
+          }
+          if (url.endsWith('/' + asset)) {
+            return payload;
+          }
+          throw new Error('unexpected url ' + url);
+        },
+      }
+    );
+    const installed = path.join(home, '.local', 'share', 'dmuxai', 'bin', 'dmuxai');
+    assert.equal(resolved, path.resolve(installed));
+    assert.equal(fs.readFileSync(installed).toString('utf8'), 'fake-dmuxai-binary');
+    assert.equal((fs.statSync(installed).mode & 0o777), 0o755);
+    assert.ok(calls.some((u) => u.endsWith('/SHA256SUMS')));
+    const assetDownload = calls.find((u) => u.includes('x86_64-linux-musl') && !u.endsWith('SHA256SUMS'));
+    assert.ok(assetDownload, 'musl asset download expected');
+    assert.equal(new URL(assetDownload).pathname, '/donggrri/dmuxai/releases/download/v0.5.2/dmuxai-0.5.2-x86_64-linux-musl');
+  });
+
+  it('tc_binary_auto_install_checksum_mismatch_rejected', async () => {
+    // Req4: checksum mismatch deletes download and errors.
+    const home = tempDir();
+    const tag = 'v0.5.2';
+    const asset = 'dmuxai-0.5.2-x86_64-linux-musl';
+    const payload = Buffer.from('tampered');
+    const sums = `${'0'.repeat(64)}  ${asset}\n`;
+    await assert.rejects(() => resolveBinary(
+      { runtime: 'linux', binary: 'dmuxai', autoInstall: true },
+      {
+        env: { PATH: '/missing' },
+        platform: 'linux',
+        arch: 'x64',
+        homedir: () => home,
+        download: async (url) => {
+          if (url.endsWith('/releases/latest')) {
+            return Buffer.from(JSON.stringify({
+              tag_name: tag,
+              assets: [
+                { name: asset, browser_download_url: `https://example.invalid/${asset}` },
+                { name: 'SHA256SUMS', browser_download_url: 'https://example.invalid/SHA256SUMS' },
+              ],
+            }));
+          }
+          if (url.endsWith('/SHA256SUMS')) return Buffer.from(sums);
+          if (url.endsWith('/' + asset)) return payload;
+          throw new Error('unexpected url ' + url);
+        },
+      }
+    ), /SHA-256 mismatch/);
+    const installed = path.join(home, '.local', 'share', 'dmuxai', 'bin', 'dmuxai');
+    assert.equal(fs.existsSync(installed), false);
+  });
+
+  it('tc_binary_auto_install_unsupported_arch_and_offline_errors', async () => {
+    // Req4: unsupported arch and offline failures give actionable errors.
+    await assert.rejects(() => resolveBinary(
+      { runtime: 'linux', binary: 'dmuxai', autoInstall: true },
+      { env: { PATH: '/missing' }, platform: 'linux', arch: 'arm64', homedir: () => tempDir() }
+    ), /No prebuilt dmuxai binary.*arm64.*Install dmuxai manually/s);
+
+    await assert.rejects(() => resolveBinary(
+      { runtime: 'linux', binary: 'dmuxai', autoInstall: true },
+      {
+        env: { PATH: '/missing' },
+        platform: 'linux',
+        arch: 'x64',
+        homedir: () => tempDir(),
+        download: async () => { throw new Error('ENOTFOUND api.github.com'); },
+      }
+    ), /Could not fetch dmuxai release metadata|Download failed/);
+  });
+
+  it('tc_binary_explicit_setting_respected', async () => {
+    // Req4: explicit path is used when present and errors when missing (no download).
+    const dir = tempDir();
+    const explicit = path.join(dir, 'my-dmuxai');
+    fs.writeFileSync(explicit, '#!/bin/sh\nexit 0\n');
+    fs.chmodSync(explicit, 0o755);
+    const resolved = await resolveBinary(
+      { runtime: 'linux', binary: explicit, autoInstall: true },
+      { env: { PATH: '/missing' }, platform: 'linux', homedir: () => dir, download: async () => { throw new Error('no'); } }
+    );
+    assert.equal(resolved, explicit);
+
+    await assert.rejects(() => resolveBinary(
+      { runtime: 'linux', binary: path.join(dir, 'missing-dmuxai'), autoInstall: true },
+      { env: { PATH: '/missing' }, platform: 'linux', homedir: () => dir, download: async () => { throw new Error('no'); } }
+    ), /Configured dmuxai\.binary path was not found/);
+  });
+
+  it('tc_binary_wsl_resolves_linux_path_and_never_downloads_windows', async () => {
+    // Req4: WSL uses wsl.exe for resolution/install and returns Linux path.
+    const calls = [];
+    const resolved = await resolveBinaryWsl(
+      { runtime: 'wsl', binary: 'dmuxai', distro: 'Ubuntu', autoInstall: true },
+      {
+        execFileSync: (cmd, args) => {
+          calls.push({ cmd, args });
+          // probe script: return installed path
+          return { status: 0, stdout: '/home/me/.local/share/dmuxai/bin/dmuxai\n', stderr: '' };
+        },
+      }
+    );
+    assert.equal(resolved, '/home/me/.local/share/dmuxai/bin/dmuxai');
+    assert.equal(calls[0].cmd, 'wsl.exe');
+    assert.deepEqual(calls[0].args.slice(0, 3), ['-d', 'Ubuntu', '--']);
+
+    // explicit missing path errors, no install
+    await assert.rejects(async () => resolveBinaryWsl(
+      { runtime: 'wsl', binary: '/home/me/bin/dmuxai', distro: 'Ubuntu', autoInstall: true },
+      {
+        execFileSync: () => ({ status: 127, stdout: '', stderr: '' }),
+      }
+    ), /Configured dmuxai\.binary path was not found in WSL distro/);
+
+    // unsupported arch surfaces actionable error
+    await assert.rejects(async () => resolveBinaryWsl(
+      { runtime: 'wsl', binary: 'dmuxai', distro: 'Ubuntu', autoInstall: true },
+      {
+        execFileSync: (_cmd, args) => {
+          const script = args[args.length - 1] || '';
+          if (script.includes('command -v \"$BIN\"')) {
+            return { status: 127, stdout: '', stderr: '' };
+          }
+          return { status: 90, stdout: '', stderr: 'UNSUPPORTED_ARCH:aarch64' };
+        },
+      }
+    ), /No prebuilt dmuxai binary.*aarch64/);
+
+    // native Windows runtime never downloads
+    await assert.rejects(async () => resolveBinary(
+      { runtime: 'windows', binary: 'dmuxai', autoInstall: true },
+      { download: async () => { throw new Error('should not download'); } }
+    ), /Native Windows is unsupported/);
+  });
+
+  it('tc_binary_wsl_install_script_quotes_compact_release_json', async () => {
+    // TC-5014 / FR-5014, FR-5008: generated WSL sh must detect quoted JSON asset names.
+    const calls = [];
+    let installScript = '';
+    await assert.rejects(async () => resolveBinaryWsl(
+      { runtime: 'wsl', binary: 'dmuxai', distro: 'Ubuntu', autoInstall: true },
+      {
+        execFileSync: (_cmd, args) => {
+          calls.push(args);
+          if (calls.length === 1) {
+            return { status: 127, stdout: '', stderr: '' };
+          }
+          installScript = args[args.length - 1] || '';
+          return { status: 1, stdout: '', stderr: 'STOP_AFTER_CAPTURE' };
+        },
+      }
+    ), /Could not auto-install dmuxai inside WSL distro Ubuntu/);
+    assert.notEqual(installScript, '');
+
+    const syntax = spawnSync('/bin/sh', ['-n'], { input: installScript, encoding: 'utf8' });
+    assert.equal(syntax.status, 0, syntax.stderr);
+
+    const dir = tempDir();
+    const stubDir = path.join(dir, 'bin');
+    const home = path.join(dir, 'home');
+    fs.mkdirSync(stubDir, { recursive: true });
+    fs.mkdirSync(home, { recursive: true });
+
+    const tag = 'v0.5.2';
+    const asset = 'dmuxai-0.5.2-x86_64-linux-musl';
+    const binaryText = 'fake-dmuxai-binary';
+    const expectedSum = require('crypto').createHash('sha256').update(binaryText).digest('hex');
+    const releaseJson = JSON.stringify({
+      tag_name: tag,
+      assets: [{ name: asset }, { name: 'SHA256SUMS' }],
+    });
+    const fakeCurl = [
+      '#!/bin/sh',
+      'out=""',
+      'url=""',
+      'while [ "$#" -gt 0 ]; do',
+      '  case "$1" in',
+      '    -o) out="$2"; shift 2 ;;',
+      '    -H) shift 2 ;;',
+      '    -*) shift ;;',
+      '    *) url="$1"; shift ;;',
+      '  esac',
+      'done',
+      'case "$url" in',
+      '  */releases/latest) printf "%s" "$RELEASE_JSON" > "$out" ;;',
+      '  */SHA256SUMS) printf "%s  %s\\n" "$EXPECTED_SUM" "$ASSET_NAME" > "$out" ;;',
+      '  */"$ASSET_NAME") printf "%s" "$FAKE_BINARY" > "$out" ;;',
+      '  *) echo "UNEXPECTED_URL:$url" >&2; exit 1 ;;',
+      'esac',
+    ].join('\n');
+    fs.writeFileSync(path.join(stubDir, 'curl'), fakeCurl, { mode: 0o755 });
+    fs.writeFileSync(path.join(stubDir, 'uname'), '#!/bin/sh\nprintf "%s\\n" x86_64\n', { mode: 0o755 });
+
+    const scriptFile = path.join(dir, 'install.sh');
+    fs.writeFileSync(scriptFile, installScript, { mode: 0o755 });
+    const run = spawnSync('/bin/sh', [scriptFile], {
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        HOME: home,
+        TMPDIR: dir,
+        PATH: stubDir + path.delimiter + (process.env.PATH || ''),
+        RELEASE_JSON: releaseJson,
+        EXPECTED_SUM: expectedSum,
+        ASSET_NAME: asset,
+        FAKE_BINARY: binaryText,
+      },
+    });
+    assert.equal(run.status, 0, run.stderr || run.stdout);
+
+    const installed = run.stdout.trim().split(/\r?\n/).pop();
+    assert.equal(installed, path.posix.join(home, '.local', 'share', 'dmuxai', 'bin', 'dmuxai'));
+    assert.equal(fs.readFileSync(installed, 'utf8'), binaryText);
+  });
+
+  it('tc_binary_resolver_caches_and_single_flight', async () => {
+    // Req4: avoid repeated downloads.
+    let count = 0;
+    const resolver = createBinaryResolver(
+      { runtime: 'linux', binary: 'dmuxai', autoInstall: true },
+      {
+        env: { PATH: '/missing' },
+        platform: 'linux',
+        arch: 'x64',
+        homedir: () => tempDir(),
+        download: async (url) => {
+          count += 1;
+          const tag = 'v0.5.2';
+          const asset = 'dmuxai-0.5.2-x86_64-linux-musl';
+          const payload = Buffer.from('bin');
+          const sums = `${require('crypto').createHash('sha256').update(payload).digest('hex')}  ${asset}\n`;
+          if (url.endsWith('/releases/latest')) {
+            return Buffer.from(JSON.stringify({ tag_name: tag, assets: [
+              { name: asset, browser_download_url: `https://example.invalid/${asset}` },
+              { name: 'SHA256SUMS', browser_download_url: 'https://example.invalid/SHA256SUMS' },
+            ] }));
+          }
+          if (url.endsWith('/SHA256SUMS')) return Buffer.from(sums);
+          if (url.endsWith('/' + asset)) return payload;
+          throw new Error('unexpected');
+        },
+      }
+    );
+    const [a, b] = await Promise.all([resolver.resolve(), resolver.resolve()]);
+    assert.equal(a, b);
+    // 3 downloads total (release, sums, asset) for one install.
+    assert.equal(count, 3);
+    const c = await resolver.resolve();
+    assert.equal(c, a);
+    assert.equal(count, 3);
+  });
+
+  it('tc_binary_parse_sha256sums_real_format_and_fallback', () => {
+    // Req4: SHA256SUMS parsing accepts the real two-space format.
+    const sums = parseSha256Sums(
+      '0123456789abcdef'.repeat(4) + '  dmuxai-0.5.2-x86_64-linux-musl\n' +
+      'fedcba9876543210'.repeat(4) + '  dmuxai-0.5.2-x86_64-linux-gnu\n'
+    );
+    assert.equal(sums.get('dmuxai-0.5.2-x86_64-linux-musl'), '0123456789abcdef'.repeat(4));
+
+    const selected = selectReleaseAsset(
+      [{ name: 'dmuxai-0.5.2-x86_64-linux-gnu', browser_download_url: 'https://example.invalid/gnu' }],
+      'v0.5.2',
+      { gnu: 'x86_64-linux-gnu', musl: 'x86_64-linux-musl' }
+    );
+    assert.equal(selected.asset.name, 'dmuxai-0.5.2-x86_64-linux-gnu');
   });
 });

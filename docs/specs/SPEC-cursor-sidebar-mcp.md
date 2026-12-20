@@ -27,9 +27,10 @@ only through the existing stdio MCP server. No new MCP tools are added.
 - Send prompts, stream the session transcript, switch agent and model, cancel,
   start a new conversation, and apply a human plan decision from the sidebar.
 - Write or merge Cursor project MCP config so Cursor chat can call `dmuxai mcp`.
+- Auto-resolve/install a verified Linux `dmuxai` binary (Linux/WSL) when missing, and use an absolute binary path for extension launch and Cursor MCP config.
 - On Windows, run DmuxAI inside WSL. Native Windows is refused.
-- Deterministic tests for MCP handshake, Cursor MCP config, session attach, and
-  the Windows/WSL runtime choice.
+- Deterministic tests for MCP handshake, Cursor MCP config, session attach,
+  binary resolution/install, and the Windows/WSL runtime choice.
 
 ### Out of scope / non-goals
 
@@ -68,16 +69,17 @@ separate process.
 | --- | --- | --- | --- | --- | --- |
 | FR-5000 | Must | The extension is installed in Cursor | The activity bar shows a DmuxAI view. Opening it shows the chat panel with transcript area, agent picker, model picker, composer, and Send | If the workspace folder is missing, the panel shows that a folder must be open and does not start DmuxAI | TC-5000 |
 | FR-5001 | Must | A workspace is open and a live user `--web` dashboard already hosts it | The sidebar attaches to that dashboard and does not start a second `--new` server | A stale discovery file or unreachable `/api/ping` is treated as no live dashboard | TC-5001 |
-| FR-5002 | Must | No live dashboard is reachable | The extension starts `dmuxai --web` for the workspace, waits until `/api/ping` succeeds, then attaches | Start failure leaves the panel in `error` with the command output; it does not retry forever | TC-5002 |
+| FR-5002 | Must | No live dashboard is reachable | The extension resolves a runnable `dmuxai` binary (absolute path) and starts `dmuxai --web` for the workspace, waits until `/api/ping` succeeds, then attaches | Start failure leaves the panel in `error` with the command output; it does not retry forever. Binary resolution failure is actionable and does not launch an unverified command | TC-5002, TC-5014 |
 | FR-5003 | Must | The sidebar is `ready` | `GET /api/state` session transcript is rendered. Send posts `POST /api/prompt` with the composer text. Later snapshots update the transcript | Empty send is ignored. HTTP errors stay in the panel and keep the composer text | TC-5003 |
 | FR-5004 | Must | The sidebar is `ready` | Changing agent or model posts `select_agent` / `select_model`. Cancel posts `cancel`. New conversation posts `new_conversation` | A 409 busy response is shown and does not clear the transcript | TC-5004 |
 | FR-5005 | Must | The session turn is `awaiting_approval` | The sidebar shows Approve, Edit, and Reject. A click posts `plan_decision` for the current plan id and revision | MCP, Cursor chat, and a missing plan id cannot approve. Edit with empty feedback is refused | TC-5005 |
-| INT-5006 | Must | The user runs Register Cursor MCP, or the extension activates with auto-register on | `.cursor/mcp.json` contains `mcpServers.dmuxai` with a stdio command that starts `dmuxai mcp` in the workspace. Existing other servers are kept | Invalid existing JSON is left unchanged and the error is shown | TC-5006 |
+| INT-5006 | Must | The user runs Register Cursor MCP, or the extension activates with auto-register on | `.cursor/mcp.json` contains `mcpServers.dmuxai` with a stdio command that starts `dmuxai mcp` in the workspace using a resolved absolute Linux binary path (or `wsl.exe` args that include that resolved Linux path). Existing other servers are kept | Invalid existing JSON is left unchanged and the error is shown | TC-5006, TC-5014 |
 | INT-5007 | Must | `dmuxai mcp` is started as Cursor would start it | `initialize` succeeds, `tools/list` includes `status`, `run`, `todo_list`, and `events_since`, and `tools/call` `status` returns the shipped status JSON with `workspace` and `agents` | Unknown tools stay JSON-RPC errors. No new tool names are added | TC-5007 |
-| FR-5008 | Must | The editor host is Windows | Runtime commands use `wsl.exe` and a Linux `dmuxai`. The settings default is WSL | Native Windows `dmuxai.exe` is not launched. A workspace on a Windows drive is refused with a WSL path hint | TC-5008 |
+| FR-5008 | Must | The editor host is Windows | Runtime commands use `wsl.exe` and a Linux `dmuxai`. The settings default is WSL. Binary resolution/install runs inside the WSL distro and returns an absolute Linux path | Native Windows `dmuxai.exe` is not launched or downloaded. A workspace on a Windows drive is refused with a WSL path hint | TC-5008, TC-5014 |
 | UX-5009 | Must | The user opens DmuxAI settings | Settings show runtime (`linux` or `wsl`), auto-start, auto-register MCP, and an Open dashboard action | Windows native is shown as unsupported and cannot be selected | TC-5009 |
 | BR-5010 | Must | Cursor chat calls MCP `run` | The call uses the shipped MCP server and does not send plan approval unless the human already passed those CLI flags through a human-controlled path. The sidebar never asks MCP to approve | `board_decide` remains absent from `tools/list` | TC-5007, TC-5010 |
 | NFR-5011 | Must | Any sidebar HTTP write | The extension host sends `X-Dmuxai-Client: 1` and the discovery token when `token_required` is true. The webview does not call the dashboard origin directly | A missing token when required is an attach error | TC-5011 |
+| FR-5014 | Must | `dmuxai` is not available via the configured name/path in Linux/WSL | The extension resolves in order: explicit `dmuxai.binary` path (must exist) -> PATH/common locations -> previously auto-installed copy -> download matching Linux release asset (prefer musl), verify SHA-256 against `SHA256SUMS`, install atomically to `~/.local/share/dmuxai/bin/dmuxai` (0755), and return the resolved absolute path. WSL resolution/install runs inside the distro | Unsupported arch, missing asset/checksums, offline/download failure, or checksum mismatch gives an actionable error and never runs an unverified binary. Native Windows never downloads a Windows binary. Repeated calls reuse the resolved/installed copy | TC-5014 |
 | NFR-5012 | Must | This change | Core runner, conversation, and MCP tool lists stay unchanged | Rollback is removing `editors/vscode` and the Cursor MCP docs | TC-5012 |
 
 ## 5. Acceptance scenarios and test design
@@ -98,6 +100,7 @@ separate process.
 | TC-5011 | NFR-5011 | unit | Token-required discovery | Build request headers | `X-Dmuxai-Client: 1` and bearer token are set; webview markup has no dashboard origin fetch | `tc_5011_host_sends_client_and_token` |
 | TC-5012 | NFR-5012 | unit | `src/mcp_server.rs` tool list | Compare to the documented shipped names | No new tool name is introduced by this change | `tc_5012_mcp_tool_list_unchanged` |
 | TC-5013 | FR-5001, FR-5003 | manual | Cursor with the extension and a live dashboard | Send from the sidebar, then open the web Chat | Both show the same conversation. Manual: this VM has no Cursor GUI and WSL needs a reboot | manual Cursor smoke |
+| TC-5014 | FR-5014, FR-5002, INT-5006, FR-5008 | unit | Mocked fs/network/exec and mocked release metadata/assets | Resolve/install on Linux and WSL | PATH/explicit paths are respected, auto-install verifies checksum and installs atomically, checksum mismatch/unsupported arch/offline are actionable, WSL resolves inside distro, MCP/launch use absolute path, native Windows never downloads, generated WSL sh parses compact release JSON | `node --test editors/vscode/test/cursor-sidebar.test.js` (`tc_binary_*`, including `tc_binary_wsl_install_script_quotes_compact_release_json`) |
 
 ## 6. Data, integration, and safety contracts
 
@@ -116,7 +119,7 @@ See [PLAN-cursor-sidebar-mcp.md](../plans/PLAN-cursor-sidebar-mcp.md) and
 | Order | Change | Files / modules | Requirement IDs | Verification |
 | --- | --- | --- | --- | --- |
 | 1 | Spec, plan, tasks | `docs/specs`, `docs/plans`, `docs/tasks` | all | `python3 scripts/check-spec.py docs/specs/SPEC-cursor-sidebar-mcp.md` |
-| 2 | Extension runtime, session, MCP config, sidebar | `editors/vscode` | FR-5000..UX-5009, NFR-5011 | `node --test editors/vscode/test` |
+| 2 | Extension runtime, session, MCP config, sidebar, binary resolution/install | `editors/vscode` | FR-5000..UX-5009, NFR-5011, FR-5014 | `node --test editors/vscode/test` |
 | 3 | Cursor MCP handshake against the real binary | `tests/editor_cursor.rs` | INT-5007, BR-5010, NFR-5012 | `cargo test --test editor_cursor` |
 | 4 | Docs | README, `docs/API.md`, CHANGELOG | INT-5006 | spec gate |
 
