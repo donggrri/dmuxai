@@ -177,13 +177,20 @@ fn tc_5007_mcp_stdio_handshake_for_cursor() {
     assert!(!names.contains(&"board_decide"));
     let status = &responses[2]["result"];
     assert_ne!(status["isError"], true, "status failed: {status}");
-    let ok = status["structuredContent"]["ok"].as_bool().or_else(|| {
+    let status_json = status["structuredContent"].clone();
+    let status_json = if status_json.get("workspace").is_some() {
+        status_json
+    } else {
         status["content"][0]["text"]
             .as_str()
             .and_then(|text| serde_json::from_str::<Value>(text).ok())
-            .and_then(|value| value["ok"].as_bool())
-    });
-    assert_eq!(ok, Some(true), "status JSON: {status}");
+            .unwrap_or(Value::Null)
+    };
+    assert!(
+        status_json["workspace"].as_str().is_some(),
+        "status JSON: {status}"
+    );
+    assert!(status_json["agents"].is_array(), "status JSON: {status}");
     assert_eq!(responses[3]["error"]["code"], -32602);
 
     // The Cursor project config written by the extension starts this same server.
