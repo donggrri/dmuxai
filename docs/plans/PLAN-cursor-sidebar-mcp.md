@@ -34,6 +34,9 @@ extension that is only a client.
 13. Follow-up: sidebar spec-review and grill-interview gates, badge counts for
     those awaiting states, and immediate runner failure on JSON/stderr/exit
     errors so `running`/`planning` cannot hang.
+14. Follow-up: reconcile plan Edit task dependencies before saving, fail a
+    grill interview turn immediately on runner errors, and set `graph.phase`
+    to `cancelled` when the interview is cancelled.
 
 ## Risks
 

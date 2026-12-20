@@ -27,7 +27,8 @@ pub use plan_doc::{
     AllowedRunner, FallbackPlan, PLAN_PROMPT, PlanContext, PlanDoc, PlanError, PlanGateText,
     PlanPromptMode, PlanPromptRequest, PlanStep, build_plan_prompt, diff_plan_steps, fallback_plan,
     format_plan_gate_text, graph_plan_from_revision_steps, one_node_plan_on, parse_plan,
-    pin_graph_plan_runners, plan_json_for_edit, validate_plan, validate_plan_with_limit,
+    pin_graph_plan_runners, plan_json_for_edit, reconcile_task_depends_on, validate_plan,
+    validate_plan_with_limit,
 };
 pub use planner::{heuristic_route, sensitive_keyword_match};
 pub use policy::{

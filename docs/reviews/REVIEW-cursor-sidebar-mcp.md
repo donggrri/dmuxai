@@ -131,6 +131,26 @@ CI on `a8f7c83` failed `tc_4563_doc_example` and `tc_1803_tc_links_have_tests_or
 | `python3 scripts/check-tc-links.py` | 1726 defined, 0 orphan, 0 undefined-test, 0 stale |
 | `cargo fmt --check` | exit 0 |
 
+## Follow-up: plan Edit reconcile, grill runner errors, interview Cancel
+
+- FR-5031: plan Edit copies cross-task step dependencies onto task `depends_on` and revalidates before saving. An unrecoverable edit keeps the previous revision. Covered by `tc_5031_plan_edit_reconciles_task_depends_on` and `tc_5031_plan_edit_approve_after_cross_task_dep`.
+- FR-5032: a grill interview runner error leaves `turn_running` and surfaces the message. Covered by `tc_5032_grill_runner_error_fails_immediately`.
+- FR-5033: dashboard interview Cancel sets `graph.phase` to `cancelled` and clears `run_active`. Covered by `tc_5033_interview_cancel_clears_graph_phase`.
+- Non-goals held: no new MCP tools, no `.cursor/mcp.json` commit.
+
+| Command | Result |
+| --- | --- |
+| `node --test editors/vscode/test/cursor-sidebar.test.js` | 43 passed, 0 failed |
+| `cargo test --locked --test editor_cursor` | 30 passed, 0 failed, 1 ignored |
+| `cargo test --locked --lib tc_5031_plan_edit_reconciles_task_depends_on` | 1 passed, 0 failed |
+| `cargo test --locked --bin dmuxai tc_5031_plan_edit_approve_after_cross_task_dep` | 1 passed, 0 failed |
+| `cargo test --locked --bin dmuxai tc_5032_grill_runner_error_fails_immediately` | 1 passed, 0 failed |
+| `cargo test --locked --bin dmuxai tc_5033_interview_cancel_clears_graph_phase` | 1 passed, 0 failed |
+| `cargo test --locked --bin dmuxai agent::custom::tests` | 50 passed, 0 failed, 1 ignored |
+| `python3 scripts/check-spec.py --all` | 148 specs, 148 pass |
+| `python3 scripts/check-tc-links.py` | 1729 defined, 0 orphan, 0 undefined-test, 0 stale |
+| `cargo fmt --check` | exit 0 |
+
 ## Residual risk
 
 - TC-5013 is ignored: this environment has no Cursor GUI, and WSL still needs a reboot before a local Windows Cursor session can start DmuxAI.

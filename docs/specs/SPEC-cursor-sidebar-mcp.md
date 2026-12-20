@@ -44,6 +44,9 @@ only through the existing stdio MCP server. No new MCP tools are added.
 - Fail a runner turn immediately on a JSON error event, a fatal stderr line,
   a stream read error, or a non-zero exit, and surface the root-cause message
   in the transcript, `/api/state`, and the sidebar error banner.
+- Reconcile plan Edit task dependencies before saving a new revision, fail a
+  grill interview turn immediately on runner errors, and cancel the graph run
+  when the interview is cancelled.
 - Write or merge Cursor project MCP config so Cursor chat can call `dmuxai mcp`.
 - Auto-resolve/install a verified Linux `dmuxai` binary (Linux/WSL) when missing, and use an absolute binary path for extension launch and Cursor MCP config.
 - On Windows, run DmuxAI inside WSL. Native Windows is refused.
@@ -116,6 +119,9 @@ separate process.
 | UX-5028 | Must | `/api/state` `graph.phase` is `awaiting_spec_review` | The sidebar shows a spec-review banner with the target spec path(s) as clickable file links, plus Approve, Edit, and Reject. Approve posts `POST /api/spec-reviews/{review_id}` with `verdict: approve`. Edit requires feedback and posts `verdict: request_changes`. Reject posts `verdict: reject`. Header and collapsed worktree badges count this state as awaiting human attention | Empty Edit feedback shows `Edit needs feedback.` on the action error banner and posts nothing. MCP and Cursor chat cannot decide the review | TC-5028 |
 | UX-5029 | Must | `/api/state` `graph.phase` is `awaiting_interview` or `interviewing` and `GET /api/interviews` has the open record | The sidebar shows the current question summary, an answer field, Send, a quick `yes` button, Confirm, and Cancel. Send and `yes` post `POST /api/interviews/{id}/answer`. Confirm posts `/confirm`. Cancel posts `/cancel`. While this gate is open, the main composer Send is routed to the interview answer instead of `POST /api/prompt`. Header and collapsed worktree badges count this state as awaiting human attention | Empty answer is refused. A 409 from `/api/prompt` is not the interview answer path | TC-5029 |
 | FR-5030 | Must | A custom/JSONL runner emits an error event such as `Free usage limit reached`, a fatal stderr line, a stream read error, or a non-zero exit | The turn leaves `running`/`planning` immediately and becomes failed. The exact root-cause message appears in the chat transcript and `/api/state` session transcript. The Cursor sidebar shows that message on the error banner | The runner is not left waiting for idle timeout or EOF after the error is already known. A later successful turn is unaffected | TC-5030 |
+| FR-5031 | Must | A plan Edit produces a step in task B whose `depends_on` names a step in task A, while task B's `depends_on` omits A | Before the new revision is saved, A is added to task B's `depends_on` and the same validation Approve uses accepts the plan. Approve then succeeds | If the edited plan is still invalid after reconcile, including a cycle or a missing step/task reference, the previous revision stays current and a clear error is returned | TC-5031 |
+| FR-5032 | Must | A grill interview turn hits a runner JSON error, fatal stderr, or non-zero exit | The interview leaves `turn_running` immediately. The root-cause error appears in the transcript and `/api/state`, and the Cursor sidebar error banner can show it | The interview is not left in `next=turn_running` until an idle timeout | TC-5032 |
+| FR-5033 | Must | Interview Cancel succeeds | The interview leaves `/api/interviews`, the associated `graph.phase` becomes `cancelled`, and `run_active` is false | A cancelled interview does not stay `interviewing` | TC-5033 |
 
 ## 5. Acceptance scenarios and test design
 
@@ -152,6 +158,9 @@ separate process.
 | TC-5028 | UX-5028 | unit | Snapshot in `awaiting_spec_review` plus a pending spec-review record | Build the banner, badges, and decision payloads | Spec paths are links; Approve/Edit/Reject payloads match the dashboard; empty Edit is refused; badges count the state | `cargo test --test editor_cursor tc_5028_sidebar_spec_review_gate` |
 | TC-5029 | UX-5029 | unit | Snapshot in `awaiting_interview` plus an open interview record | Build the interview banner, badges, and answer payloads | Question summary is shown; `yes`, Send, Confirm, and Cancel payloads match `/api/interviews`; composer send is routed to answer | `cargo test --test editor_cursor tc_5029_sidebar_interview_gate` |
 | TC-5030 | FR-5030 | unit | Fake runner that prints `Free usage limit reached` and then sleeps, plus stderr and non-zero exit fixtures; sidebar failed-turn snapshot | Run the custom-agent turn and read the sidebar error helper | The turn fails within a few seconds with the root-cause message and does not stay running until idle timeout; the sidebar banner can keep that message across a poll | `cargo test --locked --bin dmuxai tc_5030_runner_error_fails_immediately` and `cargo test --test editor_cursor tc_5030_sidebar_runner_error_banner` |
+| TC-5031 | FR-5031 | unit | Plan with task-2 step depending on a task-1 step, and an unrecoverable cyclic edit | Reconcile, validate, and approve | Task-2 gains task-1 and Approve validation succeeds; a cycle keeps the previous revision | `cargo test --locked --lib tc_5031_plan_edit_reconciles_task_depends_on` and `cargo test --locked --bin dmuxai tc_5031_plan_edit_approve_after_cross_task_dep` |
+| TC-5032 | FR-5032 | unit | Grill interview turn whose runner fails with `Free usage limit reached` | Finish the interview turn with that error | `turn_running` is false, transcript and state include the error, phase is `awaiting_interview` | `cargo test --locked --bin dmuxai tc_5032_grill_runner_error_fails_immediately` |
+| TC-5033 | FR-5033 | unit | Open grill interview cancelled from the dashboard store | Poll the cancel | `graph.phase` is `cancelled`, interview is closed, `run_active` is false | `cargo test --locked --bin dmuxai tc_5033_interview_cancel_clears_graph_phase` |
 
 ## 6. Data, integration, and safety contracts
 
@@ -178,6 +187,7 @@ See [PLAN-cursor-sidebar-mcp.md](../plans/PLAN-cursor-sidebar-mcp.md) and
 | 7 | Unified two-column sidebar, responsive rail/drawer, and editor-tab panel | `editors/vscode`, `tests/editor_cursor.rs` | UX-5019, UX-5023, UX-5024, UX-5025 | `node --test editors/vscode/test/cursor-sidebar.test.js` |
 | 8 | Clickable file paths in chat and Plan text that open in the IDE | `editors/vscode`, `tests/editor_cursor.rs` | UX-5026, UX-5027 | `node --test editors/vscode/test/cursor-sidebar.test.js` |
 | 9 | Sidebar spec-review and interview gates, plus immediate runner error failure | `editors/vscode`, `src/agent/custom.rs`, `src/app.rs` | UX-5028, UX-5029, FR-5030 | `node --test editors/vscode/test/cursor-sidebar.test.js` and `cargo test --locked --bin dmuxai tc_5030_runner_error_fails_immediately` |
+| 10 | Plan Edit dependency reconcile, grill runner fail-fast, interview Cancel graph phase | `src/graph/plan_doc.rs`, `src/app.rs` | FR-5031, FR-5032, FR-5033 | `cargo test --locked --bin dmuxai tc_5031 tc_5032 tc_5033` |
 
 ## 8. Review and test exit criteria
 

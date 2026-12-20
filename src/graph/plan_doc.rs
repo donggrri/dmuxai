@@ -461,6 +461,42 @@ pub(crate) fn step_from_value(value: &Value, index: usize) -> PlanStep {
     step
 }
 
+/// FR-5031: if a step in task B depends on a step in task A, add A to B's
+/// task-level `depends_on` so Approve validation can accept the plan.
+pub fn reconcile_task_depends_on(doc: &mut PlanDoc) {
+    let step_task: HashMap<String, String> = doc
+        .steps
+        .iter()
+        .filter_map(|step| {
+            step.task
+                .as_deref()
+                .filter(|task| !task.is_empty())
+                .map(|task| (step.id.clone(), task.to_owned()))
+        })
+        .collect();
+    let mut additions: Vec<(String, String)> = Vec::new();
+    for step in &doc.steps {
+        let Some(task_id) = step.task.as_deref().filter(|task| !task.is_empty()) else {
+            continue;
+        };
+        for dep in &step.depends_on {
+            let Some(dep_task) = step_task.get(dep) else {
+                continue;
+            };
+            if dep_task != task_id {
+                additions.push((task_id.to_owned(), dep_task.clone()));
+            }
+        }
+    }
+    for (task_id, dep_task) in additions {
+        if let Some(task) = doc.tasks.iter_mut().find(|task| task.id == task_id)
+            && !task.depends_on.iter().any(|dep| dep == &dep_task)
+        {
+            task.depends_on.push(dep_task);
+        }
+    }
+}
+
 /// Checks the plan and builds a [`GraphPlan`] whose edges are `depends_on`.
 /// An omitted model uses the runner's effective model. Both are passed to
 /// `validate_model`. `sensitive: false` does not clear a keyword gate.
@@ -2168,5 +2204,46 @@ DATA-nonce1>>>>
             bare.warning.as_deref(),
             Some("warning: planner failed; this is a one-step fallback plan")
         );
+    }
+
+    // TC-5031 / FR-5031: a cross-task step dependency is copied onto the task.
+    #[test]
+    fn tc_5031_plan_edit_reconciles_task_depends_on() {
+        let mut doc = parse_plan(
+            r#"{"tasks":[
+                {"id":"task-1","title":"spec","done_check":"done","areas":[],"size":"small","depends_on":[]},
+                {"id":"task-2","title":"impl","done_check":"done","areas":[],"size":"small","depends_on":[]}
+            ],"steps":[
+                {"id":"spec-1","role":"spec","job":"write spec","runner":"codex","depends_on":[],"task":"task-1"},
+                {"id":"implement-readme","role":"implement","job":"edit readme","runner":"codex","depends_on":["spec-1"],"task":"task-2"}
+            ]}"#,
+        )
+        .expect("plan parses");
+        let ctx = PlanCtx::new(&["codex"], &[], false);
+        assert!(validate_plan(&doc, &ctx.context("edit readme")).is_err());
+        reconcile_task_depends_on(&mut doc);
+        assert!(
+            doc.tasks
+                .iter()
+                .find(|task| task.id == "task-2")
+                .unwrap()
+                .depends_on
+                .iter()
+                .any(|dep| dep == "task-1")
+        );
+        validate_plan(&doc, &ctx.context("edit readme")).expect("reconciled plan validates");
+
+        let mut cyclic = parse_plan(
+            r#"{"tasks":[
+                {"id":"task-1","title":"one","done_check":"done","areas":[],"size":"small","depends_on":["task-2"]},
+                {"id":"task-2","title":"two","done_check":"done","areas":[],"size":"small","depends_on":["task-1"]}
+            ],"steps":[
+                {"id":"step-1","role":"implement","job":"one","runner":"codex","depends_on":[],"task":"task-1"},
+                {"id":"step-2","role":"implement","job":"two","runner":"codex","depends_on":["step-1"],"task":"task-2"}
+            ]}"#,
+        )
+        .expect("cycle plan parses");
+        reconcile_task_depends_on(&mut cyclic);
+        assert!(validate_plan(&cyclic, &ctx.context("cycle")).is_err());
     }
 }

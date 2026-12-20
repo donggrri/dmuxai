@@ -82,7 +82,7 @@ use dmuxai::{
         judging_line_text, lite_directive, next_plan_change_rev, node_turn_policy,
         parse_add_nodes_marker, parse_plan, parse_replan, parse_replan_marker, parse_verdict,
         pin_graph_plan_runners, plan_json_for_edit, plan_spec_references, prompt_has_write_verb,
-        replan_allowed, replan_revision_steps, revision_needs_approval,
+        reconcile_task_depends_on, replan_allowed, replan_revision_steps, revision_needs_approval,
         run_test_command_with_heartbeat, save_run, spec_snapshot_in, strip_add_nodes_marker,
         strip_replan_marker, task_counter_text, three_step_plan, validate_add_nodes,
         validate_plan_with_limit, write_tasks_file_if_enabled,
@@ -4079,6 +4079,7 @@ impl App {
             self.finish_skill_interview(summary);
         }
         self.poll_grill();
+        self.fail_stalled_grill_turn();
         self.run_grill_followup();
         let flushed_internal = self.flush_deferred_internal_turns();
         let flushed = self.flush_deferred_graph_starts() | self.flush_followup_queue();
@@ -10864,13 +10865,20 @@ impl App {
             )
         };
         let limits = self.graph_limits();
+        let mut approve_doc = PlanDoc {
+            steps: steps.clone(),
+            tasks: tasks.clone(),
+            require_tasks: !tasks.is_empty(),
+            task_errors: Vec::new(),
+        };
+        reconcile_task_depends_on(&mut approve_doc);
         let result = self.with_plan_context(&user_prompt, |ctx| {
             graph_plan_from_revision_steps(
                 &plan_id,
                 &user_prompt,
                 &triage.model,
-                &tasks,
-                &steps,
+                &approve_doc.tasks,
+                &approve_doc.steps,
                 limits,
                 ctx,
             )
@@ -12577,6 +12585,38 @@ impl App {
             steps = Self::steps_from_graph_plan(&graph_plan);
             inserted_added = inserted;
         }
+        let mut reconciled = PlanDoc {
+            steps: steps.clone(),
+            tasks: graph_plan.tasks.clone(),
+            require_tasks: !graph_plan.tasks.is_empty(),
+            task_errors: Vec::new(),
+        };
+        reconcile_task_depends_on(&mut reconciled);
+        let cap = self.graph_limits().max_nodes.clamp(1, 8);
+        let revalidated = self.with_plan_context(&pending.prompt, |ctx| {
+            validate_plan_with_limit(&reconciled, ctx, cap)
+        });
+        match revalidated {
+            Ok(mut validated) => {
+                validated.id = graph_plan.id.clone();
+                validated.orchestrator_model = graph_plan.orchestrator_model.clone();
+                validated.user_prompt = graph_plan.user_prompt.clone();
+                validated.limits = graph_plan.limits;
+                validated.dynamic_cap = graph_plan.dynamic_cap;
+                validated.workflow = graph_plan.workflow.clone();
+                graph_plan = validated;
+                steps = Self::revision_steps_from_doc(&reconciled);
+            }
+            Err(errors) => {
+                let message = errors
+                    .iter()
+                    .map(|err| err.to_string())
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                self.restore_awaiting_after_edit_failure(&pending, &message);
+                return;
+            }
+        }
         let Some(run) = self
             .last_graph_run
             .as_mut()
@@ -12740,7 +12780,10 @@ impl App {
                     }
                 }
                 match parse_plan(pending.buffer.as_str()) {
-                    Ok(doc) => {
+                    Ok(mut doc) => {
+                        if pending.edit_previous_json.is_some() {
+                            reconcile_task_depends_on(&mut doc);
+                        }
                         let cap = self.graph_limits().max_nodes.clamp(1, 8);
                         let over_limit = doc.steps.len() > cap || doc.tasks.len() > cap;
                         let result = self.with_plan_context(&pending.prompt, |ctx| {
@@ -18443,12 +18486,20 @@ impl App {
             triage.reason = reason.to_owned();
         }
         self.set_grill_run_phase(phase);
+        if self
+            .graph_session
+            .as_ref()
+            .is_some_and(|session| session.run().plan.id == run_id)
+        {
+            self.graph_session = None;
+        }
         self.grill = None;
         self.grill_done_confirm = false;
         self.grill_doc_write = None;
         if running && self.busy_agents.contains(&agent) {
             let _ = self.adapters[adapter_index(agent)].cancel();
         }
+        self.release_agent_busy(agent);
         if self.input.is_empty() {
             self.input = prompt;
         }
@@ -18544,9 +18595,7 @@ impl App {
         let Some(grill) = self.grill.as_mut() else {
             return;
         };
-        if grill.turn_running {
-            return;
-        }
+        let turn_running = grill.turn_running;
         let Ok(store) = InterviewStore::open_default() else {
             return;
         };
@@ -18557,6 +18606,11 @@ impl App {
         if fresh.updated_ms <= grill.record.updated_ms || fresh == grill.record {
             return;
         }
+        // FR-5033: a dashboard Cancel must be observed even while a turn is
+        // marked running, otherwise graph.phase stays interviewing.
+        if turn_running && fresh.next_step() != NextStep::Cancelled {
+            return;
+        }
         grill.record = fresh;
         let run_id = grill.record.run_id.clone();
         let link = grill.record.link();
@@ -18565,10 +18619,33 @@ impl App {
         match step {
             NextStep::NextRound => self.grill_followup = Some(GrillFollowup::NextTurn),
             NextStep::WriteDocs => self.grill_followup = Some(GrillFollowup::WriteDocs),
-            NextStep::Cancelled => self.cancel_grill(GraphRunPhase::Rejected, "cancelled by owner"),
+            NextStep::Cancelled => {
+                self.cancel_grill(GraphRunPhase::Cancelled, "cancelled by owner")
+            }
             _ => self.show_grill_state(),
         }
         self.dirty = true;
+    }
+
+    /// FR-5032: if the interview turn's runner is no longer busy and no turn
+    /// is active, do not leave the interview in `turn_running`.
+    fn fail_stalled_grill_turn(&mut self) {
+        let Some(grill) = self.grill.as_ref() else {
+            return;
+        };
+        if !grill.turn_running {
+            return;
+        }
+        let agent = grill.agent;
+        let conversation = grill.record.conversation_id.clone();
+        let active = self
+            .active_turns
+            .keys()
+            .any(|key| key.agent == agent && key.conversation_id.as_str() == conversation);
+        if active || self.busy_agents.contains(&agent) {
+            return;
+        }
+        self.grill_fail("the interview turn failed: runner stopped without a result");
     }
 
     fn run_grill_followup(&mut self) {
@@ -43059,6 +43136,102 @@ out3
         assert_eq!(run.replans_used, 0);
     }
 
+    // TC-5031 / FR-5031: an edit that adds a cross-task step dependency can be approved.
+    #[test]
+    fn tc_5031_plan_edit_approve_after_cross_task_dep() {
+        let mut h = plan_gate_test_app();
+        reach_awaiting_approval(&mut h);
+        h.app.input = "/graph edit add readme step".to_owned();
+        h.app.submit_prompt();
+        let edit_req = h.sent.lock().unwrap().last().unwrap().1.clone();
+        let edited = r#"{"tasks":[
+            {"id":"task-1","title":"spec","done_check":"done","areas":[],"size":"small","depends_on":[]},
+            {"id":"task-2","title":"impl","done_check":"done","areas":[],"size":"small","depends_on":[]}
+        ],"steps":[
+            {"id":"spec-1","role":"spec","job":"write spec","runner":"codex","model":"composer-2.5","depends_on":[],"task":"task-1"},
+            {"id":"implement-readme","role":"implement","job":"edit readme","runner":"codex","model":"composer-2.5","depends_on":["spec-1"],"task":"task-2"}
+        ]}"#;
+        assert!(h.app.apply_agent_output(triage_output(
+            Agent::Codex,
+            &edit_req,
+            AgentEvent::TextDelta(edited.to_owned())
+        )));
+        assert!(h.app.apply_agent_output(triage_output(
+            Agent::Codex,
+            &edit_req,
+            AgentEvent::Completed
+        )));
+        let run = h.app.last_graph_run.as_ref().unwrap();
+        assert_eq!(run.phase, GraphRunPhase::AwaitingApproval);
+        assert_eq!(
+            run.approval.as_ref().unwrap().revisions.last().unwrap().n,
+            2
+        );
+        let task2 = run
+            .plan
+            .tasks
+            .iter()
+            .find(|task| task.id == "task-2")
+            .expect("task-2");
+        assert!(task2.depends_on.iter().any(|dep| dep == "task-1"));
+        let plan_id = run.plan.id.clone();
+        h.app
+            .decide_plan(PlanDecisionKind::Approve, plan_id, 2, DecisionBy::Tui)
+            .expect("approve reconciled edit");
+        assert!(
+            !h.app
+                .messages
+                .iter()
+                .any(|message| message.content.contains("Approved plan steps are invalid"))
+        );
+
+        let mut bad = plan_gate_test_app();
+        reach_awaiting_approval(&mut bad);
+        let before = bad
+            .app
+            .last_graph_run
+            .as_ref()
+            .unwrap()
+            .approval
+            .as_ref()
+            .unwrap()
+            .revisions
+            .len();
+        bad.app.input = "/graph edit break".to_owned();
+        bad.app.submit_prompt();
+        let bad_req = bad.sent.lock().unwrap().last().unwrap().1.clone();
+        let cyclic = r#"{"tasks":[
+            {"id":"task-1","title":"one","done_check":"done","areas":[],"size":"small","depends_on":["task-2"]},
+            {"id":"task-2","title":"two","done_check":"done","areas":[],"size":"small","depends_on":["task-1"]}
+        ],"steps":[
+            {"id":"step-1","role":"implement","job":"one","runner":"codex","model":"composer-2.5","depends_on":[],"task":"task-1"},
+            {"id":"step-2","role":"implement","job":"two","runner":"codex","model":"composer-2.5","depends_on":["step-1"],"task":"task-2"}
+        ]}"#;
+        for _ in 0..2 {
+            let req = bad.sent.lock().unwrap().last().unwrap().1.clone();
+            assert!(bad.app.apply_agent_output(triage_output(
+                Agent::Codex,
+                &req,
+                AgentEvent::TextDelta(cyclic.to_owned())
+            )));
+            assert!(bad.app.apply_agent_output(triage_output(
+                Agent::Codex,
+                &req,
+                AgentEvent::Completed
+            )));
+        }
+        let kept = bad.app.last_graph_run.as_ref().unwrap();
+        assert_eq!(kept.phase, GraphRunPhase::AwaitingApproval);
+        assert_eq!(kept.approval.as_ref().unwrap().revisions.len(), before);
+        assert!(
+            bad.app
+                .messages
+                .iter()
+                .any(|message| message.content.contains("Plan edit failed"))
+        );
+        let _ = bad_req;
+    }
+
     // TC-949 / FR-943: edit feedback runs a new plan turn and caps revisions at five.
     #[test]
     fn tc_949_edit_replans_with_feedback() {
@@ -51664,6 +51837,74 @@ out3
         h.app.cancel_selected();
         assert!(h.app.grill.is_none());
         assert_eq!(run_phase(&h), GraphRunPhase::Cancelled);
+    }
+
+    // TC-5032 / FR-5032: a grill runner error leaves turn_running and surfaces.
+    #[test]
+    fn tc_5032_grill_runner_error_fails_immediately() {
+        let mut h = grill_harness();
+        h.app.input = "/plan build a login page".to_owned();
+        h.app.submit_prompt();
+        assert!(h.app.grill.as_ref().is_some_and(|grill| grill.turn_running));
+        let text = "opencode failed: Free usage limit reached";
+        h.app.note_grill_turn_end(
+            Agent::Codex,
+            false,
+            Some(text),
+            "",
+            Some(AgentErrorKind::Provider),
+        );
+        let grill = h.app.grill.as_ref().expect("interview stays open");
+        assert!(!grill.turn_running);
+        assert_ne!(grill.record.next_step(), NextStep::TurnRunning);
+        assert_eq!(run_phase(&h), GraphRunPhase::AwaitingInterview);
+        assert!(
+            h.app
+                .messages
+                .iter()
+                .any(|message| message.content.contains("Free usage limit reached")),
+            "transcript: {:?}",
+            h.app
+                .messages
+                .iter()
+                .map(|m| &m.content)
+                .collect::<Vec<_>>()
+        );
+        let view = h.app.session_view();
+        assert!(
+            view.transcript
+                .iter()
+                .any(|message| message.content.contains("Free usage limit reached"))
+        );
+    }
+
+    // TC-5033 / FR-5033: dashboard Cancel clears interviewing and run_active.
+    #[test]
+    fn tc_5033_interview_cancel_clears_graph_phase() {
+        let mut h = grill_harness();
+        h.app.input = "/plan build a profile page".to_owned();
+        h.app.submit_prompt();
+        let first = last_grill_request(&h);
+        finish_plain(&mut h, &first, GRILL_ROUND);
+        let id = grill_record(&h).interview_id.clone();
+        InterviewStore::open_default()
+            .unwrap()
+            .update(&id, |record| {
+                record.cancel();
+                Ok(())
+            })
+            .unwrap();
+        std::thread::sleep(wait_poll_interval() + std::time::Duration::from_millis(50));
+        h.app.tick();
+        assert!(h.app.grill.is_none());
+        assert_eq!(run_phase(&h), GraphRunPhase::Cancelled);
+        assert!(!h.app.session_view().run_active);
+        assert!(
+            InterviewStore::open_default()
+                .unwrap()
+                .list_open(&h.app.workspace_root)
+                .is_empty()
+        );
     }
 
     // TC-3908 / FR-3907, FR-3913: after the docs, plan review and spec review

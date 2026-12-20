@@ -21,6 +21,9 @@ Plan: [PLAN-cursor-sidebar-mcp.md](../plans/PLAN-cursor-sidebar-mcp.md)
 | [x] | Clickable file paths in chat and Plan text that open in the IDE | UX-5026, UX-5027 | `node --test editors/vscode/test/cursor-sidebar.test.js` |
 | [x] | Sidebar spec-review and interview gates, awaiting badges | UX-5028, UX-5029 | `node --test editors/vscode/test/cursor-sidebar.test.js` |
 | [x] | Immediate runner failure on JSON/stderr/exit errors | FR-5030 | `cargo test --locked --bin dmuxai tc_5030_runner_error_fails_immediately` |
+| [x] | Plan Edit reconciles cross-task step dependencies before Approve | FR-5031 | `cargo test --locked --lib tc_5031_plan_edit_reconciles_task_depends_on` |
+| [x] | Grill interview runner errors fail immediately and surface | FR-5032 | `cargo test --locked --bin dmuxai tc_5032_grill_runner_error_fails_immediately` |
+| [x] | Interview Cancel sets graph.phase cancelled and clears run_active | FR-5033 | `cargo test --locked --bin dmuxai tc_5033_interview_cancel_clears_graph_phase` |
 
 ## Part B (Docs)
 
