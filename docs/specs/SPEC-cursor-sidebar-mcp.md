@@ -1,0 +1,131 @@
+# SPEC: Cursor sidebar chat and MCP bridge
+
+Status: approved
+Owner: dmuxai
+Created: 2026-12-20
+Baseline: `a7f94be`
+Related: SPEC-agent-api, SPEC-dashboard-parity, SPEC-web-default-mode, SPEC-web-local-access, VISION MCP hold
+IDs: FR/UX/INT/NFR/BR/TC-5000..5039
+
+## 1. Decision summary
+
+The owner wants a Roo Code style chat panel in Cursor, with the same DmuxAI
+session the web dashboard already uses, and wants Cursor's own chat to reach
+DmuxAI through the shipped `dmuxai mcp` server. This change adds a Cursor-first
+editor extension under `editors/vscode`. The extension is a client: it does not
+reimplement runners, conversations, or approvals. Cursor chat talks to DmuxAI
+only through the existing stdio MCP server. No new MCP tools are added.
+
+## 2. Scope
+
+### In scope
+
+- A Cursor / VS Code extension that opens a DmuxAI chat view in the secondary
+  sidebar.
+- Attach to a live user `dmuxai --web` dashboard, or start one, and share that
+  workspace chat session with the web UI.
+- Send prompts, stream the session transcript, switch agent and model, cancel,
+  start a new conversation, and apply a human plan decision from the sidebar.
+- Write or merge Cursor project MCP config so Cursor chat can call `dmuxai mcp`.
+- On Windows, run DmuxAI inside WSL. Native Windows is refused.
+- Deterministic tests for MCP handshake, Cursor MCP config, session attach, and
+  the Windows/WSL runtime choice.
+
+### Out of scope / non-goals
+
+- New MCP tools or any change to `dmuxai mcp` / `dmuxai mcp-memory`.
+- Rebuilding graph, to-do, docs, board, or memory panels in the sidebar.
+- Native Windows DmuxAI.
+- Letting Cursor chat, MCP, or an agent approve a plan, spec review, board
+  item, or memory proposal.
+- Publishing to a marketplace in this change.
+
+### Assumptions and open questions
+
+| ID | Assumption or question | Owner | Needed by |
+| --- | --- | --- | --- |
+| OQ-5000 | Cursor first; the same extension package also loads in VS Code. Decided by the 2026-12-20 request. | owner | Spec approval |
+| OQ-5001 | Windows default runtime is WSL. Decided: DmuxAI is Linux/WSL only. | owner | Spec approval |
+| OQ-5002 | Sidebar v1 is chat only; other dashboard views stay in the web UI. Decided. | owner | Spec approval |
+| OQ-5003 | Reuse a live user dashboard instead of starting `--new`. Decided. | owner | Spec approval |
+
+## 3. Terms and state model
+
+| Term | Meaning | Not to be confused with |
+| --- | --- | --- |
+| Editor extension | The Cursor/VS Code package in `editors/vscode` | A DmuxAI `plugin.toml` plugin |
+| Live dashboard | A reachable `dmuxai --web` process recorded in discovery files | View-only `dmuxai serve` |
+| Chat session | The dashboard `session` object: conversation, transcript, pickers, turn | An MCP `run` child process |
+| Cursor MCP config | Project `.cursor/mcp.json` `mcpServers.dmuxai` | DmuxAI `[[mcp.servers]]` |
+
+Sidebar attach states: `idle` → `connecting` → `ready` or `error`. From `ready`,
+a lost dashboard returns to `connecting`. A plan wait is a session flag, not a
+separate process.
+
+## 4. Requirements
+
+| ID | Priority | Preconditions / trigger | Required observable result | Failure or boundary behavior | Evidence |
+| --- | --- | --- | --- | --- | --- |
+| FR-5000 | Must | The extension is installed in Cursor | The activity bar shows a DmuxAI view. Opening it shows the chat panel with transcript area, agent picker, model picker, composer, and Send | If the workspace folder is missing, the panel shows that a folder must be open and does not start DmuxAI | TC-5000 |
+| FR-5001 | Must | A workspace is open and a live user `--web` dashboard already hosts it | The sidebar attaches to that dashboard and does not start a second `--new` server | A stale discovery file or unreachable `/api/ping` is treated as no live dashboard | TC-5001 |
+| FR-5002 | Must | No live dashboard is reachable | The extension starts `dmuxai --web` for the workspace, waits until `/api/ping` succeeds, then attaches | Start failure leaves the panel in `error` with the command output; it does not retry forever | TC-5002 |
+| FR-5003 | Must | The sidebar is `ready` | `GET /api/state` session transcript is rendered. Send posts `POST /api/prompt` with the composer text. Later snapshots update the transcript | Empty send is ignored. HTTP errors stay in the panel and keep the composer text | TC-5003 |
+| FR-5004 | Must | The sidebar is `ready` | Changing agent or model posts `select_agent` / `select_model`. Cancel posts `cancel`. New conversation posts `new_conversation` | A 409 busy response is shown and does not clear the transcript | TC-5004 |
+| FR-5005 | Must | The session turn is `awaiting_approval` | The sidebar shows Approve, Edit, and Reject. A click posts `plan_decision` for the current plan id and revision | MCP, Cursor chat, and a missing plan id cannot approve. Edit with empty feedback is refused | TC-5005 |
+| INT-5006 | Must | The user runs Register Cursor MCP, or the extension activates with auto-register on | `.cursor/mcp.json` contains `mcpServers.dmuxai` with a stdio command that starts `dmuxai mcp` in the workspace. Existing other servers are kept | Invalid existing JSON is left unchanged and the error is shown | TC-5006 |
+| INT-5007 | Must | `dmuxai mcp` is started as Cursor would start it | `initialize` succeeds, `tools/list` includes `status`, `run`, `todo_list`, and `events_since`, and `tools/call` `status` returns JSON with `ok` | Unknown tools stay JSON-RPC errors. No new tool names are added | TC-5007 |
+| FR-5008 | Must | The editor host is Windows | Runtime commands use `wsl.exe` and a Linux `dmuxai`. The settings default is WSL | Native Windows `dmuxai.exe` is not launched. A workspace on a Windows drive is refused with a WSL path hint | TC-5008 |
+| UX-5009 | Must | The user opens DmuxAI settings | Settings show runtime (`linux` or `wsl`), auto-start, auto-register MCP, and an Open dashboard action | Windows native is shown as unsupported and cannot be selected | TC-5009 |
+| BR-5010 | Must | Cursor chat calls MCP `run` | The call uses the shipped MCP server and does not send plan approval unless the human already passed those CLI flags through a human-controlled path. The sidebar never asks MCP to approve | `board_decide` remains absent from `tools/list` | TC-5007, TC-5010 |
+| NFR-5011 | Must | Any sidebar HTTP write | The extension host sends `X-Dmuxai-Client: 1` and the discovery token when `token_required` is true. The webview does not call the dashboard origin directly | A missing token when required is an attach error | TC-5011 |
+| NFR-5012 | Must | This change | Core runner, conversation, and MCP tool lists stay unchanged | Rollback is removing `editors/vscode` and the Cursor MCP docs | TC-5012 |
+
+## 5. Acceptance scenarios and test design
+
+| Test ID | Requirement IDs | Type | Setup / Given | Action / When | Oracle / Then | Automated location or command |
+| --- | --- | --- | --- | --- | --- | --- |
+| TC-5000 | FR-5000 | unit | Extension manifest and sidebar HTML | Read package contributions and panel markup | View id `dmuxai.chat`, composer, agent and model pickers, Send exist | `node --test editors/vscode/test` `tc_5000_manifest_and_sidebar_markup` |
+| TC-5001 | FR-5001 | unit | Fake discovery file and ping server for the workspace | Attach | Uses the discovered `base_url`; start is not called | `tc_5001_attaches_to_live_dashboard` |
+| TC-5002 | FR-5002 | unit | No discovery file; start stub becomes healthy | Attach | Start is called once; attach succeeds after ping | `tc_5002_starts_dashboard_when_missing` |
+| TC-5003 | FR-5003 | unit | Mock dashboard with a session transcript | Render state, send a prompt, apply a later snapshot | Transcript text appears; prompt body is posted; empty send posts nothing | `tc_5003_prompt_and_transcript` |
+| TC-5004 | FR-5004 | unit | Mock dashboard | select_agent, select_model, cancel, new_conversation, then a 409 | Commands are posted; 409 message is returned | `tc_5004_session_commands_and_busy` |
+| TC-5005 | FR-5005 | unit | Session `awaiting_approval` with plan id and revision | Approve, empty edit, reject | Approve and reject post `plan_decision`; empty edit is refused | `tc_5005_plan_decision_from_sidebar` |
+| TC-5006 | INT-5006 | unit | Temp workspace, existing other MCP server, and a broken JSON file | Register Cursor MCP | `dmuxai` entry is written; other server kept; broken JSON unchanged | `tc_5006_cursor_mcp_config_merge` |
+| TC-5007 | INT-5007, BR-5010 | integration | Built `dmuxai` binary | Spawn `dmuxai mcp`, initialize, list tools, call `status` | Protocol succeeds; required tools exist; `board_decide` is absent; status JSON returns | `cargo test --test editor_cursor tc_5007_mcp_stdio_handshake_for_cursor` |
+| TC-5008 | FR-5008 | unit | `win32` and `linux` platform fixtures, Windows-drive workspace path | Resolve runtime command | Linux uses `dmuxai`; Windows uses `wsl.exe`; `/mnt/c/...` workspace is refused | `tc_5008_windows_defaults_to_wsl` |
+| TC-5009 | UX-5009 | unit | Settings model | Read defaults and Windows native option | Default runtime is `wsl` on Windows and `linux` elsewhere; native Windows is unsupported | `tc_5009_settings_defaults` |
+| TC-5010 | BR-5010 | unit | MCP config writer and tools list fixture | Inspect generated Cursor config and shipped tool names | Config starts `mcp` only; no approve helper tool is invented | `tc_5010_mcp_config_does_not_add_approve_tool` |
+| TC-5011 | NFR-5011 | unit | Token-required discovery | Build request headers | `X-Dmuxai-Client: 1` and bearer token are set; webview markup has no dashboard origin fetch | `tc_5011_host_sends_client_and_token` |
+| TC-5012 | NFR-5012 | unit | `src/mcp_server.rs` tool list | Compare to the documented shipped names | No new tool name is introduced by this change | `tc_5012_mcp_tool_list_unchanged` |
+| TC-5013 | FR-5001, FR-5003 | manual | Cursor with the extension and a live dashboard | Send from the sidebar, then open the web Chat | Both show the same conversation. Manual: this VM has no Cursor GUI and WSL needs a reboot | manual Cursor smoke |
+
+## 6. Data, integration, and safety contracts
+
+| Area | Contract / change | Compatibility and rollback | Evidence |
+| --- | --- | --- | --- |
+| Persistence | No schema change | Remove the extension | TC-5012 |
+| Provider protocol | Unchanged | Unchanged | TC-5012 |
+| Security / permissions | Sidebar human clicks may `plan_decision`. MCP and Cursor chat cannot approve. Tokens stay in the extension host | Do not weaken dashboard auth | TC-5005, TC-5010, TC-5011 |
+| Platform | Linux native; Windows only through WSL | Refuse native Windows | TC-5008 |
+
+## 7. Implementation plan
+
+See [PLAN-cursor-sidebar-mcp.md](../plans/PLAN-cursor-sidebar-mcp.md) and
+[TASKS-cursor-sidebar-mcp.md](../tasks/TASKS-cursor-sidebar-mcp.md).
+
+| Order | Change | Files / modules | Requirement IDs | Verification |
+| --- | --- | --- | --- | --- |
+| 1 | Spec, plan, tasks | `docs/specs`, `docs/plans`, `docs/tasks` | all | `python3 scripts/check-spec.py docs/specs/SPEC-cursor-sidebar-mcp.md` |
+| 2 | Extension runtime, session, MCP config, sidebar | `editors/vscode` | FR-5000..UX-5009, NFR-5011 | `node --test editors/vscode/test` |
+| 3 | Cursor MCP handshake against the real binary | `tests/editor_cursor.rs` | INT-5007, BR-5010, NFR-5012 | `cargo test --test editor_cursor` |
+| 4 | Docs | README, `docs/API.md`, CHANGELOG | INT-5006 | spec gate |
+
+## 8. Review and test exit criteria
+
+- [ ] All Must requirements map to passing evidence.
+- [ ] The diff has been reviewed against scope and non-goals.
+- [ ] Required Rust checks pass: format, all targets test, and clippy.
+- [ ] External-provider smoke tests are marked run, skipped, or blocked with a
+  reason; skipped is never reported as passing.
+- [ ] `../reviews/REVIEW-cursor-sidebar-mcp.md` records commands, result, residual risk, and rollback
+  notes.

@@ -1,0 +1,21 @@
+# TASKS: Cursor sidebar chat and MCP bridge
+
+Spec: [SPEC-cursor-sidebar-mcp.md](../specs/SPEC-cursor-sidebar-mcp.md)
+Plan: [PLAN-cursor-sidebar-mcp.md](../plans/PLAN-cursor-sidebar-mcp.md)
+
+## Part A (Code)
+
+| Done | Task | Requirement IDs | Test command |
+| --- | --- | --- | --- |
+| [x] | Extension manifest, sidebar markup, settings defaults | FR-5000, UX-5009 | `node --test editors/vscode/test` |
+| [x] | Attach to a live dashboard or start `--web` | FR-5001, FR-5002 | `node --test editors/vscode/test` |
+| [x] | Prompt, transcript, pickers, cancel, new conversation | FR-5003, FR-5004 | `node --test editors/vscode/test` |
+| [x] | Human plan decision buttons | FR-5005 | `node --test editors/vscode/test` |
+| [x] | Cursor `.cursor/mcp.json` merge and WSL runtime | INT-5006, FR-5008, BR-5010, NFR-5011 | `node --test editors/vscode/test` |
+| [ ] | Real `dmuxai mcp` handshake for Cursor | INT-5007, NFR-5012 | `cargo test --test editor_cursor` |
+
+## Part B (Docs)
+
+| Done | Task | Requirement IDs | Test command |
+| --- | --- | --- | --- |
+| [x] | README, API MCP Cursor note, CHANGELOG, review | INT-5006 | `python3 scripts/check-spec.py docs/specs/SPEC-cursor-sidebar-mcp.md` |

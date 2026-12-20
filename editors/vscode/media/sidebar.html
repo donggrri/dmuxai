@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src {{cspSource}} 'unsafe-inline'; script-src {{cspSource}};" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <link rel="stylesheet" href="{{styleUri}}" />
+  <title>DmuxAI</title>
+</head>
+<body>
+  <header class="top">
+    <div class="brand">DmuxAI</div>
+    <div class="status" id="status">Connecting</div>
+  </header>
+  <div class="notice" id="notice" hidden></div>
+  <ol class="transcript" id="transcript"></ol>
+  <section class="plan" id="plan" hidden>
+    <div class="plan-title">Plan waiting for your approval</div>
+    <textarea id="planFeedback" rows="2" placeholder="Edit feedback"></textarea>
+    <div class="plan-actions">
+      <button type="button" id="approve">Approve</button>
+      <button type="button" id="edit">Edit</button>
+      <button type="button" id="reject">Reject</button>
+    </div>
+  </section>
+  <footer class="composer">
+    <div class="pickers">
+      <label>Agent
+        <select id="agent"></select>
+      </label>
+      <label>Model
+        <select id="model"></select>
+      </label>
+    </div>
+    <textarea id="input" rows="3" placeholder="Message the selected agent"></textarea>
+    <div class="actions">
+      <button type="button" id="newChat">New</button>
+      <button type="button" id="cancel">Cancel</button>
+      <button type="button" id="send" class="primary">Send</button>
+    </div>
+  </footer>
+  <script src="{{scriptUri}}"></script>
+</body>
+</html>

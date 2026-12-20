@@ -1,0 +1,200 @@
+//! Cursor sidebar and MCP bridge. SPEC-cursor-sidebar-mcp.
+
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+fn run_node_case(pattern: &str) {
+    let output = Command::new("node")
+        .current_dir(repo_root())
+        .args([
+            "--test",
+            "--test-name-pattern",
+            pattern,
+            "editors/vscode/test/cursor-sidebar.test.js",
+        ])
+        .output()
+        .expect("node must be available to run the editor extension tests");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "node test {pattern} failed\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+}
+
+// TC-5000 / FR-5000
+#[test]
+fn tc_5000_manifest_and_sidebar_markup() {
+    run_node_case("tc_5000_manifest_and_sidebar_markup");
+}
+
+// TC-5001 / FR-5001
+#[test]
+fn tc_5001_attaches_to_live_dashboard() {
+    run_node_case("tc_5001_attaches_to_live_dashboard");
+}
+
+// TC-5002 / FR-5002
+#[test]
+fn tc_5002_starts_dashboard_when_missing() {
+    run_node_case("tc_5002_starts_dashboard_when_missing");
+}
+
+// TC-5003 / FR-5003
+#[test]
+fn tc_5003_prompt_and_transcript() {
+    run_node_case("tc_5003_prompt_and_transcript");
+}
+
+// TC-5004 / FR-5004
+#[test]
+fn tc_5004_session_commands_and_busy() {
+    run_node_case("tc_5004_session_commands_and_busy");
+}
+
+// TC-5005 / FR-5005
+#[test]
+fn tc_5005_plan_decision_from_sidebar() {
+    run_node_case("tc_5005_plan_decision_from_sidebar");
+}
+
+// TC-5006 / INT-5006
+#[test]
+fn tc_5006_cursor_mcp_config_merge() {
+    run_node_case("tc_5006_cursor_mcp_config_merge");
+}
+
+// TC-5008 / FR-5008
+#[test]
+fn tc_5008_windows_defaults_to_wsl() {
+    run_node_case("tc_5008_windows_defaults_to_wsl");
+}
+
+// TC-5009 / UX-5009
+#[test]
+fn tc_5009_settings_defaults() {
+    run_node_case("tc_5009_settings_defaults");
+}
+
+// TC-5010 / BR-5010
+#[test]
+fn tc_5010_mcp_config_does_not_add_approve_tool() {
+    run_node_case("tc_5010_mcp_config_does_not_add_approve_tool");
+}
+
+// TC-5011 / NFR-5011
+#[test]
+fn tc_5011_host_sends_client_and_token() {
+    run_node_case("tc_5011_host_sends_client_and_token");
+}
+
+// TC-5012 / NFR-5012
+#[test]
+fn tc_5012_mcp_tool_list_unchanged() {
+    run_node_case("tc_5012_mcp_tool_list_unchanged");
+}
+
+fn read_line(receiver: &mpsc::Receiver<String>) -> String {
+    receiver
+        .recv_timeout(Duration::from_secs(20))
+        .unwrap_or_else(|error| panic!("timed out waiting for an MCP response: {error}"))
+}
+
+fn mcp_exchange(cwd: &Path, requests: &[Value]) -> Vec<Value> {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_dmuxai"));
+    command
+        .arg("mcp")
+        .current_dir(cwd)
+        .env("DMUXAI_STATE_DIR", cwd.join("state"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().expect("spawn dmuxai mcp");
+    let mut stdin = child.stdin.take().expect("stdin");
+    let stdout = child.stdout.take().expect("stdout");
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        let reader = BufReader::new(stdout);
+        for line in reader.lines().map_while(Result::ok) {
+            if sender.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    for request in requests {
+        writeln!(stdin, "{}", serde_json::to_string(request).unwrap()).unwrap();
+        stdin.flush().unwrap();
+    }
+    drop(stdin);
+    let mut responses = Vec::new();
+    for request in requests {
+        if request.get("id").is_none() {
+            continue;
+        }
+        let line = read_line(&receiver);
+        responses.push(serde_json::from_str(&line).expect("mcp json"));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    responses
+}
+
+// TC-5007 / INT-5007 / BR-5010: Cursor starts `dmuxai mcp` over stdio.
+#[test]
+fn tc_5007_mcp_stdio_handshake_for_cursor() {
+    let workspace = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(workspace.path().join("state")).unwrap();
+    let responses = mcp_exchange(
+        workspace.path(),
+        &[
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"cursor","version":"1"}}}),
+            json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"status","arguments":{}}}),
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"nope","arguments":{}}}),
+        ],
+    );
+    assert_eq!(responses.len(), 4);
+    assert_eq!(responses[0]["result"]["serverInfo"]["name"], "dmuxai");
+    let names: Vec<&str> = responses[1]["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    for required in ["status", "run", "todo_list", "events_since"] {
+        assert!(names.contains(&required), "missing tool {required}");
+    }
+    assert!(!names.contains(&"board_decide"));
+    let status = &responses[2]["result"];
+    assert_ne!(status["isError"], true, "status failed: {status}");
+    let ok = status["structuredContent"]["ok"]
+        .as_bool()
+        .or_else(|| {
+            status["content"][0]["text"]
+                .as_str()
+                .and_then(|text| serde_json::from_str::<Value>(text).ok())
+                .and_then(|value| value["ok"].as_bool())
+        });
+    assert_eq!(ok, Some(true), "status JSON: {status}");
+    assert_eq!(responses[3]["error"]["code"], -32602);
+
+    // The Cursor project config written by the extension starts this same server.
+    run_node_case("tc_5006_cursor_mcp_config_merge");
+}
+
+// TC-5013 / FR-5001 / FR-5003: live Cursor sidebar shares the web chat session.
+#[test]
+#[ignore = "needs Cursor GUI and a live dmuxai --web dashboard"]
+fn tc_5013_cursor_sidebar_shares_web_chat() {
+    panic!("manual Cursor smoke: send from the sidebar, then confirm the web Chat shows the same conversation");
+}

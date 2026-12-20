@@ -507,6 +507,19 @@ new/load conversation and share. Agents can drive the same actions through
 
 Full reference: [docs/API.md](docs/API.md) — CLI, HTTP, MCP, events and `[notify]`.
 
+## Cursor and VS Code sidebar
+
+The editor extension in [`editors/vscode`](editors/vscode) opens a DmuxAI chat
+view in Cursor first, and the same package loads in VS Code. It attaches to the
+live `dmuxai --web` session, so the sidebar and the web Chat show the same
+conversation. Cursor's own chat talks to DmuxAI through the shipped
+`dmuxai mcp` server. **DmuxAI: Register Cursor MCP** writes `.cursor/mcp.json`.
+No new MCP tools are added. Plan approval stays a human click in the sidebar or
+the dashboard.
+
+On Windows the runtime is WSL. Open the project from the WSL filesystem.
+Native Windows is unsupported.
+
 ## Attach any agent CLI
 
 Built-in runners are Cursor (id `cursor-agent`; legacy `cursor` is still accepted on input), AGY and Codex. **Any other headless

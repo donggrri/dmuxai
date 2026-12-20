@@ -1,0 +1,93 @@
+{
+  "name": "dmuxai",
+  "displayName": "DmuxAI",
+  "description": "Cursor and VS Code chat sidebar for a live DmuxAI dashboard session.",
+  "version": "0.1.0",
+  "publisher": "dmuxai",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [
+    "onView:dmuxai.chat",
+    "onCommand:dmuxai.registerCursorMcp",
+    "onCommand:dmuxai.openDashboard",
+    "onCommand:dmuxai.openSettings"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "dmuxai",
+          "title": "DmuxAI",
+          "icon": "media/icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "dmuxai": [
+        {
+          "type": "webview",
+          "id": "dmuxai.chat",
+          "name": "Chat"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "dmuxai.registerCursorMcp",
+        "title": "DmuxAI: Register Cursor MCP"
+      },
+      {
+        "command": "dmuxai.openDashboard",
+        "title": "DmuxAI: Open dashboard"
+      },
+      {
+        "command": "dmuxai.openSettings",
+        "title": "DmuxAI: Open settings"
+      },
+      {
+        "command": "dmuxai.refresh",
+        "title": "DmuxAI: Refresh chat"
+      }
+    ],
+    "configuration": {
+      "title": "DmuxAI",
+      "properties": {
+        "dmuxai.runtime": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "linux",
+            "wsl"
+          ],
+          "default": "auto",
+          "description": "Where DmuxAI runs. Windows uses WSL. Native Windows is unsupported."
+        },
+        "dmuxai.autoStart": {
+          "type": "boolean",
+          "default": true,
+          "description": "Start dmuxai --web when no live dashboard is reachable."
+        },
+        "dmuxai.autoRegisterMcp": {
+          "type": "boolean",
+          "default": true,
+          "description": "Write the Cursor project MCP entry for dmuxai mcp on activation."
+        },
+        "dmuxai.wslDistro": {
+          "type": "string",
+          "default": "Ubuntu",
+          "description": "WSL distribution used on Windows."
+        },
+        "dmuxai.binary": {
+          "type": "string",
+          "default": "dmuxai",
+          "description": "DmuxAI executable name or path inside the Linux/WSL runtime."
+        }
+      }
+    }
+  }
+}
