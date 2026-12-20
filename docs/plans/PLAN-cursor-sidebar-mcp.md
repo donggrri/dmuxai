@@ -1,6 +1,6 @@
 # PLAN: Cursor sidebar chat and MCP bridge
 
-Status: in progress
+Status: implemented, pending Cursor GUI smoke
 Spec: [SPEC-cursor-sidebar-mcp.md](../specs/SPEC-cursor-sidebar-mcp.md)
 Approved: owner request 2026-12-20, Cursor first.
 

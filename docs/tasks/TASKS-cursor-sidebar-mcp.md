@@ -12,7 +12,7 @@ Plan: [PLAN-cursor-sidebar-mcp.md](../plans/PLAN-cursor-sidebar-mcp.md)
 | [x] | Prompt, transcript, pickers, cancel, new conversation | FR-5003, FR-5004 | `node --test editors/vscode/test` |
 | [x] | Human plan decision buttons | FR-5005 | `node --test editors/vscode/test` |
 | [x] | Cursor `.cursor/mcp.json` merge and WSL runtime | INT-5006, FR-5008, BR-5010, NFR-5011 | `node --test editors/vscode/test` |
-| [ ] | Real `dmuxai mcp` handshake for Cursor | INT-5007, NFR-5012 | `cargo test --test editor_cursor` |
+| [x] | Real `dmuxai mcp` handshake for Cursor | INT-5007, NFR-5012 | `cargo test --test editor_cursor` |
 
 ## Part B (Docs)
 

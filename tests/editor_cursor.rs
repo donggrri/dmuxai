@@ -6,7 +6,7 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -201,5 +201,7 @@ fn tc_5007_mcp_stdio_handshake_for_cursor() {
 #[test]
 #[ignore = "needs Cursor GUI and a live dmuxai --web dashboard"]
 fn tc_5013_cursor_sidebar_shares_web_chat() {
-    panic!("manual Cursor smoke: send from the sidebar, then confirm the web Chat shows the same conversation");
+    panic!(
+        "manual Cursor smoke: send from the sidebar, then confirm the web Chat shows the same conversation"
+    );
 }
