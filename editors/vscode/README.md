@@ -20,18 +20,23 @@ The extension resolves the `dmuxai` binary automatically (Linux/WSL only):
 The chat view attaches to an existing dashboard when `.dmuxai/web.json` or the
 user-level `web.json` is live. Otherwise it starts `dmuxai --web`.
 
-DmuxAI contributes two views that share one `dmuxai --web` session:
+DmuxAI contributes one sidebar view, `dmuxai.chat`, with a unified two-column
+UI that shares one `dmuxai --web` session:
 
-- **Worktrees** (`dmuxai.worktrees`) stays in the primary DmuxAI sidebar. It
-  lists `Worktrees (N)` with `+ New`, collapsible groups, and status badges.
-  Inactive worktrees whose folders are gone (`available: false`) are hidden.
-- **Chat** (`dmuxai.chat`) shows the current worktree name, connection status,
-  `awaiting_approval` / `running` badges, **Dashboard ↗**, the transcript, and
-  the composer. Drag **Chat** to the Secondary Sidebar to keep Worktrees on the
-  left and Chat on the right.
+- **Left rail:** `Worktrees (N)` with `+ New`, collapsible groups, and status
+  badges. Inactive worktrees whose folders are gone (`available: false`) are
+  hidden.
+- **Right chat column:** current worktree name, connection status,
+  `awaiting_approval` / `running` badges, **Dashboard ↗**, a rail toggle, the
+  transcript, and the composer.
 
-Use **DmuxAI: Open Worktrees** and **DmuxAI: Open Chat** to focus each view.
-Clicking a worktree, conversation, or **+ New** in Worktrees updates Chat.
+At 480px and wider the rail and chat sit side by side. Below 480px, chat stays
+full height and the rail opens as a drawer from the top-left toggle. The drawer
+closes on the toggle, backdrop, Escape, or after selecting a conversation.
+
+Use **DmuxAI: Open Chat** to focus the sidebar view. Use **DmuxAI: Open Panel**
+to open the same unified UI in an editor tab; running it again reveals the
+existing panel.
 
 A one-line graph bar appears above the transcript when the active conversation
 has a graph; **상세 ↗** opens the same dashboard. Action errors such as

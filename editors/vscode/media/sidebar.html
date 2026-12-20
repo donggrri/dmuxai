@@ -5,57 +5,72 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src {{cspSource}} 'unsafe-inline'; script-src {{cspSource}};" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <link rel="stylesheet" href="{{styleUri}}" />
-  <title>DmuxAI Chat</title>
+  <title>DmuxAI</title>
 </head>
-<body class="chat-view">
-  <header class="top">
-    <div class="brand-row">
-      <div class="brand">DmuxAI</div>
-      <div class="worktree-current" id="currentWorktree"></div>
-      <div class="status" id="status">Connecting</div>
-    </div>
-    <div class="header-actions">
-      <span class="badge badge-awaiting" id="badgeAwaiting" hidden></span>
-      <span class="badge badge-running" id="badgeRunning" hidden></span>
-      <button type="button" id="openDashboard">Dashboard ↗</button>
-    </div>
-  </header>
-  <div class="notice" id="notice" hidden>
-    <span id="noticeText"></span>
-    <button type="button" id="dismissError" class="notice-dismiss" aria-label="Dismiss error">×</button>
+<body class="unified-view">
+  <div class="shell" id="shell">
+    <aside class="rail" id="rail">
+      <header class="worktrees-head">
+        <span id="worktreesTitle">Worktrees (0)</span>
+        <button type="button" id="worktreesNew">+ New</button>
+      </header>
+      <div class="worktrees" id="worktreesList"></div>
+    </aside>
+    <div class="rail-backdrop" id="railBackdrop" hidden></div>
+    <section class="chat-column" id="chatColumn">
+      <header class="top">
+        <div class="brand-row">
+          <button type="button" id="railToggle" class="rail-toggle" aria-label="Toggle worktrees">Worktrees</button>
+          <span class="badge badge-awaiting rail-toggle-badge" id="railBadgeAwaiting" hidden></span>
+          <span class="badge badge-running rail-toggle-badge" id="railBadgeRunning" hidden></span>
+          <div class="brand">DmuxAI</div>
+          <div class="worktree-current" id="currentWorktree"></div>
+          <div class="status" id="status">Connecting</div>
+        </div>
+        <div class="header-actions">
+          <span class="badge badge-awaiting" id="badgeAwaiting" hidden></span>
+          <span class="badge badge-running" id="badgeRunning" hidden></span>
+          <button type="button" id="openDashboard">Dashboard ↗</button>
+        </div>
+      </header>
+      <div class="notice" id="notice" hidden>
+        <span id="noticeText"></span>
+        <button type="button" id="dismissError" class="notice-dismiss" aria-label="Dismiss error">×</button>
+      </div>
+      <div class="graph-bar" id="graphBar" hidden>
+        <span class="graph-label">Graph</span>
+        <span class="graph-phase" id="graphPhase"></span>
+        <span class="graph-summary" id="graphSummary"></span>
+        <button type="button" id="graphDetails">상세 ↗</button>
+      </div>
+      <ol class="transcript" id="transcript"></ol>
+      <section class="plan" id="plan" hidden>
+        <div class="plan-title">Plan waiting for your approval</div>
+        <textarea id="planFeedback" rows="2" placeholder="Edit feedback"></textarea>
+        <div class="plan-actions">
+          <button type="button" id="approve">Approve</button>
+          <button type="button" id="edit">Edit</button>
+          <button type="button" id="reject">Reject</button>
+        </div>
+      </section>
+      <footer class="composer">
+        <div class="pickers">
+          <label>Agent
+            <select id="agent"></select>
+          </label>
+          <label>Model
+            <select id="model"></select>
+          </label>
+        </div>
+        <textarea id="input" rows="3" placeholder="Message the selected agent"></textarea>
+        <div class="actions">
+          <button type="button" id="newChat">New</button>
+          <button type="button" id="cancel">Cancel</button>
+          <button type="button" id="send" class="primary">Send</button>
+        </div>
+      </footer>
+    </section>
   </div>
-  <div class="graph-bar" id="graphBar" hidden>
-    <span class="graph-label">Graph</span>
-    <span class="graph-phase" id="graphPhase"></span>
-    <span class="graph-summary" id="graphSummary"></span>
-    <button type="button" id="graphDetails">상세 ↗</button>
-  </div>
-  <ol class="transcript" id="transcript"></ol>
-  <section class="plan" id="plan" hidden>
-    <div class="plan-title">Plan waiting for your approval</div>
-    <textarea id="planFeedback" rows="2" placeholder="Edit feedback"></textarea>
-    <div class="plan-actions">
-      <button type="button" id="approve">Approve</button>
-      <button type="button" id="edit">Edit</button>
-      <button type="button" id="reject">Reject</button>
-    </div>
-  </section>
-  <footer class="composer">
-    <div class="pickers">
-      <label>Agent
-        <select id="agent"></select>
-      </label>
-      <label>Model
-        <select id="model"></select>
-      </label>
-    </div>
-    <textarea id="input" rows="3" placeholder="Message the selected agent"></textarea>
-    <div class="actions">
-      <button type="button" id="newChat">New</button>
-      <button type="button" id="cancel">Cancel</button>
-      <button type="button" id="send" class="primary">Send</button>
-    </div>
-  </footer>
   <script src="{{scriptUri}}"></script>
 </body>
 </html>

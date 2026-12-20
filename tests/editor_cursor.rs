@@ -236,10 +236,10 @@ fn tc_5018_action_error_persists_across_poll() {
     run_node_case("tc_5018_action_error_persists_across_poll");
 }
 
-// TC-5019 / UX-5019 / FR-5000: split Worktrees and Chat views share one session.
+// TC-5019 / UX-5019 / FR-5000: unified Worktrees rail and Chat column share one session.
 #[test]
-fn tc_5019_split_worktrees_and_chat_views() {
-    run_node_case("tc_5019_split_worktrees_and_chat_views");
+fn tc_5019_unified_worktrees_and_chat_layout() {
+    run_node_case("tc_5019_unified_worktrees_and_chat_layout");
 }
 
 // TC-5020 / UX-5020: dismissed or empty error banner is fully hidden.
@@ -258,4 +258,22 @@ fn tc_5021_hide_unavailable_worktrees() {
 #[test]
 fn tc_5022_compact_narrow_sidebar_layout() {
     run_node_case("tc_5022_compact_narrow_sidebar_layout");
+}
+
+// TC-5023 / UX-5023: wide two-column layout.
+#[test]
+fn tc_5023_wide_two_column_layout() {
+    run_node_case("tc_5023_wide_two_column_layout");
+}
+
+// TC-5024 / UX-5024: narrow worktree drawer.
+#[test]
+fn tc_5024_narrow_worktree_drawer() {
+    run_node_case("tc_5024_narrow_worktree_drawer");
+}
+
+// TC-5025 / UX-5025: editor tab panel reuses the unified UI.
+#[test]
+fn tc_5025_open_editor_panel() {
+    run_node_case("tc_5025_open_editor_panel");
 }

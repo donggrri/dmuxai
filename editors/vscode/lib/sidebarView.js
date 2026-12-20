@@ -3,6 +3,20 @@
 // UX-5015..UX-5018: pure sidebar view helpers. No vscode dependency.
 
 const ACTION_ERROR_TIMEOUT_MS = 9000;
+const RAIL_BREAKPOINT_PX = 480;
+const RAIL_WIDTH_PX = 240;
+
+function layoutForWidth(width) {
+  const value = Number(width) || 0;
+  const wide = value >= RAIL_BREAKPOINT_PX;
+  return {
+    width: value,
+    mode: wide ? 'wide' : 'narrow',
+    railDefaultOpen: wide,
+    railWidthPx: RAIL_WIDTH_PX,
+    breakpointPx: RAIL_BREAKPOINT_PX,
+  };
+}
 
 function sessionOf(snapshot) {
   return (snapshot && snapshot.session) || null;
@@ -459,6 +473,9 @@ function worktreesViewModel(snapshot, extras) {
 
 module.exports = {
   ACTION_ERROR_TIMEOUT_MS,
+  RAIL_BREAKPOINT_PX,
+  RAIL_WIDTH_PX,
+  layoutForWidth,
   snapshotAwaitsApproval,
   worktreeGroups,
   visibleWorktreeGroups,

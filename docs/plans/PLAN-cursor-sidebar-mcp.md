@@ -26,6 +26,9 @@ extension that is only a client.
 10. Follow-up: split `dmuxai.worktrees` and `dmuxai.chat`, share one session
     controller, hide inactive missing worktrees, fully hide the error banner,
     and keep compact one-line headers on a narrow sidebar.
+11. Follow-up: replace the stacked views with one unified two-column webview,
+    a 480px rail/drawer breakpoint, and `DmuxAI: Open Panel` for a wide editor
+    tab that reuses the same session.
 
 ## Risks
 

@@ -84,6 +84,22 @@ CI on `a8f7c83` failed `tc_4563_doc_example` and `tc_1803_tc_links_have_tests_or
 | `python3 scripts/check-tc-links.py` | 1718 defined, 0 orphan, 0 undefined-test, 0 stale |
 | `cargo fmt --check` | exit 0 |
 
+## Follow-up: unified two-column layout and editor panel
+
+- UX-5019: one `dmuxai.chat` view contains the worktrees rail and chat column. Covered by `tc_5019_unified_worktrees_and_chat_layout`.
+- UX-5023: width 480px and above shows the rail and chat side by side with a collapse toggle. Covered by `tc_5023_wide_two_column_layout`.
+- UX-5024: below 480px chat stays full height and the rail opens as a drawer. Covered by `tc_5024_narrow_worktree_drawer`.
+- UX-5025: `DmuxAI: Open Panel` opens or reveals the same unified UI in an editor tab. Covered by `tc_5025_open_editor_panel`.
+- Non-goals held: no new MCP tools, no `.cursor/mcp.json` commit, Linux/WSL rules remain.
+
+| Command | Result |
+| --- | --- |
+| `node --test editors/vscode/test/cursor-sidebar.test.js` | 38 passed, 0 failed |
+| `cargo test --locked --test editor_cursor` | 25 passed, 0 failed, 1 ignored |
+| `python3 scripts/check-spec.py --all` | 148 specs, 148 pass |
+| `python3 scripts/check-tc-links.py` | 1721 defined, 0 orphan, 0 undefined-test, 0 stale |
+| `cargo fmt --check` | exit 0 |
+
 ## Residual risk
 
 - TC-5013 is ignored: this environment has no Cursor GUI, and WSL still needs a reboot before a local Windows Cursor session can start DmuxAI.

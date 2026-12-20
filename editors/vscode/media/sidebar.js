@@ -2,7 +2,12 @@
 
 (function () {
   const vscode = acquireVsCodeApi();
+  const RAIL_BREAKPOINT_PX = 480;
   const ui = {
+    shell: document.getElementById('shell'),
+    rail: document.getElementById('rail'),
+    railBackdrop: document.getElementById('railBackdrop'),
+    railToggle: document.getElementById('railToggle'),
     status: document.getElementById('status'),
     currentWorktree: document.getElementById('currentWorktree'),
     notice: document.getElementById('notice'),
@@ -15,13 +20,55 @@
     input: document.getElementById('input'),
     badgeAwaiting: document.getElementById('badgeAwaiting'),
     badgeRunning: document.getElementById('badgeRunning'),
+    railBadgeAwaiting: document.getElementById('railBadgeAwaiting'),
+    railBadgeRunning: document.getElementById('railBadgeRunning'),
     graphBar: document.getElementById('graphBar'),
     graphPhase: document.getElementById('graphPhase'),
     graphSummary: document.getElementById('graphSummary'),
+    worktreesTitle: document.getElementById('worktreesTitle'),
+    worktreesList: document.getElementById('worktreesList'),
   };
+  const collapsed = {};
+  let railOpen = null;
 
   function post(message) {
     vscode.postMessage(message);
+  }
+
+  function isNarrow() {
+    return window.innerWidth < RAIL_BREAKPOINT_PX;
+  }
+
+  function setHidden(element, hidden) {
+    if (!element) {
+      return;
+    }
+    element.hidden = hidden;
+    if (hidden) {
+      element.setAttribute('hidden', '');
+    } else {
+      element.removeAttribute('hidden');
+    }
+  }
+
+  function applyRail() {
+    const narrow = isNarrow();
+    if (railOpen === null) {
+      railOpen = !narrow;
+    }
+    ui.shell.classList.toggle('layout-narrow', narrow);
+    ui.shell.classList.toggle('layout-wide', !narrow);
+    ui.shell.classList.toggle('rail-open', railOpen);
+    ui.shell.classList.toggle('rail-closed', !railOpen);
+    setHidden(ui.railBackdrop, !(narrow && railOpen));
+    ui.railToggle.setAttribute('aria-expanded', railOpen ? 'true' : 'false');
+  }
+
+  function closeRailIfNarrow() {
+    if (isNarrow()) {
+      railOpen = false;
+      applyRail();
+    }
   }
 
   function fillSelect(select, items, value) {
@@ -39,14 +86,121 @@
 
   function setBanner(error) {
     const text = error || '';
-    ui.notice.hidden = !text;
     ui.noticeText.textContent = text;
     ui.notice.className = 'notice' + (text ? ' error' : '');
-    if (!text) {
-      ui.notice.setAttribute('hidden', '');
-    } else {
-      ui.notice.removeAttribute('hidden');
+    setHidden(ui.notice, !text);
+  }
+
+  function isCollapsed(group) {
+    if (Object.prototype.hasOwnProperty.call(collapsed, group.path)) {
+      return collapsed[group.path];
     }
+    return !group.defaultExpanded;
+  }
+
+  function renderWorktrees(worktrees) {
+    const model = worktrees || { title: 'Worktrees (0)', groups: [] };
+    ui.worktreesTitle.textContent = model.title || 'Worktrees (0)';
+    ui.worktreesList.innerHTML = '';
+    (model.groups || []).forEach(function (group) {
+      const wrap = document.createElement('div');
+      wrap.className = 'worktree' + (group.missing ? ' worktree-missing' : '');
+      const head = document.createElement('div');
+      head.className = 'worktree-head';
+      const toggle = document.createElement('button');
+      toggle.type = 'button';
+      toggle.className = 'worktree-toggle';
+      const collapsedNow = isCollapsed(group);
+      toggle.textContent = collapsedNow ? '▶' : '▼';
+      toggle.addEventListener('click', function (event) {
+        event.stopPropagation();
+        collapsed[group.path] = !collapsedNow;
+        renderWorktrees(model);
+      });
+      const main = document.createElement('button');
+      main.type = 'button';
+      main.className = 'worktree-main';
+      main.disabled = Boolean(group.missing);
+      const name = document.createElement('span');
+      name.className = 'worktree-name';
+      name.textContent = group.name || group.path || 'Workspace';
+      const pathLabel = document.createElement('span');
+      pathLabel.className = 'worktree-path';
+      pathLabel.textContent = group.shortPath || group.path || '';
+      main.appendChild(name);
+      main.appendChild(pathLabel);
+      main.addEventListener('click', function () {
+        if (group.missing) {
+          return;
+        }
+        post({ type: 'switchWorktree', path: group.path, current: group.current, available: group.available });
+        closeRailIfNarrow();
+      });
+      const dot = document.createElement('span');
+      dot.className = 'status-dot ' + (group.statusDot || 'idle');
+      const badge = document.createElement('span');
+      badge.className = 'worktree-badge ' + String(group.badge || 'idle').split(' ')[0];
+      badge.textContent = group.badge || 'idle';
+      head.appendChild(toggle);
+      head.appendChild(dot);
+      head.appendChild(main);
+      head.appendChild(badge);
+      wrap.appendChild(head);
+      if (!collapsedNow && !group.missing) {
+        const list = document.createElement('ul');
+        list.className = 'conversation-list';
+        (group.conversations || []).forEach(function (conversation) {
+          const item = document.createElement('li');
+          const row = document.createElement('button');
+          row.type = 'button';
+          row.className = 'conversation-row';
+          const marker = document.createElement('span');
+          marker.textContent = conversation.marker || (conversation.active ? '●' : '○');
+          const title = document.createElement('span');
+          title.className = 'conversation-title';
+          title.textContent = conversation.title || conversation.id;
+          const status = document.createElement('span');
+          status.className = 'conversation-status';
+          status.textContent = conversation.status || 'idle';
+          row.appendChild(marker);
+          row.appendChild(title);
+          row.appendChild(status);
+          row.addEventListener('click', function () {
+            post({
+              type: 'switchConversation',
+              path: group.path,
+              current: group.current,
+              available: group.available,
+              id: conversation.id,
+            });
+            closeRailIfNarrow();
+          });
+          item.appendChild(row);
+          list.appendChild(item);
+        });
+        wrap.appendChild(list);
+        const add = document.createElement('button');
+        add.type = 'button';
+        add.className = 'worktree-new';
+        add.textContent = '+ New in this worktree';
+        add.addEventListener('click', function () {
+          post({
+            type: 'newInWorktree',
+            path: group.path,
+            current: group.current,
+            available: group.available,
+          });
+          closeRailIfNarrow();
+        });
+        wrap.appendChild(add);
+      }
+      ui.worktreesList.appendChild(wrap);
+    });
+  }
+
+  function setBadge(element, show, text) {
+    setHidden(element, !show);
+    element.textContent = show ? text : '';
   }
 
   function render(view) {
@@ -54,17 +208,13 @@
     ui.currentWorktree.textContent = view.currentWorktree || '';
     setBanner(view.error);
     const badges = view.badges || {};
-    ui.badgeAwaiting.hidden = !badges.showAwaiting;
-    ui.badgeAwaiting.textContent = badges.showAwaiting ? ('awaiting_approval ' + badges.awaitingLabel) : '';
-    ui.badgeRunning.hidden = !badges.showRunning;
-    ui.badgeRunning.textContent = badges.showRunning ? ('running ' + badges.runningLabel) : '';
+    setBadge(ui.badgeAwaiting, badges.showAwaiting, 'awaiting_approval ' + badges.awaitingLabel);
+    setBadge(ui.badgeRunning, badges.showRunning, 'running ' + badges.runningLabel);
+    setBadge(ui.railBadgeAwaiting, badges.showAwaiting, badges.awaitingLabel);
+    setBadge(ui.railBadgeRunning, badges.showRunning, badges.runningLabel);
+    renderWorktrees(view.worktrees);
     const graph = view.graphBar || { visible: false };
-    ui.graphBar.hidden = !graph.visible;
-    if (!graph.visible) {
-      ui.graphBar.setAttribute('hidden', '');
-    } else {
-      ui.graphBar.removeAttribute('hidden');
-    }
+    setHidden(ui.graphBar, !graph.visible);
     ui.graphPhase.textContent = graph.phase || '';
     ui.graphSummary.textContent = graph.progress || graph.summary || '';
     ui.transcript.innerHTML = '';
@@ -90,7 +240,32 @@
     }), selected && selected.model);
     ui.plan.hidden = !view.plan;
     ui.transcript.scrollTop = ui.transcript.scrollHeight;
+    applyRail();
   }
+
+  ui.railToggle.addEventListener('click', function () {
+    railOpen = !railOpen;
+    applyRail();
+  });
+  ui.railBackdrop.addEventListener('click', function () {
+    railOpen = false;
+    applyRail();
+  });
+  window.addEventListener('keydown', function (event) {
+    if (event.key === 'Escape' && isNarrow() && railOpen) {
+      railOpen = false;
+      applyRail();
+    }
+  });
+  window.addEventListener('resize', function () {
+    if (!isNarrow() && railOpen === false) {
+      railOpen = true;
+    }
+    if (isNarrow() && railOpen === null) {
+      railOpen = false;
+    }
+    applyRail();
+  });
 
   document.getElementById('send').addEventListener('click', function () {
     post({ type: 'send', text: ui.input.value });
@@ -112,6 +287,10 @@
   });
   document.getElementById('newChat').addEventListener('click', function () {
     post({ type: 'newConversation' });
+  });
+  document.getElementById('worktreesNew').addEventListener('click', function () {
+    post({ type: 'newConversation' });
+    closeRailIfNarrow();
   });
   document.getElementById('approve').addEventListener('click', function () {
     post({ type: 'planDecision', decision: 'approve' });
@@ -143,5 +322,6 @@
     }
   });
 
+  applyRail();
   post({ type: 'ready' });
 })();

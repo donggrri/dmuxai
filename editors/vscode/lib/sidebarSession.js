@@ -42,6 +42,20 @@ function sharedViews(options) {
       worktrees: worktreeBits.worktrees,
       conversationId: session && session.conversation_id,
     },
+    unified: {
+      status: (options && options.status) || '',
+      error: banner.hidden ? '' : banner.text,
+      bannerHidden: banner.hidden,
+      transcript: transcriptLines(snapshot),
+      agents: (session && session.agents) || [],
+      selectedAgent: session && session.selected_agent,
+      plan: planGate(snapshot),
+      currentWorktree: chatBits.currentWorktree,
+      badges: chatBits.badges,
+      graphBar: chatBits.graphBar,
+      worktrees: worktreeBits.worktrees,
+      conversationId: session && session.conversation_id,
+    },
   };
 }
 

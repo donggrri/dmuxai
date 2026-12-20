@@ -17,6 +17,7 @@ Plan: [PLAN-cursor-sidebar-mcp.md](../plans/PLAN-cursor-sidebar-mcp.md)
 | [x] | Real `dmuxai mcp` handshake for Cursor | INT-5007, NFR-5012 | `cargo test --test editor_cursor` |
 | [x] | Header badges, Dashboard button, worktree sections, mini graph bar, action-error persistence | UX-5015, UX-5016, UX-5017, UX-5018 | `node --test editors/vscode/test/cursor-sidebar.test.js` |
 | [x] | Split Worktrees and Chat views, hide missing worktrees, compact layout, hide empty error banner | UX-5019, UX-5020, UX-5021, UX-5022 | `node --test editors/vscode/test/cursor-sidebar.test.js` |
+| [x] | Unified two-column sidebar, responsive rail/drawer, editor-tab panel | UX-5019, UX-5023, UX-5024, UX-5025 | `node --test editors/vscode/test/cursor-sidebar.test.js` |
 
 ## Part B (Docs)
 

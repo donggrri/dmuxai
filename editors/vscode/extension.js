@@ -136,7 +136,7 @@ class ChatViewProvider {
   constructor(context) {
     this.context = context;
     this.chatView = null;
-    this.worktreesView = null;
+    this.panel = null;
     this.client = null;
     this.timer = null;
     this.snapshot = null;
@@ -161,37 +161,49 @@ class ChatViewProvider {
   }
 
   resolveChatView(webviewView) {
-    this.attachView(webviewView, 'chat');
-  }
-
-  resolveWorktreesView(webviewView) {
-    this.attachView(webviewView, 'worktrees');
-  }
-
-  attachView(webviewView, kind) {
-    if (kind === 'worktrees') {
-      this.worktreesView = webviewView;
-    } else {
-      this.chatView = webviewView;
-    }
-    const webview = webviewView.webview;
-    webview.options = {
-      enableScripts: true,
-      localResourceRoots: [vscode.Uri.joinPath(this.context.extensionUri, 'media')],
-    };
-    webview.html = this.html(webview, kind);
-    webview.onDidReceiveMessage((message) => this.onMessage(message));
+    this.chatView = webviewView;
+    this.bindWebview(webviewView.webview);
     webviewView.onDidDispose(() => {
-      if (kind === 'worktrees' && this.worktreesView === webviewView) {
-        this.worktreesView = null;
-      }
-      if (kind === 'chat' && this.chatView === webviewView) {
+      if (this.chatView === webviewView) {
         this.chatView = null;
       }
-      if (!this.chatView && !this.worktreesView) {
+      if (!this.chatView && !this.panel) {
         this.stopPoll();
       }
     });
+    this.ensureConnected();
+  }
+
+  openPanel() {
+    if (this.panel) {
+      this.panel.reveal(vscode.ViewColumn.Active);
+      this.render();
+      return;
+    }
+    const panel = vscode.window.createWebviewPanel(
+      'dmuxai.panel',
+      'DmuxAI',
+      vscode.ViewColumn.Active,
+      {
+        enableScripts: true,
+        retainContextWhenHidden: true,
+        localResourceRoots: [vscode.Uri.joinPath(this.context.extensionUri, 'media')],
+      }
+    );
+    this.panel = panel;
+    this.bindWebview(panel.webview);
+    panel.onDidDispose(() => {
+      if (this.panel === panel) {
+        this.panel = null;
+      }
+      if (!this.chatView && !this.panel) {
+        this.stopPoll();
+      }
+    });
+    this.ensureConnected();
+  }
+
+  ensureConnected() {
     if (!this.client) {
       this.connect();
     } else {
@@ -199,12 +211,19 @@ class ChatViewProvider {
     }
   }
 
-  html(webview, kind) {
+  bindWebview(webview) {
+    webview.options = {
+      enableScripts: true,
+      localResourceRoots: [vscode.Uri.joinPath(this.context.extensionUri, 'media')],
+    };
+    webview.html = this.html(webview);
+    webview.onDidReceiveMessage((message) => this.onMessage(message));
+  }
+
+  html(webview) {
     const styleUri = webview.asWebviewUri(vscode.Uri.joinPath(this.context.extensionUri, 'media', 'sidebar.css'));
-    const scriptName = kind === 'worktrees' ? 'worktrees.js' : 'sidebar.js';
-    const htmlName = kind === 'worktrees' ? 'worktrees.html' : 'sidebar.html';
-    const scriptUri = webview.asWebviewUri(vscode.Uri.joinPath(this.context.extensionUri, 'media', scriptName));
-    const raw = fs.readFileSync(path.join(this.context.extensionPath, 'media', htmlName), 'utf8');
+    const scriptUri = webview.asWebviewUri(vscode.Uri.joinPath(this.context.extensionUri, 'media', 'sidebar.js'));
+    const raw = fs.readFileSync(path.join(this.context.extensionPath, 'media', 'sidebar.html'), 'utf8');
     return renderSidebarHtml(raw, {
       cspSource: webview.cspSource,
       styleUri: styleUri.toString(),
@@ -216,8 +235,8 @@ class ChatViewProvider {
     if (this.chatView) {
       this.chatView.webview.postMessage(message);
     }
-    if (this.worktreesView) {
-      this.worktreesView.webview.postMessage(message);
+    if (this.panel) {
+      this.panel.webview.postMessage(message);
     }
   }
 
@@ -232,11 +251,12 @@ class ChatViewProvider {
 
   render() {
     const views = this.viewModels();
+    const payload = { type: 'view', view: views.unified };
     if (this.chatView) {
-      this.chatView.webview.postMessage({ type: 'view', view: views.chat });
+      this.chatView.webview.postMessage(payload);
     }
-    if (this.worktreesView) {
-      this.worktreesView.webview.postMessage({ type: 'view', view: views.worktrees });
+    if (this.panel) {
+      this.panel.webview.postMessage(payload);
     }
   }
 
@@ -627,15 +647,10 @@ function activate(context) {
     vscode.window.registerWebviewViewProvider('dmuxai.chat', {
       resolveWebviewView: (webviewView) => provider.resolveChatView(webviewView),
     }),
-    vscode.window.registerWebviewViewProvider('dmuxai.worktrees', {
-      resolveWebviewView: (webviewView) => provider.resolveWorktreesView(webviewView),
-    }),
-    vscode.commands.registerCommand('dmuxai.openWorktrees', () => {
-      return vscode.commands.executeCommand('dmuxai.worktrees.focus');
-    }),
     vscode.commands.registerCommand('dmuxai.openChat', () => {
       return vscode.commands.executeCommand('dmuxai.chat.focus');
     }),
+    vscode.commands.registerCommand('dmuxai.openPanel', () => provider.openPanel()),
     vscode.commands.registerCommand('dmuxai.registerCursorMcp', () => registerMcpForWorkspace(true)),
     vscode.commands.registerCommand('dmuxai.openDashboard', async () => {
       if (provider.client && provider.client.baseUrl) {
