@@ -54,6 +54,27 @@
           <button type="button" id="reject">Reject</button>
         </div>
       </section>
+      <section class="plan" id="specReview" hidden>
+        <div class="plan-title">Spec waiting for your review</div>
+        <div class="plan-body" id="specReviewBody"></div>
+        <textarea id="specReviewFeedback" rows="2" placeholder="Edit feedback"></textarea>
+        <div class="plan-actions">
+          <button type="button" id="specApprove">Approve</button>
+          <button type="button" id="specEdit">Edit</button>
+          <button type="button" id="specReject">Reject</button>
+        </div>
+      </section>
+      <section class="plan" id="interview" hidden>
+        <div class="plan-title">Grill interview waiting for your answer</div>
+        <div class="plan-body" id="interviewBody"></div>
+        <textarea id="interviewAnswer" rows="2" placeholder="Answer the current round"></textarea>
+        <div class="plan-actions">
+          <button type="button" id="interviewYes">yes</button>
+          <button type="button" id="interviewSend">Send</button>
+          <button type="button" id="interviewConfirm">Confirm</button>
+          <button type="button" id="interviewCancel">Cancel</button>
+        </div>
+      </section>
       <footer class="composer">
         <div class="pickers">
           <label>Agent

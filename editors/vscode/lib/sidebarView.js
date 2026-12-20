@@ -22,18 +22,35 @@ function sessionOf(snapshot) {
   return (snapshot && snapshot.session) || null;
 }
 
-function snapshotAwaitsApproval(snapshot) {
+function awaitingPhase(snapshot) {
   if (!snapshot) {
-    return false;
+    return '';
   }
-  if (snapshot.turn && snapshot.turn.state === 'awaiting_approval') {
-    return true;
+  const turn = snapshot.turn && snapshot.turn.state;
+  const phase = snapshot.graph && snapshot.graph.phase;
+  const states = [turn, phase];
+  if (states.indexOf('awaiting_spec_review') !== -1) {
+    return 'awaiting_spec_review';
   }
-  return Boolean(snapshot.graph && snapshot.graph.phase === 'awaiting_approval');
+  if (states.indexOf('awaiting_interview') !== -1 || states.indexOf('interviewing') !== -1) {
+    return 'awaiting_interview';
+  }
+  if (states.indexOf('awaiting_approval') !== -1) {
+    return 'awaiting_approval';
+  }
+  return '';
+}
+
+function snapshotAwaitsApproval(snapshot) {
+  return awaitingPhase(snapshot) === 'awaiting_approval';
+}
+
+function snapshotAwaitsHuman(snapshot) {
+  return Boolean(awaitingPhase(snapshot));
 }
 
 function awaitingConversationId(snapshot) {
-  if (!snapshotAwaitsApproval(snapshot)) {
+  if (!snapshotAwaitsHuman(snapshot)) {
     return '';
   }
   if (snapshot.turn && snapshot.turn.conversation_id) {
@@ -141,8 +158,23 @@ function conversationAwaitsApproval(conversation, group, snapshot, extraSnapshot
   return awaitingConversationId(source) === conversation.id;
 }
 
+function conversationAwaitingPhase(conversation, group, snapshot, extraSnapshots) {
+  if (!conversationAwaitsApproval(conversation, group, snapshot, extraSnapshots)) {
+    return '';
+  }
+  const source = group && group.current ? snapshot : extraSnapshotFor(group, extraSnapshots);
+  return awaitingPhase(source) || 'awaiting_approval';
+}
+
 function conversationStatus(conversation, group, snapshot, extraSnapshots) {
-  if (conversationAwaitsApproval(conversation, group, snapshot, extraSnapshots)) {
+  const phase = conversationAwaitingPhase(conversation, group, snapshot, extraSnapshots);
+  if (phase === 'awaiting_spec_review') {
+    return 'Spec 대기';
+  }
+  if (phase === 'awaiting_interview') {
+    return 'Interview 대기';
+  }
+  if (phase) {
     return 'Plan 대기';
   }
   if (conversation && conversation.running) {
@@ -155,27 +187,32 @@ function worktreeBadge(group, snapshot, extraSnapshots) {
   const conversations = (group && group.conversations) || [];
   const total = conversations.length;
   let awaiting = 0;
+  let awaitingLabel = '';
   let running = 0;
   conversations.forEach(function (conversation) {
-    if (conversationAwaitsApproval(conversation, group, snapshot, extraSnapshots)) {
+    const phase = conversationAwaitingPhase(conversation, group, snapshot, extraSnapshots);
+    if (phase) {
       awaiting += 1;
+      awaitingLabel = awaitingLabel || phase;
       return;
     }
     if (conversation && conversation.running) {
       running += 1;
     }
   });
-  if (!awaiting && group && group.current && snapshotAwaitsApproval(snapshot) && !conversations.length) {
+  if (!awaiting && group && group.current && snapshotAwaitsHuman(snapshot) && !conversations.length) {
     awaiting = 1;
+    awaitingLabel = awaitingPhase(snapshot);
   }
   if (!awaiting && group && !group.current) {
     const extra = extraSnapshotFor(group, extraSnapshots);
-    if (extra && snapshotAwaitsApproval(extra) && !conversations.length) {
+    if (extra && snapshotAwaitsHuman(extra) && !conversations.length) {
       awaiting = 1;
+      awaitingLabel = awaitingPhase(extra);
     }
   }
   if (awaiting > 0) {
-    return 'awaiting_approval';
+    return awaitingLabel || 'awaiting_approval';
   }
   if (running > 1 || (running >= 1 && total > 1)) {
     return 'running ' + running + '/' + total;
@@ -194,9 +231,9 @@ function headerBadges(snapshot, extraSnapshots) {
     const conversations = group.conversations || [];
     if (!conversations.length) {
       const source = group.current ? snapshot : extraSnapshotFor(group, extraSnapshots);
-      if (snapshotAwaitsApproval(source)) {
+      if (snapshotAwaitsHuman(source)) {
         awaitingApproval += 1;
-      } else if (source && source.turn && source.turn.state && source.turn.state !== 'idle') {
+      } else if (source && source.turn && source.turn.state && source.turn.state !== 'idle' && source.turn.state !== 'failed') {
         running += 1;
       }
       return;
@@ -477,6 +514,8 @@ module.exports = {
   RAIL_WIDTH_PX,
   layoutForWidth,
   snapshotAwaitsApproval,
+  snapshotAwaitsHuman,
+  awaitingPhase,
   worktreeGroups,
   visibleWorktreeGroups,
   currentWorktreeName,

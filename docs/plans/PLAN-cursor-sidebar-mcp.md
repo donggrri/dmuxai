@@ -31,6 +31,9 @@ extension that is only a client.
     tab that reuses the same session.
 12. Follow-up: tokenize file paths in chat and Plan text, render them as
     XSS-safe links, and open resolved worktree files in the IDE editor.
+13. Follow-up: sidebar spec-review and grill-interview gates, badge counts for
+    those awaiting states, and immediate runner failure on JSON/stderr/exit
+    errors so `running`/`planning` cannot hang.
 
 ## Risks
 

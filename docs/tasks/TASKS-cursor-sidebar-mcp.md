@@ -19,6 +19,8 @@ Plan: [PLAN-cursor-sidebar-mcp.md](../plans/PLAN-cursor-sidebar-mcp.md)
 | [x] | Split Worktrees and Chat views, hide missing worktrees, compact layout, hide empty error banner | UX-5019, UX-5020, UX-5021, UX-5022 | `node --test editors/vscode/test/cursor-sidebar.test.js` |
 | [x] | Unified two-column sidebar, responsive rail/drawer, editor-tab panel | UX-5019, UX-5023, UX-5024, UX-5025 | `node --test editors/vscode/test/cursor-sidebar.test.js` |
 | [x] | Clickable file paths in chat and Plan text that open in the IDE | UX-5026, UX-5027 | `node --test editors/vscode/test/cursor-sidebar.test.js` |
+| [x] | Sidebar spec-review and interview gates, awaiting badges | UX-5028, UX-5029 | `node --test editors/vscode/test/cursor-sidebar.test.js` |
+| [x] | Immediate runner failure on JSON/stderr/exit errors | FR-5030 | `cargo test --locked --bin dmuxai tc_5030_runner_error_fails_immediately` |
 
 ## Part B (Docs)
 

@@ -16,6 +16,12 @@
     plan: document.getElementById('plan'),
     planBody: document.getElementById('planBody'),
     planFeedback: document.getElementById('planFeedback'),
+    specReview: document.getElementById('specReview'),
+    specReviewBody: document.getElementById('specReviewBody'),
+    specReviewFeedback: document.getElementById('specReviewFeedback'),
+    interview: document.getElementById('interview'),
+    interviewBody: document.getElementById('interviewBody'),
+    interviewAnswer: document.getElementById('interviewAnswer'),
     agent: document.getElementById('agent'),
     model: document.getElementById('model'),
     input: document.getElementById('input'),
@@ -244,7 +250,7 @@
     ui.currentWorktree.textContent = view.currentWorktree || '';
     setBanner(view.error);
     const badges = view.badges || {};
-    setBadge(ui.badgeAwaiting, badges.showAwaiting, 'awaiting_approval ' + badges.awaitingLabel);
+    setBadge(ui.badgeAwaiting, badges.showAwaiting, 'awaiting ' + badges.awaitingLabel);
     setBadge(ui.badgeRunning, badges.showRunning, 'running ' + badges.runningLabel);
     setBadge(ui.railBadgeAwaiting, badges.showAwaiting, badges.awaitingLabel);
     setBadge(ui.railBadgeRunning, badges.showRunning, badges.runningLabel);
@@ -281,6 +287,18 @@
     } else {
       ui.planBody.textContent = '';
     }
+    ui.specReview.hidden = !view.specReview;
+    if (view.specReview) {
+      renderLinkedText(ui.specReviewBody, view.specReview.text || '', view.specReview.segments);
+    } else {
+      ui.specReviewBody.textContent = '';
+    }
+    ui.interview.hidden = !view.interview;
+    if (view.interview) {
+      ui.interviewBody.textContent = view.interview.text || '';
+    } else {
+      ui.interviewBody.textContent = '';
+    }
     ui.transcript.scrollTop = ui.transcript.scrollHeight;
     applyRail();
   }
@@ -309,13 +327,18 @@
     applyRail();
   });
 
-  document.getElementById('send').addEventListener('click', function () {
+  function sendComposer() {
+    if (!ui.interview.hidden) {
+      post({ type: 'interviewAnswer', text: ui.input.value });
+      return;
+    }
     post({ type: 'send', text: ui.input.value });
-  });
+  }
+  document.getElementById('send').addEventListener('click', sendComposer);
   ui.input.addEventListener('keydown', function (event) {
     if (event.key === 'Enter' && !event.shiftKey) {
       event.preventDefault();
-      post({ type: 'send', text: ui.input.value });
+      sendComposer();
     }
   });
   ui.agent.addEventListener('change', function () {
@@ -342,6 +365,27 @@
   });
   document.getElementById('edit').addEventListener('click', function () {
     post({ type: 'planDecision', decision: 'edit', feedback: ui.planFeedback.value });
+  });
+  document.getElementById('specApprove').addEventListener('click', function () {
+    post({ type: 'specReviewDecision', decision: 'approve' });
+  });
+  document.getElementById('specEdit').addEventListener('click', function () {
+    post({ type: 'specReviewDecision', decision: 'edit', feedback: ui.specReviewFeedback.value });
+  });
+  document.getElementById('specReject').addEventListener('click', function () {
+    post({ type: 'specReviewDecision', decision: 'reject' });
+  });
+  document.getElementById('interviewYes').addEventListener('click', function () {
+    post({ type: 'interviewAnswer', text: 'yes', acceptRecommended: true });
+  });
+  document.getElementById('interviewSend').addEventListener('click', function () {
+    post({ type: 'interviewAnswer', text: ui.interviewAnswer.value || ui.input.value });
+  });
+  document.getElementById('interviewConfirm').addEventListener('click', function () {
+    post({ type: 'interviewConfirm' });
+  });
+  document.getElementById('interviewCancel').addEventListener('click', function () {
+    post({ type: 'interviewCancel' });
   });
   document.getElementById('openDashboard').addEventListener('click', function () {
     post({ type: 'openDashboard' });

@@ -15,12 +15,16 @@ const { attachSession } = require('../lib/attach');
 const {
   createSessionClient,
   requestHeaders,
+  humanRequestHeaders,
   transcriptLines,
   planGate,
+  specReviewGate,
+  interviewGate,
   createModelLoadTracker,
 } = require('../lib/session');
 const {
   headerBadges,
+  awaitingPhase,
   worktreeGroups,
   worktreeSections,
   worktreeBadge,
@@ -114,6 +118,26 @@ function startMockDashboard(options) {
       }
       state.commands.push(body);
       send(200, { ok: true, session: state.snapshot.session });
+      return;
+    }
+    if (req.url.startsWith('/api/spec-reviews') && req.method === 'GET') {
+      send(200, { reviews: state.specReviews || [] });
+      return;
+    }
+    if (req.url.startsWith('/api/spec-reviews/') && req.method === 'POST') {
+      state.specDecisions = state.specDecisions || [];
+      state.specDecisions.push({ url: req.url, body, headers: req.headers });
+      send(200, Object.assign({ status: body.verdict }, body));
+      return;
+    }
+    if (req.url === '/api/interviews' && req.method === 'GET') {
+      send(200, { interviews: state.interviews || [] });
+      return;
+    }
+    if (req.url.startsWith('/api/interviews/') && req.method === 'POST') {
+      state.interviewActions = state.interviewActions || [];
+      state.interviewActions.push({ url: req.url, body, headers: req.headers });
+      send(200, { ok: true });
       return;
     }
     send(404, { error: 'missing' });
@@ -1472,5 +1496,127 @@ describe('cursor sidebar and mcp', () => {
     assert.equal(errors.display(), 'File not found: missing.md');
     errors.dismiss();
     assert.equal(errors.display(), '');
+  });
+
+  it('tc_5028_sidebar_spec_review_gate', async () => {
+    // TC-5028 / UX-5028
+    const snapshot = sampleSnapshot();
+    snapshot.graph = { id: 'run-spec', phase: 'awaiting_spec_review' };
+    snapshot.turn = { state: 'awaiting_spec_review', conversation_id: 'conv-1', since_ms: 1 };
+    snapshot.session.conversations = [{ id: 'conv-1', title: 'Spec', running: false }];
+    const record = {
+      review_id: 'rev-1',
+      graph_id: 'run-spec',
+      status: 'pending',
+      spec_digest: 'abc',
+      spec_paths: ['docs/specs/SPEC-demo.md'],
+      round: 1,
+    };
+    const gate = specReviewGate(snapshot, record);
+    assert.equal(gate.reviewId, 'rev-1');
+    assert.deepEqual(gate.paths, ['docs/specs/SPEC-demo.md']);
+    const views = sharedViews({ snapshot, specReview: record });
+    assert.equal(views.unified.specReview.segments.some((part) => part.path === 'docs/specs/SPEC-demo.md'), true);
+    assert.equal(awaitingPhase(snapshot), 'awaiting_spec_review');
+    assert.equal(headerBadges(snapshot).awaitingApproval, 1);
+    assert.equal(worktreeBadge(worktreeGroups(snapshot)[0], snapshot), 'awaiting_spec_review');
+    assert.equal(worktreeSections(snapshot).groups[0].conversations[0].status, 'Spec 대기');
+
+    const html = fs.readFileSync(path.join(root, 'media', 'sidebar.html'), 'utf8');
+    assert.match(html, /id="specReview"/);
+    assert.match(html, /id="specApprove"/);
+    assert.match(html, /id="specEdit"/);
+    assert.match(html, /id="specReject"/);
+    const script = fs.readFileSync(path.join(root, 'media', 'sidebar.js'), 'utf8');
+    assert.match(script, /specReviewDecision/);
+    assert.match(script, /renderLinkedText\(ui\.specReviewBody/);
+
+    const mock = await startMockDashboard({ snapshot });
+    mock.state.specReviews = [record];
+    const client = createSessionClient({
+      discovery: { base_url: mock.baseUrl, token_required: false },
+      platform: 'linux',
+    });
+    const listed = await client.listSpecReviews('run-spec');
+    assert.equal(listed.reviews[0].review_id, 'rev-1');
+    await client.decideSpecReview('rev-1', 'approve');
+    await assert.rejects(() => client.decideSpecReview('rev-1', 'request_changes', '  '), /Edit needs feedback/);
+    await client.decideSpecReview('rev-1', 'request_changes', 'tighten FR-1', 'abc');
+    await client.decideSpecReview('rev-1', 'reject');
+    assert.equal(mock.state.specDecisions[0].body.verdict, 'approve');
+    assert.equal(mock.state.specDecisions[1].body.verdict, 'request_changes');
+    assert.equal(mock.state.specDecisions[1].body.text, 'tighten FR-1');
+    assert.equal(mock.state.specDecisions[2].body.verdict, 'reject');
+    assert.equal(mock.state.specDecisions[0].headers['x-dmuxai-human'], '1');
+    await mock.close();
+  });
+
+  it('tc_5029_sidebar_interview_gate', async () => {
+    // TC-5029 / UX-5029
+    const snapshot = sampleSnapshot();
+    snapshot.graph = { id: 'run-grill', phase: 'awaiting_interview' };
+    snapshot.turn = { state: 'awaiting_interview', conversation_id: 'conv-1', since_ms: 1 };
+    snapshot.session.conversations = [{ id: 'conv-1', title: 'Grill', running: false }];
+    const record = {
+      interview_id: 'abcd1234abcd1234',
+      run_id: 'run-grill',
+      status: 'awaiting_interview',
+      next: 'answers',
+      round: 1,
+      questions: [{ n: 1, title: 'Keep the sidebar gate?', recommended: 'yes' }],
+    };
+    const gate = interviewGate(snapshot, record);
+    assert.equal(gate.interviewId, 'abcd1234abcd1234');
+    assert.match(gate.text, /Keep the sidebar gate/);
+    assert.equal(awaitingPhase(snapshot), 'awaiting_interview');
+    assert.equal(headerBadges(snapshot).awaitingApproval, 1);
+    assert.equal(worktreeBadge(worktreeGroups(snapshot)[0], snapshot), 'awaiting_interview');
+    assert.equal(worktreeSections(snapshot).groups[0].conversations[0].status, 'Interview 대기');
+
+    const html = fs.readFileSync(path.join(root, 'media', 'sidebar.html'), 'utf8');
+    assert.match(html, /id="interview"/);
+    assert.match(html, /id="interviewYes"/);
+    assert.match(html, /id="interviewConfirm"/);
+    assert.match(html, /id="interviewCancel"/);
+    const script = fs.readFileSync(path.join(root, 'media', 'sidebar.js'), 'utf8');
+    assert.match(script, /interviewAnswer/);
+    assert.match(script, /interviewConfirm/);
+    assert.match(script, /interviewCancel/);
+
+    const mock = await startMockDashboard({ snapshot });
+    mock.state.interviews = [record];
+    const client = createSessionClient({
+      discovery: { base_url: mock.baseUrl, token_required: false },
+      platform: 'linux',
+    });
+    const listed = await client.listInterviews();
+    assert.equal(listed.interviews[0].interview_id, record.interview_id);
+    await assert.rejects(() => client.interviewAction(record.interview_id, 'answer', { text: '  ' }), /empty/);
+    await client.interviewAction(record.interview_id, 'answer', { text: 'yes', accept_recommended: true });
+    await client.interviewAction(record.interview_id, 'confirm', {});
+    await client.interviewAction(record.interview_id, 'cancel', {});
+    assert.equal(mock.state.interviewActions[0].url, '/api/interviews/' + record.interview_id + '/answer');
+    assert.equal(mock.state.interviewActions[0].body.accept_recommended, true);
+    assert.equal(mock.state.interviewActions[1].url.endsWith('/confirm'), true);
+    assert.equal(mock.state.interviewActions[2].url.endsWith('/cancel'), true);
+    assert.equal(mock.state.interviewActions[0].headers['x-dmuxai-human'], '1');
+    const extension = fs.readFileSync(path.join(root, 'extension.js'), 'utf8');
+    assert.match(extension, /interviewAction/);
+    assert.match(extension, /awaiting_interview/);
+    await mock.close();
+  });
+
+  it('tc_5030_sidebar_runner_error_banner', () => {
+    // TC-5030 / FR-5030
+    const extension = fs.readFileSync(path.join(root, 'extension.js'), 'utf8');
+    assert.match(extension, /surfaceRunnerFailure/);
+    assert.match(extension, /turn\.state !== 'failed'/);
+    const errors = createSidebarErrorState({ timeoutMs: 9000 });
+    errors.onActionError('fake failed: Free usage limit reached');
+    errors.onPollSuccess();
+    assert.equal(errors.display(), 'fake failed: Free usage limit reached');
+    const runner = fs.readFileSync(path.join(root, '..', '..', 'src', 'agent', 'custom.rs'), 'utf8');
+    assert.match(runner, /tc_5030_runner_error_fails_immediately/);
+    assert.match(runner, /Free usage limit reached|fatal_stderr_reason/);
   });
 });

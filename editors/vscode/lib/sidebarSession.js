@@ -2,7 +2,7 @@
 
 // UX-5019: shared Worktrees/Chat view models from one dashboard snapshot.
 
-const { transcriptLines, planGate } = require('./session');
+const { transcriptLines, planGate, specReviewGate, interviewGate } = require('./session');
 const { tokenizeFileLinks } = require('./fileLinks');
 const {
   chatViewModel,
@@ -41,6 +41,8 @@ function sharedViews(options) {
   const worktreeBits = worktreesViewModel(snapshot, extras);
   const transcript = withFileLinks(transcriptLines(snapshot));
   const plan = withPlanLinks(planGate(snapshot));
+  const specReview = withPlanLinks(specReviewGate(snapshot, options && options.specReview));
+  const interview = interviewGate(snapshot, options && options.interview);
   return {
     chat: {
       status: (options && options.status) || '',
@@ -50,6 +52,8 @@ function sharedViews(options) {
       agents: (session && session.agents) || [],
       selectedAgent: session && session.selected_agent,
       plan: plan,
+      specReview: specReview,
+      interview: interview,
       currentWorktree: chatBits.currentWorktree,
       badges: chatBits.badges,
       graphBar: chatBits.graphBar,
@@ -70,6 +74,8 @@ function sharedViews(options) {
       agents: (session && session.agents) || [],
       selectedAgent: session && session.selected_agent,
       plan: plan,
+      specReview: specReview,
+      interview: interview,
       currentWorktree: chatBits.currentWorktree,
       badges: chatBits.badges,
       graphBar: chatBits.graphBar,

@@ -287,7 +287,12 @@ pub fn snapshot_is_running(snapshot: &crate::web::snapshot::DashboardSnapshot) -
     }
     if let Some(turn) = &snapshot.turn {
         match turn.state.as_str() {
-            "idle" | "done" | "failed" | "cancelled" => {}
+            "idle"
+            | "done"
+            | "failed"
+            | "cancelled"
+            | "awaiting_spec_review"
+            | "awaiting_interview" => {}
             _ => return true,
         }
     }

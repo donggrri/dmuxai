@@ -3876,6 +3876,25 @@ impl App {
                     since_ms: run.orchestrate_started_ms.unwrap_or_else(unix_ms_now),
                 };
             }
+            if run.phase == GraphRunPhase::AwaitingSpecReview {
+                return dmuxai::web::TurnView {
+                    state: "awaiting_spec_review".to_owned(),
+                    conversation_id,
+                    graph_id: Some(run.plan.id.clone()),
+                    since_ms: run.orchestrate_started_ms.unwrap_or_else(unix_ms_now),
+                };
+            }
+            if matches!(
+                run.phase,
+                GraphRunPhase::AwaitingInterview | GraphRunPhase::Interviewing
+            ) {
+                return dmuxai::web::TurnView {
+                    state: "awaiting_interview".to_owned(),
+                    conversation_id,
+                    graph_id: Some(run.plan.id.clone()),
+                    since_ms: run.orchestrate_started_ms.unwrap_or_else(unix_ms_now),
+                };
+            }
         }
         if self.followup_run_active() {
             let here = self.conversation_id.clone();

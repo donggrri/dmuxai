@@ -49,6 +49,16 @@ clickable links. Clicking a link opens that file in the editor, relative to
 the active worktree. Paths that leave the worktree, and missing files, show
 an action error on the banner.
 
+When a run waits in `awaiting_spec_review`, the sidebar shows the spec path
+links with Approve, Edit, and Reject. When a grill interview is waiting, the
+sidebar shows the current questions, a `yes` shortcut, Send, Confirm, and
+Cancel. The main composer Send answers the interview instead of posting a new
+prompt. Header and worktree badges count both states as awaiting.
+
+If a runner reports an error such as `Free usage limit reached`, the turn
+fails immediately and the message appears in the transcript and the sidebar
+error banner.
+
 **DmuxAI: Register Cursor MCP** writes `.cursor/mcp.json` so Cursor chat can
 call `status`, `run`, `todo_list`, and the other shipped tools. Plan approval
 stays a human click in the sidebar or the web dashboard.

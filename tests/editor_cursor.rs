@@ -289,3 +289,21 @@ fn tc_5026_file_link_tokenization() {
 fn tc_5027_open_file_path_resolution() {
     run_node_case("tc_5027_open_file_path_resolution");
 }
+
+// TC-5028 / UX-5028: sidebar spec review gate.
+#[test]
+fn tc_5028_sidebar_spec_review_gate() {
+    run_node_case("tc_5028_sidebar_spec_review_gate");
+}
+
+// TC-5029 / UX-5029: sidebar grill interview gate.
+#[test]
+fn tc_5029_sidebar_interview_gate() {
+    run_node_case("tc_5029_sidebar_interview_gate");
+}
+
+// TC-5030 / FR-5030: sidebar surfaces a failed runner message.
+#[test]
+fn tc_5030_sidebar_runner_error_banner() {
+    run_node_case("tc_5030_sidebar_runner_error_banner");
+}

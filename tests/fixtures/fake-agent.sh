@@ -113,6 +113,14 @@ case "$behavior" in
   denied) echo "Error: permission denied for bash" >&2; echo "partial" ;;
   fail)   echo "boom" >&2; exit 3 ;;
   error)  printf '{"type":"error","error":{"message":"model not found"}}\n' ;;
+  hang-json-error)
+    printf '{"type":"error","error":{"data":{"message":"Free usage limit reached"}}}\n'
+    sleep 30
+    ;;
+  hang-stderr-error)
+    echo "Free usage limit reached" >&2
+    sleep 30
+    ;;
   rate-limit)
     # Partial output, then a provider error that triggers a runner fallback.
     printf '{"type":"text","sessionID":"ses_1","part":{"text":"partial from the failed runner\\n"}}\n'

@@ -178,7 +178,9 @@ body {
   white-space: nowrap;
   flex: 0 0 auto;
 }
-.worktree-badge.awaiting_approval { color: var(--amber); }
+.worktree-badge.awaiting_approval,
+.worktree-badge.awaiting_spec_review,
+.worktree-badge.awaiting_interview { color: var(--amber); }
 .worktree-badge.running { color: var(--blue); }
 .worktree-badge.missing { color: var(--muted); }
 .status-dot {

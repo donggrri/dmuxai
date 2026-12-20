@@ -114,6 +114,23 @@ CI on `a8f7c83` failed `tc_4563_doc_example` and `tc_1803_tc_links_have_tests_or
 | `python3 scripts/check-tc-links.py` | 1723 defined, 0 orphan, 0 undefined-test, 0 stale |
 | `cargo fmt --check` | exit 0 |
 
+## Follow-up: spec review, grill interview, and runner error hang
+
+- UX-5028: `awaiting_spec_review` shows spec path links and Approve / Edit / Reject. Empty Edit shows `Edit needs feedback.` Covered by `tc_5028_sidebar_spec_review_gate`.
+- UX-5029: `awaiting_interview` shows the question summary, `yes`, Send, Confirm, and Cancel. Composer Send answers the interview. Covered by `tc_5029_sidebar_interview_gate`.
+- FR-5030: JSON error events, fatal stderr, and non-zero exits fail the turn immediately and surface the root-cause message. Covered by `tc_5030_runner_error_fails_immediately` and `tc_5030_sidebar_runner_error_banner`.
+- Non-goals held: no new MCP tools, no `.cursor/mcp.json` commit.
+
+| Command | Result |
+| --- | --- |
+| `node --test editors/vscode/test/cursor-sidebar.test.js` | 43 passed, 0 failed |
+| `cargo test --locked --test editor_cursor` | 30 passed, 0 failed, 1 ignored |
+| `cargo test --locked --bin dmuxai tc_5030_runner_error_fails_immediately` | 1 passed, 0 failed |
+| `cargo test --locked --bin dmuxai agent::custom::tests` | 50 passed, 0 failed, 1 ignored |
+| `python3 scripts/check-spec.py --all` | 148 specs, 148 pass |
+| `python3 scripts/check-tc-links.py` | 1726 defined, 0 orphan, 0 undefined-test, 0 stale |
+| `cargo fmt --check` | exit 0 |
+
 ## Residual risk
 
 - TC-5013 is ignored: this environment has no Cursor GUI, and WSL still needs a reboot before a local Windows Cursor session can start DmuxAI.

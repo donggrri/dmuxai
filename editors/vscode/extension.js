@@ -141,6 +141,9 @@ class ChatViewProvider {
     this.client = null;
     this.timer = null;
     this.snapshot = null;
+    this.specReview = null;
+    this.interview = null;
+    this.lastFailedSince = 0;
     this.extraSnapshots = {};
     this.errors = createSidebarErrorState({ timeoutMs: ACTION_ERROR_TIMEOUT_MS });
     this.errorTimer = null;
@@ -253,6 +256,8 @@ class ChatViewProvider {
     return sharedViews({
       snapshot: this.snapshot,
       extraSnapshots: this.extraSnapshots,
+      specReview: this.specReview,
+      interview: this.interview,
       status: this.status,
       error: this.errors.display(),
     });
@@ -419,6 +424,50 @@ class ChatViewProvider {
     }
   }
 
+  async refreshGates() {
+    this.specReview = null;
+    this.interview = null;
+    if (!this.client || !this.snapshot || !this.snapshot.graph) {
+      return;
+    }
+    const phase = this.snapshot.graph.phase;
+    try {
+      if (phase === 'awaiting_spec_review' && typeof this.client.listSpecReviews === 'function') {
+        const listed = await this.client.listSpecReviews(this.snapshot.graph.id);
+        const reviews = (listed && listed.reviews) || [];
+        this.specReview = reviews.find((item) => item && (item.graph_id === this.snapshot.graph.id || item.review_id === this.snapshot.graph.id)) || reviews[0] || null;
+      }
+      if ((phase === 'awaiting_interview' || phase === 'interviewing') && typeof this.client.listInterviews === 'function') {
+        const listed = await this.client.listInterviews();
+        const interviews = (listed && listed.interviews) || [];
+        this.interview = interviews.find((item) => item && item.run_id === this.snapshot.graph.id) || interviews[0] || null;
+      }
+    } catch (error) {
+      this.errors.onActionError(error.message);
+      this.scheduleActionErrorExpiry();
+    }
+  }
+
+  surfaceRunnerFailure() {
+    const turn = this.snapshot && this.snapshot.turn;
+    if (!turn || turn.state !== 'failed') {
+      return;
+    }
+    if (this.lastFailedSince === turn.since_ms) {
+      return;
+    }
+    const transcript = (this.snapshot.session && this.snapshot.session.transcript) || [];
+    for (let i = transcript.length - 1; i >= 0; i -= 1) {
+      const content = transcript[i] && transcript[i].content ? String(transcript[i].content) : '';
+      if (/error:|failed:/i.test(content)) {
+        this.lastFailedSince = turn.since_ms;
+        this.errors.onActionError(content);
+        this.scheduleActionErrorExpiry();
+        return;
+      }
+    }
+  }
+
   async refresh() {
     if (!this.client) {
       return;
@@ -426,6 +475,8 @@ class ChatViewProvider {
     try {
       this.snapshot = await this.client.state();
       this.errors.onPollSuccess();
+      await this.refreshGates();
+      this.surfaceRunnerFailure();
       await this.refreshExtraSnapshots();
       const selected = this.selectedAgent();
       this.render();
@@ -569,9 +620,19 @@ class ChatViewProvider {
         if (!text.trim()) {
           return;
         }
-        const session = this.snapshot && this.snapshot.session;
-        await this.client.prompt(text, session && session.selected_agent);
-        this.post({ type: 'clearInput' });
+        const phase = this.snapshot && this.snapshot.graph && this.snapshot.graph.phase;
+        if (phase === 'awaiting_interview' || phase === 'interviewing') {
+          await this.refreshGates();
+          if (!this.interview || !this.interview.interview_id) {
+            throw new Error('No interview is waiting.');
+          }
+          await this.client.interviewAction(this.interview.interview_id, 'answer', { text: text });
+          this.post({ type: 'clearInput' });
+        } else {
+          const session = this.snapshot && this.snapshot.session;
+          await this.client.prompt(text, session && session.selected_agent);
+          this.post({ type: 'clearInput' });
+        }
       } else if (message.type === 'selectAgent') {
         await this.client.selectAgent(message.agent);
         this.modelLoads.reset();
@@ -596,6 +657,36 @@ class ChatViewProvider {
           throw new Error('No plan is waiting for approval.');
         }
         await this.client.planDecision(gate.planId, gate.revision, message.decision, message.feedback);
+      } else if (message.type === 'specReviewDecision') {
+        await this.refreshGates();
+        const gate = this.specReview;
+        if (!gate || !gate.review_id) {
+          throw new Error('No spec review is waiting.');
+        }
+        const verdict = message.decision === 'edit' ? 'request_changes' : message.decision;
+        await this.client.decideSpecReview(gate.review_id, verdict, message.feedback, gate.spec_digest);
+      } else if (message.type === 'interviewAnswer') {
+        await this.refreshGates();
+        if (!this.interview || !this.interview.interview_id) {
+          throw new Error('No interview is waiting.');
+        }
+        await this.client.interviewAction(this.interview.interview_id, 'answer', {
+          text: message.text,
+          accept_recommended: Boolean(message.acceptRecommended),
+        });
+        this.post({ type: 'clearInput' });
+      } else if (message.type === 'interviewConfirm') {
+        await this.refreshGates();
+        if (!this.interview || !this.interview.interview_id) {
+          throw new Error('No interview is waiting.');
+        }
+        await this.client.interviewAction(this.interview.interview_id, 'confirm', {});
+      } else if (message.type === 'interviewCancel') {
+        await this.refreshGates();
+        if (!this.interview || !this.interview.interview_id) {
+          throw new Error('No interview is waiting.');
+        }
+        await this.client.interviewAction(this.interview.interview_id, 'cancel', {});
       }
       await this.refresh();
     } catch (error) {

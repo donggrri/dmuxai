@@ -13,6 +13,14 @@ function requestHeaders(discovery) {
   return headers;
 }
 
+function humanRequestHeaders(discovery) {
+  const headers = requestHeaders(discovery);
+  headers['X-Dmuxai-Human'] = '1';
+  headers['Sec-Fetch-Site'] = 'same-origin';
+  headers['Sec-Fetch-Mode'] = 'cors';
+  return headers;
+}
+
 function dashboardBaseUrl(discovery, platform) {
   if (!discovery) {
     return null;
@@ -54,14 +62,14 @@ function createSessionClient(options) {
   const platform = options.platform || 'linux';
   const baseUrl = dashboardBaseUrl(discovery, platform);
 
-  async function request(method, pathname, body) {
+  async function request(method, pathname, body, human) {
     if (!baseUrl) {
       throw new Error('Dashboard URL is missing.');
     }
     if (missingToken(discovery)) {
       throw new Error('Dashboard token is required.');
     }
-    const headers = requestHeaders(discovery);
+    const headers = human ? humanRequestHeaders(discovery) : requestHeaders(discovery);
     const init = { method, headers, cache: 'no-store' };
     if (body !== undefined) {
       headers['Content-Type'] = 'application/json';
@@ -139,6 +147,43 @@ function createSessionClient(options) {
     switchWorkspace(workspacePath) {
       return request('POST', '/api/workspace/switch', { path: workspacePath });
     },
+    listSpecReviews(graphId) {
+      const query = graphId ? '?graph_id=' + encodeURIComponent(graphId) : '';
+      return request('GET', '/api/spec-reviews' + query);
+    },
+    decideSpecReview(reviewId, verdict, text, specDigest) {
+      if (!reviewId) {
+        return Promise.reject(new Error('Spec review id is missing.'));
+      }
+      if (verdict === 'request_changes' && !String(text || '').trim()) {
+        return Promise.reject(new Error('Edit needs feedback.'));
+      }
+      const body = { verdict: verdict };
+      if (text && String(text).trim()) {
+        body.text = String(text);
+      }
+      if (specDigest) {
+        body.spec_digest = specDigest;
+      }
+      return request('POST', '/api/spec-reviews/' + encodeURIComponent(reviewId), body, true);
+    },
+    listInterviews() {
+      return request('GET', '/api/interviews');
+    },
+    interviewAction(interviewId, action, body) {
+      if (!interviewId) {
+        return Promise.reject(new Error('Interview id is missing.'));
+      }
+      if (action === 'answer' && !(body && body.accept_recommended) && !String((body && body.text) || '').trim()) {
+        return Promise.reject(new Error('Interview answer is empty.'));
+      }
+      return request(
+        'POST',
+        '/api/interviews/' + encodeURIComponent(interviewId) + '/' + action,
+        body || {},
+        true
+      );
+    },
     planDecision(planId, revision, decision, feedback) {
       if (!planId) {
         return Promise.reject(new Error('Plan id is missing.'));
@@ -196,6 +241,51 @@ function planBannerText(snapshot) {
     });
   }
   return parts.join('\n');
+}
+
+function specReviewGate(snapshot, record) {
+  const graph = snapshot && snapshot.graph;
+  if (!graph || graph.phase !== 'awaiting_spec_review') {
+    return null;
+  }
+  const paths = (record && Array.isArray(record.spec_paths) ? record.spec_paths : []).filter(Boolean);
+  return {
+    reviewId: (record && record.review_id) || graph.id,
+    specDigest: (record && record.spec_digest) || '',
+    round: (record && record.round) || 1,
+    paths: paths,
+    text: paths.join('\n'),
+    pending: !record || record.status === 'pending',
+  };
+}
+
+function interviewQuestionSummary(record) {
+  const questions = (record && Array.isArray(record.questions) ? record.questions : []);
+  if (!questions.length) {
+    return (record && (record.summary || record.error || record.hint)) || 'Grill interview is waiting.';
+  }
+  return questions.map(function (question) {
+    const n = question && question.n != null ? 'Q' + question.n + ' ' : '';
+    const title = (question && (question.title || question.body)) || '';
+    const recommended = question && question.recommended ? ' (recommended: ' + question.recommended + ')' : '';
+    return n + title + recommended;
+  }).join('\n');
+}
+
+function interviewGate(snapshot, record) {
+  const graph = snapshot && snapshot.graph;
+  if (!graph || (graph.phase !== 'awaiting_interview' && graph.phase !== 'interviewing')) {
+    return null;
+  }
+  const next = record && record.next;
+  return {
+    interviewId: (record && record.interview_id) || '',
+    round: (record && record.round) || 1,
+    next: next || '',
+    text: interviewQuestionSummary(record),
+    canAnswer: !record || next === 'answers' || record.status === 'awaiting_interview',
+    canConfirm: next === 'confirm' || Boolean(record && record.confirmation_due),
+  };
 }
 
 function planGate(snapshot) {
@@ -285,11 +375,15 @@ function createModelLoadTracker(options) {
 
 module.exports = {
   requestHeaders,
+  humanRequestHeaders,
   dashboardBaseUrl,
   missingToken,
   createSessionClient,
   transcriptLines,
   planBannerText,
   planGate,
+  specReviewGate,
+  interviewGate,
+  interviewQuestionSummary,
   createModelLoadTracker,
 };
