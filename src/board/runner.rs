@@ -3737,7 +3737,7 @@ exit 0
             dir.path(),
             "fake-self.sh",
             &format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\nexit 0\n",
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{0}.tmp\"\nmv \"{0}.tmp\" \"{0}\"\nexit 0\n",
                 self_argv.display()
             ),
         );
@@ -3756,11 +3756,20 @@ exit 0
         let detached_item = launch_detached_board_run(&store, auto_prep).unwrap();
         assert_eq!(detached_item.lane, Lane::InProgress);
         let deadline = Instant::now() + Duration::from_secs(3);
-        while !self_argv.exists() && Instant::now() < deadline {
+        let mut self_args = String::new();
+        while Instant::now() < deadline {
+            if let Ok(text) = fs::read_to_string(&self_argv) {
+                if text.contains("--exec-prepared") {
+                    self_args = text;
+                    break;
+                }
+            }
             thread::sleep(Duration::from_millis(20));
         }
-        let self_args = fs::read_to_string(&self_argv).unwrap();
-        assert!(self_args.contains("--exec-prepared"));
+        assert!(
+            self_args.contains("--exec-prepared"),
+            "detached argv: {self_args:?}"
+        );
         assert!(self_args.contains(&hash));
 
         let exec_done =
