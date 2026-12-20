@@ -111,6 +111,34 @@ function createSessionClient(options) {
     newConversation() {
       return request('POST', '/api/command', { command: 'new_conversation' });
     },
+    loadConversation(id) {
+      return request('POST', '/api/command', { command: 'load_conversation', id });
+    },
+    prepareOpenConversation(workspace, id) {
+      return request('POST', '/api/command', {
+        command: 'prepare_open_conversation',
+        workspace,
+        id,
+      });
+    },
+    listWorkspaces() {
+      return request('GET', '/api/workspaces');
+    },
+    stateFor(wsId) {
+      if (!wsId) {
+        return request('GET', '/api/state');
+      }
+      return request('GET', '/api/state?ws=' + encodeURIComponent(wsId));
+    },
+    commandFor(wsId, body) {
+      if (!wsId) {
+        return request('POST', '/api/command', body);
+      }
+      return request('POST', '/api/command?ws=' + encodeURIComponent(wsId), body);
+    },
+    switchWorkspace(workspacePath) {
+      return request('POST', '/api/workspace/switch', { path: workspacePath });
+    },
     planDecision(planId, revision, decision, feedback) {
       if (!planId) {
         return Promise.reject(new Error('Plan id is missing.'));

@@ -211,3 +211,27 @@ fn tc_5013_cursor_sidebar_shares_web_chat() {
 fn tc_5014_binary_resolve_and_install() {
     run_node_case("tc_binary_");
 }
+
+// TC-5015 / UX-5015: header awaiting_approval and running badges.
+#[test]
+fn tc_5015_header_summary_badges() {
+    run_node_case("tc_5015_header_summary_badges");
+}
+
+// TC-5016 / UX-5016: collapsible worktree conversation sections.
+#[test]
+fn tc_5016_worktree_conversation_sections() {
+    run_node_case("tc_5016_worktree_conversation_sections");
+}
+
+// TC-5017 / UX-5017: one-line graph status bar.
+#[test]
+fn tc_5017_mini_graph_status_bar() {
+    run_node_case("tc_5017_mini_graph_status_bar");
+}
+
+// TC-5018 / UX-5018: action errors survive successful polls.
+#[test]
+fn tc_5018_action_error_persists_across_poll() {
+    run_node_case("tc_5018_action_error_persists_across_poll");
+}

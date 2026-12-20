@@ -26,6 +26,10 @@ only through the existing stdio MCP server. No new MCP tools are added.
   workspace chat session with the web UI.
 - Send prompts, stream the session transcript, switch agent and model, cancel,
   start a new conversation, and apply a human plan decision from the sidebar.
+- Show header summary badges for `awaiting_approval` and `running` counts
+  across worktrees, a `Dashboard ↗` action, collapsible worktree conversation
+  groups, a one-line graph status bar, and action errors that survive the
+  one-second state poll.
 - Write or merge Cursor project MCP config so Cursor chat can call `dmuxai mcp`.
 - Auto-resolve/install a verified Linux `dmuxai` binary (Linux/WSL) when missing, and use an absolute binary path for extension launch and Cursor MCP config.
 - On Windows, run DmuxAI inside WSL. Native Windows is refused.
@@ -35,7 +39,8 @@ only through the existing stdio MCP server. No new MCP tools are added.
 ### Out of scope / non-goals
 
 - New MCP tools or any change to `dmuxai mcp` / `dmuxai mcp-memory`.
-- Rebuilding graph, to-do, docs, board, or memory panels in the sidebar.
+- Rebuilding graph, to-do, docs, board, or memory panels in the sidebar. A
+  one-line graph status bar that opens the existing web dashboard is in scope.
 - Native Windows DmuxAI.
 - Letting Cursor chat, MCP, or an agent approve a plan, spec review, board
   item, or memory proposal.
@@ -81,6 +86,10 @@ separate process.
 | NFR-5011 | Must | Any sidebar HTTP write | The extension host sends `X-Dmuxai-Client: 1` and the discovery token when `token_required` is true. The webview does not call the dashboard origin directly | A missing token when required is an attach error | TC-5011 |
 | FR-5014 | Must | `dmuxai` is not available via the configured name/path in Linux/WSL | The extension resolves in order: explicit `dmuxai.binary` path (must exist) -> PATH/common locations -> previously auto-installed copy -> download matching Linux release asset (prefer musl), verify SHA-256 against `SHA256SUMS`, install atomically to `~/.local/share/dmuxai/bin/dmuxai` (0755), and return the resolved absolute path. WSL resolution/install runs inside the distro | Unsupported arch, missing asset/checksums, offline/download failure, or checksum mismatch gives an actionable error and never runs an unverified binary. Native Windows never downloads a Windows binary. Repeated calls reuse the resolved/installed copy | TC-5014 |
 | NFR-5012 | Must | This change | Core runner, conversation, and MCP tool lists stay unchanged | Rollback is removing `editors/vscode` and the Cursor MCP docs | TC-5012 |
+| UX-5015 | Must | The sidebar is `ready` and `/api/state` (plus other open worktree snapshots when available) is known | The header keeps `DmuxAI` and the connection status, and shows an amber `awaiting_approval` count pill when that count is greater than 0 and a blue `running` count pill when that count is greater than 0. Counts aggregate conversations across all worktrees. `Dashboard ↗` runs the existing `dmuxai.openDashboard` command | A count of 0 hides that pill. A missing extra worktree snapshot falls back to that worktree's conversation `running` flags and the focused snapshot's turn/graph | TC-5015 |
+| UX-5016 | Must | The sidebar is `ready` | The panel shows `WORKTREES & CONVERSATIONS (N)` with `+ NEW`. Conversations are grouped under collapsible worktree sections (`▶` / `▼`). Each worktree shows name, short path, status dot, and a right-aligned badge (`idle` / `running` / `running X/Y` / `awaiting_approval`) even when collapsed. An expanded worktree lists conversations with active `●` or `○`, title, compact status (`Plan 대기` / `running` / `idle`), and `+ New in this worktree` | Clicking a conversation in the current worktree posts `load_conversation`. Clicking another worktree or its conversation uses `prepare_open_conversation` when needed and `POST /api/workspace/switch`. `+ NEW` posts `new_conversation` in the current worktree. `+ New in this worktree` starts a new conversation in that worktree after a switch when required. An unavailable worktree stays listed and does not switch | TC-5016 |
+| UX-5017 | Must | The active conversation snapshot has a `graph` object | A one-line bar above the transcript shows `Graph`, `graph.phase`, a step progress summary such as `step-a ✓ → step-b 대기`, and a right-aligned `상세 보기 ↗` button that runs `dmuxai.openDashboard` | When `graph` is absent or null, the bar is hidden | TC-5017 |
+| UX-5018 | Must | A sidebar action fails validation or the dashboard, for example Edit with empty feedback showing `Edit needs feedback.` | The error banner keeps that action error across successful one-second `/api/state` polls | The action error clears on the next user action (send, edit, approve, reject, switch, new, and the other composer actions), on the banner dismiss control, or after 9 seconds. A poll/connection error may still replace the banner when the dashboard is unreachable | TC-5018 |
 
 ## 5. Acceptance scenarios and test design
 
@@ -101,6 +110,10 @@ separate process.
 | TC-5012 | NFR-5012 | unit | `src/mcp_server.rs` tool list | Compare to the documented shipped names | No new tool name is introduced by this change | `tc_5012_mcp_tool_list_unchanged` |
 | TC-5013 | FR-5001, FR-5003 | manual | Cursor with the extension and a live dashboard | Send from the sidebar, then open the web Chat | Both show the same conversation. Manual: this VM has no Cursor GUI and WSL needs a reboot | manual Cursor smoke |
 | TC-5014 | FR-5014, FR-5002, INT-5006, FR-5008 | unit | Mocked fs/network/exec and mocked release metadata/assets | Resolve/install on Linux and WSL | PATH/explicit paths are respected, auto-install verifies checksum and installs atomically, checksum mismatch/unsupported arch/offline are actionable, WSL resolves inside distro, MCP/launch use absolute path, native Windows never downloads, generated WSL sh parses compact release JSON | `cargo test --test editor_cursor tc_5014_binary_resolve_and_install` |
+| TC-5015 | UX-5015 | unit | Snapshot fixtures with current and other worktree conversations, including `awaiting_approval` and `running` | Aggregate header badges and read sidebar markup | Amber and blue counts match the conversations; zero hides a pill; markup keeps `DmuxAI`, status, badges, and `Dashboard ↗` | `cargo test --test editor_cursor tc_5015_header_summary_badges` |
+| TC-5016 | UX-5016 | unit | `/api/state` fixture with `session.workspaces` and `session.conversations` | Group worktrees, format collapsed badges, and build switch/new payloads | Current conversations come from `session.conversations`; other groups keep their own lists; collapsed badges stay visible; payloads match `load_conversation`, `new_conversation`, `prepare_open_conversation`, and `/api/workspace/switch` | `cargo test --test editor_cursor tc_5016_worktree_conversation_sections` |
+| TC-5017 | UX-5017 | unit | Snapshot with a graph of completed and waiting steps, and a snapshot with `graph: null` | Format the mini graph bar | With a graph the summary includes phase and `step-a ✓ → step-b 대기`; without a graph the bar is hidden | `cargo test --test editor_cursor tc_5017_mini_graph_status_bar` |
+| TC-5018 | UX-5018, FR-5005 | unit | Action error `Edit needs feedback.` then a successful poll | Apply poll success, then a later user action, dismiss, and timeout | The action error remains after poll success and clears on the next user action, dismiss, or 9s timeout | `cargo test --test editor_cursor tc_5018_action_error_persists_across_poll` |
 
 ## 6. Data, integration, and safety contracts
 
@@ -121,7 +134,8 @@ See [PLAN-cursor-sidebar-mcp.md](../plans/PLAN-cursor-sidebar-mcp.md) and
 | 1 | Spec, plan, tasks | `docs/specs`, `docs/plans`, `docs/tasks` | all | `python3 scripts/check-spec.py docs/specs/SPEC-cursor-sidebar-mcp.md` |
 | 2 | Extension runtime, session, MCP config, sidebar, binary resolution/install | `editors/vscode` | FR-5000..UX-5009, NFR-5011, FR-5014 | `node --test editors/vscode/test` |
 | 3 | Cursor MCP handshake against the real binary, and TC-5014 link to the binary install tests | `tests/editor_cursor.rs` | INT-5007, BR-5010, NFR-5012, FR-5014 | `cargo test --test editor_cursor` |
-| 4 | Docs | README, `docs/API.md`, CHANGELOG | INT-5006 | spec gate |
+| 4 | Header badges, worktree sections, mini graph bar, and action-error persistence | `editors/vscode`, `tests/editor_cursor.rs` | UX-5015, UX-5016, UX-5017, UX-5018 | `node --test editors/vscode/test/cursor-sidebar.test.js` |
+| 5 | Docs | README, `docs/API.md`, CHANGELOG | INT-5006, UX-5015, UX-5016, UX-5017, UX-5018 | spec gate |
 
 ## 8. Review and test exit criteria
 

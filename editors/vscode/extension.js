@@ -7,6 +7,15 @@ const path = require('path');
 const { resolveRuntime, runtimeCommand, toLinuxWorkspace, settingsModel } = require('./lib/runtime');
 const { attachSession } = require('./lib/attach');
 const { transcriptLines, planGate, createModelLoadTracker } = require('./lib/session');
+const {
+  sidebarViewModel,
+  createSidebarErrorState,
+  conversationSwitchPlan,
+  worktreeSwitchPlan,
+  newConversationPlan,
+  worktreeGroups,
+  ACTION_ERROR_TIMEOUT_MS,
+} = require('./lib/sidebarView');
 const { cursorMcpServer, registerCursorMcp } = require('./lib/mcpConfig');
 const { renderSidebarHtml } = require('./lib/sidebarHtml');
 const { createBinaryResolver } = require('./lib/binaryInstall');
@@ -130,10 +139,24 @@ class ChatViewProvider {
     this.client = null;
     this.timer = null;
     this.snapshot = null;
-    this.error = '';
+    this.extraSnapshots = {};
+    this.errors = createSidebarErrorState({ timeoutMs: ACTION_ERROR_TIMEOUT_MS });
+    this.errorTimer = null;
     this.status = 'Idle';
     this.modelLoads = createModelLoadTracker({ maxFailures: 1 });
     this.binaryResolvers = new Map();
+  }
+
+  get error() {
+    return this.errors.display();
+  }
+
+  set error(value) {
+    if (value) {
+      this.errors.onActionError(value);
+    } else {
+      this.errors.dismiss();
+    }
   }
 
   resolveWebviewView(webviewView) {
@@ -168,13 +191,17 @@ class ChatViewProvider {
 
   viewModel() {
     const session = this.snapshot && this.snapshot.session;
+    const extras = sidebarViewModel(this.snapshot, { extraSnapshots: this.extraSnapshots });
     return {
       status: this.status,
-      error: this.error,
+      error: this.errors.display(),
       transcript: transcriptLines(this.snapshot),
       agents: (session && session.agents) || [],
       selectedAgent: session && session.selected_agent,
       plan: planGate(this.snapshot),
+      badges: extras.badges,
+      worktrees: extras.worktrees,
+      graphBar: extras.graphBar,
     };
   }
 
@@ -217,7 +244,7 @@ class ChatViewProvider {
       return;
     }
     this.status = 'Connecting';
-    this.error = '';
+    this.errors.dismiss();
     this.modelLoads.reset();
     this.render();
     const distro = config().get('wslDistro') || 'Ubuntu';
@@ -284,8 +311,51 @@ class ChatViewProvider {
       this.modelLoads.markLoaded(agentId);
     } catch (error) {
       this.modelLoads.markFailed(agentId);
-      this.error = error.message;
+      this.errors.onActionError(error.message);
+      this.scheduleActionErrorExpiry();
       this.render();
+    }
+  }
+
+  scheduleActionErrorExpiry() {
+    if (this.errorTimer) {
+      clearTimeout(this.errorTimer);
+      this.errorTimer = null;
+    }
+    if (!this.errors.actionError()) {
+      return;
+    }
+    this.errorTimer = setTimeout(() => {
+      this.errors.expireActionError();
+      this.errorTimer = null;
+      this.render();
+    }, ACTION_ERROR_TIMEOUT_MS);
+  }
+
+  async refreshExtraSnapshots() {
+    this.extraSnapshots = {};
+    if (!this.client || typeof this.client.listWorkspaces !== 'function') {
+      return;
+    }
+    try {
+      const listed = await this.client.listWorkspaces();
+      const workspaces = (listed && listed.workspaces) || [];
+      for (const workspace of workspaces) {
+        if (!workspace || workspace.focused || !workspace.id) {
+          continue;
+        }
+        try {
+          const snapshot = await this.client.stateFor(workspace.id);
+          if (workspace.path) {
+            this.extraSnapshots[workspace.path] = snapshot;
+          }
+          this.extraSnapshots[workspace.id] = snapshot;
+        } catch (error) {
+          // Keep focused snapshot data when another open folder cannot be read.
+        }
+      }
+    } catch (error) {
+      this.extraSnapshots = {};
     }
   }
 
@@ -295,7 +365,8 @@ class ChatViewProvider {
     }
     try {
       this.snapshot = await this.client.state();
-      this.error = '';
+      this.errors.onPollSuccess();
+      await this.refreshExtraSnapshots();
       const selected = this.selectedAgent();
       this.render();
       if (selected) {
@@ -303,9 +374,89 @@ class ChatViewProvider {
       }
     } catch (error) {
       this.status = 'Connecting';
-      this.error = error.message;
+      this.errors.onPollFailure(error.message);
       this.render();
     }
+  }
+
+  findGroup(path) {
+    const groups = worktreeGroups(this.snapshot);
+    return groups.find((group) => group.path === path) || null;
+  }
+
+  async applySwitchResult(result, options) {
+    const opts = options || {};
+    if (result && result.in_process && result.id) {
+      if (opts.conversationId) {
+        await this.client.commandFor(result.id, { command: 'load_conversation', id: opts.conversationId });
+      } else if (opts.newConversation) {
+        await this.client.commandFor(result.id, { command: 'new_conversation' });
+      }
+      return;
+    }
+    await this.connect();
+    if (!this.client) {
+      return;
+    }
+    if (opts.conversationId) {
+      await this.client.loadConversation(opts.conversationId);
+    } else if (opts.newConversation) {
+      await this.client.newConversation();
+    }
+  }
+
+  async switchWorktree(message) {
+    const group = this.findGroup(message.path) || {
+      path: message.path,
+      current: Boolean(message.current),
+      available: message.available !== false,
+    };
+    const plan = worktreeSwitchPlan(group);
+    if (!plan.ok) {
+      throw new Error(plan.error);
+    }
+    if (plan.kind === 'noop') {
+      return;
+    }
+    const result = await this.client.switchWorkspace(group.path);
+    await this.applySwitchResult(result, {});
+  }
+
+  async switchConversation(message) {
+    const group = this.findGroup(message.path) || {
+      path: message.path,
+      current: Boolean(message.current),
+      available: message.available !== false,
+    };
+    const plan = conversationSwitchPlan(group, { id: message.id });
+    if (!plan.ok) {
+      throw new Error(plan.error);
+    }
+    if (plan.kind === 'load_conversation') {
+      await this.client.loadConversation(message.id);
+      return;
+    }
+    await this.client.prepareOpenConversation(group.path, message.id);
+    const result = await this.client.switchWorkspace(group.path);
+    await this.applySwitchResult(result, { conversationId: message.id });
+  }
+
+  async newInWorktree(message) {
+    const group = this.findGroup(message.path) || {
+      path: message.path,
+      current: Boolean(message.current),
+      available: message.available !== false,
+    };
+    const plan = newConversationPlan(group);
+    if (!plan.ok) {
+      throw new Error(plan.error);
+    }
+    if (plan.kind === 'new_conversation') {
+      await this.client.newConversation();
+      return;
+    }
+    const result = await this.client.switchWorkspace(group.path);
+    await this.applySwitchResult(result, { newConversation: true });
   }
 
   startPoll() {
@@ -318,6 +469,10 @@ class ChatViewProvider {
       clearInterval(this.timer);
       this.timer = null;
     }
+    if (this.errorTimer) {
+      clearTimeout(this.errorTimer);
+      this.errorTimer = null;
+    }
   }
 
   async onMessage(message) {
@@ -328,12 +483,22 @@ class ChatViewProvider {
       this.render();
       return;
     }
+    if (message.type === 'dismissError') {
+      this.errors.dismiss();
+      this.render();
+      return;
+    }
+    if (message.type === 'openDashboard') {
+      await vscode.commands.executeCommand('dmuxai.openDashboard');
+      return;
+    }
     if (!this.client) {
       await this.connect();
       if (!this.client) {
         return;
       }
     }
+    this.errors.onUserAction();
     try {
       if (message.type === 'send') {
         const text = String(message.text || '');
@@ -355,6 +520,12 @@ class ChatViewProvider {
         await this.client.cancel();
       } else if (message.type === 'newConversation') {
         await this.client.newConversation();
+      } else if (message.type === 'switchWorktree') {
+        await this.switchWorktree(message);
+      } else if (message.type === 'switchConversation') {
+        await this.switchConversation(message);
+      } else if (message.type === 'newInWorktree') {
+        await this.newInWorktree(message);
       } else if (message.type === 'planDecision') {
         const gate = planGate(this.snapshot);
         if (!gate) {
@@ -364,7 +535,8 @@ class ChatViewProvider {
       }
       await this.refresh();
     } catch (error) {
-      this.error = error.message;
+      this.errors.onActionError(error.message);
+      this.scheduleActionErrorExpiry();
       this.render();
     }
   }

@@ -7,6 +7,8 @@
   --input: var(--vscode-input-background, #2a2a2a);
   --button: var(--vscode-button-background, #0e639c);
   --button-fg: var(--vscode-button-foreground, #fff);
+  --amber: #d7a441;
+  --blue: #3b8eea;
 }
 
 * { box-sizing: border-box; }
@@ -21,19 +23,103 @@ body {
   display: flex;
   flex-direction: column;
 }
-.top, .composer, .plan, .notice {
+.top, .composer, .plan, .notice, .worktrees, .graph-bar {
   padding: 8px 10px;
   border-color: var(--border);
 }
 .top {
   display: flex;
-  justify-content: space-between;
+  flex-direction: column;
+  gap: 6px;
   border-bottom: 1px solid var(--border);
 }
+.brand-row, .header-actions, .worktrees-head, .graph-bar, .worktree-head, .conversation-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.brand-row, .header-actions, .worktrees-head, .worktree-head {
+  justify-content: space-between;
+}
 .brand { font-weight: 600; }
-.status, .notice { color: var(--muted); }
-.notice { border-bottom: 1px solid var(--border); }
+.status, .notice, .worktree-path, .conversation-status, .graph-summary { color: var(--muted); }
+.header-actions { justify-content: flex-end; flex-wrap: wrap; }
+.badge {
+  border-radius: 999px;
+  padding: 1px 8px;
+  font-size: 11px;
+  font-weight: 600;
+  color: #111;
+}
+.badge-awaiting { background: var(--amber); }
+.badge-running { background: var(--blue); color: #fff; }
+.notice {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  border-bottom: 1px solid var(--border);
+}
 .notice.error { color: var(--vscode-errorForeground, #f14c4c); }
+.notice-dismiss {
+  margin: 0;
+  padding: 0 6px;
+  background: transparent;
+  border: 0;
+  color: inherit;
+}
+.worktrees {
+  border-bottom: 1px solid var(--border);
+  max-height: 38%;
+  overflow: auto;
+}
+.worktrees-head {
+  font-size: 11px;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+  margin-bottom: 6px;
+}
+.worktree { margin-bottom: 6px; }
+.worktree-toggle, .worktree-main, .conversation-row, .worktree-new {
+  background: transparent;
+  border: 0;
+  color: inherit;
+  padding: 2px 0;
+  margin: 0;
+  text-align: left;
+}
+.worktree-toggle { width: 18px; }
+.worktree-main { flex: 1; min-width: 0; }
+.worktree-name { font-weight: 600; }
+.worktree-path { font-size: 11px; display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.worktree-badge {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.worktree-badge.awaiting_approval { color: var(--amber); }
+.worktree-badge.running { color: var(--blue); }
+.status-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--muted);
+  flex: 0 0 auto;
+}
+.status-dot.running { background: var(--blue); }
+.status-dot.awaiting_approval { background: var(--amber); }
+.conversation-list { list-style: none; margin: 4px 0 0 18px; padding: 0; }
+.conversation-row { width: 100%; }
+.conversation-title { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.conversation-status { font-size: 11px; }
+.worktree-new { color: var(--muted); font-size: 12px; margin: 2px 0 0 18px; }
+.graph-bar {
+  border-bottom: 1px solid var(--border);
+  gap: 8px;
+}
+.graph-label { font-weight: 600; }
+.graph-summary { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .transcript {
   list-style: none;
   margin: 0;
@@ -73,4 +159,8 @@ button.primary {
   background: var(--button);
   color: var(--button-fg);
   border-color: transparent;
+}
+.header-actions button, .worktrees-head button, .graph-bar button {
+  margin-top: 0;
+  padding: 2px 8px;
 }

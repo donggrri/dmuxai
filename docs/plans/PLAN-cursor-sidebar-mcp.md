@@ -20,6 +20,9 @@ extension that is only a client.
 7. Review and gates.
 8. Follow-up: correct generated WSL sh quoting for compact GitHub release JSON
    and add a POSIX `sh` execution test.
+9. Follow-up: header summary badges, collapsible worktree conversation
+   sections, a one-line graph status bar, and action-error persistence across
+   the one-second poll. Pure helpers stay in `editors/vscode/lib/`.
 
 ## Risks
 

@@ -19,6 +19,17 @@ const {
   planGate,
   createModelLoadTracker,
 } = require('../lib/session');
+const {
+  headerBadges,
+  worktreeGroups,
+  worktreeSections,
+  worktreeBadge,
+  conversationSwitchPlan,
+  worktreeSwitchPlan,
+  newConversationPlan,
+  graphMiniBar,
+  createSidebarErrorState,
+} = require('../lib/sidebarView');
 const { handshake } = require('../lib/mcpClient');
 const { renderSidebarHtml } = require('../lib/sidebarHtml');
 const {
@@ -902,5 +913,215 @@ describe('cursor sidebar and mcp', () => {
       { gnu: 'x86_64-linux-gnu', musl: 'x86_64-linux-musl' }
     );
     assert.equal(selected.asset.name, 'dmuxai-0.5.2-x86_64-linux-gnu');
+  });
+
+  function multiWorktreeSnapshot() {
+    const snapshot = sampleSnapshot();
+    snapshot.workspace = '/home/me/alpha';
+    snapshot.session.conversation_id = 'conv-1';
+    snapshot.session.conversations = [
+      { id: 'conv-1', title: 'Plan work', updated_at_ms: 3, running: true },
+      { id: 'conv-2', title: 'Idle chat', updated_at_ms: 2, running: false },
+    ];
+    snapshot.session.workspaces = [
+      {
+        path: '/home/me/alpha',
+        name: 'alpha',
+        label: 'home/me',
+        current: true,
+        available: true,
+        conversations: [],
+      },
+      {
+        path: '/home/me/beta',
+        name: 'beta',
+        label: 'feature/sidebar',
+        current: false,
+        available: true,
+        updated_at_ms: 9,
+        conversations: [
+          { id: 'conv-b1', title: 'Beta run', updated_at_ms: 8, running: true },
+          { id: 'conv-b2', title: 'Beta idle', updated_at_ms: 7, running: true },
+        ],
+      },
+    ];
+    snapshot.graph = {
+      id: 'plan-abc',
+      phase: 'awaiting_approval',
+      approval: { rev: 2, steps: [] },
+      nodes: [
+        { id: 'step-a', status: 'completed' },
+        { id: 'step-b', status: 'pending' },
+      ],
+    };
+    snapshot.turn = { state: 'awaiting_approval', conversation_id: 'conv-1', since_ms: 1 };
+    return snapshot;
+  }
+
+  it('tc_5015_header_summary_badges', () => {
+    // TC-5015 / UX-5015
+    const snapshot = multiWorktreeSnapshot();
+    const badges = headerBadges(snapshot);
+    assert.equal(badges.awaitingApproval, 1);
+    assert.equal(badges.running, 2);
+    assert.equal(badges.showAwaiting, true);
+    assert.equal(badges.showRunning, true);
+
+    const extra = {
+      '/home/me/beta': {
+        turn: { state: 'awaiting_approval', conversation_id: 'conv-b1', since_ms: 1 },
+        graph: { phase: 'awaiting_approval' },
+        session: { conversation_id: 'conv-b1' },
+      },
+    };
+    const withExtra = headerBadges(snapshot, extra);
+    assert.equal(withExtra.awaitingApproval, 2);
+    assert.equal(withExtra.running, 1);
+
+    const idle = sampleSnapshot();
+    idle.session.conversations = [{ id: 'conv-1', title: 'Idle', running: false }];
+    const idleBadges = headerBadges(idle);
+    assert.equal(idleBadges.awaitingApproval, 0);
+    assert.equal(idleBadges.running, 0);
+    assert.equal(idleBadges.showAwaiting, false);
+    assert.equal(idleBadges.showRunning, false);
+
+    const html = fs.readFileSync(path.join(root, 'media', 'sidebar.html'), 'utf8');
+    assert.match(html, /DmuxAI/);
+    assert.match(html, /id="status"/);
+    assert.match(html, /id="badgeAwaiting"/);
+    assert.match(html, /id="badgeRunning"/);
+    assert.match(html, /Dashboard ↗/);
+    const extension = fs.readFileSync(path.join(root, 'extension.js'), 'utf8');
+    assert.match(extension, /dmuxai\.openDashboard/);
+    assert.match(extension, /openDashboard/);
+  });
+
+  it('tc_5016_worktree_conversation_sections', async () => {
+    // TC-5016 / UX-5016
+    const snapshot = multiWorktreeSnapshot();
+    const groups = worktreeGroups(snapshot);
+    assert.equal(groups.length, 2);
+    assert.equal(groups[0].current, true);
+    assert.equal(groups[0].conversations.length, 2);
+    assert.equal(groups[0].conversations[0].id, 'conv-1');
+    assert.equal(groups[1].path, '/home/me/beta');
+    assert.equal(groups[1].conversations[0].id, 'conv-b1');
+
+    const sections = worktreeSections(snapshot);
+    assert.equal(sections.title, 'WORKTREES & CONVERSATIONS (2)');
+    assert.equal(sections.groups[0].badge, 'awaiting_approval');
+    assert.equal(sections.groups[0].defaultExpanded, true);
+    assert.equal(sections.groups[0].conversations[0].marker, '●');
+    assert.equal(sections.groups[0].conversations[0].status, 'Plan 대기');
+    assert.equal(sections.groups[0].conversations[1].marker, '○');
+    assert.equal(sections.groups[0].conversations[1].status, 'idle');
+    assert.equal(worktreeBadge(groups[1], snapshot), 'running 2/2');
+    assert.equal(sections.groups[1].badge, 'running 2/2');
+    assert.equal(sections.groups[1].defaultExpanded, false);
+
+    const currentLoad = conversationSwitchPlan(groups[0], groups[0].conversations[1]);
+    assert.deepEqual(currentLoad.command, { command: 'load_conversation', id: 'conv-2' });
+    const otherLoad = conversationSwitchPlan(groups[1], groups[1].conversations[0]);
+    assert.deepEqual(otherLoad.prepare, {
+      command: 'prepare_open_conversation',
+      workspace: '/home/me/beta',
+      id: 'conv-b1',
+    });
+    assert.deepEqual(otherLoad.switch, { path: '/home/me/beta' });
+    assert.deepEqual(worktreeSwitchPlan(groups[1]).switch, { path: '/home/me/beta' });
+    assert.deepEqual(newConversationPlan(groups[0]).command, { command: 'new_conversation' });
+    assert.equal(newConversationPlan(groups[1]).kind, 'switch_and_new');
+
+    const requests = [];
+    const client = createSessionClient({
+      discovery: { base_url: 'http://example.test', token_required: false },
+      platform: 'linux',
+      fetchImpl: async (url, init) => {
+        requests.push({ url, method: init.method, body: init.body ? JSON.parse(init.body) : null });
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({ ok: true, in_process: true, id: 'w2' }),
+        };
+      },
+    });
+    await client.loadConversation('conv-2');
+    await client.newConversation();
+    await client.prepareOpenConversation('/home/me/beta', 'conv-b1');
+    await client.switchWorkspace('/home/me/beta');
+    assert.deepEqual(requests.map((item) => item.body || item.url), [
+      { command: 'load_conversation', id: 'conv-2' },
+      { command: 'new_conversation' },
+      { command: 'prepare_open_conversation', workspace: '/home/me/beta', id: 'conv-b1' },
+      { path: '/home/me/beta' },
+    ]);
+
+    const html = fs.readFileSync(path.join(root, 'media', 'sidebar.html'), 'utf8');
+    assert.match(html, /WORKTREES & CONVERSATIONS/);
+    assert.match(html, /\+ NEW/);
+    const script = fs.readFileSync(path.join(root, 'media', 'sidebar.js'), 'utf8');
+    assert.match(script, /\+ New in this worktree/);
+    assert.match(script, /▶/);
+    assert.match(script, /▼/);
+  });
+
+  it('tc_5017_mini_graph_status_bar', () => {
+    // TC-5017 / UX-5017
+    const snapshot = multiWorktreeSnapshot();
+    const bar = graphMiniBar(snapshot);
+    assert.equal(bar.visible, true);
+    assert.equal(bar.label, 'Graph');
+    assert.equal(bar.phase, 'awaiting_approval');
+    assert.equal(bar.progress, 'step-a ✓ → step-b 대기');
+    assert.match(bar.summary, /awaiting_approval/);
+    assert.match(bar.summary, /step-a ✓ → step-b 대기/);
+    assert.equal(bar.detailsLabel, '상세 보기 ↗');
+
+    const hidden = graphMiniBar(sampleSnapshot());
+    assert.equal(hidden.visible, false);
+    const html = fs.readFileSync(path.join(root, 'media', 'sidebar.html'), 'utf8');
+    assert.match(html, /id="graphBar"/);
+    assert.match(html, /상세 보기 ↗/);
+  });
+
+  it('tc_5018_action_error_persists_across_poll', async () => {
+    // TC-5018 / UX-5018 / FR-5005
+    let now = 1000;
+    const errors = createSidebarErrorState({ timeoutMs: 9000, now: () => now });
+    const client = createSessionClient({
+      discovery: { base_url: 'http://example.test', token_required: false },
+      platform: 'linux',
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ ok: true }),
+      }),
+    });
+    await assert.rejects(() => client.planDecision('plan-abc', 2, 'edit', '  '), /Edit needs feedback/);
+    errors.onActionError('Edit needs feedback.');
+    errors.onPollSuccess();
+    assert.equal(errors.display(), 'Edit needs feedback.');
+    errors.onPollSuccess();
+    assert.equal(errors.actionError(), 'Edit needs feedback.');
+
+    errors.onUserAction();
+    assert.equal(errors.display(), '');
+
+    errors.onActionError('Edit needs feedback.');
+    errors.dismiss();
+    assert.equal(errors.display(), '');
+
+    errors.onActionError('Edit needs feedback.');
+    now = 1000 + 8999;
+    assert.equal(errors.display(), 'Edit needs feedback.');
+    now = 1000 + 9000;
+    assert.equal(errors.display(), '');
+
+    const extension = fs.readFileSync(path.join(root, 'extension.js'), 'utf8');
+    assert.match(extension, /onPollSuccess/);
+    assert.doesNotMatch(extension, /this\.snapshot = await this\.client\.state\(\);\n\s*this\.error = ''/);
+    const html = fs.readFileSync(path.join(root, 'media', 'sidebar.html'), 'utf8');
+    assert.match(html, /id="dismissError"/);
   });
 });

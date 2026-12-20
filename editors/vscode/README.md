@@ -20,6 +20,14 @@ The extension resolves the `dmuxai` binary automatically (Linux/WSL only):
 The chat view attaches to an existing dashboard when `.dmuxai/web.json` or the
 user-level `web.json` is live. Otherwise it starts `dmuxai --web`.
 
+The sidebar header keeps the connection status and adds `awaiting_approval` and
+`running` count badges across worktrees, plus **Dashboard ↗** to open the web
+dashboard. **WORKTREES & CONVERSATIONS** lists collapsible worktree groups with
+status badges even when collapsed. A one-line graph bar appears above the
+transcript when the active conversation has a graph; **상세 보기 ↗** opens the
+same dashboard. Action errors such as `Edit needs feedback.` stay on the banner
+across the one-second poll until the next action, dismiss, or timeout.
+
 **DmuxAI: Register Cursor MCP** writes `.cursor/mcp.json` so Cursor chat can
 call `status`, `run`, `todo_list`, and the other shipped tools. Plan approval
 stays a human click in the sidebar or the web dashboard.

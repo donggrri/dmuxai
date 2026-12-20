@@ -15,6 +15,7 @@ Plan: [PLAN-cursor-sidebar-mcp.md](../plans/PLAN-cursor-sidebar-mcp.md)
 | [x] | Auto-resolve/install dmuxai binary (checksum, WSL, absolute path) | FR-5014, FR-5002, INT-5006, FR-5008 | `node --test editors/vscode/test/cursor-sidebar.test.js` |
 | [x] | Fix generated WSL sh quoting for compact release JSON | FR-5014, FR-5008 | `node --test editors/vscode/test/cursor-sidebar.test.js` (`tc_binary_wsl_install_script_quotes_compact_release_json`) |
 | [x] | Real `dmuxai mcp` handshake for Cursor | INT-5007, NFR-5012 | `cargo test --test editor_cursor` |
+| [x] | Header badges, Dashboard button, worktree sections, mini graph bar, action-error persistence | UX-5015, UX-5016, UX-5017, UX-5018 | `node --test editors/vscode/test/cursor-sidebar.test.js` |
 
 ## Part B (Docs)
 

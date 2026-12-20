@@ -50,6 +50,24 @@ The Linux verifier's full `cargo test --locked --all-targets --no-fail-fast` fai
 
 CI on `a8f7c83` failed `tc_4563_doc_example` and `tc_1803_tc_links_have_tests_or_allowlist` because `TC-5014` had no Rust test function. `tests/editor_cursor.rs` now has `tc_5014_binary_resolve_and_install`, which runs the `tc_binary_` node cases.
 
+## Follow-up: sidebar UX badges, worktrees, graph bar, action errors
+
+- UX-5015: header keeps `DmuxAI` and connection status, adds aggregated `awaiting_approval` / `running` pills, and `Dashboard ↗` runs `dmuxai.openDashboard`. Covered by `tc_5015_header_summary_badges`.
+- UX-5016: `WORKTREES & CONVERSATIONS` groups `session.conversations` under the current worktree and other `session.workspaces` groups. Collapsed rows keep status badges. Switch/new use `load_conversation`, `prepare_open_conversation`, `new_conversation`, and `POST /api/workspace/switch`. Covered by `tc_5016_worktree_conversation_sections`.
+- UX-5017: one-line graph bar shows phase and step progress, hides when `graph` is null, and `상세 보기 ↗` opens the dashboard. Covered by `tc_5017_mini_graph_status_bar`.
+- UX-5018: action errors such as `Edit needs feedback.` survive successful `/api/state` polls and clear on the next user action, dismiss, or 9s timeout. Covered by `tc_5018_action_error_persists_across_poll`.
+- Non-goals held: no new MCP tools, no `.cursor/mcp.json` commit, Linux/WSL path refusal, CSP replacement, `load_models`, and binary auto-install remain.
+
+| Command | Result |
+| --- | --- |
+| `node --test editors/vscode/test/cursor-sidebar.test.js` | 31 passed, 0 failed |
+| `cargo test --locked --test editor_cursor` | 18 passed, 0 failed, 1 ignored |
+| `python3 scripts/check-spec.py --all` | 148 specs, 148 pass |
+| `python3 scripts/check-tc-links.py` | 1714 defined, 0 orphan, 0 undefined-test, 0 stale |
+| `cargo fmt --check` | exit 0 |
+| `cargo clippy --locked --all-targets --all-features -- -D warnings` | failed on pre-existing lints in `src/term/serial.rs`, `src/agent_api.rs`, `src/fanout_worktree.rs`, `src/graph/spec_review.rs`, `src/plugins/manifest.rs`, and `src/plugins/mod.rs`. This change does not edit those files. |
+| `cargo test --locked --all-targets` | lib tests 1165 passed. `--bin dmuxai` failed 8 pre-existing TUI/slash tests because this VM mounts the workspace under `/agent`, so `/agent ...` is treated as a path. `editor_cursor` still passed. |
+
 ## Residual risk
 
 - TC-5013 is ignored: this environment has no Cursor GUI, and WSL still needs a reboot before a local Windows Cursor session can start DmuxAI.

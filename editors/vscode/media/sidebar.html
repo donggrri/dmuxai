@@ -9,10 +9,32 @@
 </head>
 <body>
   <header class="top">
-    <div class="brand">DmuxAI</div>
-    <div class="status" id="status">Connecting</div>
+    <div class="brand-row">
+      <div class="brand">DmuxAI</div>
+      <div class="status" id="status">Connecting</div>
+    </div>
+    <div class="header-actions">
+      <span class="badge badge-awaiting" id="badgeAwaiting" hidden></span>
+      <span class="badge badge-running" id="badgeRunning" hidden></span>
+      <button type="button" id="openDashboard">Dashboard ↗</button>
+    </div>
   </header>
-  <div class="notice" id="notice" hidden></div>
+  <div class="notice" id="notice" hidden>
+    <span id="noticeText"></span>
+    <button type="button" id="dismissError" class="notice-dismiss" aria-label="Dismiss error">×</button>
+  </div>
+  <section class="worktrees" id="worktrees">
+    <div class="worktrees-head">
+      <span id="worktreesTitle">WORKTREES & CONVERSATIONS (0)</span>
+      <button type="button" id="worktreesNew">+ NEW</button>
+    </div>
+    <div id="worktreesList"></div>
+  </section>
+  <div class="graph-bar" id="graphBar" hidden>
+    <span class="graph-label">Graph</span>
+    <span class="graph-summary" id="graphSummary"></span>
+    <button type="button" id="graphDetails">상세 보기 ↗</button>
+  </div>
   <ol class="transcript" id="transcript"></ol>
   <section class="plan" id="plan" hidden>
     <div class="plan-title">Plan waiting for your approval</div>
