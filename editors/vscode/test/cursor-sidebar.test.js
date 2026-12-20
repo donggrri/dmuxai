@@ -29,7 +29,10 @@ const {
   newConversationPlan,
   graphMiniBar,
   createSidebarErrorState,
+  errorBannerModel,
+  currentWorktreeName,
 } = require('../lib/sidebarView');
+const { sharedViews, planWorktreeMessage, viewsAfterSnapshot } = require('../lib/sidebarSession');
 const { handshake } = require('../lib/mcpClient');
 const { renderSidebarHtml } = require('../lib/sidebarHtml');
 const {
@@ -145,15 +148,19 @@ describe('cursor sidebar and mcp', () => {
     // TC-5000 / FR-5000
     const manifest = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
     const views = manifest.contributes.views.dmuxai;
-    assert.equal(views[0].id, 'dmuxai.chat');
+    assert.deepEqual(views.map((view) => view.id), ['dmuxai.worktrees', 'dmuxai.chat']);
     const html = fs.readFileSync(path.join(root, 'media', 'sidebar.html'), 'utf8');
     assert.match(html, /id="transcript"/);
     assert.match(html, /id="agent"/);
     assert.match(html, /id="model"/);
     assert.match(html, /id="input"/);
     assert.match(html, /id="send"/);
+    assert.doesNotMatch(html, /id="worktreesList"/);
     assert.doesNotMatch(html, /127\.0\.0\.1/);
     assert.doesNotMatch(html, /fetch\(/);
+    const worktreesHtml = fs.readFileSync(path.join(root, 'media', 'worktrees.html'), 'utf8');
+    assert.match(worktreesHtml, /id="worktreesList"/);
+    assert.doesNotMatch(worktreesHtml, /id="transcript"/);
   });
 
   it('tc_sidebar_html_replaces_all_csp_placeholders', () => {
@@ -172,6 +179,15 @@ describe('cursor sidebar and mcp', () => {
     );
     assert.match(rendered, /href="vscode-resource:\/media\/sidebar.css"/);
     assert.match(rendered, /src="vscode-resource:\/media\/sidebar.js"/);
+
+    const worktreesTemplate = fs.readFileSync(path.join(root, 'media', 'worktrees.html'), 'utf8');
+    const worktreesRendered = renderSidebarHtml(worktreesTemplate, {
+      cspSource: 'vscode-webview://nonce',
+      styleUri: 'vscode-resource:/media/sidebar.css',
+      scriptUri: 'vscode-resource:/media/worktrees.js',
+    });
+    assert.doesNotMatch(worktreesRendered, /{{[^}]+}}/);
+    assert.match(worktreesRendered, /src="vscode-resource:\/media\/worktrees.js"/);
   });
 
   it('tc_5001_attaches_to_live_dashboard', async () => {
@@ -523,9 +539,14 @@ describe('cursor sidebar and mcp', () => {
     assert.equal(headers.Authorization, 'Bearer secret-token');
     const html = fs.readFileSync(path.join(root, 'media', 'sidebar.html'), 'utf8');
     const script = fs.readFileSync(path.join(root, 'media', 'sidebar.js'), 'utf8');
+    const worktreesHtml = fs.readFileSync(path.join(root, 'media', 'worktrees.html'), 'utf8');
+    const worktreesScript = fs.readFileSync(path.join(root, 'media', 'worktrees.js'), 'utf8');
     assert.doesNotMatch(html, /\/api\//);
     assert.doesNotMatch(script, /fetch\(/);
     assert.doesNotMatch(script, /\/api\//);
+    assert.doesNotMatch(worktreesHtml, /\/api\//);
+    assert.doesNotMatch(worktreesScript, /fetch\(/);
+    assert.doesNotMatch(worktreesScript, /\/api\//);
   });
 
   it('tc_5012_mcp_tool_list_unchanged', () => {
@@ -989,9 +1010,11 @@ describe('cursor sidebar and mcp', () => {
     const html = fs.readFileSync(path.join(root, 'media', 'sidebar.html'), 'utf8');
     assert.match(html, /DmuxAI/);
     assert.match(html, /id="status"/);
+    assert.match(html, /id="currentWorktree"/);
     assert.match(html, /id="badgeAwaiting"/);
     assert.match(html, /id="badgeRunning"/);
     assert.match(html, /Dashboard ↗/);
+    assert.equal(currentWorktreeName(snapshot), 'alpha');
     const extension = fs.readFileSync(path.join(root, 'extension.js'), 'utf8');
     assert.match(extension, /dmuxai\.openDashboard/);
     assert.match(extension, /openDashboard/);
@@ -1009,7 +1032,7 @@ describe('cursor sidebar and mcp', () => {
     assert.equal(groups[1].conversations[0].id, 'conv-b1');
 
     const sections = worktreeSections(snapshot);
-    assert.equal(sections.title, 'WORKTREES & CONVERSATIONS (2)');
+    assert.equal(sections.title, 'Worktrees (2)');
     assert.equal(sections.groups[0].badge, 'awaiting_approval');
     assert.equal(sections.groups[0].defaultExpanded, true);
     assert.equal(sections.groups[0].conversations[0].marker, '●');
@@ -1057,13 +1080,15 @@ describe('cursor sidebar and mcp', () => {
       { path: '/home/me/beta' },
     ]);
 
-    const html = fs.readFileSync(path.join(root, 'media', 'sidebar.html'), 'utf8');
-    assert.match(html, /WORKTREES & CONVERSATIONS/);
-    assert.match(html, /\+ NEW/);
-    const script = fs.readFileSync(path.join(root, 'media', 'sidebar.js'), 'utf8');
+    const html = fs.readFileSync(path.join(root, 'media', 'worktrees.html'), 'utf8');
+    assert.match(html, /Worktrees \(0\)/);
+    assert.match(html, /\+ New/);
+    const script = fs.readFileSync(path.join(root, 'media', 'worktrees.js'), 'utf8');
     assert.match(script, /\+ New in this worktree/);
     assert.match(script, /▶/);
     assert.match(script, /▼/);
+    const chatHtml = fs.readFileSync(path.join(root, 'media', 'sidebar.html'), 'utf8');
+    assert.doesNotMatch(chatHtml, /id="worktreesList"/);
   });
 
   it('tc_5017_mini_graph_status_bar', () => {
@@ -1076,13 +1101,13 @@ describe('cursor sidebar and mcp', () => {
     assert.equal(bar.progress, 'step-a ✓ → step-b 대기');
     assert.match(bar.summary, /awaiting_approval/);
     assert.match(bar.summary, /step-a ✓ → step-b 대기/);
-    assert.equal(bar.detailsLabel, '상세 보기 ↗');
+    assert.equal(bar.detailsLabel, '상세 ↗');
 
     const hidden = graphMiniBar(sampleSnapshot());
     assert.equal(hidden.visible, false);
     const html = fs.readFileSync(path.join(root, 'media', 'sidebar.html'), 'utf8');
     assert.match(html, /id="graphBar"/);
-    assert.match(html, /상세 보기 ↗/);
+    assert.match(html, /상세 ↗/);
   });
 
   it('tc_5018_action_error_persists_across_poll', async () => {
@@ -1123,5 +1148,135 @@ describe('cursor sidebar and mcp', () => {
     assert.doesNotMatch(extension, /this\.snapshot = await this\.client\.state\(\);\n\s*this\.error = ''/);
     const html = fs.readFileSync(path.join(root, 'media', 'sidebar.html'), 'utf8');
     assert.match(html, /id="dismissError"/);
+  });
+
+  it('tc_5019_split_worktrees_and_chat_views', () => {
+    // TC-5019 / UX-5019 / FR-5000
+    const chatTemplate = fs.readFileSync(path.join(root, 'media', 'sidebar.html'), 'utf8');
+    const worktreesTemplate = fs.readFileSync(path.join(root, 'media', 'worktrees.html'), 'utf8');
+    const chatRendered = renderSidebarHtml(chatTemplate, {
+      cspSource: 'vscode-webview://nonce',
+      styleUri: 'vscode-resource:/media/sidebar.css',
+      scriptUri: 'vscode-resource:/media/sidebar.js',
+    });
+    const worktreesRendered = renderSidebarHtml(worktreesTemplate, {
+      cspSource: 'vscode-webview://nonce',
+      styleUri: 'vscode-resource:/media/sidebar.css',
+      scriptUri: 'vscode-resource:/media/worktrees.js',
+    });
+    assert.doesNotMatch(chatRendered, /{{[^}]+}}/);
+    assert.doesNotMatch(worktreesRendered, /{{[^}]+}}/);
+    assert.doesNotMatch(chatRendered, /id="worktreesList"/);
+    assert.match(worktreesRendered, /id="worktreesList"/);
+    assert.match(chatRendered, /id="transcript"/);
+
+    const before = multiWorktreeSnapshot();
+    const after = multiWorktreeSnapshot();
+    after.session.conversation_id = 'conv-2';
+    after.session.conversations = [
+      { id: 'conv-2', title: 'Idle chat', updated_at_ms: 4, running: false },
+      { id: 'conv-1', title: 'Plan work', updated_at_ms: 3, running: false },
+    ];
+    after.session.transcript = [{ id: 't2', role: 'agent', agent: 'codex', content: 'switched conversation' }];
+    after.graph = null;
+    after.turn = { state: 'idle', conversation_id: 'conv-2', since_ms: 2 };
+
+    const plan = planWorktreeMessage(before, {
+      type: 'switchConversation',
+      path: '/home/me/alpha',
+      current: true,
+      available: true,
+      id: 'conv-2',
+    });
+    assert.equal(plan.kind, 'load_conversation');
+    assert.deepEqual(plan.command, { command: 'load_conversation', id: 'conv-2' });
+
+    const views = viewsAfterSnapshot(before, after);
+    assert.equal(views.before.chat.conversationId, 'conv-1');
+    assert.equal(views.after.chat.conversationId, 'conv-2');
+    assert.equal(views.after.worktrees.conversationId, 'conv-2');
+    assert.equal(views.after.chat.transcript[0].content, 'switched conversation');
+    assert.equal(views.after.worktrees.worktrees.groups[0].conversations[0].id, 'conv-2');
+    assert.equal(views.after.chat.currentWorktree, 'alpha');
+
+    const manifest = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
+    const commands = manifest.contributes.commands.map((item) => item.command);
+    assert.ok(commands.includes('dmuxai.openWorktrees'));
+    assert.ok(commands.includes('dmuxai.openChat'));
+    const extension = fs.readFileSync(path.join(root, 'extension.js'), 'utf8');
+    assert.match(extension, /dmuxai\.worktrees/);
+    assert.match(extension, /dmuxai\.chat/);
+    assert.match(extension, /sharedViews/);
+  });
+
+  it('tc_5020_error_banner_hidden_when_empty', () => {
+    // TC-5020 / UX-5020 / UX-5018
+    assert.deepEqual(errorBannerModel(''), { hidden: true, text: '', error: false });
+    assert.deepEqual(errorBannerModel('Edit needs feedback.'), {
+      hidden: false,
+      text: 'Edit needs feedback.',
+      error: true,
+    });
+    const dismissed = sharedViews({ snapshot: sampleSnapshot(), error: '' });
+    assert.equal(dismissed.chat.bannerHidden, true);
+    assert.equal(dismissed.worktrees.bannerHidden, true);
+    assert.equal(dismissed.chat.error, '');
+    const visible = sharedViews({ snapshot: sampleSnapshot(), error: 'Edit needs feedback.' });
+    assert.equal(visible.chat.bannerHidden, false);
+    assert.equal(visible.chat.error, 'Edit needs feedback.');
+
+    const css = fs.readFileSync(path.join(root, 'media', 'sidebar.css'), 'utf8');
+    assert.match(css, /\[hidden\]\s*\{\s*display:\s*none\s*!important;\s*\}/);
+    const chatJs = fs.readFileSync(path.join(root, 'media', 'sidebar.js'), 'utf8');
+    const worktreesJs = fs.readFileSync(path.join(root, 'media', 'worktrees.js'), 'utf8');
+    assert.match(chatJs, /setAttribute\('hidden'/);
+    assert.match(worktreesJs, /setAttribute\('hidden'/);
+    const chatHtml = fs.readFileSync(path.join(root, 'media', 'sidebar.html'), 'utf8');
+    assert.match(chatHtml, /id="notice" hidden/);
+  });
+
+  it('tc_5021_hide_unavailable_worktrees', () => {
+    // TC-5021 / UX-5021 / UX-5016
+    const snapshot = multiWorktreeSnapshot();
+    snapshot.session.workspaces.push({
+      path: '/home/me/gone',
+      name: 'gone',
+      label: 'removed',
+      current: false,
+      available: false,
+      updated_at_ms: 11,
+      conversations: [{ id: 'conv-g1', title: 'Old', updated_at_ms: 10, running: false }],
+    });
+    const sections = worktreeSections(snapshot);
+    assert.equal(sections.title, 'Worktrees (2)');
+    assert.equal(sections.groups.some((group) => group.path === '/home/me/gone'), false);
+    assert.equal(sections.groups[0].path, '/home/me/alpha');
+
+    snapshot.session.workspaces[0].available = false;
+    const currentMissing = worktreeSections(snapshot);
+    assert.equal(currentMissing.groups[0].path, '/home/me/alpha');
+    assert.equal(currentMissing.groups[0].missing, true);
+    assert.equal(currentMissing.groups[0].badge, 'missing');
+  });
+
+  it('tc_5022_compact_narrow_sidebar_layout', () => {
+    // TC-5022 / UX-5022 / UX-5016 / UX-5017
+    const sections = worktreeSections(multiWorktreeSnapshot());
+    assert.equal(sections.title, 'Worktrees (2)');
+    const bar = graphMiniBar(multiWorktreeSnapshot());
+    assert.equal(bar.detailsLabel, '상세 ↗');
+    assert.equal(bar.compact, true);
+
+    const html = fs.readFileSync(path.join(root, 'media', 'worktrees.html'), 'utf8');
+    assert.match(html, /Worktrees \(0\)/);
+    assert.match(html, /\+ New/);
+    const chatHtml = fs.readFileSync(path.join(root, 'media', 'sidebar.html'), 'utf8');
+    assert.match(chatHtml, /상세 ↗/);
+    const css = fs.readFileSync(path.join(root, 'media', 'sidebar.css'), 'utf8');
+    assert.match(css, /white-space:\s*nowrap/);
+    assert.match(css, /min-width:\s*0/);
+    assert.match(css, /text-overflow:\s*ellipsis/);
+    assert.match(css, /\.worktrees-head[\s\S]*white-space:\s*nowrap/);
+    assert.match(css, /\.graph-bar[\s\S]*white-space:\s*nowrap/);
   });
 });

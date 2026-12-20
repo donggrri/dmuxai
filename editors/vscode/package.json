@@ -12,9 +12,12 @@
   ],
   "activationEvents": [
     "onView:dmuxai.chat",
+    "onView:dmuxai.worktrees",
     "onCommand:dmuxai.registerCursorMcp",
     "onCommand:dmuxai.openDashboard",
-    "onCommand:dmuxai.openSettings"
+    "onCommand:dmuxai.openSettings",
+    "onCommand:dmuxai.openWorktrees",
+    "onCommand:dmuxai.openChat"
   ],
   "main": "./extension.js",
   "contributes": {
@@ -31,12 +34,25 @@
       "dmuxai": [
         {
           "type": "webview",
+          "id": "dmuxai.worktrees",
+          "name": "Worktrees"
+        },
+        {
+          "type": "webview",
           "id": "dmuxai.chat",
           "name": "Chat"
         }
       ]
     },
     "commands": [
+      {
+        "command": "dmuxai.openWorktrees",
+        "title": "DmuxAI: Open Worktrees"
+      },
+      {
+        "command": "dmuxai.openChat",
+        "title": "DmuxAI: Open Chat"
+      },
       {
         "command": "dmuxai.registerCursorMcp",
         "title": "DmuxAI: Register Cursor MCP"

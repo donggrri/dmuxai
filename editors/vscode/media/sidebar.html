@@ -5,12 +5,13 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src {{cspSource}} 'unsafe-inline'; script-src {{cspSource}};" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <link rel="stylesheet" href="{{styleUri}}" />
-  <title>DmuxAI</title>
+  <title>DmuxAI Chat</title>
 </head>
-<body>
+<body class="chat-view">
   <header class="top">
     <div class="brand-row">
       <div class="brand">DmuxAI</div>
+      <div class="worktree-current" id="currentWorktree"></div>
       <div class="status" id="status">Connecting</div>
     </div>
     <div class="header-actions">
@@ -23,17 +24,11 @@
     <span id="noticeText"></span>
     <button type="button" id="dismissError" class="notice-dismiss" aria-label="Dismiss error">×</button>
   </div>
-  <section class="worktrees" id="worktrees">
-    <div class="worktrees-head">
-      <span id="worktreesTitle">WORKTREES & CONVERSATIONS (0)</span>
-      <button type="button" id="worktreesNew">+ NEW</button>
-    </div>
-    <div id="worktreesList"></div>
-  </section>
   <div class="graph-bar" id="graphBar" hidden>
     <span class="graph-label">Graph</span>
+    <span class="graph-phase" id="graphPhase"></span>
     <span class="graph-summary" id="graphSummary"></span>
-    <button type="button" id="graphDetails">상세 보기 ↗</button>
+    <button type="button" id="graphDetails">상세 ↗</button>
   </div>
   <ol class="transcript" id="transcript"></ol>
   <section class="plan" id="plan" hidden>

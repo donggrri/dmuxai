@@ -23,6 +23,9 @@ extension that is only a client.
 9. Follow-up: header summary badges, collapsible worktree conversation
    sections, a one-line graph status bar, and action-error persistence across
    the one-second poll. Pure helpers stay in `editors/vscode/lib/`.
+10. Follow-up: split `dmuxai.worktrees` and `dmuxai.chat`, share one session
+    controller, hide inactive missing worktrees, fully hide the error banner,
+    and keep compact one-line headers on a narrow sidebar.
 
 ## Risks
 

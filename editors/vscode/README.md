@@ -20,13 +20,23 @@ The extension resolves the `dmuxai` binary automatically (Linux/WSL only):
 The chat view attaches to an existing dashboard when `.dmuxai/web.json` or the
 user-level `web.json` is live. Otherwise it starts `dmuxai --web`.
 
-The sidebar header keeps the connection status and adds `awaiting_approval` and
-`running` count badges across worktrees, plus **Dashboard ↗** to open the web
-dashboard. **WORKTREES & CONVERSATIONS** lists collapsible worktree groups with
-status badges even when collapsed. A one-line graph bar appears above the
-transcript when the active conversation has a graph; **상세 보기 ↗** opens the
-same dashboard. Action errors such as `Edit needs feedback.` stay on the banner
-across the one-second poll until the next action, dismiss, or timeout.
+DmuxAI contributes two views that share one `dmuxai --web` session:
+
+- **Worktrees** (`dmuxai.worktrees`) stays in the primary DmuxAI sidebar. It
+  lists `Worktrees (N)` with `+ New`, collapsible groups, and status badges.
+  Inactive worktrees whose folders are gone (`available: false`) are hidden.
+- **Chat** (`dmuxai.chat`) shows the current worktree name, connection status,
+  `awaiting_approval` / `running` badges, **Dashboard ↗**, the transcript, and
+  the composer. Drag **Chat** to the Secondary Sidebar to keep Worktrees on the
+  left and Chat on the right.
+
+Use **DmuxAI: Open Worktrees** and **DmuxAI: Open Chat** to focus each view.
+Clicking a worktree, conversation, or **+ New** in Worktrees updates Chat.
+
+A one-line graph bar appears above the transcript when the active conversation
+has a graph; **상세 ↗** opens the same dashboard. Action errors such as
+`Edit needs feedback.` stay on the banner across the one-second poll until the
+next action, dismiss, or timeout. Dismissing the banner hides the whole row.
 
 **DmuxAI: Register Cursor MCP** writes `.cursor/mcp.json` so Cursor chat can
 call `status`, `run`, `todo_list`, and the other shipped tools. Plan approval

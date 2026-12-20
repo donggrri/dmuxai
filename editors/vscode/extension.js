@@ -6,9 +6,8 @@ const fs = require('fs');
 const path = require('path');
 const { resolveRuntime, runtimeCommand, toLinuxWorkspace, settingsModel } = require('./lib/runtime');
 const { attachSession } = require('./lib/attach');
-const { transcriptLines, planGate, createModelLoadTracker } = require('./lib/session');
+const { planGate, createModelLoadTracker } = require('./lib/session');
 const {
-  sidebarViewModel,
   createSidebarErrorState,
   conversationSwitchPlan,
   worktreeSwitchPlan,
@@ -16,6 +15,7 @@ const {
   worktreeGroups,
   ACTION_ERROR_TIMEOUT_MS,
 } = require('./lib/sidebarView');
+const { sharedViews } = require('./lib/sidebarSession');
 const { cursorMcpServer, registerCursorMcp } = require('./lib/mcpConfig');
 const { renderSidebarHtml } = require('./lib/sidebarHtml');
 const { createBinaryResolver } = require('./lib/binaryInstall');
@@ -135,7 +135,8 @@ async function startDashboard(runtime, workspacePath, binary) {
 class ChatViewProvider {
   constructor(context) {
     this.context = context;
-    this.view = null;
+    this.chatView = null;
+    this.worktreesView = null;
     this.client = null;
     this.timer = null;
     this.snapshot = null;
@@ -159,23 +160,51 @@ class ChatViewProvider {
     }
   }
 
-  resolveWebviewView(webviewView) {
-    this.view = webviewView;
+  resolveChatView(webviewView) {
+    this.attachView(webviewView, 'chat');
+  }
+
+  resolveWorktreesView(webviewView) {
+    this.attachView(webviewView, 'worktrees');
+  }
+
+  attachView(webviewView, kind) {
+    if (kind === 'worktrees') {
+      this.worktreesView = webviewView;
+    } else {
+      this.chatView = webviewView;
+    }
     const webview = webviewView.webview;
     webview.options = {
       enableScripts: true,
       localResourceRoots: [vscode.Uri.joinPath(this.context.extensionUri, 'media')],
     };
-    webview.html = this.html(webview);
+    webview.html = this.html(webview, kind);
     webview.onDidReceiveMessage((message) => this.onMessage(message));
-    webviewView.onDidDispose(() => this.stopPoll());
-    this.connect();
+    webviewView.onDidDispose(() => {
+      if (kind === 'worktrees' && this.worktreesView === webviewView) {
+        this.worktreesView = null;
+      }
+      if (kind === 'chat' && this.chatView === webviewView) {
+        this.chatView = null;
+      }
+      if (!this.chatView && !this.worktreesView) {
+        this.stopPoll();
+      }
+    });
+    if (!this.client) {
+      this.connect();
+    } else {
+      this.render();
+    }
   }
 
-  html(webview) {
+  html(webview, kind) {
     const styleUri = webview.asWebviewUri(vscode.Uri.joinPath(this.context.extensionUri, 'media', 'sidebar.css'));
-    const scriptUri = webview.asWebviewUri(vscode.Uri.joinPath(this.context.extensionUri, 'media', 'sidebar.js'));
-    const raw = fs.readFileSync(path.join(this.context.extensionPath, 'media', 'sidebar.html'), 'utf8');
+    const scriptName = kind === 'worktrees' ? 'worktrees.js' : 'sidebar.js';
+    const htmlName = kind === 'worktrees' ? 'worktrees.html' : 'sidebar.html';
+    const scriptUri = webview.asWebviewUri(vscode.Uri.joinPath(this.context.extensionUri, 'media', scriptName));
+    const raw = fs.readFileSync(path.join(this.context.extensionPath, 'media', htmlName), 'utf8');
     return renderSidebarHtml(raw, {
       cspSource: webview.cspSource,
       styleUri: styleUri.toString(),
@@ -184,29 +213,31 @@ class ChatViewProvider {
   }
 
   post(message) {
-    if (this.view) {
-      this.view.webview.postMessage(message);
+    if (this.chatView) {
+      this.chatView.webview.postMessage(message);
+    }
+    if (this.worktreesView) {
+      this.worktreesView.webview.postMessage(message);
     }
   }
 
-  viewModel() {
-    const session = this.snapshot && this.snapshot.session;
-    const extras = sidebarViewModel(this.snapshot, { extraSnapshots: this.extraSnapshots });
-    return {
+  viewModels() {
+    return sharedViews({
+      snapshot: this.snapshot,
+      extraSnapshots: this.extraSnapshots,
       status: this.status,
       error: this.errors.display(),
-      transcript: transcriptLines(this.snapshot),
-      agents: (session && session.agents) || [],
-      selectedAgent: session && session.selected_agent,
-      plan: planGate(this.snapshot),
-      badges: extras.badges,
-      worktrees: extras.worktrees,
-      graphBar: extras.graphBar,
-    };
+    });
   }
 
   render() {
-    this.post({ type: 'view', view: this.viewModel() });
+    const views = this.viewModels();
+    if (this.chatView) {
+      this.chatView.webview.postMessage({ type: 'view', view: views.chat });
+    }
+    if (this.worktreesView) {
+      this.worktreesView.webview.postMessage({ type: 'view', view: views.worktrees });
+    }
   }
 
   binaryResolver(runtime, distro) {
@@ -379,9 +410,9 @@ class ChatViewProvider {
     }
   }
 
-  findGroup(path) {
+  findGroup(workspacePath) {
     const groups = worktreeGroups(this.snapshot);
-    return groups.find((group) => group.path === path) || null;
+    return groups.find((group) => group.path === workspacePath) || null;
   }
 
   async applySwitchResult(result, options) {
@@ -593,7 +624,18 @@ async function registerMcpForWorkspace(show) {
 function activate(context) {
   const provider = new ChatViewProvider(context);
   context.subscriptions.push(
-    vscode.window.registerWebviewViewProvider('dmuxai.chat', provider),
+    vscode.window.registerWebviewViewProvider('dmuxai.chat', {
+      resolveWebviewView: (webviewView) => provider.resolveChatView(webviewView),
+    }),
+    vscode.window.registerWebviewViewProvider('dmuxai.worktrees', {
+      resolveWebviewView: (webviewView) => provider.resolveWorktreesView(webviewView),
+    }),
+    vscode.commands.registerCommand('dmuxai.openWorktrees', () => {
+      return vscode.commands.executeCommand('dmuxai.worktrees.focus');
+    }),
+    vscode.commands.registerCommand('dmuxai.openChat', () => {
+      return vscode.commands.executeCommand('dmuxai.chat.focus');
+    }),
     vscode.commands.registerCommand('dmuxai.registerCursorMcp', () => registerMcpForWorkspace(true)),
     vscode.commands.registerCommand('dmuxai.openDashboard', async () => {
       if (provider.client && provider.client.baseUrl) {

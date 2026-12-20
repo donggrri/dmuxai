@@ -68,6 +68,22 @@ CI on `a8f7c83` failed `tc_4563_doc_example` and `tc_1803_tc_links_have_tests_or
 | `cargo clippy --locked --all-targets --all-features -- -D warnings` | failed on pre-existing lints in `src/term/serial.rs`, `src/agent_api.rs`, `src/fanout_worktree.rs`, `src/graph/spec_review.rs`, `src/plugins/manifest.rs`, and `src/plugins/mod.rs`. This change does not edit those files. |
 | `cargo test --locked --all-targets` | lib tests 1165 passed. `--bin dmuxai` failed 8 pre-existing TUI/slash tests because this VM mounts the workspace under `/agent`, so `/agent ...` is treated as a path. `editor_cursor` still passed. |
 
+## Follow-up: split Worktrees/Chat views and narrow-sidebar fixes
+
+- UX-5019: `dmuxai.worktrees` and `dmuxai.chat` share one session controller. Worktrees clicks update Chat. Covered by `tc_5019_split_worktrees_and_chat_views`.
+- UX-5020: dismiss or an empty error hides the whole banner, including `×`. Covered by `tc_5020_error_banner_hidden_when_empty`.
+- UX-5021: inactive `available: false` worktrees are omitted; the current worktree stays listed as `missing` if needed. Covered by `tc_5021_hide_unavailable_worktrees`.
+- UX-5022: Worktrees header is `Worktrees (N)` / `+ New` on one line; the graph bar truncates and uses `상세 ↗`. Covered by `tc_5022_compact_narrow_sidebar_layout`.
+- Non-goals held: no new MCP tools, no `.cursor/mcp.json` commit, Linux/WSL rules remain.
+
+| Command | Result |
+| --- | --- |
+| `node --test editors/vscode/test/cursor-sidebar.test.js` | 35 passed, 0 failed |
+| `cargo test --locked --test editor_cursor` | 22 passed, 0 failed, 1 ignored |
+| `python3 scripts/check-spec.py --all` | 148 specs, 148 pass |
+| `python3 scripts/check-tc-links.py` | 1718 defined, 0 orphan, 0 undefined-test, 0 stale |
+| `cargo fmt --check` | exit 0 |
+
 ## Residual risk
 
 - TC-5013 is ignored: this environment has no Cursor GUI, and WSL still needs a reboot before a local Windows Cursor session can start DmuxAI.

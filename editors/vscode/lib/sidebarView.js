@@ -42,6 +42,12 @@ function extraSnapshotFor(group, extraSnapshots) {
   return null;
 }
 
+function visibleWorktreeGroups(snapshot) {
+  return worktreeGroups(snapshot).filter(function (group) {
+    return group.current || group.available !== false;
+  });
+}
+
 function worktreeGroups(snapshot) {
   const session = sessionOf(snapshot);
   const conversations = (session && session.conversations) || [];
@@ -167,7 +173,7 @@ function worktreeBadge(group, snapshot, extraSnapshots) {
 }
 
 function headerBadges(snapshot, extraSnapshots) {
-  const groups = worktreeGroups(snapshot);
+  const groups = visibleWorktreeGroups(snapshot);
   let awaitingApproval = 0;
   let running = 0;
   groups.forEach(function (group) {
@@ -204,17 +210,19 @@ function headerBadges(snapshot, extraSnapshots) {
 function worktreeSections(snapshot, extraSnapshots) {
   const session = sessionOf(snapshot);
   const activeId = session && session.conversation_id ? session.conversation_id : '';
-  const groups = worktreeGroups(snapshot).map(function (group) {
-    const badge = worktreeBadge(group, snapshot, extraSnapshots);
+  const groups = visibleWorktreeGroups(snapshot).map(function (group) {
+    const missing = group.available === false;
+    const badge = missing ? 'missing' : worktreeBadge(group, snapshot, extraSnapshots);
     return {
       path: group.path,
       name: group.name,
       shortPath: shortPath(group),
       current: Boolean(group.current),
       available: group.available !== false,
+      missing: missing,
       defaultExpanded: Boolean(group.current),
       badge: badge,
-      statusDot: badge === 'idle' ? 'idle' : badge.indexOf('running') === 0 ? 'running' : 'awaiting_approval',
+      statusDot: missing ? 'missing' : badge === 'idle' ? 'idle' : badge.indexOf('running') === 0 ? 'running' : 'awaiting_approval',
       conversations: (group.conversations || []).map(function (conversation) {
         const active = Boolean(group.current && conversation.id === activeId);
         return {
@@ -228,9 +236,27 @@ function worktreeSections(snapshot, extraSnapshots) {
     };
   });
   return {
-    title: 'WORKTREES & CONVERSATIONS (' + groups.length + ')',
+    title: 'Worktrees (' + groups.length + ')',
     count: groups.length,
     groups: groups,
+  };
+}
+
+function currentWorktreeName(snapshot) {
+  const groups = worktreeGroups(snapshot);
+  const current = groups.find(function (group) { return group.current; }) || groups[0];
+  if (!current) {
+    return '';
+  }
+  return current.name || current.path || '';
+}
+
+function errorBannerModel(error) {
+  const text = String(error || '');
+  return {
+    hidden: !text,
+    text: text,
+    error: Boolean(text),
   };
 }
 
@@ -268,7 +294,8 @@ function graphMiniBar(snapshot) {
     phase: phase,
     progress: progress,
     summary: summary,
-    detailsLabel: '상세 보기 ↗',
+    detailsLabel: '상세 ↗',
+    compact: true,
   };
 }
 
@@ -410,6 +437,23 @@ function sidebarViewModel(snapshot, extras) {
     badges: headerBadges(snapshot, extraSnapshots),
     worktrees: worktreeSections(snapshot, extraSnapshots),
     graphBar: graphMiniBar(snapshot),
+    currentWorktree: currentWorktreeName(snapshot),
+  };
+}
+
+function chatViewModel(snapshot, extras) {
+  const shared = sidebarViewModel(snapshot, extras);
+  return {
+    currentWorktree: shared.currentWorktree,
+    badges: shared.badges,
+    graphBar: shared.graphBar,
+  };
+}
+
+function worktreesViewModel(snapshot, extras) {
+  const shared = sidebarViewModel(snapshot, extras);
+  return {
+    worktrees: shared.worktrees,
   };
 }
 
@@ -417,6 +461,9 @@ module.exports = {
   ACTION_ERROR_TIMEOUT_MS,
   snapshotAwaitsApproval,
   worktreeGroups,
+  visibleWorktreeGroups,
+  currentWorktreeName,
+  errorBannerModel,
   shortPath,
   conversationStatus,
   worktreeBadge,
@@ -432,4 +479,6 @@ module.exports = {
   newConversationPlan,
   createSidebarErrorState,
   sidebarViewModel,
+  chatViewModel,
+  worktreesViewModel,
 };

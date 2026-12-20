@@ -235,3 +235,27 @@ fn tc_5017_mini_graph_status_bar() {
 fn tc_5018_action_error_persists_across_poll() {
     run_node_case("tc_5018_action_error_persists_across_poll");
 }
+
+// TC-5019 / UX-5019 / FR-5000: split Worktrees and Chat views share one session.
+#[test]
+fn tc_5019_split_worktrees_and_chat_views() {
+    run_node_case("tc_5019_split_worktrees_and_chat_views");
+}
+
+// TC-5020 / UX-5020: dismissed or empty error banner is fully hidden.
+#[test]
+fn tc_5020_error_banner_hidden_when_empty() {
+    run_node_case("tc_5020_error_banner_hidden_when_empty");
+}
+
+// TC-5021 / UX-5021: inactive missing worktrees stay out of the list.
+#[test]
+fn tc_5021_hide_unavailable_worktrees() {
+    run_node_case("tc_5021_hide_unavailable_worktrees");
+}
+
+// TC-5022 / UX-5022: compact Worktrees header and mini graph bar.
+#[test]
+fn tc_5022_compact_narrow_sidebar_layout() {
+    run_node_case("tc_5022_compact_narrow_sidebar_layout");
+}

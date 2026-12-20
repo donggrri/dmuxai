@@ -22,8 +22,10 @@ html, body {
 body {
   display: flex;
   flex-direction: column;
+  min-width: 0;
 }
-.top, .composer, .plan, .notice, .worktrees, .graph-bar {
+[hidden] { display: none !important; }
+.top, .composer, .plan, .notice, .worktrees, .graph-bar, .worktrees-head {
   padding: 8px 10px;
   border-color: var(--border);
 }
@@ -32,24 +34,36 @@ body {
   flex-direction: column;
   gap: 6px;
   border-bottom: 1px solid var(--border);
+  min-width: 0;
 }
 .brand-row, .header-actions, .worktrees-head, .graph-bar, .worktree-head, .conversation-row {
   display: flex;
   align-items: center;
   gap: 6px;
+  min-width: 0;
 }
 .brand-row, .header-actions, .worktrees-head, .worktree-head {
   justify-content: space-between;
 }
-.brand { font-weight: 600; }
-.status, .notice, .worktree-path, .conversation-status, .graph-summary { color: var(--muted); }
-.header-actions { justify-content: flex-end; flex-wrap: wrap; }
+.brand { font-weight: 600; flex: 0 0 auto; }
+.worktree-current, .status, .notice, .worktree-path, .conversation-status, .graph-summary, .graph-phase {
+  color: var(--muted);
+}
+.worktree-current, .status {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.worktree-current { flex: 1; }
+.header-actions { justify-content: flex-end; flex-wrap: nowrap; min-width: 0; }
 .badge {
   border-radius: 999px;
   padding: 1px 8px;
   font-size: 11px;
   font-weight: 600;
   color: #111;
+  white-space: nowrap;
 }
 .badge-awaiting { background: var(--amber); }
 .badge-running { background: var(--blue); color: #fff; }
@@ -68,18 +82,26 @@ body {
   border: 0;
   color: inherit;
 }
-.worktrees {
-  border-bottom: 1px solid var(--border);
-  max-height: 38%;
+.worktrees-view .worktrees {
+  flex: 1;
   overflow: auto;
+  min-width: 0;
 }
 .worktrees-head {
   font-size: 11px;
   letter-spacing: 0.04em;
   color: var(--muted);
-  margin-bottom: 6px;
+  white-space: nowrap;
+  border-bottom: 1px solid var(--border);
+}
+.worktrees-head span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
 }
 .worktree { margin-bottom: 6px; }
+.worktree-missing { opacity: 0.65; }
 .worktree-toggle, .worktree-main, .conversation-row, .worktree-new {
   background: transparent;
   border: 0;
@@ -88,18 +110,26 @@ body {
   margin: 0;
   text-align: left;
 }
-.worktree-toggle { width: 18px; }
+.worktree-toggle { width: 18px; flex: 0 0 auto; }
 .worktree-main { flex: 1; min-width: 0; }
-.worktree-name { font-weight: 600; }
+.worktree-name {
+  font-weight: 600;
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .worktree-path { font-size: 11px; display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .worktree-badge {
   margin-left: auto;
   font-size: 11px;
   color: var(--muted);
   white-space: nowrap;
+  flex: 0 0 auto;
 }
 .worktree-badge.awaiting_approval { color: var(--amber); }
 .worktree-badge.running { color: var(--blue); }
+.worktree-badge.missing { color: var(--muted); }
 .status-dot {
   width: 8px;
   height: 8px;
@@ -110,22 +140,31 @@ body {
 .status-dot.running { background: var(--blue); }
 .status-dot.awaiting_approval { background: var(--amber); }
 .conversation-list { list-style: none; margin: 4px 0 0 18px; padding: 0; }
-.conversation-row { width: 100%; }
-.conversation-title { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.conversation-status { font-size: 11px; }
+.conversation-row { width: 100%; min-width: 0; }
+.conversation-title { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.conversation-status { font-size: 11px; flex: 0 0 auto; }
 .worktree-new { color: var(--muted); font-size: 12px; margin: 2px 0 0 18px; }
 .graph-bar {
   border-bottom: 1px solid var(--border);
-  gap: 8px;
+  gap: 6px;
+  white-space: nowrap;
+  overflow: hidden;
 }
-.graph-label { font-weight: 600; }
-.graph-summary { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.graph-label { font-weight: 600; flex: 0 0 auto; }
+.graph-phase, .graph-summary {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.graph-summary { flex: 1; }
 .transcript {
   list-style: none;
   margin: 0;
   padding: 8px 10px;
   overflow: auto;
   flex: 1;
+  min-width: 0;
 }
 .transcript li {
   margin: 0 0 10px;
@@ -143,7 +182,7 @@ body {
   margin-top: 6px;
 }
 .composer { border-top: 1px solid var(--border); }
-label { flex: 1; color: var(--muted); font-size: 11px; }
+label { flex: 1; color: var(--muted); font-size: 11px; min-width: 0; }
 select, textarea, button {
   width: 100%;
   margin-top: 4px;
@@ -163,4 +202,6 @@ button.primary {
 .header-actions button, .worktrees-head button, .graph-bar button {
   margin-top: 0;
   padding: 2px 8px;
+  flex: 0 0 auto;
+  white-space: nowrap;
 }
