@@ -3758,11 +3758,11 @@ exit 0
         let deadline = Instant::now() + Duration::from_secs(3);
         let mut self_args = String::new();
         while Instant::now() < deadline {
-            if let Ok(text) = fs::read_to_string(&self_argv) {
-                if text.contains("--exec-prepared") {
-                    self_args = text;
-                    break;
-                }
+            if let Ok(text) = fs::read_to_string(&self_argv)
+                && text.contains("--exec-prepared")
+            {
+                self_args = text;
+                break;
             }
             thread::sleep(Duration::from_millis(20));
         }
