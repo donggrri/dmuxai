@@ -6,7 +6,7 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
 
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -177,14 +177,12 @@ fn tc_5007_mcp_stdio_handshake_for_cursor() {
     assert!(!names.contains(&"board_decide"));
     let status = &responses[2]["result"];
     assert_ne!(status["isError"], true, "status failed: {status}");
-    let ok = status["structuredContent"]["ok"]
-        .as_bool()
-        .or_else(|| {
-            status["content"][0]["text"]
-                .as_str()
-                .and_then(|text| serde_json::from_str::<Value>(text).ok())
-                .and_then(|value| value["ok"].as_bool())
-        });
+    let ok = status["structuredContent"]["ok"].as_bool().or_else(|| {
+        status["content"][0]["text"]
+            .as_str()
+            .and_then(|text| serde_json::from_str::<Value>(text).ok())
+            .and_then(|value| value["ok"].as_bool())
+    });
     assert_eq!(ok, Some(true), "status JSON: {status}");
     assert_eq!(responses[3]["error"]["code"], -32602);
 
