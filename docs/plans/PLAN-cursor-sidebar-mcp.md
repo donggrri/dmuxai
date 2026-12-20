@@ -29,6 +29,8 @@ extension that is only a client.
 11. Follow-up: replace the stacked views with one unified two-column webview,
     a 480px rail/drawer breakpoint, and `DmuxAI: Open Panel` for a wide editor
     tab that reuses the same session.
+12. Follow-up: tokenize file paths in chat and Plan text, render them as
+    XSS-safe links, and open resolved worktree files in the IDE editor.
 
 ## Risks
 

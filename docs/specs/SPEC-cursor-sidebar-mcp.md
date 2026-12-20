@@ -37,6 +37,8 @@ only through the existing stdio MCP server. No new MCP tools are added.
 - Present one unified DmuxAI sidebar view with a left worktrees rail and a
   right full-height chat column, plus an editor-tab panel that reuses the same
   UI and session.
+- Render file paths in chat messages and Plan/approval text as clickable links
+  that open the file in the IDE editor, limited to the active worktree.
 - Write or merge Cursor project MCP config so Cursor chat can call `dmuxai mcp`.
 - Auto-resolve/install a verified Linux `dmuxai` binary (Linux/WSL) when missing, and use an absolute binary path for extension launch and Cursor MCP config.
 - On Windows, run DmuxAI inside WSL. Native Windows is refused.
@@ -104,6 +106,8 @@ separate process.
 | UX-5023 | Must | The unified view is at least 480px wide | The worktrees rail and chat column sit side by side. The chat header has a rail collapse/expand toggle | Collapsing the rail leaves the chat column full height | TC-5023 |
 | UX-5024 | Must | The unified view is narrower than 480px | Chat is full height by default. A top-left toggle opens the worktrees rail as a drawer/overlay and shows awaiting/running indicators when those counts are greater than 0 | The drawer closes on toggle, backdrop, Escape, or after selecting a conversation | TC-5024 |
 | UX-5025 | Must | The user runs `DmuxAI: Open Panel` | An editor tab opens the same unified two-column UI and shares the sidebar session. A second run reveals the existing panel | `dmuxai.openChat` still focuses the sidebar view. `dmuxai.openDashboard` still opens the web dashboard | TC-5025 |
+| UX-5026 | Must | A chat message or Plan/approval banner contains a file path such as `plan.md`, `docs/plan.md`, `src/main.rs:42`, `src/main.rs:42:5`, or a backtick-wrapped path | The path is rendered as a clickable link using text nodes and link elements, never `innerHTML` | `http://` and `https://` URLs, version strings such as `v0.5.2`, and plain prose such as `1.2.3` stay ordinary text | TC-5026 |
+| UX-5027 | Must | The user clicks a file link | The webview posts `{ type: 'openFile', path, line, column }`, omitting `line`/`column` when absent. The host resolves the path against the active worktree root, falling back to the workspace folder, and opens the file in the editor. A 1-based line and column jump to and reveal that position | Paths that escape the root, including `..` and absolute paths outside the root, and missing files show an action error banner that survives the one-second poll and can be dismissed | TC-5027 |
 
 ## 5. Acceptance scenarios and test design
 
@@ -135,6 +139,8 @@ separate process.
 | TC-5023 | UX-5023 | unit | Layout helper and CSS for width 480 and above | Compute wide layout | Mode is `wide`, rail defaults open, CSS uses a side-by-side shell and a rail toggle | `cargo test --test editor_cursor tc_5023_wide_two_column_layout` |
 | TC-5024 | UX-5024 | unit | Layout helper, markup, and script for width below 480 | Compute narrow layout and inspect drawer controls | Mode is `narrow`, rail defaults closed, markup has toggle/backdrop, script closes on Escape and conversation select | `cargo test --test editor_cursor tc_5024_narrow_worktree_drawer` |
 | TC-5025 | UX-5025 | unit | Extension manifest and controller source | Read Open Panel command and panel reuse | `dmuxai.openPanel` exists, `createWebviewPanel` is used, an existing panel is revealed, `dmuxai.openChat` and `dmuxai.openDashboard` remain | `cargo test --test editor_cursor tc_5025_open_editor_panel` |
+| TC-5026 | UX-5026 | unit | Message and plan text fixtures | Tokenize file paths | Relative paths, nested paths, `:line`, `:line:col`, and backtick-wrapped paths become links; URLs, `v0.5.2`, and `1.2.3` do not | `cargo test --test editor_cursor tc_5026_file_link_tokenization` |
+| TC-5027 | UX-5027 | unit | Temp worktree with a nested file, plus traversal and missing-file requests | Resolve `openFile` paths | Relative paths resolve inside the worktree; `../` and `/etc/passwd` are blocked; a missing file returns a clear error | `cargo test --test editor_cursor tc_5027_open_file_path_resolution` |
 
 ## 6. Data, integration, and safety contracts
 
@@ -142,7 +148,7 @@ separate process.
 | --- | --- | --- | --- |
 | Persistence | No schema change | Remove the extension | TC-5012 |
 | Provider protocol | Unchanged | Unchanged | TC-5012 |
-| Security / permissions | Sidebar human clicks may `plan_decision`. MCP and Cursor chat cannot approve. Tokens stay in the extension host | Do not weaken dashboard auth | TC-5005, TC-5010, TC-5011 |
+| Security / permissions | Sidebar human clicks may `plan_decision`. MCP and Cursor chat cannot approve. Tokens stay in the extension host. File links open only inside the active worktree | Do not weaken dashboard auth. Block path traversal and symlink escape | TC-5005, TC-5010, TC-5011, TC-5027 |
 | Platform | Linux native; Windows only through WSL | Refuse native Windows | TC-5008 |
 
 ## 7. Implementation plan
@@ -159,6 +165,7 @@ See [PLAN-cursor-sidebar-mcp.md](../plans/PLAN-cursor-sidebar-mcp.md) and
 | 5 | Docs | README, `docs/API.md`, CHANGELOG | INT-5006, UX-5015, UX-5016, UX-5017, UX-5018 | spec gate |
 | 6 | Split Worktrees and Chat views, hide missing worktrees, compact narrow layout, fully hide the error banner | `editors/vscode`, `tests/editor_cursor.rs` | UX-5019, UX-5020, UX-5021, UX-5022 | `node --test editors/vscode/test/cursor-sidebar.test.js` |
 | 7 | Unified two-column sidebar, responsive rail/drawer, and editor-tab panel | `editors/vscode`, `tests/editor_cursor.rs` | UX-5019, UX-5023, UX-5024, UX-5025 | `node --test editors/vscode/test/cursor-sidebar.test.js` |
+| 8 | Clickable file paths in chat and Plan text that open in the IDE | `editors/vscode`, `tests/editor_cursor.rs` | UX-5026, UX-5027 | `node --test editors/vscode/test/cursor-sidebar.test.js` |
 
 ## 8. Review and test exit criteria
 

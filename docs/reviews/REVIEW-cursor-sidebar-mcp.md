@@ -100,6 +100,20 @@ CI on `a8f7c83` failed `tc_4563_doc_example` and `tc_1803_tc_links_have_tests_or
 | `python3 scripts/check-tc-links.py` | 1721 defined, 0 orphan, 0 undefined-test, 0 stale |
 | `cargo fmt --check` | exit 0 |
 
+## Follow-up: clickable file paths in chat and Plan text
+
+- UX-5026: chat messages and Plan/approval text render file paths such as `plan.md`, `docs/plan.md`, `src/main.rs:42`, and backtick-wrapped paths as clickable links. URLs, `v0.5.2`, and `1.2.3` stay ordinary text. Covered by `tc_5026_file_link_tokenization`.
+- UX-5027: clicking a link posts `openFile`, resolves against the active worktree root, opens the file in the editor, and shows missing-file or traversal errors on the action banner. Covered by `tc_5027_open_file_path_resolution`.
+- Non-goals held: no new MCP tools, no `.cursor/mcp.json` commit, Linux/WSL rules remain.
+
+| Command | Result |
+| --- | --- |
+| `node --test editors/vscode/test/cursor-sidebar.test.js` | 40 passed, 0 failed |
+| `cargo test --locked --test editor_cursor` | 27 passed, 0 failed, 1 ignored |
+| `python3 scripts/check-spec.py --all` | 148 specs, 148 pass |
+| `python3 scripts/check-tc-links.py` | 1723 defined, 0 orphan, 0 undefined-test, 0 stale |
+| `cargo fmt --check` | exit 0 |
+
 ## Residual risk
 
 - TC-5013 is ignored: this environment has no Cursor GUI, and WSL still needs a reboot before a local Windows Cursor session can start DmuxAI.

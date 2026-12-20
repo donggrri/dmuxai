@@ -14,6 +14,7 @@
     noticeText: document.getElementById('noticeText'),
     transcript: document.getElementById('transcript'),
     plan: document.getElementById('plan'),
+    planBody: document.getElementById('planBody'),
     planFeedback: document.getElementById('planFeedback'),
     agent: document.getElementById('agent'),
     model: document.getElementById('model'),
@@ -203,6 +204,41 @@
     element.textContent = show ? text : '';
   }
 
+  function fileLinkSegments(text, segments) {
+    if (Array.isArray(segments) && segments.length) {
+      return segments;
+    }
+    if (window.DmuxFileLinks && typeof window.DmuxFileLinks.tokenizeFileLinks === 'function') {
+      return window.DmuxFileLinks.tokenizeFileLinks(text || '');
+    }
+    return [{ type: 'text', text: text || '' }];
+  }
+
+  function renderLinkedText(container, text, segments) {
+    container.textContent = '';
+    fileLinkSegments(text, segments).forEach(function (part) {
+      if (part && part.type === 'link' && part.path) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'file-link';
+        button.textContent = part.raw || part.path;
+        button.addEventListener('click', function () {
+          const message = { type: 'openFile', path: part.path };
+          if (part.line) {
+            message.line = part.line;
+          }
+          if (part.column) {
+            message.column = part.column;
+          }
+          post(message);
+        });
+        container.appendChild(button);
+        return;
+      }
+      container.appendChild(document.createTextNode((part && part.text) || ''));
+    });
+  }
+
   function render(view) {
     ui.status.textContent = view.status || '';
     ui.currentWorktree.textContent = view.currentWorktree || '';
@@ -224,7 +260,8 @@
       role.className = 'role';
       role.textContent = message.role + (message.agent ? ' · ' + message.agent : '');
       const body = document.createElement('div');
-      body.textContent = message.content;
+      body.className = 'message-body';
+      renderLinkedText(body, message.content, message.segments);
       item.appendChild(role);
       item.appendChild(body);
       ui.transcript.appendChild(item);
@@ -239,6 +276,11 @@
       return { id: model.id, label: model.label || model.id };
     }), selected && selected.model);
     ui.plan.hidden = !view.plan;
+    if (view.plan) {
+      renderLinkedText(ui.planBody, view.plan.text || '', view.plan.segments);
+    } else {
+      ui.planBody.textContent = '';
+    }
     ui.transcript.scrollTop = ui.transcript.scrollHeight;
     applyRail();
   }

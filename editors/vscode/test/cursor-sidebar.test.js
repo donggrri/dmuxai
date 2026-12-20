@@ -44,6 +44,14 @@ const {
   installLinuxBinary,
   resolveBinaryWsl,
 } = require('../lib/binaryInstall');
+const {
+  tokenizeFileLinks,
+  parseFileRef,
+  openFileMessage,
+  resolveOpenFile,
+  activeWorktreeRoot,
+  pickOpenRoot,
+} = require('../lib/fileLinks');
 
 function tempDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'dmuxai-editor-'));
@@ -1307,5 +1315,162 @@ describe('cursor sidebar and mcp', () => {
     assert.match(extension, /dmuxai\.openChat/);
     assert.match(extension, /dmuxai\.openDashboard/);
     assert.match(extension, /views\.unified/);
+  });
+
+  it('tc_5026_file_link_tokenization', () => {
+    // TC-5026 / UX-5026
+    function links(text) {
+      return tokenizeFileLinks(text).filter((part) => part.type === 'link');
+    }
+    assert.deepEqual(links('see plan.md please').map((part) => part.path), ['plan.md']);
+    assert.deepEqual(links('open docs/plan.md now').map((part) => part.path), ['docs/plan.md']);
+    assert.deepEqual(links('at src/main.rs:42'), [{
+      type: 'link',
+      path: 'src/main.rs',
+      raw: 'src/main.rs:42',
+      line: 42,
+    }]);
+    assert.deepEqual(links('at src/main.rs:42:5'), [{
+      type: 'link',
+      path: 'src/main.rs',
+      raw: 'src/main.rs:42:5',
+      line: 42,
+      column: 5,
+    }]);
+    assert.deepEqual(links('use `plan.md` and `src/main.rs:42`').map((part) => part.raw), [
+      '`plan.md`',
+      '`src/main.rs:42`',
+    ]);
+    assert.equal(links('visit https://example.com/docs/plan.md today').length, 0);
+    assert.equal(links('visit http://example.com/plan.md today').length, 0);
+    assert.equal(links('version v0.5.2 and 1.2.3').length, 0);
+    assert.equal(links('plain prose without files').length, 0);
+    assert.equal(parseFileRef('v0.5.2'), null);
+    assert.deepEqual(openFileMessage({ path: 'src/main.rs', line: 42, column: 5 }), {
+      type: 'openFile',
+      path: 'src/main.rs',
+      line: 42,
+      column: 5,
+    });
+    assert.deepEqual(openFileMessage({ path: 'plan.md' }), { type: 'openFile', path: 'plan.md' });
+
+    const snapshot = sampleSnapshot();
+    snapshot.session.transcript = [{
+      id: 't1',
+      role: 'agent',
+      agent: 'codex',
+      content: 'Edit docs/plan.md and src/main.rs:42',
+    }];
+    snapshot.graph = {
+      id: 'plan-abc',
+      phase: 'awaiting_approval',
+      user_prompt: 'Update `plan.md`',
+      approval: { rev: 2, notes: ['See src/main.rs:42:5'], steps: [{ job: 'Write docs/plan.md' }] },
+    };
+    const views = sharedViews({ snapshot });
+    assert.equal(views.unified.transcript[0].segments.some((part) => part.path === 'docs/plan.md'), true);
+    assert.equal(views.unified.plan.segments.some((part) => part.path === 'plan.md'), true);
+    assert.equal(views.unified.plan.segments.some((part) => part.line === 42 && part.column === 5), true);
+
+    const script = fs.readFileSync(path.join(root, 'media', 'sidebar.js'), 'utf8');
+    assert.match(script, /createTextNode/);
+    assert.match(script, /createElement\('button'\)/);
+    assert.match(script, /type: 'openFile'/);
+    assert.match(script, /renderLinkedText/);
+    assert.doesNotMatch(script, /body\.innerHTML/);
+    const html = fs.readFileSync(path.join(root, 'media', 'sidebar.html'), 'utf8');
+    assert.match(html, /id="planBody"/);
+    assert.match(html, /\{\{fileLinksUri\}\}/);
+  });
+
+  it('tc_5027_open_file_path_resolution', () => {
+    // TC-5027 / UX-5027
+    const workspace = tempDir();
+    const worktree = tempDir();
+    fs.mkdirSync(path.join(worktree, 'src'));
+    fs.writeFileSync(path.join(worktree, 'src', 'main.rs'), 'fn main() {}\n');
+    fs.writeFileSync(path.join(workspace, 'plan.md'), 'plan\n');
+
+    const snapshot = {
+      workspace: workspace,
+      session: {
+        workspaces: [{ path: worktree, name: 'feature', current: true, available: true }],
+      },
+    };
+    assert.equal(activeWorktreeRoot(snapshot, workspace), worktree);
+    assert.equal(pickOpenRoot(snapshot, workspace, fs), worktree);
+    assert.equal(activeWorktreeRoot({ workspace: workspace }, workspace), workspace);
+
+    const nested = resolveOpenFile({
+      root: worktree,
+      requestPath: 'src/main.rs',
+      line: 42,
+      column: 5,
+      fs: fs,
+      path: path,
+    });
+    assert.equal(nested.ok, true);
+    assert.equal(nested.fsPath, fs.realpathSync(path.join(worktree, 'src', 'main.rs')));
+    assert.equal(nested.line, 42);
+    assert.equal(nested.column, 5);
+
+    const fallback = resolveOpenFile({
+      root: pickOpenRoot({ workspace: workspace }, workspace, fs),
+      requestPath: 'plan.md',
+      fs: fs,
+      path: path,
+    });
+    assert.equal(fallback.ok, true);
+
+    const traversal = resolveOpenFile({
+      root: worktree,
+      requestPath: '../secret.md',
+      fs: fs,
+      path: path,
+    });
+    assert.equal(traversal.ok, false);
+    assert.match(traversal.error, /outside the active worktree/);
+
+    const absolute = resolveOpenFile({
+      root: worktree,
+      requestPath: '/etc/passwd',
+      fs: fs,
+      path: path,
+    });
+    assert.equal(absolute.ok, false);
+    assert.match(absolute.error, /outside the active worktree/);
+
+    const missing = resolveOpenFile({
+      root: worktree,
+      requestPath: 'missing.md',
+      fs: fs,
+      path: path,
+    });
+    assert.equal(missing.ok, false);
+    assert.match(missing.error, /File not found: missing\.md/);
+
+    const outside = tempDir();
+    fs.writeFileSync(path.join(outside, 'secret.txt'), 'nope\n');
+    fs.symlinkSync(path.join(outside, 'secret.txt'), path.join(worktree, 'link.txt'));
+    const escaped = resolveOpenFile({
+      root: worktree,
+      requestPath: 'link.txt',
+      fs: fs,
+      path: path,
+    });
+    assert.equal(escaped.ok, false);
+    assert.match(escaped.error, /outside the active worktree/);
+
+    const extension = fs.readFileSync(path.join(root, 'extension.js'), 'utf8');
+    assert.match(extension, /message\.type === 'openFile'/);
+    assert.match(extension, /openTextDocument/);
+    assert.match(extension, /showTextDocument/);
+    assert.match(extension, /onActionError/);
+    const errors = createSidebarErrorState({ timeoutMs: 9000 });
+    errors.onActionError(missing.error);
+    errors.onPollSuccess();
+    assert.equal(errors.display(), 'File not found: missing.md');
+    errors.dismiss();
+    assert.equal(errors.display(), '');
   });
 });

@@ -3,6 +3,7 @@
 // UX-5019: shared Worktrees/Chat view models from one dashboard snapshot.
 
 const { transcriptLines, planGate } = require('./session');
+const { tokenizeFileLinks } = require('./fileLinks');
 const {
   chatViewModel,
   worktreesViewModel,
@@ -13,6 +14,23 @@ const {
   worktreeGroups,
 } = require('./sidebarView');
 
+function withFileLinks(messages) {
+  return (messages || []).map(function (message) {
+    return Object.assign({}, message, {
+      segments: tokenizeFileLinks(message.content || ''),
+    });
+  });
+}
+
+function withPlanLinks(plan) {
+  if (!plan) {
+    return null;
+  }
+  return Object.assign({}, plan, {
+    segments: tokenizeFileLinks(plan.text || ''),
+  });
+}
+
 function sharedViews(options) {
   const snapshot = options && options.snapshot;
   const extras = { extraSnapshots: options && options.extraSnapshots };
@@ -21,15 +39,17 @@ function sharedViews(options) {
   const banner = errorBannerModel(error);
   const chatBits = chatViewModel(snapshot, extras);
   const worktreeBits = worktreesViewModel(snapshot, extras);
+  const transcript = withFileLinks(transcriptLines(snapshot));
+  const plan = withPlanLinks(planGate(snapshot));
   return {
     chat: {
       status: (options && options.status) || '',
       error: banner.hidden ? '' : banner.text,
       bannerHidden: banner.hidden,
-      transcript: transcriptLines(snapshot),
+      transcript: transcript,
       agents: (session && session.agents) || [],
       selectedAgent: session && session.selected_agent,
-      plan: planGate(snapshot),
+      plan: plan,
       currentWorktree: chatBits.currentWorktree,
       badges: chatBits.badges,
       graphBar: chatBits.graphBar,
@@ -46,10 +66,10 @@ function sharedViews(options) {
       status: (options && options.status) || '',
       error: banner.hidden ? '' : banner.text,
       bannerHidden: banner.hidden,
-      transcript: transcriptLines(snapshot),
+      transcript: transcript,
       agents: (session && session.agents) || [],
       selectedAgent: session && session.selected_agent,
-      plan: planGate(snapshot),
+      plan: plan,
       currentWorktree: chatBits.currentWorktree,
       badges: chatBits.badges,
       graphBar: chatBits.graphBar,

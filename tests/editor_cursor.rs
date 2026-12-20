@@ -277,3 +277,15 @@ fn tc_5024_narrow_worktree_drawer() {
 fn tc_5025_open_editor_panel() {
     run_node_case("tc_5025_open_editor_panel");
 }
+
+// TC-5026 / UX-5026: chat and plan file paths become clickable links.
+#[test]
+fn tc_5026_file_link_tokenization() {
+    run_node_case("tc_5026_file_link_tokenization");
+}
+
+// TC-5027 / UX-5027: openFile resolves inside the active worktree.
+#[test]
+fn tc_5027_open_file_path_resolution() {
+    run_node_case("tc_5027_open_file_path_resolution");
+}

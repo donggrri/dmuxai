@@ -43,6 +43,12 @@ has a graph; **상세 ↗** opens the same dashboard. Action errors such as
 `Edit needs feedback.` stay on the banner across the one-second poll until the
 next action, dismiss, or timeout. Dismissing the banner hides the whole row.
 
+File paths in chat messages and Plan/approval text, such as `plan.md`,
+`docs/plan.md`, `src/main.rs:42`, and `` `src/main.rs:42` ``, render as
+clickable links. Clicking a link opens that file in the editor, relative to
+the active worktree. Paths that leave the worktree, and missing files, show
+an action error on the banner.
+
 **DmuxAI: Register Cursor MCP** writes `.cursor/mcp.json` so Cursor chat can
 call `status`, `run`, `todo_list`, and the other shipped tools. Plan approval
 stays a human click in the sidebar or the web dashboard.

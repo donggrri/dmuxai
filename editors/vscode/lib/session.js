@@ -173,6 +173,31 @@ function transcriptLines(snapshot) {
   });
 }
 
+function planBannerText(snapshot) {
+  const graph = snapshot && snapshot.graph;
+  if (!graph) {
+    return '';
+  }
+  const parts = [];
+  if (graph.user_prompt) {
+    parts.push(String(graph.user_prompt));
+  }
+  const approval = graph.approval;
+  if (approval) {
+    (approval.notes || []).forEach(function (note) {
+      if (note) {
+        parts.push(String(note));
+      }
+    });
+    (approval.steps || []).forEach(function (step) {
+      if (step && step.job) {
+        parts.push(String(step.job));
+      }
+    });
+  }
+  return parts.join('\n');
+}
+
 function planGate(snapshot) {
   const graph = snapshot && snapshot.graph;
   if (!graph || graph.phase !== 'awaiting_approval' || !graph.approval) {
@@ -181,6 +206,7 @@ function planGate(snapshot) {
   return {
     planId: graph.id,
     revision: graph.approval.rev,
+    text: planBannerText(snapshot),
   };
 }
 
@@ -263,6 +289,7 @@ module.exports = {
   missingToken,
   createSessionClient,
   transcriptLines,
+  planBannerText,
   planGate,
   createModelLoadTracker,
 };

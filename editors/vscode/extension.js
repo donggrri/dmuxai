@@ -16,6 +16,7 @@ const {
   ACTION_ERROR_TIMEOUT_MS,
 } = require('./lib/sidebarView');
 const { sharedViews } = require('./lib/sidebarSession');
+const { pickOpenRoot, resolveOpenFile } = require('./lib/fileLinks');
 const { cursorMcpServer, registerCursorMcp } = require('./lib/mcpConfig');
 const { renderSidebarHtml } = require('./lib/sidebarHtml');
 const { createBinaryResolver } = require('./lib/binaryInstall');
@@ -187,7 +188,10 @@ class ChatViewProvider {
       {
         enableScripts: true,
         retainContextWhenHidden: true,
-        localResourceRoots: [vscode.Uri.joinPath(this.context.extensionUri, 'media')],
+        localResourceRoots: [
+          vscode.Uri.joinPath(this.context.extensionUri, 'media'),
+          vscode.Uri.joinPath(this.context.extensionUri, 'lib'),
+        ],
       }
     );
     this.panel = panel;
@@ -214,7 +218,10 @@ class ChatViewProvider {
   bindWebview(webview) {
     webview.options = {
       enableScripts: true,
-      localResourceRoots: [vscode.Uri.joinPath(this.context.extensionUri, 'media')],
+      localResourceRoots: [
+        vscode.Uri.joinPath(this.context.extensionUri, 'media'),
+        vscode.Uri.joinPath(this.context.extensionUri, 'lib'),
+      ],
     };
     webview.html = this.html(webview);
     webview.onDidReceiveMessage((message) => this.onMessage(message));
@@ -223,11 +230,13 @@ class ChatViewProvider {
   html(webview) {
     const styleUri = webview.asWebviewUri(vscode.Uri.joinPath(this.context.extensionUri, 'media', 'sidebar.css'));
     const scriptUri = webview.asWebviewUri(vscode.Uri.joinPath(this.context.extensionUri, 'media', 'sidebar.js'));
+    const fileLinksUri = webview.asWebviewUri(vscode.Uri.joinPath(this.context.extensionUri, 'lib', 'fileLinks.js'));
     const raw = fs.readFileSync(path.join(this.context.extensionPath, 'media', 'sidebar.html'), 'utf8');
     return renderSidebarHtml(raw, {
       cspSource: webview.cspSource,
       styleUri: styleUri.toString(),
       scriptUri: scriptUri.toString(),
+      fileLinksUri: fileLinksUri.toString(),
     });
   }
 
@@ -543,6 +552,10 @@ class ChatViewProvider {
       await vscode.commands.executeCommand('dmuxai.openDashboard');
       return;
     }
+    if (message.type === 'openFile') {
+      await this.openFile(message);
+      return;
+    }
     if (!this.client) {
       await this.connect();
       if (!this.client) {
@@ -585,6 +598,39 @@ class ChatViewProvider {
         await this.client.planDecision(gate.planId, gate.revision, message.decision, message.feedback);
       }
       await this.refresh();
+    } catch (error) {
+      this.errors.onActionError(error.message);
+      this.scheduleActionErrorExpiry();
+      this.render();
+    }
+  }
+
+  async openFile(message) {
+    this.errors.onUserAction();
+    try {
+      const root = pickOpenRoot(this.snapshot, workspaceFolder(), fs);
+      const resolved = resolveOpenFile({
+        root: root,
+        requestPath: message && message.path,
+        line: message && message.line,
+        column: message && message.column,
+        fs: fs,
+        path: path,
+      });
+      if (!resolved.ok) {
+        throw new Error(resolved.error);
+      }
+      const uri = vscode.Uri.file(resolved.fsPath);
+      const document = await vscode.workspace.openTextDocument(uri);
+      const editor = await vscode.window.showTextDocument(document);
+      if (resolved.line) {
+        const line = resolved.line - 1;
+        const column = resolved.column ? resolved.column - 1 : 0;
+        const position = new vscode.Position(line, column);
+        editor.selection = new vscode.Selection(position, position);
+        editor.revealRange(new vscode.Range(position, position));
+      }
+      this.render();
     } catch (error) {
       this.errors.onActionError(error.message);
       this.scheduleActionErrorExpiry();
