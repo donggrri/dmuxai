@@ -12,18 +12,12 @@ fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
-fn run_node_case(pattern: &str) {
+fn run_node_files(files: &[&str], pattern: &str) {
+    let mut args = vec!["--test", "--test-name-pattern", pattern];
+    args.extend(files.iter().copied());
     let output = Command::new("node")
         .current_dir(repo_root())
-        .args([
-            "--test",
-            "--test-name-pattern",
-            pattern,
-            "editors/vscode/test/cursor-sidebar.test.js",
-            "editors/vscode/test/image-attachments.test.js",
-            "editors/vscode/test/wsl-onboarding.test.js",
-            "editors/vscode/test/open-dashboard.test.js",
-        ])
+        .args(&args)
         .output()
         .expect("node must be available to run the editor extension tests");
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -31,6 +25,23 @@ fn run_node_case(pattern: &str) {
     assert!(
         output.status.success(),
         "node test {pattern} failed\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+}
+
+fn run_node_file_case(file: &str, pattern: &str) {
+    run_node_files(&[file], pattern);
+}
+
+fn run_node_case(pattern: &str) {
+    run_node_files(
+        &[
+            "editors/vscode/test/cursor-sidebar.test.js",
+            "editors/vscode/test/image-attachments.test.js",
+            "editors/vscode/test/wsl-onboarding.test.js",
+            "editors/vscode/test/open-dashboard.test.js",
+            "editors/vscode/test/sidebar-chat-ux.test.js",
+        ],
+        pattern,
     );
 }
 
@@ -347,6 +358,42 @@ fn tc_5075_wsl_missing_distro_guidance() {
     run_node_case("tc_5075_wsl_missing_distro_guidance");
 }
 
+// TC-5080 / FR-5080: assistant sidebar messages render Markdown elements.
+#[test]
+fn tc_5080_sidebar_markdown_elements() {
+    run_node_file_case(
+        "editors/vscode/test/markdown.test.js",
+        "tc_5080_sidebar_markdown_elements",
+    );
+}
+
+// TC-5081 / NFR-5083: assistant Markdown escapes HTML and blocks dangerous URLs.
+#[test]
+fn tc_5081_sidebar_markdown_xss() {
+    run_node_file_case(
+        "editors/vscode/test/markdown.test.js",
+        "tc_5081_sidebar_markdown_xss",
+    );
+}
+
+// TC-5082 / UX-5082: Markdown keeps workspace file links and streaming updates.
+#[test]
+fn tc_5082_sidebar_markdown_file_links_and_stream() {
+    run_node_file_case(
+        "editors/vscode/test/markdown.test.js",
+        "tc_5082_sidebar_markdown_file_links_and_stream",
+    );
+}
+
+// TC-5083 / UX-5081 / UX-5084: Copy, theme CSS, and CSP stay intact.
+#[test]
+fn tc_5083_sidebar_markdown_copy_style_csp() {
+    run_node_file_case(
+        "editors/vscode/test/markdown.test.js",
+        "tc_5083_sidebar_markdown_copy_style_csp",
+    );
+}
+
 // TC-5090 / FR-5090: clipboard image paste shows a removable thumbnail.
 #[test]
 fn tc_5090_clipboard_image_paste_preview_and_remove() {
@@ -405,4 +452,40 @@ fn tc_5102_open_dashboard_requires_attached_url() {
 #[test]
 fn tc_5103_dashboard_open_paths_use_external_uri() {
     run_node_case("tc_5103_dashboard_open_paths_use_external_uri");
+}
+
+// TC-5110 / UX-5110: user, agent, and system rows have distinct markup.
+#[test]
+fn tc_5110_sidebar_message_role_styling() {
+    run_node_case("tc_5110_sidebar_message_role_styling");
+}
+
+// TC-5111 / UX-5111: idle polls keep the transcript scroll position.
+#[test]
+fn tc_5111_idle_poll_preserves_scroll_top() {
+    run_node_case("tc_5111_idle_poll_preserves_scroll_top");
+}
+
+// TC-5112 / UX-5112 / UX-5113: streaming pause, jump-to-latest, resume at bottom.
+#[test]
+fn tc_5112_streaming_pause_and_jump_latest() {
+    run_node_case("tc_5112_streaming_pause_and_jump_latest");
+}
+
+// TC-5113 / UX-5114: sending a message resumes stick-to-bottom.
+#[test]
+fn tc_5113_send_resumes_stick_to_bottom() {
+    run_node_case("tc_5113_send_resumes_stick_to_bottom");
+}
+
+// TC-5114 / NFR-5115: transcript rows do not use innerHTML for message text.
+#[test]
+fn tc_5114_transcript_avoids_untrusted_innerhtml() {
+    run_node_case("tc_5114_transcript_avoids_untrusted_innerhtml");
+}
+
+// TC-5115 / UX-5112: programmatic redraw scroll events do not clear stick-to-bottom.
+#[test]
+fn tc_5115_programmatic_scroll_guard_keeps_stick() {
+    run_node_case("tc_5115_programmatic_scroll_guard_keeps_stick");
 }

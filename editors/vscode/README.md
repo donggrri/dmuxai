@@ -42,6 +42,11 @@ Use **DmuxAI: Open Chat** to focus the sidebar view. Use **DmuxAI: Open Panel**
 to open the same unified UI in an editor tab; running it again reveals the
 existing panel.
 
+User messages appear in a rounded card, agent replies sit under an agent badge,
+and system logs stay compact and muted. The transcript follows new output only
+while you are near the bottom. If you scroll up, idle polls keep your place and
+a **↓ 최신으로** button jumps back to the latest message.
+
 A one-line graph bar appears above the transcript when the active conversation
 has a graph; **상세 ↗** opens the same dashboard. **Dashboard ↗**, **상세 ↗**,
 and **DmuxAI: Open dashboard** rewrite the dashboard URL with the editor
@@ -50,11 +55,16 @@ remote can reach the loopback dashboard. Action errors such as
 `Edit needs feedback.` stay on the banner across the one-second poll until the
 next action, dismiss, or timeout. Dismissing the banner hides the whole row.
 
+Assistant chat messages, including a reply that is still streaming, render
+Markdown: headings, bold/italic/strikethrough, inline code, fenced code with
+**Copy**, lists, quotes, `---`, tables, and `http:` / `https:` / `mailto:`
+links. Raw HTML is shown as text. User messages stay plain text.
+
 File paths in chat messages and Plan/approval text, such as `plan.md`,
 `docs/plan.md`, `src/main.rs:42`, and `` `src/main.rs:42` ``, render as
 clickable links. Clicking a link opens that file in the editor, relative to
 the active worktree. Paths that leave the worktree, and missing files, show
-an action error on the banner.
+an action error on the banner. Paths inside fenced code blocks stay code.
 
 When a run waits in `awaiting_spec_review`, the sidebar shows the spec path
 links with Approve, Edit, and Reject. When a grill interview is waiting, the
