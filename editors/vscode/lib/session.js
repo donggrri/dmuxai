@@ -87,14 +87,18 @@ function createSessionClient(options) {
     state() {
       return request('GET', '/api/state');
     },
-    prompt(text, agent) {
+    prompt(text, agent, attachments) {
       const trimmed = String(text || '');
-      if (!trimmed.trim()) {
+      const names = Array.isArray(attachments) ? attachments.filter(Boolean) : [];
+      if (!trimmed.trim() && !names.length) {
         return Promise.resolve({ skipped: true });
       }
       const body = { text: trimmed };
       if (agent) {
         body.agent = agent;
+      }
+      if (names.length) {
+        body.attachments = names;
       }
       return request('POST', '/api/prompt', body);
     },

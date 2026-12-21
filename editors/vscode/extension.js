@@ -27,6 +27,7 @@ const {
   wslOnboardingModel,
   runWsl,
 } = require('./lib/wsl');
+const { deliverAttachments, pruneAttachments } = require('./lib/imageAttachments');
 
 function workspaceFolder() {
   const folders = vscode.workspace.workspaceFolders;
@@ -281,12 +282,16 @@ class ChatViewProvider {
     const styleUri = webview.asWebviewUri(vscode.Uri.joinPath(this.context.extensionUri, 'media', 'sidebar.css'));
     const scriptUri = webview.asWebviewUri(vscode.Uri.joinPath(this.context.extensionUri, 'media', 'sidebar.js'));
     const fileLinksUri = webview.asWebviewUri(vscode.Uri.joinPath(this.context.extensionUri, 'lib', 'fileLinks.js'));
+    const composerAttachmentsUri = webview.asWebviewUri(
+      vscode.Uri.joinPath(this.context.extensionUri, 'media', 'composerAttachments.js')
+    );
     const raw = fs.readFileSync(path.join(this.context.extensionPath, 'media', 'sidebar.html'), 'utf8');
     return renderSidebarHtml(raw, {
       cspSource: webview.cspSource,
       styleUri: styleUri.toString(),
       scriptUri: scriptUri.toString(),
       fileLinksUri: fileLinksUri.toString(),
+      composerAttachmentsUri: composerAttachmentsUri.toString(),
     });
   }
 
@@ -429,6 +434,12 @@ class ChatViewProvider {
     this.client = result.client;
     this.status = result.started ? 'Started dashboard' : 'Attached';
     this.wslOnboarding = { visible: false };
+    await pruneAttachments({
+      runtime: runtime.runtime,
+      workspaceRoot: folder,
+      linuxWorkspace,
+      distro: distro || this.wslDistro,
+    });
     await this.refresh();
     this.startPoll();
   }
@@ -689,6 +700,14 @@ class ChatViewProvider {
       this.render();
       return;
     }
+    if (message.type === 'composerError') {
+      if (message.text) {
+        this.errors.onActionError(message.text);
+        this.scheduleActionErrorExpiry();
+      }
+      this.render();
+      return;
+    }
     if (message.type === 'openDashboard') {
       await vscode.commands.executeCommand('dmuxai.openDashboard');
       return;
@@ -707,7 +726,8 @@ class ChatViewProvider {
     try {
       if (message.type === 'send') {
         const text = String(message.text || '');
-        if (!text.trim()) {
+        const incoming = Array.isArray(message.attachments) ? message.attachments : [];
+        if (!text.trim() && !incoming.length) {
           return;
         }
         const phase = this.snapshot && this.snapshot.graph && this.snapshot.graph.phase;
@@ -720,7 +740,27 @@ class ChatViewProvider {
           this.post({ type: 'clearInput' });
         } else {
           const session = this.snapshot && this.snapshot.session;
-          await this.client.prompt(text, session && session.selected_agent);
+          let names = [];
+          if (incoming.length) {
+            const runtime = currentRuntime();
+            const folder = workspaceFolder();
+            const distro = this.wslDistro || (resolveConfiguredWslDistro().distro || '');
+            if (runtime.ok && runtime.runtime === 'wsl' && !distro) {
+              throw new Error('WSL distro is not resolved. Install WSL with `wsl --install`.');
+            }
+            const delivered = await deliverAttachments({
+              items: incoming,
+              runtime: runtime.ok ? runtime.runtime : 'linux',
+              workspaceRoot: folder,
+              linuxWorkspace: toLinuxWorkspace(folder),
+              distro: distro,
+            });
+            if (!delivered.ok) {
+              throw new Error(delivered.error);
+            }
+            names = delivered.names;
+          }
+          await this.client.prompt(text, session && session.selected_agent, names);
           this.post({ type: 'clearInput' });
         }
       } else if (message.type === 'selectAgent') {
