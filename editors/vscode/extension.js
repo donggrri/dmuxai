@@ -20,6 +20,7 @@ const { pickOpenRoot, resolveOpenFile } = require('./lib/fileLinks');
 const { cursorMcpServer, registerCursorMcp } = require('./lib/mcpConfig');
 const { renderSidebarHtml } = require('./lib/sidebarHtml');
 const { createBinaryResolver, resolveBinaryWslAsync, shouldShowWslInstallButton } = require('./lib/binaryInstall');
+const { openDashboardExternal } = require('./lib/openDashboard');
 const {
   decodeWslOutput,
   resolveWslDistro,
@@ -284,6 +285,7 @@ class ChatViewProvider {
     const fileLinksUri = webview.asWebviewUri(vscode.Uri.joinPath(this.context.extensionUri, 'lib', 'fileLinks.js'));
     const chatMessagesUri = webview.asWebviewUri(vscode.Uri.joinPath(this.context.extensionUri, 'lib', 'chatMessages.js'));
     const chatScrollUri = webview.asWebviewUri(vscode.Uri.joinPath(this.context.extensionUri, 'lib', 'chatScroll.js'));
+    const markdownUri = webview.asWebviewUri(vscode.Uri.joinPath(this.context.extensionUri, 'lib', 'markdown.js'));
     const composerAttachmentsUri = webview.asWebviewUri(
       vscode.Uri.joinPath(this.context.extensionUri, 'media', 'composerAttachments.js')
     );
@@ -295,6 +297,7 @@ class ChatViewProvider {
       fileLinksUri: fileLinksUri.toString(),
       chatMessagesUri: chatMessagesUri.toString(),
       chatScrollUri: chatScrollUri.toString(),
+      markdownUri: markdownUri.toString(),
       composerAttachmentsUri: composerAttachmentsUri.toString(),
     });
   }
@@ -720,6 +723,10 @@ class ChatViewProvider {
       await this.openFile(message);
       return;
     }
+    if (message.type === 'copyText') {
+      await vscode.env.clipboard.writeText(String(message.text || ''));
+      return;
+    }
     if (!this.client) {
       await this.connect();
       if (!this.client) {
@@ -1005,11 +1012,18 @@ function activate(context) {
     vscode.commands.registerCommand('dmuxai.openPanel', () => provider.openPanel()),
     vscode.commands.registerCommand('dmuxai.registerCursorMcp', () => registerMcpForWorkspace(true)),
     vscode.commands.registerCommand('dmuxai.openDashboard', async () => {
-      if (provider.client && provider.client.baseUrl) {
-        await vscode.env.openExternal(vscode.Uri.parse(provider.client.baseUrl));
-        return;
+      try {
+        await openDashboardExternal({
+          url: provider.client && provider.client.baseUrl,
+          parseUri: (value) => vscode.Uri.parse(value),
+          asExternalUri: (uri) => vscode.env.asExternalUri(uri),
+          openExternal: (uri) => vscode.env.openExternal(uri),
+          showError: (message) => vscode.window.showErrorMessage(message),
+        });
+      } catch (error) {
+        const message = error && error.message ? error.message : String(error);
+        vscode.window.showErrorMessage(message);
       }
-      vscode.window.showErrorMessage('No live DmuxAI dashboard is attached.');
     }),
     vscode.commands.registerCommand('dmuxai.openSettings', () => {
       const model = settingsModel(process.platform, config().get('runtime') || 'auto');

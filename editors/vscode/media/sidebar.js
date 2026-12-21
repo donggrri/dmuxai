@@ -99,8 +99,14 @@
     }
   }
 
+  function clearElement(element) {
+    while (element.firstChild) {
+      element.removeChild(element.firstChild);
+    }
+  }
+
   function fillSelect(select, items, value) {
-    select.innerHTML = '';
+    clearElement(select);
     items.forEach(function (item) {
       const option = document.createElement('option');
       option.value = item.id;
@@ -132,7 +138,7 @@
     ui.wslDistroLabel.textContent = model.distroLabel || '';
     setHidden(ui.wslDistroLabel, !model.distroLabel);
     setHidden(ui.wslDistroPicker, !model.showDropdown);
-    ui.wslDistroSelect.innerHTML = '';
+    clearElement(ui.wslDistroSelect);
     (model.distros || []).forEach(function (name) {
       const option = document.createElement('option');
       option.value = name;
@@ -159,7 +165,7 @@
   function renderWorktrees(worktrees) {
     const model = worktrees || { title: 'Worktrees (0)', groups: [] };
     ui.worktreesTitle.textContent = model.title || 'Worktrees (0)';
-    ui.worktreesList.innerHTML = '';
+    clearElement(ui.worktreesList);
     (model.groups || []).forEach(function (group) {
       const wrap = document.createElement('div');
       wrap.className = 'worktree' + (group.missing ? ' worktree-missing' : '');
@@ -271,7 +277,46 @@
     return [{ type: 'text', text: text || '' }];
   }
 
+  function copyCode(text) {
+    const value = String(text || '');
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      navigator.clipboard.writeText(value).catch(function () {
+        post({ type: 'copyText', text: value });
+      });
+      return;
+    }
+    post({ type: 'copyText', text: value });
+  }
+
+  function openFileLink(part) {
+    const message = { type: 'openFile', path: part.path };
+    if (part.line) {
+      message.line = part.line;
+    }
+    if (part.column) {
+      message.column = part.column;
+    }
+    post(message);
+  }
+
+  function renderMarkdownBody(container, text) {
+    container.textContent = '';
+    container.classList.add('md-body');
+    container.classList.remove('plain');
+    if (window.DmuxMarkdown && typeof window.DmuxMarkdown.mountMarkdown === 'function') {
+      window.DmuxMarkdown.mountMarkdown(container, text || '', {
+        fileLinks: window.DmuxFileLinks,
+        onOpenFile: openFileLink,
+        onCopy: copyCode,
+      });
+      return;
+    }
+    renderLinkedText(container, text, null);
+  }
+
   function renderLinkedText(container, text, segments) {
+    container.classList.add('plain');
+    container.classList.remove('md-body');
     container.textContent = '';
     fileLinkSegments(text, segments).forEach(function (part) {
       if (part && part.type === 'link' && part.path) {
@@ -280,14 +325,7 @@
         button.className = 'file-link';
         button.textContent = part.raw || part.path;
         button.addEventListener('click', function () {
-          const message = { type: 'openFile', path: part.path };
-          if (part.line) {
-            message.line = part.line;
-          }
-          if (part.column) {
-            message.column = part.column;
-          }
-          post(message);
+          openFileLink(part);
         });
         container.appendChild(button);
         return;
@@ -340,6 +378,10 @@
     const previous = ui.transcript.scrollTop;
     withProgrammaticScroll(function () {
       chatMessages.renderTranscriptMessages(document, ui.transcript, messages, function (body, message) {
+        if (window.DmuxMarkdown && window.DmuxMarkdown.assistantRole(message.role)) {
+          renderMarkdownBody(body, message.content);
+          return;
+        }
         renderLinkedText(body, message.content, message.segments);
       });
       const result = scrollController.afterRender(messages, transcriptMetrics(), plan);

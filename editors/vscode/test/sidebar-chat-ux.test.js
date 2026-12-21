@@ -171,7 +171,8 @@ describe('sidebar chat ux and sticky scroll', () => {
     assert.match(css, /\.msg-card-user[\s\S]*--vscode-input-border/);
     assert.match(css, /\.agent-badge[\s\S]*--vscode-badge-background/);
     assert.match(css, /\.msg-system[\s\S]*--vscode-descriptionForeground/);
-    assert.match(css, /\.jump-latest/);
+    assert.match(css, /\.jump-latest[\s\S]*--vscode-button-background/);
+    assert.match(css, /\.jump-latest[\s\S]*--vscode-button-foreground/);
     const html = fs.readFileSync(path.join(root, 'media', 'sidebar.html'), 'utf8');
     assert.match(html, /id="jumpLatest"/);
     assert.match(html, /↓ 최신으로/);
@@ -180,6 +181,8 @@ describe('sidebar chat ux and sticky scroll', () => {
     const script = fs.readFileSync(path.join(root, 'media', 'sidebar.js'), 'utf8');
     assert.match(script, /renderTranscriptMessages/);
     assert.match(script, /createStickyScrollController/);
+    assert.match(script, /assistantRole/);
+    assert.match(script, /renderMarkdownBody/);
     assert.doesNotMatch(script, /ui\.transcript\.innerHTML/);
   });
 

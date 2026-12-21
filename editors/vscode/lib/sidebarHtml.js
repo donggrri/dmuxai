@@ -8,6 +8,7 @@ function renderSidebarHtml(template, options) {
     fileLinksUri: options.fileLinksUri || options.scriptUri,
     chatMessagesUri: options.chatMessagesUri || options.scriptUri,
     chatScrollUri: options.chatScrollUri || options.scriptUri,
+    markdownUri: options.markdownUri || options.scriptUri,
     composerAttachmentsUri: options.composerAttachmentsUri || options.scriptUri,
   };
   let html = String(template);

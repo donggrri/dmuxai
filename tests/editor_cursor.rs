@@ -12,18 +12,12 @@ fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
-fn run_node_case(pattern: &str) {
+fn run_node_files(files: &[&str], pattern: &str) {
+    let mut args = vec!["--test", "--test-name-pattern", pattern];
+    args.extend(files.iter().copied());
     let output = Command::new("node")
         .current_dir(repo_root())
-        .args([
-            "--test",
-            "--test-name-pattern",
-            pattern,
-            "editors/vscode/test/cursor-sidebar.test.js",
-            "editors/vscode/test/image-attachments.test.js",
-            "editors/vscode/test/wsl-onboarding.test.js",
-            "editors/vscode/test/sidebar-chat-ux.test.js",
-        ])
+        .args(&args)
         .output()
         .expect("node must be available to run the editor extension tests");
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -31,6 +25,23 @@ fn run_node_case(pattern: &str) {
     assert!(
         output.status.success(),
         "node test {pattern} failed\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+}
+
+fn run_node_file_case(file: &str, pattern: &str) {
+    run_node_files(&[file], pattern);
+}
+
+fn run_node_case(pattern: &str) {
+    run_node_files(
+        &[
+            "editors/vscode/test/cursor-sidebar.test.js",
+            "editors/vscode/test/image-attachments.test.js",
+            "editors/vscode/test/wsl-onboarding.test.js",
+            "editors/vscode/test/open-dashboard.test.js",
+            "editors/vscode/test/sidebar-chat-ux.test.js",
+        ],
+        pattern,
     );
 }
 
@@ -347,6 +358,42 @@ fn tc_5075_wsl_missing_distro_guidance() {
     run_node_case("tc_5075_wsl_missing_distro_guidance");
 }
 
+// TC-5080 / FR-5080: assistant sidebar messages render Markdown elements.
+#[test]
+fn tc_5080_sidebar_markdown_elements() {
+    run_node_file_case(
+        "editors/vscode/test/markdown.test.js",
+        "tc_5080_sidebar_markdown_elements",
+    );
+}
+
+// TC-5081 / NFR-5083: assistant Markdown escapes HTML and blocks dangerous URLs.
+#[test]
+fn tc_5081_sidebar_markdown_xss() {
+    run_node_file_case(
+        "editors/vscode/test/markdown.test.js",
+        "tc_5081_sidebar_markdown_xss",
+    );
+}
+
+// TC-5082 / UX-5082: Markdown keeps workspace file links and streaming updates.
+#[test]
+fn tc_5082_sidebar_markdown_file_links_and_stream() {
+    run_node_file_case(
+        "editors/vscode/test/markdown.test.js",
+        "tc_5082_sidebar_markdown_file_links_and_stream",
+    );
+}
+
+// TC-5083 / UX-5081 / UX-5084: Copy, theme CSS, and CSP stay intact.
+#[test]
+fn tc_5083_sidebar_markdown_copy_style_csp() {
+    run_node_file_case(
+        "editors/vscode/test/markdown.test.js",
+        "tc_5083_sidebar_markdown_copy_style_csp",
+    );
+}
+
 // TC-5090 / FR-5090: clipboard image paste shows a removable thumbnail.
 #[test]
 fn tc_5090_clipboard_image_paste_preview_and_remove() {
@@ -381,6 +428,30 @@ fn tc_5094_csp_prune_and_mcp_tools_unchanged() {
 #[test]
 fn tc_5095_wsl_attachment_distro_async_cleanup_and_decode() {
     run_node_case("tc_5095_wsl_attachment_distro_async_cleanup_and_decode");
+}
+
+// TC-5100 / UX-5100: dashboard open maps the URI with asExternalUri first.
+#[test]
+fn tc_5100_open_dashboard_uses_as_external_uri() {
+    run_node_case("tc_5100_open_dashboard_uses_as_external_uri");
+}
+
+// TC-5101 / UX-5101: asExternalUri failure falls back or shows a readable error.
+#[test]
+fn tc_5101_open_dashboard_as_external_uri_fallback() {
+    run_node_case("tc_5101_open_dashboard_as_external_uri_fallback");
+}
+
+// TC-5102 / FR-5102: missing dashboard URL does not call asExternalUri.
+#[test]
+fn tc_5102_open_dashboard_requires_attached_url() {
+    run_node_case("tc_5102_open_dashboard_requires_attached_url");
+}
+
+// TC-5103 / UX-5100: Dashboard and graph details still open through the command.
+#[test]
+fn tc_5103_dashboard_open_paths_use_external_uri() {
+    run_node_case("tc_5103_dashboard_open_paths_use_external_uri");
 }
 
 // TC-5110 / UX-5110: user, agent, and system rows have distinct markup.
