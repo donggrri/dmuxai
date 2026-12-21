@@ -6,6 +6,7 @@ const os = require('os');
 const crypto = require('crypto');
 const https = require('https');
 const { spawnSync } = require('child_process');
+const { decodeWslOutput, normalizeWslResult, wslExecOptions } = require('./wsl');
 
 const REPO = 'donggrri/dmuxai';
 const DEFAULT_RELEASE_API = 'https://api.github.com/repos/' + REPO + '/releases/latest';
@@ -312,8 +313,24 @@ function quoteSh(value) {
   return "'" + String(value).replace(/'/g, "'\"'\"'") + "'";
 }
 
+function execWsl(exec, args) {
+  try {
+    return normalizeWslResult(exec('wsl.exe', args, wslExecOptions()));
+  } catch (error) {
+    return normalizeWslResult({
+      status: 1,
+      stdout: error && error.stdout,
+      stderr: (error && error.stderr) || (error && error.message) || '',
+      error,
+    });
+  }
+}
+
 function resolveBinaryWsl(options, deps) {
-  const distro = (options && options.distro) || 'Ubuntu';
+  const distro = String((options && options.distro) || '').trim();
+  if (!distro) {
+    throw commandError('WSL distro is not resolved. Set dmuxai.wslDistro or install a WSL distribution with `wsl --install`.');
+  }
   const setting = normalizeBinarySetting(options && options.binary);
   const exec = (deps && deps.execFileSync) || spawnSync;
   const releaseApi = (options && options.releaseApiUrl) || DEFAULT_RELEASE_API;
@@ -323,8 +340,7 @@ function resolveBinaryWsl(options, deps) {
   // If user supplied an explicit path, check inside WSL and do not auto-install over it.
   if (isPathLike(setting)) {
     const cmd = 'p=' + quoteSh(setting) + '; if [ -x "$p" ]; then printf "%s" "$p"; else exit 127; fi';
-    const r = exec('wsl.exe', ['-d', distro, '--', 'sh', '-lc', cmd], { encoding: 'utf8' });
-    const out = r && typeof r.status === 'number' ? r : { status: r && r.error ? 1 : 0, stdout: (r && r.stdout) || '', stderr: (r && r.stderr) || '', error: r && r.error };
+    const out = execWsl(exec, ['-d', distro, '--', 'sh', '-lc', cmd]);
     if (out.status === 0 && String(out.stdout).trim()) {
       return String(out.stdout).trim();
     }
@@ -341,8 +357,7 @@ function resolveBinaryWsl(options, deps) {
     'done',
     'exit 127',
   ].join('\n');
-  const probeResult = exec('wsl.exe', ['-d', distro, '--', 'sh', '-lc', probe], { encoding: 'utf8' });
-  const probeOut = probeResult && typeof probeResult.status === 'number' ? probeResult : { status: 1, stdout: '', stderr: '' };
+  const probeOut = execWsl(exec, ['-d', distro, '--', 'sh', '-lc', probe]);
   if (probeOut.status === 0 && String(probeOut.stdout).trim()) {
     return String(probeOut.stdout).trim().split(/\r?\n/).pop();
   }
@@ -393,14 +408,13 @@ function resolveBinaryWsl(options, deps) {
     'printf "%s" "$INSTALL_PATH"',
   ].join('\n');
 
-  const r = exec('wsl.exe', ['-d', distro, '--', 'sh', '-lc', installScript], { encoding: 'utf8' });
-  const out = r && typeof r.status === 'number' ? r : { status: 1, stdout: '', stderr: String((r && r.error && r.error.message) || '') };
+  const out = execWsl(exec, ['-d', distro, '--', 'sh', '-lc', installScript]);
   if (out.status === 0 && String(out.stdout).trim()) {
     const lines = String(out.stdout).trim().split(/\r?\n/);
     return lines[lines.length - 1].trim();
   }
 
-  const errText = String(out.stderr || out.stdout || '').trim();
+  const errText = decodeWslOutput(out.stderr || out.stdout || '').trim();
   if (errText.includes('UNSUPPORTED_ARCH:')) {
     const arch = errText.split('UNSUPPORTED_ARCH:')[1].trim().split(/\s+/)[0];
     throw commandError('No prebuilt dmuxai binary is available for WSL architecture "' + arch + '". ' + installInstructions());
@@ -524,4 +538,5 @@ module.exports = {
   resolveBinary,
   createBinaryResolver,
   installInstructions,
+  execWsl,
 };

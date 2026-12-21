@@ -89,8 +89,8 @@
         },
         "dmuxai.wslDistro": {
           "type": "string",
-          "default": "Ubuntu",
-          "description": "WSL distribution used on Windows."
+          "default": "",
+          "description": "WSL distribution used on Windows. Leave empty to auto-detect from the open WSL workspace or the default distro from `wsl.exe -l -q`."
         },
         "dmuxai.binary": {
           "type": "string",

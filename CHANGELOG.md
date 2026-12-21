@@ -6,6 +6,14 @@ All notable changes to dmuxai are listed here. Versions follow
 
 ## Unreleased
 
+### Fixed
+
+- Cursor extension on Windows decodes `wsl.exe` UTF-16LE stdout/stderr (including Korean locale text) without NUL bytes or mojibake, auto-detects the WSL distro when `dmuxai.wslDistro` is empty, and maps a Windows-drive workspace to `/mnt/<drive>` with a non-blocking performance notice (issue #505).
+
+### Added
+
+- Cursor sidebar WSL onboarding: a distro dropdown when several distros are installed, readable `wsl --install` guidance when none are, and an **Install dmuxai in WSL** button that verifies the GitHub Release binary and reconnects the sidebar session.
+
 ## [0.5.3] - 2026-12-21
 
 ### Docs

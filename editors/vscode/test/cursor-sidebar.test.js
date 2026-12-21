@@ -433,12 +433,13 @@ describe('cursor sidebar and mcp', () => {
     });
     assert.equal(wsl.spec.command, 'wsl.exe');
     assert.ok(wsl.spec.args.includes('/home/me/proj'));
-    const refused = runtimeCommand({
+    const mapped = runtimeCommand({
       runtime: 'wsl',
       workspacePath: 'C:\\agent\\repos\\dmuxai',
       args: ['mcp'],
     });
-    assert.equal(refused.ok, false);
+    assert.equal(mapped.ok, true);
+    assert.ok(mapped.spec.args.includes('/mnt/c/agent/repos/dmuxai'));
     assert.equal(windowsDrivePath('/mnt/c/agent/repos/dmuxai'), true);
   });
 
@@ -537,6 +538,7 @@ describe('cursor sidebar and mcp', () => {
     const manifest = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
     const runtime = manifest.contributes.configuration.properties['dmuxai.runtime'];
     assert.deepEqual(runtime.enum, ['auto', 'linux', 'wsl']);
+    assert.equal(manifest.contributes.configuration.properties['dmuxai.wslDistro'].default, '');
   });
 
   it('tc_5010_mcp_config_does_not_add_approve_tool', () => {

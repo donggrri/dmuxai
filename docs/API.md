@@ -577,8 +577,9 @@ Most clients wrap it, for example:
 
 Cursor reads the same stdio server from project `.cursor/mcp.json`. The
 `editors/vscode` extension writes that entry with **DmuxAI: Register Cursor MCP**.
-On Windows the command is `wsl.exe` and the workspace must be on the WSL
-filesystem. Cursor chat can call the shipped tools such as `status` and `run`.
+On Windows the command is `wsl.exe`. An empty `dmuxai.wslDistro` auto-detects
+the distro. A Windows-drive workspace is mapped to `/mnt/<drive>`. Cursor chat
+can call the shipped tools such as `status` and `run`.
 It cannot approve a plan; that stays a human action in the sidebar or dashboard.
 
 ## Decision board
