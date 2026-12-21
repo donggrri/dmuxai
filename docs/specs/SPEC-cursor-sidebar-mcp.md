@@ -4,8 +4,8 @@ Status: approved
 Owner: dmuxai
 Created: 2026-12-20
 Baseline: `a7f94be`
-Related: SPEC-agent-api, SPEC-dashboard-parity, SPEC-web-default-mode, SPEC-web-local-access, VISION MCP hold, GitHub #505, GitHub #508, GitHub #512, SPEC-consolidate-human-gates (GitHub #519)
-IDs: FR/UX/INT/NFR/BR/TC-5000..5039, FR/UX/NFR/TC-5070..5079, FR/UX/INT/NFR/BR/TC-5090..5099, and UX/FR/NFR/TC-5100..5109
+Related: SPEC-agent-api, SPEC-dashboard-parity, SPEC-web-default-mode, SPEC-web-local-access, VISION MCP hold, GitHub #505, GitHub #507, GitHub #508, GitHub #512, SPEC-consolidate-human-gates (GitHub #519)
+IDs: FR/UX/INT/NFR/BR/TC-5000..5039, FR/UX/NFR/TC-5070..5079, FR/UX/NFR/TC-5080..5089, FR/UX/INT/NFR/BR/TC-5090..5099, and UX/FR/NFR/TC-5100..5109
 
 ## 1. Decision summary
 
@@ -39,6 +39,8 @@ only through the existing stdio MCP server. No new MCP tools are added.
   UI and session.
 - Render file paths in chat messages and Plan/approval text as clickable links
   that open the file in the IDE editor, limited to the active worktree.
+- Render assistant chat messages, including streaming and completed output, as
+  sanitized Markdown in the sidebar while keeping workspace file links.
 - Show sidebar controls for `awaiting_spec_review` and `awaiting_interview`,
   and count those states as awaiting human attention.
 - Fail a runner turn immediately on a JSON error event, a fatal stderr line,
@@ -73,6 +75,10 @@ only through the existing stdio MCP server. No new MCP tools are added.
 - Letting Cursor chat, MCP, or an agent approve a plan, spec review, board
   item, or memory proposal.
 - Publishing to a marketplace in this change.
+- Adding a third-party Markdown or sanitizer runtime dependency to the
+  extension.
+- Rendering user, Plan, spec-review, or interview banner text as Markdown.
+  Those surfaces keep the existing file-link plain-text rendering.
 - New MCP tools, native Windows DmuxAI, or a second attachment protocol
   besides `POST /api/attachments` names resolved under
   `<workspace>/.dmuxai/attachments/`.
@@ -145,6 +151,11 @@ separate process.
 | UX-5074 | Must | Runtime is WSL and `dmuxai` is missing in the selected distro, auto-install failed, or `dmuxai.autoInstallBinary` is false | The unified sidebar and the editor panel show an **Install dmuxai in WSL** button and, when known, the target distro name | The button is hidden while a session is ready, and also when an explicit `dmuxai.binary` path is missing or invalid. Duplicate clicks are ignored while an install is running | TC-5073 |
 | FR-5075 | Must | The user clicks **Install dmuxai in WSL** | The extension downloads the matching GitHub Release Linux asset (prefer `dmuxai-<ver>-x86_64-linux-musl`, else `-gnu`) asynchronously, verifies `SHA256SUMS`, installs atomically to `~/.local/share/dmuxai/bin/dmuxai`, then starts or attaches the sidebar session. The extension host stays responsive during the download | Checksum, download, or distro failure shows a readable error and leaves the button available. Success clears the onboarding state so chat can start. A manual click still installs when `dmuxai.autoInstallBinary` is false | TC-5073 |
 | FR-5076 | Must | The WSL runtime opens a Windows-drive folder such as `C:\Users\me\proj` | Startup converts the path to `/mnt/c/Users/me/proj` and continues. The sidebar may show a non-blocking notice that `/mnt/<drive>` I/O is slower than the native WSL filesystem | Linux runtime still refuses `C:\...`, `/mnt/c/...`, and non-WSL UNC paths. A WSL UNC workspace stays on the Linux path inside that distro | TC-5074 |
+| FR-5080 | Must | The sidebar transcript contains an assistant message (`role` `agent`) whose content is Markdown, including a still-streaming reply | The message body shows formatted headings, bold, italic, strikethrough, inline code, fenced code blocks, unordered and ordered lists, blockquotes, horizontal rules, safe links, and GFM tables. User messages stay plain text with file links | An unclosed fence or unmatched marker during streaming still renders without throwing. Empty assistant content stays empty | TC-5080, TC-5082 |
+| UX-5081 | Must | An assistant message contains a fenced code block | The block is visually distinct and has a Copy control. Activating Copy copies the raw fence body, without the fence markers, through the clipboard API or a host clipboard message | Copy does not execute code and does not require a live dashboard. A missing clipboard API falls back to the host message | TC-5083 |
+| UX-5082 | Must | An assistant Markdown message contains a workspace file path such as `plan.md`, `docs/plan.md`, `src/main.rs:42`, or a backtick-wrapped path outside a fenced block or link destination | The path remains a clickable file link that posts the existing `openFile` action. Later streaming snapshots re-render the same message with the updated Markdown | Paths inside fenced code blocks and Markdown `href` values are not turned into file links and are not rewritten. User-message file links stay unchanged | TC-5082 |
+| NFR-5083 | Must | Assistant Markdown contains raw HTML or a dangerous URL | Raw tags such as `<script>`, `<img onerror=...>`, and `<svg onload=...>` appear as escaped text. Links allow only `http:`, `https:`, and `mailto:`. `javascript:`, `data:`, `vbscript:`, and similar schemes are not clickable. The webview CSP stays `default-src 'none'` with no `unsafe-inline` scripts | Entity-encoded or mixed-case dangerous schemes are also blocked. The renderer does not interpret message HTML | TC-5081, TC-5083 |
+| UX-5084 | Must | Markdown is rendered in the sidebar | Headings, code, quotes, tables, links, and the Copy control use VS Code / Cursor theme variables (`--vscode-*`) and remain readable on the existing sidebar background | Narrow sidebars wrap or scroll long code and tables instead of overflowing the chat column | TC-5083 |
 | FR-5090 | Must | The sidebar composer textarea is focused and the clipboard holds one or more `image/png`, `image/jpeg`, `image/webp`, or `image/gif` items | Paste (`Ctrl+V` / `Cmd+V`) does not insert broken binary text. Each accepted image appears in a pending attachments strip with a thumbnail preview and a remove (`×`) control. Removing an image drops only that preview | A clipboard with only text keeps ordinary paste. An unsupported or oversized image is refused with a readable error and is not added | TC-5090, TC-5093 |
 | UX-5091 | Must | The sidebar is `ready` | An attach control (`+`) opens a local image picker for PNG/JPEG/WebP/GIF. Chosen files join the same pending strip. Dropping image files onto the composer also adds them | Non-image picks are refused with a readable error. Canceling the picker changes nothing | TC-5091 |
 | FR-5092 | Must | The sidebar is `ready` and the composer has text, pending images, or both | Send is allowed when pending images exist even if the text is empty. The host writes each validated image into `<workspace>/.dmuxai/attachments/` using the dashboard name shape `web-<uuid>.<ext>`, then posts `POST /api/prompt` with `{ text, attachments: [names] }`. The dashboard resolves those names to absolute paths the agent can read. Image-only send is accepted | Empty text with no images posts nothing. Interview-open composer Send still answers the interview and does not attach images. HTTP or write failure keeps the composer text and pending images and shows the error | TC-5092 |
@@ -203,6 +214,10 @@ separate process.
 | TC-5073 | UX-5074, FR-5075 | unit | Missing WSL binary, auto-install disabled, auto-install failed, and explicit missing `dmuxai.binary` fixtures; mocked async verified install | Render onboarding and click install | Button label is `Install dmuxai in WSL`; target distro is shown; click runs checksum-verified async install without blocking the host, disables a second click, and reconnects on success; explicit `dmuxai.binary` failure hides the button; auto-install disabled still shows it; failure keeps a readable error | `tc_5073_wsl_install_button_reconnects` |
 | TC-5074 | FR-5076, FR-5008 | unit | `C:\Users\me\proj` and `/mnt/c/Users/me/proj` | Resolve WSL and Linux runtime commands | WSL maps the drive path to `/mnt/c/Users/me/proj` and returns ok with a non-blocking notice; Linux `/mnt/c` remains refused | `tc_5074_windows_drive_maps_to_mnt` |
 | TC-5075 | UX-5073, FR-5071 | unit | `wsl.exe -l -q` empty list and missing `wsl.exe` | Resolve the distro | Result is not ok; the message is readable and includes `wsl --install`; no NUL bytes | `tc_5075_wsl_missing_distro_guidance` |
+| TC-5080 | FR-5080 | unit | Assistant Markdown fixtures covering headings, emphasis, inline code, fences, lists, quotes, `---`, links, and tables | Render Markdown to HTML | The output contains the matching semantic elements and escaped text, not the raw markers as the only representation | `node --test editors/vscode/test/markdown.test.js` `tc_5080_sidebar_markdown_elements` |
+| TC-5081 | NFR-5083 | unit | XSS fixtures: `<script>`, `<img onerror=...>`, `<svg onload=...>`, `[x](javascript:alert(1))`, `[x](data:text/html,...)` | Render Markdown to HTML | No executable tag or dangerous `href` survives; the payload text is escaped or the link is neutralized | `node --test editors/vscode/test/markdown.test.js` `tc_5081_sidebar_markdown_xss` |
+| TC-5082 | FR-5080, UX-5082 | unit | Assistant Markdown with prose paths, backtick paths, a fenced path, a link href path, and a later streaming snapshot | Render the shared sidebar view and Markdown HTML | Prose and inline-code paths stay file links; fenced and href paths stay literal; the updated stream replaces the previous body | `node --test editors/vscode/test/markdown.test.js` `tc_5082_sidebar_markdown_file_links_and_stream` |
+| TC-5083 | UX-5081, UX-5084, NFR-5083 | unit | Fenced code HTML, sidebar CSS, CSP markup, and copy wiring | Inspect Copy control, theme CSS, CSP, and clipboard fallback | Each fence has Copy; CSS uses `--vscode-*`; CSP has `default-src 'none'` and no `unsafe-inline` script; copy uses clipboard API or `copyText` | `node --test editors/vscode/test/markdown.test.js` `tc_5083_sidebar_markdown_copy_style_csp` |
 | TC-5090 | FR-5090 | unit | Composer markup, paste helper, and a PNG clipboard fixture | Paste an image, then remove it | The strip shows a thumbnail and `×`; remove drops that image; text-only paste is ignored by the image helper | `node --test editors/vscode/test/*.test.js` `tc_5090_clipboard_image_paste_preview_and_remove` |
 | TC-5091 | UX-5091 | unit | Composer markup and a local PNG file fixture | Attach-button pick and drop | The image joins the pending strip; a `.txt` pick is refused | `tc_5091_attach_button_picks_local_images` |
 | TC-5092 | FR-5092, INT-5093, UX-5097 | unit | Temp workspace, PNG bytes, Linux and WSL writers, mock dashboard | Send text+image and image-only, including WSL write | Prompt body has attachment names; WSL path is a Linux `/…/.dmuxai/attachments/web-….png` path; empty send without images posts nothing | `tc_5092_send_text_and_image_including_wsl_path` |
@@ -220,7 +235,7 @@ separate process.
 | --- | --- | --- | --- |
 | Persistence | No schema change | Remove the extension | TC-5012 |
 | Provider protocol | Unchanged | Unchanged | TC-5012 |
-| Security / permissions | Sidebar human clicks may `plan_decision`. MCP and Cursor chat cannot approve. Tokens stay in the extension host. File links open only inside the active worktree. Image bytes are sniffed and written only under the workspace attachments directory with generated names | Do not weaken dashboard auth. Block path traversal and symlink escape. Do not pass image bytes through a shell command string | TC-5005, TC-5010, TC-5011, TC-5027, TC-5093 |
+| Security / permissions | Sidebar human clicks may `plan_decision`. MCP and Cursor chat cannot approve. Tokens stay in the extension host. File links open only inside the active worktree. Assistant Markdown is sanitized: raw HTML is escaped and only `http:`, `https:`, and `mailto:` links are clickable. Image bytes are sniffed and written only under the workspace attachments directory with generated names | Do not weaken dashboard auth or the webview CSP. Block path traversal, symlink escape, and script injection from transcript text. Do not pass image bytes through a shell command string | TC-5005, TC-5010, TC-5011, TC-5027, TC-5081, TC-5083, TC-5093 |
 | Platform | Linux native; Windows only through WSL. `wsl.exe` output is decoded as UTF-16LE or UTF-8. Unset `dmuxai.wslDistro` auto-detects. Windows-drive folders map to `/mnt/<drive>`. WSL image writes use `wsl.exe` stdin into the Linux workspace attachments directory. Dashboard open uses the editor external-URI mapping so WSL/SSH loopback URLs can reach the host browser | Refuse native Windows. Linux runtime still refuses Windows-mounted paths. A mapping failure falls back or shows a readable error | TC-5008, TC-5070, TC-5071, TC-5074, TC-5092, TC-5100, TC-5101 |
 
 ## 7. Implementation plan
@@ -229,6 +244,8 @@ See [PLAN-cursor-sidebar-mcp.md](../plans/PLAN-cursor-sidebar-mcp.md) and
 [TASKS-cursor-sidebar-mcp.md](../tasks/TASKS-cursor-sidebar-mcp.md).
 Issue #505 follow-up: [PLAN-wsl-sidebar-onboarding.md](../plans/PLAN-wsl-sidebar-onboarding.md)
 and [TASKS-wsl-sidebar-onboarding.md](../tasks/TASKS-wsl-sidebar-onboarding.md).
+Markdown follow-up: [PLAN-cursor-sidebar-markdown.md](../plans/PLAN-cursor-sidebar-markdown.md)
+and [TASKS-cursor-sidebar-markdown.md](../tasks/TASKS-cursor-sidebar-markdown.md).
 Image paste follow-up: [PLAN-cursor-sidebar-image-paste.md](../plans/PLAN-cursor-sidebar-image-paste.md)
 and [TASKS-cursor-sidebar-image-paste.md](../tasks/TASKS-cursor-sidebar-image-paste.md).
 Issue #512 follow-up: [PLAN-cursor-wsl-dashboard-external-uri.md](../plans/PLAN-cursor-wsl-dashboard-external-uri.md)
@@ -247,8 +264,9 @@ and [TASKS-cursor-wsl-dashboard-external-uri.md](../tasks/TASKS-cursor-wsl-dashb
 | 9 | Sidebar spec-review and interview gates, plus immediate runner error failure | `editors/vscode`, `src/agent/custom.rs`, `src/app.rs` | UX-5028, UX-5029, FR-5030 | `node --test editors/vscode/test/cursor-sidebar.test.js` and `cargo test --locked --bin dmuxai tc_5030_runner_error_fails_immediately` |
 | 10 | Plan Edit dependency reconcile, grill runner fail-fast, interview Cancel graph phase | `src/graph/plan_doc.rs`, `src/app.rs` | FR-5031, FR-5032, FR-5033 | `cargo test --locked --bin dmuxai tc_5031 tc_5032 tc_5033` |
 | 11 | WSL UTF-16LE decode, distro auto-detect and dropdown, sidebar install button, Windows-drive `/mnt` mapping | `editors/vscode`, `tests/editor_cursor.rs` | NFR-5070, FR-5071, UX-5072, UX-5073, UX-5074, FR-5075, FR-5076, FR-5008 | `node --test editors/vscode/test/*.test.js` |
-| 12 | Sidebar image paste, attach, WSL-readable delivery, validation, and prune | `editors/vscode`, `src/web/server.rs`, `src/app.rs` | FR-5090..NFR-5098 | `node --test editors/vscode/test/*.test.js` |
-| 13 | Open Dashboard / graph details through `asExternalUri` before `openExternal` | `editors/vscode`, `tests/editor_cursor.rs` | UX-5100, UX-5101, FR-5102, NFR-5103 | `node --test editors/vscode/test/*.test.js` |
+| 12 | Render sanitized Markdown in assistant sidebar messages, keep file links, add Copy and theme styles | `editors/vscode`, `tests/editor_cursor.rs` | FR-5080, UX-5081, UX-5082, NFR-5083, UX-5084 | `node --test editors/vscode/test/*.test.js` |
+| 13 | Sidebar image paste, attach, WSL-readable delivery, validation, and prune | `editors/vscode`, `src/web/server.rs`, `src/app.rs` | FR-5090..NFR-5098 | `node --test editors/vscode/test/*.test.js` |
+| 14 | Open Dashboard / graph details through `asExternalUri` before `openExternal` | `editors/vscode`, `tests/editor_cursor.rs` | UX-5100, UX-5101, FR-5102, NFR-5103 | `node --test editors/vscode/test/*.test.js` |
 
 ## 8. Review and test exit criteria
 

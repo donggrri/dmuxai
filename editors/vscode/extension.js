@@ -284,6 +284,7 @@ class ChatViewProvider {
     const scriptUri = webview.asWebviewUri(vscode.Uri.joinPath(this.context.extensionUri, 'media', 'sidebar.js'));
     const fileLinksUri = webview.asWebviewUri(vscode.Uri.joinPath(this.context.extensionUri, 'lib', 'fileLinks.js'));
     const gateUxUri = webview.asWebviewUri(vscode.Uri.joinPath(this.context.extensionUri, 'lib', 'gateUx.js'));
+    const markdownUri = webview.asWebviewUri(vscode.Uri.joinPath(this.context.extensionUri, 'lib', 'markdown.js'));
     const composerAttachmentsUri = webview.asWebviewUri(
       vscode.Uri.joinPath(this.context.extensionUri, 'media', 'composerAttachments.js')
     );
@@ -294,6 +295,7 @@ class ChatViewProvider {
       scriptUri: scriptUri.toString(),
       fileLinksUri: fileLinksUri.toString(),
       gateUxUri: gateUxUri.toString(),
+      markdownUri: markdownUri.toString(),
       composerAttachmentsUri: composerAttachmentsUri.toString(),
     });
   }
@@ -717,6 +719,10 @@ class ChatViewProvider {
     }
     if (message.type === 'openFile') {
       await this.openFile(message);
+      return;
+    }
+    if (message.type === 'copyText') {
+      await vscode.env.clipboard.writeText(String(message.text || ''));
       return;
     }
     if (!this.client) {
