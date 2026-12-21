@@ -33,6 +33,12 @@ pub struct TrustRecord {
 struct TrustFile {
     version: u32,
     plugins: BTreeMap<String, TrustRecord>,
+    /// Unix seconds when this store was last written by the CLI (FR-4906).
+    #[serde(default)]
+    written_at: u64,
+    /// SHA-256 of the canonical plugin map. Empty on legacy stores (FR-4906).
+    #[serde(default)]
+    digest: String,
 }
 
 #[derive(Clone, Debug)]
@@ -76,6 +82,17 @@ pub fn load(state_dir: &Path) -> Result<TrustStore, String> {
     }
     let file: TrustFile = serde_json::from_slice(&bytes)
         .map_err(|error| format!("trusted-plugins.json is not valid JSON: {error}"))?;
+    if !file.digest.is_empty() {
+        let expected = plugins_digest(&file.plugins)?;
+        if expected != file.digest {
+            return Ok(TrustStore {
+                path,
+                digest_path,
+                plugins: BTreeMap::new(),
+                digest_mismatch: true,
+            });
+        }
+    }
     Ok(TrustStore {
         path,
         digest_path,
@@ -84,10 +101,18 @@ pub fn load(state_dir: &Path) -> Result<TrustStore, String> {
     })
 }
 
+fn plugins_digest(plugins: &BTreeMap<String, TrustRecord>) -> Result<String, String> {
+    let bytes = serde_json::to_vec(plugins)
+        .map_err(|error| format!("failed to encode the trust store: {error}"))?;
+    Ok(sha256_hex(&bytes))
+}
+
 pub fn save(store: &TrustStore) -> Result<(), String> {
     let file = TrustFile {
         version: 1,
         plugins: store.plugins.clone(),
+        written_at: now_secs(),
+        digest: plugins_digest(&store.plugins)?,
     };
     let bytes = serde_json::to_vec_pretty(&file)
         .map_err(|error| format!("failed to encode the trust store: {error}"))?;
@@ -519,7 +544,7 @@ impl AgentContext {
         self.blocked_because("plugin trust")
     }
 
-    /// FR-4507: `plugin trust` and `plugin install --replace` share this guard.
+    /// FR-4507 / FR-4904: trust, install, and untrust share this guard.
     pub fn blocked_because(self, action: &str) -> Option<String> {
         let mut names = Vec::new();
         if self.run_id {

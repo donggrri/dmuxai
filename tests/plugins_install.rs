@@ -794,7 +794,7 @@ fn tc_4507_hand_added_trust_is_not_blessed() {
     assert_trust_not_blessed(&sandbox);
 }
 
-// TC-4507: agent context skips the trust prompt and refuses remove.
+// TC-4507: agent context refuses install and remove.
 #[test]
 fn tc_4507_agent_context_skips_trust_and_refuses_remove() {
     let sandbox = Sandbox::new();
@@ -830,6 +830,8 @@ fn tc_4507_agent_context_skips_trust_and_refuses_remove() {
     for (name, agent, var) in cases {
         let src = sandbox.root.join("sources").join(name);
         write_plugin(&src, name, "\"./bin\"");
+        let installed = sandbox.run(&["plugin", "install", src.to_str().unwrap()]);
+        assert_code(&installed, 0, name);
         let mut calls = 0u32;
         let mut read = |_prompt: &str| {
             calls += 1;
@@ -841,7 +843,7 @@ fn tc_4507_agent_context_skips_trust_and_refuses_remove() {
         };
         let mut env = sandbox.plugin_env();
         env.agent = agent;
-        let report = install_plugin(
+        let error = install_plugin(
             &env,
             &InstallOptions {
                 source: src.display().to_string(),
@@ -853,16 +855,15 @@ fn tc_4507_agent_context_skips_trust_and_refuses_remove() {
             },
             &mut prompt,
         )
-        .unwrap_or_else(|error| panic!("{var}: {}", error.message));
-        assert!(!report.trusted, "{var}");
-        assert_eq!(calls, 0, "{var} showed the trust prompt");
+        .unwrap_err();
+        assert_eq!(error.code, 2, "{var}: {}", error.message);
+        assert!(error.message.contains(var), "{}", error.message);
         assert!(
-            report
-                .next_step
-                .contains(&format!("dmuxai plugin trust {name}")),
+            error.message.contains("plugin install"),
             "{}",
-            report.next_step
+            error.message
         );
+        assert_eq!(calls, 0, "{var} showed the trust prompt");
         assert!(sandbox.plugins().join(name).is_dir(), "{var}");
 
         let removed = sandbox
@@ -888,8 +889,9 @@ fn tc_4507_agent_context_skips_trust_and_refuses_remove() {
         .stdin(Stdio::null())
         .output()
         .unwrap();
-    assert_code(&output, 0, "agent install still allowed");
-    let out = stdout(&output);
-    assert!(out.contains("dmuxai plugin trust agentplain"), "{out}");
-    assert!(!out.contains("trusted agentplain"), "{out}");
+    assert_code(&output, 2, "agent install refused");
+    let err = stderr(&output);
+    assert!(err.contains("DMUXAI_RUN_ID"), "{err}");
+    assert!(err.contains("plugin install"), "{err}");
+    assert!(!sandbox.plugins().join("agentplain").exists());
 }

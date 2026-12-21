@@ -78,15 +78,17 @@ impl PtyBackend {
         for variable in INTERNAL_ENV_VARS {
             command.env_remove(variable);
         }
-        // FR-4507: a PTY child is an agent context and must not approve trust.
+        for (key, value) in &spec.env {
+            command.env(key, value);
+        }
+        // FR-4507 / FR-4905: a PTY child is an agent context and must not
+        // approve trust. Session `--env` cannot clear the marker or a parent
+        // run id.
         command.env("DMUXAI_AGENT_PTY", "1");
         if let Ok(run_id) = std::env::var(crate::term::policy::RUN_ID_ENV)
             && !run_id.trim().is_empty()
         {
             command.env(crate::term::policy::RUN_ID_ENV, run_id);
-        }
-        for (key, value) in &spec.env {
-            command.env(key, value);
         }
         if command.get_env("TERM").is_none() {
             command.env("TERM", "xterm-256color");

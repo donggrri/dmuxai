@@ -1,6 +1,6 @@
 //! `plugin install` and `plugin remove`.
 //!
-//! SPEC-plugins FR-4548, FR-4508, FR-4507 (`--replace`), FR-4509.
+//! SPEC-plugins FR-4548, FR-4508, FR-4507, FR-4509; SPEC-plugin-trust-agent-guard FR-4904.
 //! Git URL install is isolated at the bottom of this file.
 
 use std::collections::BTreeMap;
@@ -43,9 +43,12 @@ pub fn install_plugin(
     options: &InstallOptions,
     prompt: &mut TrustPrompt<'_>,
 ) -> Result<InstallReport, PluginError> {
-    if options.replace
-        && let Some(message) = env.agent.blocked_because("plugin install --replace")
-    {
+    let action = if options.replace {
+        "plugin install --replace"
+    } else {
+        "plugin install"
+    };
+    if let Some(message) = env.agent.blocked_because(action) {
         return Err(usage(message));
     }
     if manifest::path_on_windows_drive(&env.plugin_root) {

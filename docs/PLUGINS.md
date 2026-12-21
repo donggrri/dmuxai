@@ -124,7 +124,7 @@ Until the Host API exists, `plugin check --run` treats a stdout or stderr line t
 
 ## Trust
 
-Trust is a human on a terminal typing `yes`. A pipe, a flag, or an environment variable cannot approve. Trust is refused while `DMUXAI_RUN_ID`, `DMUXAI_PLUGIN_NAME`, or `DMUXAI_AGENT_PTY` is set. There is no dashboard trust button.
+Trust is a human on a terminal typing `yes`. A pipe, a flag, or an environment variable cannot approve. `plugin trust`, `plugin install`, and `plugin untrust` are refused while `DMUXAI_RUN_ID`, `DMUXAI_PLUGIN_NAME`, or `DMUXAI_AGENT_PTY` is set. `dmuxai term` sets `DMUXAI_AGENT_PTY=1` on every PTY child, and `term open --env` cannot clear it. There is no dashboard trust button. `plugin doctor` reports a hand-edited `trusted-plugins.json`; that store is treated as empty until a human trusts again.
 
 The trust record pins a tree hash of every file in the plugin directory, plus the manifest hash, the executable hash, and the permissions. Any change makes the plugin untrusted again. Before a trusted command runs, dmuxai copies the tree into a private snapshot and executes that copy.
 
