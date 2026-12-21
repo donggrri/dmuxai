@@ -6,6 +6,7 @@ function renderSidebarHtml(template, options) {
     styleUri: options.styleUri,
     scriptUri: options.scriptUri,
     fileLinksUri: options.fileLinksUri || options.scriptUri,
+    markdownUri: options.markdownUri || options.scriptUri,
     composerAttachmentsUri: options.composerAttachmentsUri || options.scriptUri,
   };
   let html = String(template);

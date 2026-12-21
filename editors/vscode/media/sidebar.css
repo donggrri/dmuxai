@@ -240,7 +240,111 @@ body {
 }
 .transcript li {
   margin: 0 0 10px;
+  min-width: 0;
+}
+.message-body.plain {
   white-space: pre-wrap;
+}
+.md-body {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.md-body .md-heading {
+  margin: 0.6em 0 0.3em;
+  line-height: 1.3;
+  color: var(--vscode-foreground, var(--fg));
+  font-weight: 600;
+}
+.md-body h1.md-heading { font-size: 1.35em; }
+.md-body h2.md-heading { font-size: 1.22em; }
+.md-body h3.md-heading { font-size: 1.12em; }
+.md-body h4.md-heading,
+.md-body h5.md-heading,
+.md-body h6.md-heading { font-size: 1.05em; }
+.md-body .md-p {
+  margin: 0.35em 0;
+}
+.md-body .md-list {
+  margin: 0.35em 0 0.35em 1.2em;
+  padding: 0;
+}
+.md-body .md-quote {
+  margin: 0.4em 0;
+  padding: 0.15em 0 0.15em 0.7em;
+  border-left: 3px solid var(--vscode-textBlockQuote-border, var(--border));
+  background: var(--vscode-textBlockQuote-background, transparent);
+  color: var(--vscode-textPreformat-foreground, var(--fg));
+}
+.md-body .md-hr {
+  border: 0;
+  border-top: 1px solid var(--vscode-panel-border, var(--border));
+  margin: 0.7em 0;
+}
+.md-body .md-inline-code,
+.md-body code.md-inline-code {
+  font-family: var(--vscode-editor-font-family, ui-monospace, monospace);
+  font-size: 0.92em;
+  background: var(--vscode-textCodeBlock-background, var(--input));
+  color: var(--vscode-textPreformat-foreground, var(--fg));
+  border-radius: 3px;
+  padding: 0.05em 0.3em;
+}
+.md-body .md-code-wrap {
+  position: relative;
+  margin: 0.45em 0;
+}
+.md-body .md-copy {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  z-index: 1;
+  margin: 0;
+  padding: 1px 7px;
+  font-size: 11px;
+  background: var(--vscode-button-secondaryBackground, var(--input));
+  color: var(--vscode-button-secondaryForeground, var(--fg));
+  border: 1px solid var(--vscode-button-border, var(--border));
+}
+.md-body .md-code {
+  margin: 0;
+  padding: 8px 10px;
+  overflow: auto;
+  white-space: pre;
+  background: var(--vscode-textCodeBlock-background, var(--input));
+  color: var(--vscode-textPreformat-foreground, var(--fg));
+  border: 1px solid var(--vscode-panel-border, var(--border));
+  border-radius: 4px;
+  font-family: var(--vscode-editor-font-family, ui-monospace, monospace);
+  font-size: 12px;
+}
+.md-body .md-link,
+.md-body .md-link-blocked {
+  color: var(--vscode-textLink-foreground, #3794ff);
+}
+.md-body .md-link-blocked {
+  text-decoration: none;
+  cursor: default;
+}
+.md-body .md-table-wrap {
+  overflow: auto;
+  margin: 0.45em 0;
+  max-width: 100%;
+}
+.md-body .md-table {
+  border-collapse: collapse;
+  min-width: 100%;
+  font-size: 12px;
+}
+.md-body .md-table th,
+.md-body .md-table td {
+  border: 1px solid var(--vscode-panel-border, var(--border));
+  padding: 4px 6px;
+  text-align: left;
+  vertical-align: top;
+}
+.md-body .md-table th {
+  background: var(--vscode-editor-inactiveSelectionBackground, var(--input));
+  color: var(--vscode-foreground, var(--fg));
 }
 .role {
   color: var(--muted);
