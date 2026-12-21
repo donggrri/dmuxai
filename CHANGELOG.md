@@ -14,6 +14,7 @@ All notable changes to dmuxai are listed here. Versions follow
 
 ### Added
 
+- Cursor extension full view (issue #518): **↗ 넓게 보기** and **DmuxAI: Open full view** open the sidebar session in an editor tab. The sidebar and the tab stay in sync. A top-right phase stepper shows interview, plan, implement, test, and review with the active agent. The narrow sidebar uses a compact badge and a collapsible sub-task tree. Main shows the planning conversation; a sub-task shows that step's directive, log, and changed-files card.
 - Cursor sidebar WSL onboarding: a distro dropdown when several distros are installed, readable `wsl --install` guidance when none are, and an **Install dmuxai in WSL** button that verifies the GitHub Release binary and reconnects the sidebar session.
 - Cursor sidebar composer accepts clipboard image paste (`Ctrl+V` / `Cmd+V`), an attach button, and drag-and-drop for PNG/JPEG/WebP/GIF. Thumbnails can be removed before send. Images are written to `<workspace>/.dmuxai/attachments/` (through WSL on Windows) and posted with the existing dashboard attachment names so the agent can read a Linux path. Files over 10 MiB and non-images are refused. Attachments older than 24 hours are pruned (issue #508).
 

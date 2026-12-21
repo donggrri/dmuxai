@@ -23,6 +23,7 @@ fn run_node_case(pattern: &str) {
             "editors/vscode/test/image-attachments.test.js",
             "editors/vscode/test/wsl-onboarding.test.js",
             "editors/vscode/test/open-dashboard.test.js",
+            "editors/vscode/test/full-view-stepper.test.js",
         ])
         .output()
         .expect("node must be available to run the editor extension tests");
@@ -405,4 +406,46 @@ fn tc_5102_open_dashboard_requires_attached_url() {
 #[test]
 fn tc_5103_dashboard_open_paths_use_external_uri() {
     run_node_case("tc_5103_dashboard_open_paths_use_external_uri");
+}
+
+// TC-5150 / UX-5150: full-view command and sidebar share one session payload.
+#[test]
+fn tc_5150_full_view_command_syncs_sidebar_and_panel() {
+    run_node_case("tc_5150_full_view_command_syncs_sidebar_and_panel");
+}
+
+// TC-5151 / UX-5151: phase stepper shows status and the active agent.
+#[test]
+fn tc_5151_phase_stepper_shows_agent_and_status() {
+    run_node_case("tc_5151_phase_stepper_shows_agent_and_status");
+}
+
+// TC-5152 / UX-5152: narrow sidebar uses a compact badge and a collapsible tree.
+#[test]
+fn tc_5152_narrow_sidebar_compact_phase_badge() {
+    run_node_case("tc_5152_narrow_sidebar_compact_phase_badge");
+}
+
+// TC-5153 / FR-5153: main conversation parents graph sub-tasks.
+#[test]
+fn tc_5153_conversation_tree_main_and_subtasks() {
+    run_node_case("tc_5153_conversation_tree_main_and_subtasks");
+}
+
+// TC-5154 / FR-5154: main and sub-task clicks scope the chat, including live logs.
+#[test]
+fn tc_5154_scoped_chat_main_versus_step_stream() {
+    run_node_case("tc_5154_scoped_chat_main_versus_step_stream");
+}
+
+// TC-5155 / FR-5154, NFR-5155: changed-files slot, failed phase, no innerHTML.
+#[test]
+fn tc_5155_changed_files_slot_and_safe_dom() {
+    run_node_case("tc_5155_changed_files_slot_and_safe_dom");
+}
+
+// TC-5156 / UX-5151, FR-5153: phase click selects that step; unknown steps clear.
+#[test]
+fn tc_5156_phase_click_selects_step_and_isolates_conversations() {
+    run_node_case("tc_5156_phase_click_selects_step_and_isolates_conversations");
 }

@@ -16,6 +16,7 @@ const {
   ACTION_ERROR_TIMEOUT_MS,
 } = require('./lib/sidebarView');
 const { sharedViews } = require('./lib/sidebarSession');
+const { createScopeState, reduceScope, reconcileScope } = require('./lib/fullViewPanel');
 const { pickOpenRoot, resolveOpenFile } = require('./lib/fileLinks');
 const { cursorMcpServer, registerCursorMcp } = require('./lib/mcpConfig');
 const { renderSidebarHtml } = require('./lib/sidebarHtml');
@@ -199,6 +200,7 @@ class ChatViewProvider {
     this.wslOnboarding = { visible: false };
     this.wslNotice = '';
     this.installingWsl = false;
+    this.scope = createScopeState();
   }
 
   get error() {
@@ -306,6 +308,7 @@ class ChatViewProvider {
   }
 
   viewModels() {
+    this.scope = reconcileScope(this.scope, this.snapshot);
     return sharedViews({
       snapshot: this.snapshot,
       extraSnapshots: this.extraSnapshots,
@@ -315,6 +318,7 @@ class ChatViewProvider {
       error: this.errors.display(),
       wslOnboarding: this.wslOnboarding,
       notice: this.wslNotice,
+      selection: this.scope,
     });
   }
 
@@ -713,6 +717,15 @@ class ChatViewProvider {
       await vscode.commands.executeCommand('dmuxai.openDashboard');
       return;
     }
+    if (message.type === 'openFullView') {
+      this.openPanel();
+      return;
+    }
+    if (message.type === 'selectScope' || message.type === 'selectPhase') {
+      this.scope = reduceScope(this.scope, message, this.snapshot);
+      this.render();
+      return;
+    }
     if (message.type === 'openFile') {
       await this.openFile(message);
       return;
@@ -775,12 +788,16 @@ class ChatViewProvider {
       } else if (message.type === 'cancel') {
         await this.client.cancel();
       } else if (message.type === 'newConversation') {
+        this.scope = reduceScope(this.scope, message, this.snapshot);
         await this.client.newConversation();
       } else if (message.type === 'switchWorktree') {
+        this.scope = reduceScope(this.scope, message, this.snapshot);
         await this.switchWorktree(message);
       } else if (message.type === 'switchConversation') {
+        this.scope = reduceScope(this.scope, message, this.snapshot);
         await this.switchConversation(message);
       } else if (message.type === 'newInWorktree') {
+        this.scope = reduceScope(this.scope, message, this.snapshot);
         await this.newInWorktree(message);
       } else if (message.type === 'planDecision') {
         const gate = planGate(this.snapshot);
@@ -1000,6 +1017,7 @@ function activate(context) {
       return vscode.commands.executeCommand('dmuxai.chat.focus');
     }),
     vscode.commands.registerCommand('dmuxai.openPanel', () => provider.openPanel()),
+    vscode.commands.registerCommand('dmuxai.openFullView', () => provider.openPanel()),
     vscode.commands.registerCommand('dmuxai.registerCursorMcp', () => registerMcpForWorkspace(true)),
     vscode.commands.registerCommand('dmuxai.openDashboard', async () => {
       try {

@@ -4,8 +4,8 @@ Status: approved
 Owner: dmuxai
 Created: 2026-12-20
 Baseline: `a7f94be`
-Related: SPEC-agent-api, SPEC-dashboard-parity, SPEC-web-default-mode, SPEC-web-local-access, VISION MCP hold, GitHub #505, GitHub #508, GitHub #512
-IDs: FR/UX/INT/NFR/BR/TC-5000..5039, FR/UX/NFR/TC-5070..5079, FR/UX/INT/NFR/BR/TC-5090..5099, and UX/FR/NFR/TC-5100..5109
+Related: SPEC-agent-api, SPEC-dashboard-parity, SPEC-web-default-mode, SPEC-web-local-access, VISION MCP hold, GitHub #505, GitHub #508, GitHub #512, GitHub #518
+IDs: FR/UX/INT/NFR/BR/TC-5000..5039, FR/UX/NFR/TC-5070..5079, FR/UX/INT/NFR/BR/TC-5090..5099, UX/FR/NFR/TC-5100..5109, and UX/FR/NFR/TC-5150..5156
 
 ## 1. Decision summary
 
@@ -57,6 +57,10 @@ only through the existing stdio MCP server. No new MCP tools are added.
 - Open the web dashboard from **Dashboard ↗**, graph **상세 ↗**, and
   `DmuxAI: Open dashboard` through the editor's external-URI mapping so a WSL
   or SSH remote loopback URL can reach the host browser (GitHub #512).
+- Open the same sidebar session as a full editor tab from **↗ 넓게 보기** and
+  `DmuxAI: Open full view` (`dmuxai.openFullView`), with a live phase stepper,
+  a main/sub-task conversation tree, and a chat pane scoped to the main
+  planning conversation or one graph step (GitHub #518).
 - Deterministic tests for MCP handshake, Cursor MCP config, session attach,
   binary resolution/install, and the Windows/WSL runtime choice.
 - Sidebar composer image paste (`Ctrl+V` / `Cmd+V`), attach-button and
@@ -77,6 +81,10 @@ only through the existing stdio MCP server. No new MCP tools are added.
   besides `POST /api/attachments` names resolved under
   `<workspace>/.dmuxai/attachments/`.
 - Non-image file attachments.
+- A separate browser page for the full view. The full view stays inside the
+  editor tab and reuses the sidebar session.
+- Rendering issue #517's per-step diff. This change only reserves the
+  changed-files card slot that #517 can fill.
 
 ### Assumptions and open questions
 
@@ -158,6 +166,12 @@ separate process.
 | UX-5101 | Must | Opening the dashboard and the external-URI mapping throws or rejects | The command does not leave an unhandled rejection. It falls back to opening the original parsed dashboard URI. If that open also fails or is refused, the user sees a readable error that names the dashboard URL | A mapping failure is not silent. The sidebar session stays attached | TC-5101 |
 | FR-5102 | Must | `DmuxAI: Open dashboard` runs with no attached dashboard client or base URL | The user sees `No live DmuxAI dashboard is attached.` External-URI mapping and `openExternal` are not called | An empty URL is treated as no attached dashboard | TC-5102 |
 | NFR-5103 | Must | This change | MCP tool lists, dashboard HTTP, and conversation persistence stay unchanged. Deterministic tests inject the editor URI APIs and do not need Cursor GUI or a live WSL browser | Rollback is reverting the dashboard-open helper and the #512 spec rows | TC-5100, TC-5103 |
+| UX-5150 | Must | The sidebar is open, or the user runs `DmuxAI: Open full view` | **↗ 넓게 보기** and `dmuxai.openFullView` open the dmuxai UI in an editor tab via `createWebviewPanel`. The sidebar and the editor tab share one session. Switching conversation, selecting a sub-task, sending a message, or a later snapshot updates both views from that same model. Running the command again reveals the existing panel | No dashboard URL is opened. A missing graph still opens the same panel | TC-5150 |
+| UX-5151 | Must | The active conversation has a graph | The top-right stepper shows the five phases `인터뷰·SPEC`, `계획`, `구현`, `테스트`, and `리뷰` with status glyphs completed `✓`, running `●`, waiting-for-human `◐` (`사람 대기`), pending `○`, and failed `!`. A running, waiting, or failed phase also shows the assigned agent (`cursor-agent`, `agy`, `opencode`, or the runner id). Clicking a phase opens that phase's chat: interview and plan open the main planning chat; implement, test, and review open that phase's step | No graph hides the stepper. A cancelled run marks the active phase failed when no node is already failed | TC-5151, TC-5156 |
+| UX-5152 | Must | The same graph is shown in the narrow sidebar | The sidebar shows a compact badge such as `● 3/5 구현` or `◐ 2/5 계획` instead of the full stepper, and the sub-task list is collapsible. It starts collapsed in the narrow layout and expanded in the wide layout until the user toggles it. Selecting a sub-task expands that list when the user has not toggled it | The wide editor tab keeps the full stepper. A conversation with no sub-tasks has no collapse control | TC-5152 |
+| FR-5153 | Must | The active conversation has executable graph steps, or it does not | The main conversation is the parent. Executable steps (`implement`, `draft`, `test`, `review`, `research`, `explore`) are indented children titled like `step-1 구현`, each with a status glyph and an agent badge for `cursor-agent`, `agy`, or `opencode`. Spec, plan, and route nodes stay in the main conversation and are not empty child rows. A conversation with no executable steps is one plain row | Another conversation does not inherit this conversation's steps. An unknown selected step clears back to the main row | TC-5153, TC-5156 |
+| FR-5154 | Must | The user selects the main conversation or one sub-task | Main shows only the planning transcript: interview, SPEC confirmation, and plan decisions, without that step's directive, log lines, or tagged step output. A sub-task shows only its directive, that agent's log, tagged step messages, and the changed-files card. An in-progress step keeps the latest log line streaming as newer snapshots arrive. A failed step stops streaming | The changed-files slot reads `step_changes[stepId]` when present, otherwise `node.detail.changed_files`, otherwise `node.changed_files`. An explicit empty `step_changes` list does not fall through. Issue #517 can fill `step_changes` with `{ path, additions, deletions }` without a new MCP tool | TC-5154, TC-5155 |
+| NFR-5155 | Must | This full-view change | `phaseStepper.js`, `conversationTree.js`, and `fullViewPanel.js` build the view with no `innerHTML`. The webview creates phase pills, tree rows, and the changed-files card with `createElement` and `textContent`. No new MCP tool is added and no personal home path is embedded | Rollback is reverting those modules, the sidebar chrome, and the #518 spec rows | TC-5150, TC-5155 |
 
 ## 5. Acceptance scenarios and test design
 
@@ -213,13 +227,20 @@ separate process.
 | TC-5101 | UX-5101 | unit | `asExternalUri` rejects; then a second case where fallback `openExternal` also fails | Open the dashboard | First case opens the original URI; second case shows a readable error naming the URL; neither case rejects the caller | `tc_5101_open_dashboard_as_external_uri_fallback` |
 | TC-5102 | FR-5102 | unit | Missing client URL and empty URL | Open the dashboard | Error is `No live DmuxAI dashboard is attached.`; mapper and `openExternal` are not called | `tc_5102_open_dashboard_requires_attached_url` |
 | TC-5103 | UX-5100, NFR-5103 | unit | Sidebar markup, webview script, and extension command source | Read Dashboard and graph details open paths | `Dashboard ↗` and `상세 ↗` post `openDashboard`; the host command uses `asExternalUri` before `openExternal`; MCP tool names stay unchanged | `tc_5103_dashboard_open_paths_use_external_uri` |
+| TC-5150 | UX-5150, NFR-5155 | unit | Extension manifest, sidebar markup, and one running graph snapshot | Open the full-view command and render the same selection twice | `dmuxai.openFullView` and **↗ 넓게 보기** exist; both views receive one `view` payload; the same selection produces the same scoped transcript | `node --test editors/vscode/test/*.test.js` `tc_5150_full_view_command_syncs_sidebar_and_panel` |
+| TC-5151 | UX-5151 | unit | Graph with completed spec, running `opencode` implement, pending `agy` test, and pending `agent` review; plus `awaiting_interview` | Build the stepper | Text is `✓ 인터뷰·SPEC › ✓ 계획 › ● 구현 · opencode › ○ 테스트 › ○ 리뷰`; `agent` displays as `cursor-agent`; interview wait is `◐` / `사람 대기` | `tc_5151_phase_stepper_shows_agent_and_status` |
+| TC-5152 | UX-5152 | unit | `awaiting_approval` graph and the narrow-layout helpers | Build the compact badge and read the sidebar chrome | Badge text is `◐ 2/5 계획`; narrow defaults the sub-task list collapsed and wide defaults it expanded; markup has the badge, stepper, and collapse toggle | `tc_5152_narrow_sidebar_compact_phase_badge` |
+| TC-5153 | FR-5153 | unit | The multi-agent graph, a second conversation id, and a graph-less transcript | Build the conversation tree | Children are `step-1 구현`, `test-1 테스트`, and `review-1 리뷰` with glyphs and agent badges; spec is not a child; a plain conversation has no children | `tc_5153_conversation_tree_main_and_subtasks` |
+| TC-5154 | FR-5154 | unit | Planning transcript mixed with a step directive, log lines, and a tagged streaming line; then a longer log tail | Scope main, then the implement step, then the next snapshot | Main keeps the planning lines only; the step shows the directive and logs; the new last log line is streaming and stays out of main | `tc_5154_scoped_chat_main_versus_step_stream` |
+| TC-5155 | FR-5154, NFR-5155 | unit | Node detail files, a `step_changes` override with additions and deletions, an explicit empty list, a failed node, and a cancelled running node | Read the changed-files slot and the module sources | `step_changes` wins, an empty list does not fall through, failed text is `! 구현 · opencode` and does not stream, cancelled becomes failed, and the new modules contain no `innerHTML` | `tc_5155_changed_files_slot_and_safe_dom` |
+| TC-5156 | UX-5151, FR-5153 | unit | The multi-agent graph, then a snapshot whose conversation id changed and whose graph is gone | Click implement, test, and plan; then reconcile a missing step and a conversation switch | Implement and test scope those steps; plan returns to main; a missing step and a switched conversation clear the step selection and do not leak children | `tc_5156_phase_click_selects_step_and_isolates_conversations` |
 
 ## 6. Data, integration, and safety contracts
 
 | Area | Contract / change | Compatibility and rollback | Evidence |
 | --- | --- | --- | --- |
 | Persistence | No schema change | Remove the extension | TC-5012 |
-| Provider protocol | Unchanged | Unchanged | TC-5012 |
+| Provider protocol | Unchanged. No new MCP tool. The full view reads existing graph nodes and, when present, `step_changes[stepId]` for the #517 changed-files slot | Removing the slot leaves the planning transcript filter unused | TC-5012, TC-5155 |
 | Security / permissions | Sidebar human clicks may `plan_decision`. MCP and Cursor chat cannot approve. Tokens stay in the extension host. File links open only inside the active worktree. Image bytes are sniffed and written only under the workspace attachments directory with generated names | Do not weaken dashboard auth. Block path traversal and symlink escape. Do not pass image bytes through a shell command string | TC-5005, TC-5010, TC-5011, TC-5027, TC-5093 |
 | Platform | Linux native; Windows only through WSL. `wsl.exe` output is decoded as UTF-16LE or UTF-8. Unset `dmuxai.wslDistro` auto-detects. Windows-drive folders map to `/mnt/<drive>`. WSL image writes use `wsl.exe` stdin into the Linux workspace attachments directory. Dashboard open uses the editor external-URI mapping so WSL/SSH loopback URLs can reach the host browser | Refuse native Windows. Linux runtime still refuses Windows-mounted paths. A mapping failure falls back or shows a readable error | TC-5008, TC-5070, TC-5071, TC-5074, TC-5092, TC-5100, TC-5101 |
 
@@ -233,6 +254,8 @@ Image paste follow-up: [PLAN-cursor-sidebar-image-paste.md](../plans/PLAN-cursor
 and [TASKS-cursor-sidebar-image-paste.md](../tasks/TASKS-cursor-sidebar-image-paste.md).
 Issue #512 follow-up: [PLAN-cursor-wsl-dashboard-external-uri.md](../plans/PLAN-cursor-wsl-dashboard-external-uri.md)
 and [TASKS-cursor-wsl-dashboard-external-uri.md](../tasks/TASKS-cursor-wsl-dashboard-external-uri.md).
+Issue #518 follow-up: [PLAN-cursor-fullview-stepper-tree.md](../plans/PLAN-cursor-fullview-stepper-tree.md)
+and [TASKS-cursor-fullview-stepper-tree.md](../tasks/TASKS-cursor-fullview-stepper-tree.md).
 
 | Order | Change | Files / modules | Requirement IDs | Verification |
 | --- | --- | --- | --- | --- |
@@ -249,6 +272,7 @@ and [TASKS-cursor-wsl-dashboard-external-uri.md](../tasks/TASKS-cursor-wsl-dashb
 | 11 | WSL UTF-16LE decode, distro auto-detect and dropdown, sidebar install button, Windows-drive `/mnt` mapping | `editors/vscode`, `tests/editor_cursor.rs` | NFR-5070, FR-5071, UX-5072, UX-5073, UX-5074, FR-5075, FR-5076, FR-5008 | `node --test editors/vscode/test/*.test.js` |
 | 12 | Sidebar image paste, attach, WSL-readable delivery, validation, and prune | `editors/vscode`, `src/web/server.rs`, `src/app.rs` | FR-5090..NFR-5098 | `node --test editors/vscode/test/*.test.js` |
 | 13 | Open Dashboard / graph details through `asExternalUri` before `openExternal` | `editors/vscode`, `tests/editor_cursor.rs` | UX-5100, UX-5101, FR-5102, NFR-5103 | `node --test editors/vscode/test/*.test.js` |
+| 14 | Full-view editor tab, phase stepper, conversation tree, and scoped chat | `editors/vscode`, `tests/editor_cursor.rs` | UX-5150, UX-5151, UX-5152, FR-5153, FR-5154, NFR-5155 | `node --test editors/vscode/test/*.test.js` |
 
 ## 8. Review and test exit criteria
 
@@ -260,3 +284,4 @@ and [TASKS-cursor-wsl-dashboard-external-uri.md](../tasks/TASKS-cursor-wsl-dashb
 - [ ] `../reviews/REVIEW-cursor-sidebar-mcp.md` records commands, result, residual risk, and rollback
   notes. Image paste follow-up: `../reviews/REVIEW-cursor-sidebar-image-paste.md`.
   Dashboard external URI follow-up: `../reviews/REVIEW-cursor-wsl-dashboard-external-uri.md`.
+  Full view follow-up: `../reviews/REVIEW-cursor-fullview-stepper-tree.md`.
