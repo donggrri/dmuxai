@@ -19,7 +19,7 @@ Issue: #507
 
 | Command | Result |
 | --- | --- |
-| `node --test editors/vscode/test/*.test.js` | 53 passed, 0 failed |
+| `node --test editors/vscode/test/*.test.js` | 56 passed, 0 failed |
 | `python3 scripts/check-spec.py --all` | 151 specs, 151 pass |
 | `python3 scripts/check-tc-links.py` | 1759 defined, 0 orphan, 0 undefined-test, 0 stale |
 | `bash scripts/check-spec.sh docs/specs/SPEC-cursor-sidebar-mcp.md` | PASS |
@@ -31,7 +31,7 @@ Issue: #507
 ## Residual risk
 
 - TC-5013 stays ignored: this environment has no Cursor GUI, so Copy and live streaming were not clicked in the editor webview.
-- The Markdown parser is a focused subset, not a full CommonMark implementation. Nested lists and reference links are outside FR-5080.
+- The Markdown parser is a focused subset, not a full CommonMark implementation. Reference links are outside FR-5080. Nested lists keep parent ordered numbering, and `<ol start="N">` follows the first item number.
 - Relative Markdown links without `http:`, `https:`, or `mailto:` render as blocked text.
 
 ## Rollback

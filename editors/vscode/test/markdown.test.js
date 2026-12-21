@@ -53,7 +53,7 @@ describe('sidebar markdown', () => {
     assert.match(rendered, /<del>gone<\/del>/);
     assert.match(rendered, /<code class="md-inline-code">inline<\/code>/);
     assert.match(rendered, /<ul class="md-list">/);
-    assert.match(rendered, /<ol class="md-list">/);
+    assert.match(rendered, /<ol class="md-list" start="1">/);
     assert.match(rendered, /<blockquote class="md-quote">/);
     assert.match(rendered, /<hr class="md-hr">/);
     assert.match(rendered, /href="https:\/\/example.com\/docs"/);
@@ -187,5 +187,44 @@ describe('sidebar markdown', () => {
     assert.match(extension, /message\.type === 'copyText'/);
     assert.match(extension, /clipboard\.writeText/);
     assert.match(extension, /lib', 'markdown\.js'/);
+  });
+
+  it('tc_5080_ordered_list_keeps_numbering_around_nested_items', () => {
+    // TC-5080 / FR-5080: nested sub-lists must not restart ordered numbering.
+    const rendered = html('1. 항목\n  - 하위\n2. 다음 항목\n3. 세 번째');
+    assert.match(rendered, /<ol class="md-list" start="1">/);
+    assert.equal((rendered.match(/<ol /g) || []).length, 1, rendered);
+    assert.match(rendered, /<li>항목<ul class="md-list"><li>하위<\/li><\/ul><\/li>/);
+    assert.match(rendered, /<li>다음 항목<\/li>/);
+    assert.match(rendered, /<li>세 번째<\/li>/);
+    assert.equal(rendered.includes('<ol class="md-list"><li>다음 항목'), false, rendered);
+
+    const started = html('3. foo\n4. bar');
+    assert.match(started, /<ol class="md-list" start="3">/);
+    assert.match(started, /<li>foo<\/li><li>bar<\/li>/);
+  });
+
+  it('tc_5080_markdown_link_keeps_balanced_parentheses', () => {
+    // TC-5080 / FR-5080: URLs with nested parentheses stay intact.
+    const rendered = html('[위키](https://en.wikipedia.org/wiki/Rust_(programming_language))');
+    assert.match(
+      rendered,
+      /href="https:\/\/en.wikipedia.org\/wiki\/Rust_\(programming_language\)"/
+    );
+    assert.match(rendered, />위키<\/a>/);
+    assert.equal(rendered.includes('</a>)'), false, rendered);
+    assert.equal(rendered.includes('Rust_(programming_language"'), false, rendered);
+  });
+
+  it('tc_5082_inline_code_file_links_drop_backticks', () => {
+    // TC-5082 / UX-5082: inline-code file paths stay clickable without literal backticks.
+    const rendered = html('`src/app.rs:42` and `.vsix`');
+    const visible = rendered.replace(/<[^>]+>/g, '');
+    assert.equal(visible.includes('`'), false, rendered);
+    assert.match(rendered, /data-path="src\/app.rs"/);
+    assert.match(rendered, /data-line="42"/);
+    assert.match(rendered, />src\/app.rs:42<\/button>/);
+    assert.match(rendered, /data-path=".vsix"/);
+    assert.match(rendered, />\.vsix<\/button>/);
   });
 });

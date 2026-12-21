@@ -126,12 +126,79 @@
     return line.replace(/^ {0,3}> ?/, '');
   }
 
+  function leadingIndent(line) {
+    const match = /^([ \t]*)/.exec(String(line || ''));
+    return match ? match[1].replace(/\t/g, '    ').length : 0;
+  }
+
   function unorderedMatch(line) {
-    return /^ {0,3}[-*+]\s+(.*)$/.exec(line);
+    return /^([ \t]*)[-*+]\s+(.*)$/.exec(line);
   }
 
   function orderedMatch(line) {
-    return /^ {0,3}(\d{1,9})[.)]\s+(.*)$/.exec(line);
+    return /^([ \t]*)(\d{1,9})[.)]\s+(.*)$/.exec(line);
+  }
+
+  function listMarker(line) {
+    const ordered = orderedMatch(line);
+    if (ordered) {
+      return {
+        ordered: true,
+        indent: leadingIndent(line),
+        start: Number(ordered[2]),
+        text: ordered[3],
+      };
+    }
+    const unordered = unorderedMatch(line);
+    if (unordered) {
+      return {
+        ordered: false,
+        indent: leadingIndent(line),
+        start: 1,
+        text: unordered[2],
+      };
+    }
+    return null;
+  }
+
+  function parseListAt(lines, index) {
+    const first = listMarker(lines[index]);
+    const items = [];
+    let i = index;
+    while (i < lines.length) {
+      const marker = listMarker(lines[i]);
+      if (marker && items.length && marker.indent > first.indent) {
+        const nested = parseListAt(lines, i);
+        items[items.length - 1].nested.push(nested.block);
+        i = nested.next;
+        continue;
+      }
+      if (!marker || marker.ordered !== first.ordered || marker.indent !== first.indent) {
+        break;
+      }
+      const item = { text: marker.text, nested: [] };
+      i += 1;
+      while (
+        i < lines.length &&
+        lines[i].trim() &&
+        !listMarker(lines[i]) &&
+        !isFenceLine(lines[i]) &&
+        !headingMatch(lines[i]) &&
+        !isHrLine(lines[i])
+      ) {
+        item.text += '\n' + lines[i].replace(/^[ \t]{2,4}/, '');
+        i += 1;
+      }
+      items.push(item);
+    }
+    return {
+      block: {
+        type: first.ordered ? 'ol' : 'ul',
+        start: first.start,
+        items: items,
+      },
+      next: i,
+    };
   }
 
   function isTableSeparator(line) {
@@ -215,23 +282,10 @@
         blocks.push({ type: 'blockquote', blocks: parseBlocks(quoted.join('\n')) });
         continue;
       }
-      if (unorderedMatch(line) || orderedMatch(line)) {
-        const ordered = Boolean(orderedMatch(line));
-        const items = [];
-        while (i < lines.length) {
-          const itemMatch = ordered ? orderedMatch(lines[i]) : unorderedMatch(lines[i]);
-          if (!itemMatch) {
-            break;
-          }
-          const itemLines = [ordered ? itemMatch[2] : itemMatch[1]];
-          i += 1;
-          while (i < lines.length && lines[i].trim() && !unorderedMatch(lines[i]) && !orderedMatch(lines[i]) && !isFenceLine(lines[i]) && !headingMatch(lines[i]) && !isHrLine(lines[i])) {
-            itemLines.push(lines[i].replace(/^ {2,4}/, ''));
-            i += 1;
-          }
-          items.push(itemLines.join('\n'));
-        }
-        blocks.push({ type: ordered ? 'ol' : 'ul', items: items });
+      if (listMarker(line)) {
+        const parsed = parseListAt(lines, i);
+        blocks.push(parsed.block);
+        i = parsed.next;
         continue;
       }
       const para = [line];
@@ -318,7 +372,7 @@
             nodes.push({
               type: 'file',
               path: parsed.path,
-              raw: '`' + code + '`',
+              raw: code,
               line: parsed.line,
               column: parsed.column,
               code: true,
@@ -396,6 +450,28 @@
     return nodes;
   }
 
+  function findHrefEnd(text, start) {
+    let depth = 0;
+    for (let i = start; i < text.length; i += 1) {
+      const ch = text.charAt(i);
+      if (ch === '\\' && i + 1 < text.length) {
+        i += 1;
+        continue;
+      }
+      if (ch === '(') {
+        depth += 1;
+        continue;
+      }
+      if (ch === ')') {
+        if (depth === 0) {
+          return i;
+        }
+        depth -= 1;
+      }
+    }
+    return -1;
+  }
+
   function parseLinkAt(text, start) {
     if (text.charAt(start) !== '[') {
       return null;
@@ -404,7 +480,7 @@
     if (labelEnd === -1 || text.charAt(labelEnd + 1) !== '(') {
       return null;
     }
-    const hrefEnd = findClosing(text, labelEnd + 2, ')');
+    const hrefEnd = findHrefEnd(text, labelEnd + 2);
     if (hrefEnd === -1) {
       return null;
     }
@@ -436,8 +512,15 @@
     if (block.type === 'ul' || block.type === 'ol') {
       return {
         type: block.type,
+        start: block.start || 1,
         items: (block.items || []).map(function (item) {
-          return parseInline(item, options, false);
+          const text = item && typeof item === 'object' ? item.text : item;
+          return {
+            children: parseInline(text, options, false),
+            nested: ((item && item.nested) || []).map(function (child) {
+              return annotateBlock(child, options);
+            }),
+          };
         }),
       };
     }
@@ -530,8 +613,11 @@
     }
     if (block.type === 'ul' || block.type === 'ol') {
       const tag = block.type;
-      return '<' + tag + ' class="md-list">' + (block.items || []).map(function (item) {
-        return '<li>' + renderInlineHtml(item) + '</li>';
+      const startAttr = tag === 'ol' ? ' start="' + escapeHtml(String(block.start || 1)) + '"' : '';
+      return '<' + tag + ' class="md-list"' + startAttr + '>' + (block.items || []).map(function (item) {
+        const children = item && item.children ? item.children : item;
+        const nested = ((item && item.nested) || []).map(renderBlockHtml).join('');
+        return '<li>' + renderInlineHtml(children) + nested + '</li>';
       }).join('') + '</' + tag + '>';
     }
     if (block.type === 'table') {
@@ -673,9 +759,16 @@
     if (block.type === 'ul' || block.type === 'ol') {
       const list = document.createElement(block.type);
       list.className = 'md-list';
+      if (block.type === 'ol') {
+        list.setAttribute('start', String(block.start || 1));
+      }
       (block.items || []).forEach(function (item) {
         const li = document.createElement('li');
-        appendInlineDom(li, item, handlers);
+        const children = item && item.children ? item.children : item;
+        appendInlineDom(li, children, handlers);
+        ((item && item.nested) || []).forEach(function (child) {
+          appendBlockDom(li, child, handlers);
+        });
         list.appendChild(li);
       });
       container.appendChild(list);
