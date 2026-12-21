@@ -4,8 +4,8 @@ Status: approved
 Owner: dmuxai
 Created: 2026-12-20
 Baseline: `a7f94be`
-Related: SPEC-agent-api, SPEC-dashboard-parity, SPEC-web-default-mode, SPEC-web-local-access, VISION MCP hold, GitHub #505
-IDs: FR/UX/INT/NFR/BR/TC-5000..5039 and FR/UX/NFR/TC-5070..5079
+Related: SPEC-agent-api, SPEC-dashboard-parity, SPEC-web-default-mode, SPEC-web-local-access, VISION MCP hold, GitHub #505, GitHub #512
+IDs: FR/UX/INT/NFR/BR/TC-5000..5039, FR/UX/NFR/TC-5070..5079, and UX/FR/NFR/TC-5100..5109
 
 ## 1. Decision summary
 
@@ -54,6 +54,9 @@ only through the existing stdio MCP server. No new MCP tools are added.
   distro when `dmuxai.wslDistro` is unset, offer a sidebar distro dropdown, a
   one-click **Install dmuxai in WSL** action, and map Windows-drive folders to
   `/mnt/<drive>/...` with a non-blocking performance notice (GitHub #505).
+- Open the web dashboard from **Dashboard ↗**, graph **상세 ↗**, and
+  `DmuxAI: Open dashboard` through the editor's external-URI mapping so a WSL
+  or SSH remote loopback URL can reach the host browser (GitHub #512).
 - Deterministic tests for MCP handshake, Cursor MCP config, session attach,
   binary resolution/install, and the Windows/WSL runtime choice.
 
@@ -75,6 +78,7 @@ only through the existing stdio MCP server. No new MCP tools are added.
 | OQ-5001 | Windows default runtime is WSL. Decided: DmuxAI is Linux/WSL only. | owner | Spec approval |
 | OQ-5002 | Sidebar v1 is chat only; other dashboard views stay in the web UI. Follow-up SQA split Worktrees into its own view; graph/to-do/docs/board/memory stay in the web UI. | owner | Spec approval |
 | OQ-5003 | Reuse a live user dashboard instead of starting `--new`. Decided. | owner | Spec approval |
+| OQ-5100 | Remote WSL/SSH dashboards need the editor to rewrite `http://127.0.0.1:<port>` before the host browser opens it. Decided by GitHub #512: use `vscode.env.asExternalUri` before `openExternal`. | owner | Spec approval |
 
 ## 3. Terms and state model
 
@@ -133,6 +137,10 @@ separate process.
 | UX-5074 | Must | Runtime is WSL and `dmuxai` is missing in the selected distro, auto-install failed, or `dmuxai.autoInstallBinary` is false | The unified sidebar and the editor panel show an **Install dmuxai in WSL** button and, when known, the target distro name | The button is hidden while a session is ready, and also when an explicit `dmuxai.binary` path is missing or invalid. Duplicate clicks are ignored while an install is running | TC-5073 |
 | FR-5075 | Must | The user clicks **Install dmuxai in WSL** | The extension downloads the matching GitHub Release Linux asset (prefer `dmuxai-<ver>-x86_64-linux-musl`, else `-gnu`) asynchronously, verifies `SHA256SUMS`, installs atomically to `~/.local/share/dmuxai/bin/dmuxai`, then starts or attaches the sidebar session. The extension host stays responsive during the download | Checksum, download, or distro failure shows a readable error and leaves the button available. Success clears the onboarding state so chat can start. A manual click still installs when `dmuxai.autoInstallBinary` is false | TC-5073 |
 | FR-5076 | Must | The WSL runtime opens a Windows-drive folder such as `C:\Users\me\proj` | Startup converts the path to `/mnt/c/Users/me/proj` and continues. The sidebar may show a non-blocking notice that `/mnt/<drive>` I/O is slower than the native WSL filesystem | Linux runtime still refuses `C:\...`, `/mnt/c/...`, and non-WSL UNC paths. A WSL UNC workspace stays on the Linux path inside that distro | TC-5074 |
+| UX-5100 | Must | A live dashboard is attached and the user clicks **Dashboard ↗**, graph **상세 ↗**, or runs `DmuxAI: Open dashboard` | The extension parses the attached dashboard base URL, awaits the editor external-URI mapping for that URI, then opens the mapped URI in the external browser. On a WSL or SSH remote, that mapping is what lets the host browser reach the remote loopback dashboard | Local Linux still opens the dashboard when the mapping returns the same loopback URI. The webview keeps posting `openDashboard`; it does not open the dashboard origin itself | TC-5100, TC-5103 |
+| UX-5101 | Must | Opening the dashboard and the external-URI mapping throws or rejects | The command does not leave an unhandled rejection. It falls back to opening the original parsed dashboard URI. If that open also fails or is refused, the user sees a readable error that names the dashboard URL | A mapping failure is not silent. The sidebar session stays attached | TC-5101 |
+| FR-5102 | Must | `DmuxAI: Open dashboard` runs with no attached dashboard client or base URL | The user sees `No live DmuxAI dashboard is attached.` External-URI mapping and `openExternal` are not called | An empty URL is treated as no attached dashboard | TC-5102 |
+| NFR-5103 | Must | This change | MCP tool lists, dashboard HTTP, and conversation persistence stay unchanged. Deterministic tests inject the editor URI APIs and do not need Cursor GUI or a live WSL browser | Rollback is reverting the dashboard-open helper and the #512 spec rows | TC-5100, TC-5103 |
 
 ## 5. Acceptance scenarios and test design
 
@@ -178,6 +186,10 @@ separate process.
 | TC-5073 | UX-5074, FR-5075 | unit | Missing WSL binary, auto-install disabled, auto-install failed, and explicit missing `dmuxai.binary` fixtures; mocked async verified install | Render onboarding and click install | Button label is `Install dmuxai in WSL`; target distro is shown; click runs checksum-verified async install without blocking the host, disables a second click, and reconnects on success; explicit `dmuxai.binary` failure hides the button; auto-install disabled still shows it; failure keeps a readable error | `tc_5073_wsl_install_button_reconnects` |
 | TC-5074 | FR-5076, FR-5008 | unit | `C:\Users\me\proj` and `/mnt/c/Users/me/proj` | Resolve WSL and Linux runtime commands | WSL maps the drive path to `/mnt/c/Users/me/proj` and returns ok with a non-blocking notice; Linux `/mnt/c` remains refused | `tc_5074_windows_drive_maps_to_mnt` |
 | TC-5075 | UX-5073, FR-5071 | unit | `wsl.exe -l -q` empty list and missing `wsl.exe` | Resolve the distro | Result is not ok; the message is readable and includes `wsl --install`; no NUL bytes | `tc_5075_wsl_missing_distro_guidance` |
+| TC-5100 | UX-5100, NFR-5103 | unit | Attached dashboard URL `http://127.0.0.1:8787` and a mapper that rewrites it to `http://localhost:54321` | Open the dashboard | Parse, then `asExternalUri`, then `openExternal` run in that order; `openExternal` receives the rewritten URI | `node --test editors/vscode/test/*.test.js` `tc_5100_open_dashboard_uses_as_external_uri` |
+| TC-5101 | UX-5101 | unit | `asExternalUri` rejects; then a second case where fallback `openExternal` also fails | Open the dashboard | First case opens the original URI; second case shows a readable error naming the URL; neither case rejects the caller | `tc_5101_open_dashboard_as_external_uri_fallback` |
+| TC-5102 | FR-5102 | unit | Missing client URL and empty URL | Open the dashboard | Error is `No live DmuxAI dashboard is attached.`; mapper and `openExternal` are not called | `tc_5102_open_dashboard_requires_attached_url` |
+| TC-5103 | UX-5100, NFR-5103 | unit | Sidebar markup, webview script, and extension command source | Read Dashboard and graph details open paths | `Dashboard ↗` and `상세 ↗` post `openDashboard`; the host command uses `asExternalUri` before `openExternal`; MCP tool names stay unchanged | `tc_5103_dashboard_open_paths_use_external_uri` |
 
 ## 6. Data, integration, and safety contracts
 
@@ -186,7 +198,7 @@ separate process.
 | Persistence | No schema change | Remove the extension | TC-5012 |
 | Provider protocol | Unchanged | Unchanged | TC-5012 |
 | Security / permissions | Sidebar human clicks may `plan_decision`. MCP and Cursor chat cannot approve. Tokens stay in the extension host. File links open only inside the active worktree | Do not weaken dashboard auth. Block path traversal and symlink escape | TC-5005, TC-5010, TC-5011, TC-5027 |
-| Platform | Linux native; Windows only through WSL. `wsl.exe` output is decoded as UTF-16LE or UTF-8. Unset `dmuxai.wslDistro` auto-detects. Windows-drive folders map to `/mnt/<drive>` | Refuse native Windows. Linux runtime still refuses Windows-mounted paths | TC-5008, TC-5070, TC-5071, TC-5074 |
+| Platform | Linux native; Windows only through WSL. `wsl.exe` output is decoded as UTF-16LE or UTF-8. Unset `dmuxai.wslDistro` auto-detects. Windows-drive folders map to `/mnt/<drive>`. Dashboard open uses the editor external-URI mapping so WSL/SSH loopback URLs can reach the host browser | Refuse native Windows. Linux runtime still refuses Windows-mounted paths. A mapping failure falls back or shows a readable error | TC-5008, TC-5070, TC-5071, TC-5074, TC-5100, TC-5101 |
 
 ## 7. Implementation plan
 
@@ -194,6 +206,8 @@ See [PLAN-cursor-sidebar-mcp.md](../plans/PLAN-cursor-sidebar-mcp.md) and
 [TASKS-cursor-sidebar-mcp.md](../tasks/TASKS-cursor-sidebar-mcp.md).
 Issue #505 follow-up: [PLAN-wsl-sidebar-onboarding.md](../plans/PLAN-wsl-sidebar-onboarding.md)
 and [TASKS-wsl-sidebar-onboarding.md](../tasks/TASKS-wsl-sidebar-onboarding.md).
+Issue #512 follow-up: [PLAN-cursor-wsl-dashboard-external-uri.md](../plans/PLAN-cursor-wsl-dashboard-external-uri.md)
+and [TASKS-cursor-wsl-dashboard-external-uri.md](../tasks/TASKS-cursor-wsl-dashboard-external-uri.md).
 
 | Order | Change | Files / modules | Requirement IDs | Verification |
 | --- | --- | --- | --- | --- |
@@ -208,6 +222,7 @@ and [TASKS-wsl-sidebar-onboarding.md](../tasks/TASKS-wsl-sidebar-onboarding.md).
 | 9 | Sidebar spec-review and interview gates, plus immediate runner error failure | `editors/vscode`, `src/agent/custom.rs`, `src/app.rs` | UX-5028, UX-5029, FR-5030 | `node --test editors/vscode/test/cursor-sidebar.test.js` and `cargo test --locked --bin dmuxai tc_5030_runner_error_fails_immediately` |
 | 10 | Plan Edit dependency reconcile, grill runner fail-fast, interview Cancel graph phase | `src/graph/plan_doc.rs`, `src/app.rs` | FR-5031, FR-5032, FR-5033 | `cargo test --locked --bin dmuxai tc_5031 tc_5032 tc_5033` |
 | 11 | WSL UTF-16LE decode, distro auto-detect and dropdown, sidebar install button, Windows-drive `/mnt` mapping | `editors/vscode`, `tests/editor_cursor.rs` | NFR-5070, FR-5071, UX-5072, UX-5073, UX-5074, FR-5075, FR-5076, FR-5008 | `node --test editors/vscode/test/*.test.js` |
+| 12 | Open Dashboard / graph details through `asExternalUri` before `openExternal` | `editors/vscode`, `tests/editor_cursor.rs` | UX-5100, UX-5101, FR-5102, NFR-5103 | `node --test editors/vscode/test/*.test.js` |
 
 ## 8. Review and test exit criteria
 

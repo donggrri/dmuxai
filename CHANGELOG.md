@@ -8,6 +8,7 @@ All notable changes to dmuxai are listed here. Versions follow
 
 ### Fixed
 
+- Cursor sidebar **Dashboard ↗**, graph **상세 ↗**, and **DmuxAI: Open dashboard** map the dashboard URL with `vscode.env.asExternalUri` before opening it, so a Windows Cursor WSL remote can forward the loopback port to the host browser (issue #512). If mapping fails, the extension falls back to the original URL or shows a readable error.
 - Cursor extension on Windows decodes `wsl.exe` UTF-16LE stdout/stderr (including Korean locale text) without NUL bytes or mojibake, auto-detects the WSL distro when `dmuxai.wslDistro` is empty, and maps a Windows-drive workspace to `/mnt/<drive>` with a non-blocking performance notice (issue #505).
 - Cursor sidebar **Install dmuxai in WSL** runs the verified download asynchronously so the extension host stays responsive, and the button stays hidden when an explicit `dmuxai.binary` path is missing.
 
