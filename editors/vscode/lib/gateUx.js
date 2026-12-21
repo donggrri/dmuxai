@@ -173,6 +173,51 @@
     return lines.join('\n') || 'Confirm the interview and plan.';
   }
 
+  function interviewPhaseKey(interview) {
+    if (!interview) {
+      return '';
+    }
+    if (interview.canConfirm === true || String(interview.next || '') === 'confirm') {
+      return 'confirm';
+    }
+    return 'answers';
+  }
+
+  function createInterviewComposer() {
+    let phase = '';
+    let value = '';
+    return {
+      phase: function () {
+        return phase;
+      },
+      value: function () {
+        return value;
+      },
+      setValue: function (text) {
+        value = String(text == null ? '' : text);
+      },
+      render: function (interview) {
+        const next = interviewPhaseKey(interview);
+        const cleared = next !== phase;
+        if (cleared) {
+          value = '';
+          phase = next;
+        }
+        return { phase: phase, value: value, cleared: cleared };
+      },
+      send: function (text) {
+        const answer = text == null ? value : String(text);
+        value = '';
+        return { type: 'interviewAnswer', text: answer };
+      },
+      confirm: function (text) {
+        const revision = text == null ? value : String(text);
+        value = '';
+        return { type: 'interviewConfirm', revision: revision };
+      },
+    };
+  }
+
   function interviewCard(interview) {
     const next = interview && interview.next ? String(interview.next) : '';
     const canConfirm = Boolean(interview && interview.canConfirm === true);
@@ -211,5 +256,7 @@
     humanPlanText: humanPlanText,
     confirmBody: confirmBody,
     interviewCard: interviewCard,
+    interviewPhaseKey: interviewPhaseKey,
+    createInterviewComposer: createInterviewComposer,
   };
 });

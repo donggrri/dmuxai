@@ -2,6 +2,9 @@
 
 (function () {
   const vscode = acquireVsCodeApi();
+  const changedUi = window.DmuxChangedFiles
+    ? window.DmuxChangedFiles.createSidebarChangedFiles(document)
+    : null;
   const RAIL_BREAKPOINT_PX = 480;
   const ui = {
     shell: document.getElementById('shell'),
@@ -39,6 +42,8 @@
     graphPhase: document.getElementById('graphPhase'),
     graphSummary: document.getElementById('graphSummary'),
     graphStepper: document.getElementById('graphStepper'),
+    phaseStepper: document.getElementById('phaseStepper'),
+    phaseBadge: document.getElementById('phaseBadge'),
     worktreesTitle: document.getElementById('worktreesTitle'),
     worktreesList: document.getElementById('worktreesList'),
     attachTray: document.getElementById('attachTray'),
@@ -46,6 +51,7 @@
     attachInput: document.getElementById('attachInput'),
     send: document.getElementById('send'),
     composer: document.querySelector('.composer'),
+    changedSummary: document.getElementById('changedSummary'),
     wslNotice: document.getElementById('wslNotice'),
     wslNoticeText: document.getElementById('wslNoticeText'),
     wslOnboarding: document.getElementById('wslOnboarding'),
@@ -57,11 +63,19 @@
     installWslBinary: document.getElementById('installWslBinary'),
   };
   const collapsed = {};
+  const collapsedSubs = {};
   let railOpen = null;
   const chatMessages = window.DmuxChatMessages;
   const chatScroll = window.DmuxChatScroll;
   const scrollController = chatScroll.createStickyScrollController();
   let lastConversationId = null;
+  let lastChangesKey = '';
+  let lastView = null;
+  let compactPhaseId = '';
+  let lastInterviewPhase = '';
+  const interviewComposer = window.DmuxGateUx && typeof window.DmuxGateUx.createInterviewComposer === 'function'
+    ? window.DmuxGateUx.createInterviewComposer()
+    : null;
   const attachmentsApi = window.DmuxComposerAttachments;
   const pending = attachmentsApi ? attachmentsApi.createPendingStore() : null;
 
@@ -71,6 +85,15 @@
 
   function isNarrow() {
     return window.innerWidth < RAIL_BREAKPOINT_PX;
+  }
+
+  function clearElement(element) {
+    if (!element) {
+      return;
+    }
+    while (element.firstChild) {
+      element.removeChild(element.firstChild);
+    }
   }
 
   function setHidden(element, hidden) {
@@ -221,9 +244,34 @@
         list.className = 'conversation-list';
         (group.conversations || []).forEach(function (conversation) {
           const item = document.createElement('li');
+          const treeEntry = lastView && lastView.conversationTree && lastView.conversationTree.byId
+            ? lastView.conversationTree.byId[conversation.id]
+            : null;
+          const children = treeEntry && treeEntry.hasSubtasks ? (treeEntry.children || []) : [];
+          const selectedStep = lastView && lastView.selection ? lastView.selection.stepId : '';
+          const branch = document.createElement('div');
+          branch.className = 'conversation-branch';
+          if (children.length) {
+            const toggle = document.createElement('button');
+            toggle.type = 'button';
+            toggle.className = 'subtask-toggle';
+            const collapsedNow = subtasksCollapsed(conversation.id);
+            toggle.textContent = collapsedNow ? '▶' : '▼';
+            toggle.setAttribute('aria-expanded', collapsedNow ? 'false' : 'true');
+            toggle.setAttribute('aria-label', '하위 작업');
+            toggle.addEventListener('click', function (event) {
+              event.stopPropagation();
+              collapsedSubs[conversation.id] = !collapsedNow;
+              renderWorktrees(model);
+            });
+            branch.appendChild(toggle);
+          }
           const row = document.createElement('button');
           row.type = 'button';
           row.className = 'conversation-row';
+          if (conversation.active && !selectedStep) {
+            row.classList.add('scope-active');
+          }
           const marker = document.createElement('span');
           marker.textContent = conversation.marker || (conversation.active ? '●' : '○');
           const title = document.createElement('span');
@@ -236,16 +284,53 @@
           row.appendChild(title);
           row.appendChild(status);
           row.addEventListener('click', function () {
-            post({
-              type: 'switchConversation',
-              path: group.path,
-              current: group.current,
-              available: group.available,
-              id: conversation.id,
-            });
+            if (!conversation.active) {
+              post({
+                type: 'switchConversation',
+                path: group.path,
+                current: group.current,
+                available: group.available,
+                id: conversation.id,
+              });
+            }
+            post({ type: 'selectScope', stepId: '', conversationId: conversation.id });
             closeRailIfNarrow();
           });
-          item.appendChild(row);
+          branch.appendChild(row);
+          item.appendChild(branch);
+          if (children.length && !subtasksCollapsed(conversation.id)) {
+            const sub = document.createElement('ul');
+            sub.className = 'subtask-list';
+            children.forEach(function (child) {
+              const subItem = document.createElement('li');
+              const subRow = document.createElement('button');
+              subRow.type = 'button';
+              subRow.className = 'subtask-row';
+              if (child.active) {
+                subRow.classList.add('scope-active');
+              }
+              const subMarker = document.createElement('span');
+              subMarker.textContent = child.marker || '○';
+              const subTitle = document.createElement('span');
+              subTitle.className = 'conversation-title';
+              subTitle.textContent = child.title || child.id;
+              subRow.appendChild(subMarker);
+              subRow.appendChild(subTitle);
+              if (child.agent) {
+                const badge = document.createElement('span');
+                badge.className = 'agent-badge';
+                badge.textContent = child.agent;
+                subRow.appendChild(badge);
+              }
+              subRow.addEventListener('click', function () {
+                post({ type: 'selectScope', stepId: child.id, conversationId: conversation.id });
+                closeRailIfNarrow();
+              });
+              subItem.appendChild(subRow);
+              sub.appendChild(subItem);
+            });
+            item.appendChild(sub);
+          }
           list.appendChild(item);
         });
         wrap.appendChild(list);
@@ -268,6 +353,65 @@
     });
   }
 
+  function subtasksCollapsed(conversationId) {
+    if (Object.prototype.hasOwnProperty.call(collapsedSubs, conversationId)) {
+      return collapsedSubs[conversationId];
+    }
+    const selection = lastView && lastView.selection;
+    if (selection && selection.stepId && selection.conversationId === conversationId) {
+      return false;
+    }
+    return isNarrow();
+  }
+
+  function renderPhaseStepper(model) {
+    const stepper = model || { visible: false, phases: [], compact: {} };
+    const narrow = isNarrow();
+    const showStepper = Boolean(stepper.visible) && !narrow;
+    const showBadge = Boolean(stepper.visible) && narrow;
+    setHidden(ui.phaseStepper, !showStepper);
+    setHidden(ui.phaseBadge, !showBadge);
+    clearElement(ui.phaseStepper);
+    compactPhaseId = stepper.compact && stepper.compact.phaseId ? stepper.compact.phaseId : '';
+    ui.phaseBadge.textContent = showBadge && stepper.compact ? (stepper.compact.text || '') : '';
+    ui.phaseBadge.className = 'phase-badge' + (stepper.compact && stepper.compact.status ? ' phase-' + stepper.compact.status : '');
+    (stepper.phases || []).forEach(function (phase, index) {
+      if (index > 0) {
+        const sep = document.createElement('span');
+        sep.className = 'phase-sep';
+        sep.textContent = '›';
+        ui.phaseStepper.appendChild(sep);
+      }
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'phase-pill phase-' + (phase.status || 'pending');
+      button.textContent = phase.text || '';
+      if (phase.current) {
+        button.setAttribute('aria-current', 'step');
+      }
+      button.addEventListener('click', function () {
+        post({ type: 'selectPhase', phaseId: phase.id });
+      });
+      ui.phaseStepper.appendChild(button);
+    });
+  }
+
+  function interviewPhaseKey(interview) {
+    if (window.DmuxGateUx && typeof window.DmuxGateUx.interviewPhaseKey === 'function') {
+      return window.DmuxGateUx.interviewPhaseKey(interview);
+    }
+    if (!interview) {
+      return '';
+    }
+    return interview.canConfirm === true || interview.next === 'confirm' ? 'confirm' : 'answers';
+  }
+
+  function clearInterviewAnswer() {
+    if (ui.interviewAnswer) {
+      ui.interviewAnswer.value = '';
+    }
+  }
+
   function renderStepper(items) {
     if (!ui.graphStepper) {
       return;
@@ -286,6 +430,17 @@
   }
 
   function renderInterview(interview) {
+    const nextPhase = interviewPhaseKey(interview);
+    if (interviewComposer) {
+      const previous = interviewComposer.phase();
+      interviewComposer.render(interview);
+      if (interviewComposer.phase() !== previous) {
+        clearInterviewAnswer();
+      }
+    } else if (nextPhase !== lastInterviewPhase) {
+      clearInterviewAnswer();
+    }
+    lastInterviewPhase = nextPhase;
     ui.interview.hidden = !interview;
     if (!interview) {
       ui.interviewBody.textContent = '';
@@ -309,6 +464,39 @@
     if (ui.interviewAnswer) {
       ui.interviewAnswer.placeholder = card.placeholder || '';
     }
+  }
+
+  function renderChangedFiles(card) {
+    if (!card || !Array.isArray(card.files) || !card.files.length) {
+      return;
+    }
+    const section = document.createElement('li');
+    section.className = 'changed-files-card';
+    section.setAttribute('data-slot', card.slot || 'changed-files');
+    const title = document.createElement('div');
+    title.className = 'role';
+    title.textContent = '변경 파일';
+    section.appendChild(title);
+    const list = document.createElement('ul');
+    card.files.forEach(function (file) {
+      const item = document.createElement('li');
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'file-link';
+      button.textContent = file.path || '';
+      button.addEventListener('click', function () {
+        post({ type: 'openFile', path: file.path });
+      });
+      item.appendChild(button);
+      if (file.additions != null || file.deletions != null) {
+        const stats = document.createElement('span');
+        stats.textContent = ' +' + (file.additions || 0) + ' −' + (file.deletions || 0);
+        item.appendChild(stats);
+      }
+      list.appendChild(item);
+    });
+    section.appendChild(list);
+    ui.transcript.appendChild(section);
   }
 
   function setBadge(element, show, text) {
@@ -414,25 +602,58 @@
     }
   }
 
+  function changesKeyOf(messages) {
+    return (messages || []).map(function (message) {
+      const card = message && message.changedFiles;
+      if (!card || !card.files || !card.files.length) {
+        return '';
+      }
+      return String(card.messageId || '') + ':' + card.title + ':' + card.files.map(function (file) {
+        return [file.path, file.status, file.stats || ''].join('@');
+      }).join(',');
+    }).join('|');
+  }
+
+  function paintTranscript(messages) {
+    chatMessages.renderTranscriptMessages(document, ui.transcript, messages, function (body, message) {
+      if (window.DmuxMarkdown && window.DmuxMarkdown.assistantRole(message.role)) {
+        renderMarkdownBody(body, message.content);
+      } else {
+        renderLinkedText(body, message.content, message.segments);
+      }
+    });
+    const items = ui.transcript.children;
+    (messages || []).forEach(function (message, index) {
+      const item = items[index];
+      if (item && message && message.streaming) {
+        item.classList.add('streaming');
+      }
+      if (changedUi && item && message && message.changedFiles) {
+        changedUi.renderCard(item, message.changedFiles, post);
+      }
+    });
+  }
+
   function renderTranscript(messages, conversationId) {
     const conversationChanged = lastConversationId !== null && String(conversationId || '') !== String(lastConversationId || '');
     scrollController.onConversationChange(conversationId);
     lastConversationId = conversationId == null ? '' : String(conversationId);
     const metrics = transcriptMetrics();
     const plan = scrollController.planRender(messages, metrics, { conversationChanged: conversationChanged });
-    if (!plan.rebuild) {
+    const changesKey = changesKeyOf(messages);
+    const changesChanged = changesKey !== lastChangesKey;
+    if (!plan.rebuild && !changesChanged) {
       syncJumpButton();
       return;
     }
+    lastChangesKey = changesKey;
     const previous = ui.transcript.scrollTop;
     withProgrammaticScroll(function () {
-      chatMessages.renderTranscriptMessages(document, ui.transcript, messages, function (body, message) {
-        if (window.DmuxMarkdown && window.DmuxMarkdown.assistantRole(message.role)) {
-          renderMarkdownBody(body, message.content);
-          return;
-        }
-        renderLinkedText(body, message.content, message.segments);
-      });
+      paintTranscript(messages);
+      if (!plan.rebuild) {
+        ui.transcript.scrollTop = previous;
+        return;
+      }
       const result = scrollController.afterRender(messages, transcriptMetrics(), plan);
       if (result.stickToBottom) {
         ui.transcript.scrollTop = ui.transcript.scrollHeight;
@@ -452,6 +673,7 @@
   }
 
   function render(view) {
+    lastView = view || {};
     ui.status.textContent = view.status || '';
     ui.currentWorktree.textContent = view.currentWorktree || '';
     setBanner(view.error);
@@ -483,7 +705,19 @@
     ui.graphPhase.textContent = graphStatus.phase || '';
     ui.graphSummary.textContent = graphStatus.detail || '';
     renderStepper(graphStatus.stepper);
-    renderTranscript(view.transcript || [], view.conversationId);
+    const lines = Array.isArray(view.scopedTranscript) ? view.scopedTranscript : (view.transcript || []);
+    const scopeKey = String(view.conversationId || '') + ':' + ((view.selection && view.selection.stepId) || 'main');
+    renderTranscript(lines, scopeKey);
+    const existingSlot = ui.transcript.querySelector('.changed-files-card');
+    if (existingSlot) {
+      existingSlot.remove();
+    }
+    if (view.selection && view.selection.scope === 'step') {
+      renderChangedFiles(view.stepChangedFiles);
+    }
+    if (changedUi && ui.changedSummary) {
+      changedUi.renderSummary(ui.changedSummary, view.changedFiles || { visible: false }, post);
+    }
     const agents = view.agents || [];
     fillSelect(ui.agent, agents.map(function (agent) {
       return { id: agent.id, label: agent.label || agent.id };
@@ -493,20 +727,22 @@
     fillSelect(ui.model, models.map(function (model) {
       return { id: model.id, label: model.label || model.id };
     }), selected && selected.model);
-    ui.plan.hidden = !view.plan;
+    const stepScope = view.selection && view.selection.scope === 'step';
+    ui.plan.hidden = stepScope || !view.plan;
     if (view.plan) {
       renderLinkedText(ui.planBody, view.plan.text || '', view.plan.segments);
     } else {
       ui.planBody.textContent = '';
     }
-    ui.specReview.hidden = !view.specReview;
+    ui.specReview.hidden = stepScope || !view.specReview;
     if (view.specReview) {
       renderLinkedText(ui.specReviewBody, view.specReview.text || '', view.specReview.segments);
     } else {
       ui.specReviewBody.textContent = '';
     }
-    renderInterview(view.interview);
+    renderInterview(stepScope ? null : view.interview);
     applyRail();
+    renderPhaseStepper(view.phaseStepper);
   }
 
   ui.railToggle.addEventListener('click', function () {
@@ -531,6 +767,10 @@
       railOpen = false;
     }
     applyRail();
+    if (lastView) {
+      renderPhaseStepper(lastView.phaseStepper);
+      renderWorktrees(lastView.worktrees);
+    }
   });
 
   function composerError(text) {
@@ -727,16 +967,28 @@
     if (String(answer || '').trim()) {
       resumeStickToBottom();
     }
-    post({ type: 'interviewAnswer', text: answer });
+    post(interviewComposer ? interviewComposer.send(answer) : { type: 'interviewAnswer', text: answer });
+    clearInterviewAnswer();
   });
   document.getElementById('interviewConfirm').addEventListener('click', function () {
-    post({ type: 'interviewConfirm', revision: ui.interviewAnswer ? ui.interviewAnswer.value : '' });
+    const revision = ui.interviewAnswer ? ui.interviewAnswer.value : '';
+    post(interviewComposer ? interviewComposer.confirm(revision) : { type: 'interviewConfirm', revision: revision });
+    clearInterviewAnswer();
   });
   document.getElementById('interviewCancel').addEventListener('click', function () {
     post({ type: 'interviewCancel' });
   });
   document.getElementById('openDashboard').addEventListener('click', function () {
     post({ type: 'openDashboard' });
+  });
+  document.getElementById('openFullView').addEventListener('click', function () {
+    post({ type: 'openFullView' });
+  });
+  ui.phaseBadge.addEventListener('click', function () {
+    if (!compactPhaseId) {
+      return;
+    }
+    post({ type: 'selectPhase', phaseId: compactPhaseId });
   });
   document.getElementById('graphDetails').addEventListener('click', function () {
     post({ type: 'openDashboard' });

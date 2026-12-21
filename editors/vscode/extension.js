@@ -16,7 +16,9 @@ const {
   ACTION_ERROR_TIMEOUT_MS,
 } = require('./lib/sidebarView');
 const { sharedViews } = require('./lib/sidebarSession');
+const { createScopeState, reduceScope, reconcileScope } = require('./lib/fullViewPanel');
 const { pickOpenRoot, resolveOpenFile } = require('./lib/fileLinks');
+const { planWorkingTreeDiff, gitShowHead } = require('./lib/changedFiles');
 const { cursorMcpServer, registerCursorMcp } = require('./lib/mcpConfig');
 const { renderSidebarHtml } = require('./lib/sidebarHtml');
 const { createBinaryResolver, resolveBinaryWslAsync, shouldShowWslInstallButton } = require('./lib/binaryInstall');
@@ -185,6 +187,11 @@ class ChatViewProvider {
     this.client = null;
     this.timer = null;
     this.snapshot = null;
+    this.changes = null;
+    this.diffTexts = new Map();
+    context.subscriptions.push(vscode.workspace.registerTextDocumentContentProvider('dmuxai-diff', {
+      provideTextDocumentContent: (uri) => this.diffTexts.get(uri.toString()) || '',
+    }));
     this.specReview = null;
     this.interview = null;
     this.lastFailedSince = 0;
@@ -199,6 +206,7 @@ class ChatViewProvider {
     this.wslOnboarding = { visible: false };
     this.wslNotice = '';
     this.installingWsl = false;
+    this.scope = createScopeState();
   }
 
   get error() {
@@ -284,6 +292,7 @@ class ChatViewProvider {
     const scriptUri = webview.asWebviewUri(vscode.Uri.joinPath(this.context.extensionUri, 'media', 'sidebar.js'));
     const fileLinksUri = webview.asWebviewUri(vscode.Uri.joinPath(this.context.extensionUri, 'lib', 'fileLinks.js'));
     const gateUxUri = webview.asWebviewUri(vscode.Uri.joinPath(this.context.extensionUri, 'lib', 'gateUx.js'));
+    const changedFilesUri = webview.asWebviewUri(vscode.Uri.joinPath(this.context.extensionUri, 'lib', 'changedFiles.js'));
     const chatMessagesUri = webview.asWebviewUri(vscode.Uri.joinPath(this.context.extensionUri, 'lib', 'chatMessages.js'));
     const chatScrollUri = webview.asWebviewUri(vscode.Uri.joinPath(this.context.extensionUri, 'lib', 'chatScroll.js'));
     const markdownUri = webview.asWebviewUri(vscode.Uri.joinPath(this.context.extensionUri, 'lib', 'markdown.js'));
@@ -297,6 +306,7 @@ class ChatViewProvider {
       scriptUri: scriptUri.toString(),
       fileLinksUri: fileLinksUri.toString(),
       gateUxUri: gateUxUri.toString(),
+      changedFilesUri: changedFilesUri.toString(),
       chatMessagesUri: chatMessagesUri.toString(),
       chatScrollUri: chatScrollUri.toString(),
       markdownUri: markdownUri.toString(),
@@ -314,8 +324,10 @@ class ChatViewProvider {
   }
 
   viewModels() {
+    this.scope = reconcileScope(this.scope, this.snapshot);
     return sharedViews({
       snapshot: this.snapshot,
+      changes: this.changes,
       extraSnapshots: this.extraSnapshots,
       specReview: this.specReview,
       interview: this.interview,
@@ -323,6 +335,7 @@ class ChatViewProvider {
       error: this.errors.display(),
       wslOnboarding: this.wslOnboarding,
       notice: this.wslNotice,
+      selection: this.scope,
     });
   }
 
@@ -576,6 +589,13 @@ class ChatViewProvider {
     }
     try {
       this.snapshot = await this.client.state();
+      try {
+        this.changes = await this.client.changes();
+      } catch (changesError) {
+        if (!this.changes) {
+          this.changes = null;
+        }
+      }
       this.errors.onPollSuccess();
       await this.refreshGates();
       this.surfaceRunnerFailure();
@@ -721,8 +741,21 @@ class ChatViewProvider {
       await vscode.commands.executeCommand('dmuxai.openDashboard');
       return;
     }
+    if (message.type === 'openFullView') {
+      this.openPanel();
+      return;
+    }
+    if (message.type === 'selectScope' || message.type === 'selectPhase') {
+      this.scope = reduceScope(this.scope, message, this.snapshot);
+      this.render();
+      return;
+    }
     if (message.type === 'openFile') {
       await this.openFile(message);
+      return;
+    }
+    if (message.type === 'openDiff') {
+      await this.openDiff(message);
       return;
     }
     if (message.type === 'copyText') {
@@ -787,12 +820,16 @@ class ChatViewProvider {
       } else if (message.type === 'cancel') {
         await this.client.cancel();
       } else if (message.type === 'newConversation') {
+        this.scope = reduceScope(this.scope, message, this.snapshot);
         await this.client.newConversation();
       } else if (message.type === 'switchWorktree') {
+        this.scope = reduceScope(this.scope, message, this.snapshot);
         await this.switchWorktree(message);
       } else if (message.type === 'switchConversation') {
+        this.scope = reduceScope(this.scope, message, this.snapshot);
         await this.switchConversation(message);
       } else if (message.type === 'newInWorktree') {
+        this.scope = reduceScope(this.scope, message, this.snapshot);
         await this.newInWorktree(message);
       } else if (message.type === 'planDecision') {
         const gate = planGate(this.snapshot);
@@ -915,6 +952,48 @@ class ChatViewProvider {
     }
   }
 
+  virtualDiffUri(label, relative, token) {
+    return vscode.Uri.parse(
+      'dmuxai-diff:' + encodeURIComponent(label) + '/' + encodeURIComponent(relative) + '?t=' + encodeURIComponent(token)
+    );
+  }
+
+  async openDiff(message) {
+    this.errors.onUserAction();
+    try {
+      const root = pickOpenRoot(this.snapshot, workspaceFolder(), fs);
+      const planned = await planWorkingTreeDiff({
+        root: root,
+        requestPath: message && message.path,
+        status: message && message.status,
+        binary: Boolean(message && message.binary),
+        fs: fs,
+        path: path,
+        gitShow: gitShowHead,
+      });
+      if (!planned.ok) {
+        throw new Error(planned.notice);
+      }
+      const token = String(Date.now());
+      const relative = planned.relative || (message && message.path) || 'file';
+      const leftUri = this.virtualDiffUri(planned.left.label || 'HEAD', relative, token);
+      this.diffTexts.set(leftUri.toString(), planned.left.content || '');
+      let rightUri;
+      if (planned.right.virtual) {
+        rightUri = this.virtualDiffUri(planned.right.label || 'empty', relative, token);
+        this.diffTexts.set(rightUri.toString(), planned.right.content || '');
+      } else {
+        rightUri = vscode.Uri.file(planned.right.fsPath);
+      }
+      await vscode.commands.executeCommand('vscode.diff', leftUri, rightUri, planned.title);
+      this.render();
+    } catch (error) {
+      this.errors.onActionError(error.message);
+      this.scheduleActionErrorExpiry();
+      this.render();
+    }
+  }
+
   async openFile(message) {
     this.errors.onUserAction();
     try {
@@ -1017,6 +1096,7 @@ function activate(context) {
       return vscode.commands.executeCommand('dmuxai.chat.focus');
     }),
     vscode.commands.registerCommand('dmuxai.openPanel', () => provider.openPanel()),
+    vscode.commands.registerCommand('dmuxai.openFullView', () => provider.openPanel()),
     vscode.commands.registerCommand('dmuxai.registerCursorMcp', () => registerMcpForWorkspace(true)),
     vscode.commands.registerCommand('dmuxai.openDashboard', async () => {
       try {

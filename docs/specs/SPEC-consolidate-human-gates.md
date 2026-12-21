@@ -5,7 +5,7 @@ Owner: dmuxai
 Created: 2026-12-21
 Baseline: `origin/main`
 Related: GitHub #519, SPEC-grill-interview FR-3903..FR-3908, SPEC-cursor-sidebar-mcp UX-5029, SPEC-web-grill-card-palette-board FR-4000
-IDs: FR/UX/NFR/BR/TC-5140..5146
+IDs: FR/UX/NFR/BR/TC-5140..5147
 
 ## 1. Decision summary
 
@@ -75,6 +75,7 @@ No Must requirement depends on an unanswered question.
 | FR-5140 | Must | Given an interview whose next step is confirm, and strict review is off | Then the confirmation card lists a SPEC summary and an execution plan whose steps name the assigned runner (`cursor-agent`, `agy`, and `opencode` when that runner is on the record). After the human confirms and the SPEC/PLAN write succeeds, the run does not enter `awaiting_approval` or `awaiting_spec_review`. Execution starts. Headless `interview confirm` without `--strict-review` or a revision uses the same rule | A failed doc write stays at `awaiting_interview` and can be retried. Nothing outside the spec, plan, and task directories is accepted | TC-5140 |
 | FR-5141 | Must | Given the same confirm, and the run was started with `--strict-review`, the interview record has `strict_review`, or confirm includes a non-empty revision | Then the doc write still happens, the revision text is part of the doc-write prompt, and the run stops at `awaiting_approval`. Approving that plan still opens SPEC review before implement | An empty revision does not enable strict review. `--strict-review` does not approve the plan by itself | TC-5141, TC-5145 |
 | UX-5142 | Must | Given the Cursor sidebar interview card | Then `next: answers` with `canConfirm: false` shows the answer title and `yes` / Send, and does not show Confirm. `next: confirm` with `canConfirm: true` shows `Confirm interview & plan`, Confirm, Cancel, and an optional revision field, and hides `yes` / Send. The web confirm card shows the summary and plan preview and posts `revision` when that field is non-empty | Confirm is not clickable while `canConfirm` is false. Cancel still posts `/cancel` | TC-5142 |
+| UX-5147 | Must | Given the sidebar interview input holds an answers-stage reply such as `1 hello.txt` | Then Send posts that answer and clears the input. A later render of `next: confirm` also leaves the input empty, so Confirm posts `interviewConfirm` with an empty revision and the default confirm starts execution. A revision typed after the confirm stage is showing is posted with Confirm and then cleared | An idle poll that stays on the confirm stage does not erase a revision the human is typing. Stale answers text is never sent as `revision` | TC-5147 |
 | UX-5143 | Must | Given a sidebar snapshot waiting on interview answers, interview confirm, plan approval, or SPEC review | Then the header badge reads `Interview`, `Confirm Plan`, `Plan Approval`, or `SPEC Review` (with the count only when it is greater than one). The graph status line does not repeat the raw phase (`awaiting_interview awaiting_interview`). A phase stepper uses those same labels and marks the current phase | A run that is not waiting has no waiting badge. The stepper omits Plan Approval and SPEC Review unless the run is actually on one of those gates | TC-5143 |
 | UX-5144 | Must | Given a plan or confirm card whose stored spec step job starts with `Approved interview SPEC:` and contains `Keep it as the spec of this run` | Then the card shows the goal, the step id, role, assigned runner, and `Confirmed SPEC <path>`. The internal instruction is not shown. The stored job still parses as the interview spec binding | A normal implement job is shown unchanged | TC-5144 |
 | NFR-5145 | Must | Given this change | Then gate formatting lives in `editors/vscode/lib/gateUx.js`. Sidebar gate rendering uses DOM APIs (`textContent`, `createElement`) and does not assign `innerHTML` for the gate card. No MCP tool is added. `--strict-review` parses on `run` and `todo run` | Rollback is reverting the gate module, the interview auto-continue, and this spec | TC-5145 |
@@ -93,6 +94,7 @@ This amends SPEC-cursor-sidebar-mcp UX-5029 and SPEC-web-grill-card-palette-boar
 | TC-5144 | UX-5144 | unit | Plan whose spec step job is the internal interview spec directive, plus an implement step on `opencode` | Format the plan card and the stored binding | Card shows `Confirmed SPEC` and the implement job. It does not show `Keep it as the spec of this run`. `interview_spec_binding` still parses the stored job | `src/graph/spec_first.rs` `tc_5144_human_step_job_hides_internal_directive`; `editors/vscode/test/gate-ux.test.js` `tc_5144_plan_card_strips_internal_prompt` |
 | TC-5145 | NFR-5145, FR-5141 | unit | CLI argv and extension sources | Parse `--strict-review` and read the gate module | `run` and `todo run` set `strict_review`. `gateUx.js` has no `innerHTML`. The extension loads `gateUx.js` and does not register `interview_confirm` | `src/cli.rs` `tc_5145_strict_review_flag_parsed`; `editors/vscode/test/gate-ux.test.js` `tc_5145_gate_helpers_avoid_innerhtml` |
 | TC-5146 | BR-5146 | unit | Unit-test app with grill interview off | Finish a complex plan | Phase is `awaiting_approval` and no graph session has started | `src/app.rs` `tc_5146_non_interview_plan_still_awaits_approval` |
+| TC-5147 | UX-5147 | unit | Interview composer on `next: answers` | Enter `1 hello.txt`, Send, render `next: confirm`, Confirm; then type a revision on confirm and Confirm again | After Send and the confirm render the input is empty and Confirm posts no revision. The later confirm posts `revision: keep the login copy` and clears the input | `editors/vscode/test/gate-ux.test.js` `tc_5147_answers_send_clears_confirm_revision` |
 
 ## 6. Data, integration, and safety contracts
 
@@ -110,7 +112,7 @@ See [../plans/PLAN-consolidate-human-gates.md](../plans/PLAN-consolidate-human-g
 | Order | Change | Files / modules | Requirement IDs | Verification |
 | --- | --- | --- | --- | --- |
 | 1 | Confirmation card and consolidated transition | `src/graph/interview.rs`, `src/app.rs`, `src/cli.rs` | FR-5140, FR-5141, BR-5146 | TC-5140, TC-5141, TC-5146 |
-| 2 | Sidebar gate module and web confirm cards | `editors/vscode/lib/gateUx.js`, `editors/vscode/media/sidebar.js`, `src/web/assets/session.js`, `src/web/assets/board.js` | UX-5142, UX-5143, UX-5144, NFR-5145 | TC-5142, TC-5143, TC-5144, TC-5145 |
+| 2 | Sidebar gate module and web confirm cards | `editors/vscode/lib/gateUx.js`, `editors/vscode/media/sidebar.js`, `src/web/assets/session.js`, `src/web/assets/board.js` | UX-5142, UX-5143, UX-5144, NFR-5145, UX-5147 | TC-5142, TC-5143, TC-5144, TC-5145, TC-5147 |
 
 ## 8. Review and test exit criteria
 

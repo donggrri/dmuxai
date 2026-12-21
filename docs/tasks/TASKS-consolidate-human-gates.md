@@ -9,3 +9,4 @@ Related: [SPEC-consolidate-human-gates](../specs/SPEC-consolidate-human-gates.md
 - [x] UX-5143 / TC-5143 — Badge and stepper use Interview, Confirm Plan, Plan Approval, SPEC Review. Graph status does not repeat the phase. Same node command.
 - [x] UX-5144 / TC-5144 — Plan card drops the internal spec instruction and keeps the binding parseable. `cargo test --locked --lib tc_5144` and the node file.
 - [x] NFR-5145 / TC-5145 — `--strict-review` parses. Gate helper has no `innerHTML`. No new MCP tool. `cargo test --locked --bin dmuxai tc_5145` and the node file.
+- [x] UX-5147 / TC-5147 — Send clears the interview input. Answers-to-confirm leaves Confirm with an empty revision. A confirm-stage revision is still posted. `node --test editors/vscode/test/gate-ux.test.js`

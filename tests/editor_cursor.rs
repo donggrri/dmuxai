@@ -40,6 +40,8 @@ fn run_node_case(pattern: &str) {
             "editors/vscode/test/wsl-onboarding.test.js",
             "editors/vscode/test/open-dashboard.test.js",
             "editors/vscode/test/sidebar-chat-ux.test.js",
+            "editors/vscode/test/changed-files.test.js",
+            "editors/vscode/test/full-view-stepper.test.js",
         ],
         pattern,
     );
@@ -461,6 +463,14 @@ fn tc_5142_5143_5144_5145_sidebar_gate_ux() {
     run_node_file_case("editors/vscode/test/gate-ux.test.js", "tc_514");
 }
 
+#[test]
+fn tc_5147_answers_send_clears_confirm_revision() {
+    run_node_file_case(
+        "editors/vscode/test/gate-ux.test.js",
+        "tc_5147_answers_send_clears_confirm_revision",
+    );
+}
+
 // TC-5110 / UX-5110: user, agent, and system rows have distinct markup.
 #[test]
 fn tc_5110_sidebar_message_role_styling() {
@@ -495,4 +505,88 @@ fn tc_5114_transcript_avoids_untrusted_innerhtml() {
 #[test]
 fn tc_5115_programmatic_scroll_guard_keeps_stick() {
     run_node_case("tc_5115_programmatic_scroll_guard_keeps_stick");
+}
+
+// TC-5130 / FR-5130: one agent turn's changed files stay on that card.
+#[test]
+fn tc_5130_turn_card_lists_only_that_agents_files() {
+    run_node_case("tc_5130_turn_card_lists_only_that_agents_files");
+}
+
+// TC-5131 / FR-5131: cursor-agent, agy, and opencode steps do not mix.
+#[test]
+fn tc_5131_multi_agent_steps_stay_on_their_own_turns() {
+    run_node_case("tc_5131_multi_agent_steps_stay_on_their_own_turns");
+}
+
+// TC-5132 / UX-5132: summary badges and agent filter pills.
+#[test]
+fn tc_5132_summary_bar_badges_and_agent_filters() {
+    run_node_case("tc_5132_summary_bar_badges_and_agent_filters");
+}
+
+// TC-5133 / UX-5133: open and diff for added, deleted, and non-git files.
+#[test]
+fn tc_5133_open_diff_handles_added_deleted_and_non_git() {
+    run_node_case("tc_5133_open_diff_handles_added_deleted_and_non_git");
+}
+
+// TC-5134 / NFR-5134: path traversal, symlink escape, and no innerHTML.
+#[test]
+fn tc_5134_blocks_traversal_symlinks_and_inner_html() {
+    run_node_case("tc_5134_blocks_traversal_symlinks_and_inner_html");
+}
+
+// TC-5135 / UX-5135: narrow path ellipsis and a summary above the composer.
+#[test]
+fn tc_5135_narrow_sidebar_truncates_paths_above_composer() {
+    run_node_case("tc_5135_narrow_sidebar_truncates_paths_above_composer");
+}
+
+// TC-5136 / NFR-5136: reuse GET /api/docs/changes and add no MCP tool.
+#[test]
+fn tc_5136_reuses_changes_api_without_new_mcp_tools() {
+    run_node_case("tc_5136_reuses_changes_api_without_new_mcp_tools");
+}
+
+// TC-5150 / UX-5150: full-view command and sidebar share one session payload.
+#[test]
+fn tc_5150_full_view_command_syncs_sidebar_and_panel() {
+    run_node_case("tc_5150_full_view_command_syncs_sidebar_and_panel");
+}
+
+// TC-5151 / UX-5151: phase stepper shows status and the active agent.
+#[test]
+fn tc_5151_phase_stepper_shows_agent_and_status() {
+    run_node_case("tc_5151_phase_stepper_shows_agent_and_status");
+}
+
+// TC-5152 / UX-5152: narrow sidebar uses a compact badge and a collapsible tree.
+#[test]
+fn tc_5152_narrow_sidebar_compact_phase_badge() {
+    run_node_case("tc_5152_narrow_sidebar_compact_phase_badge");
+}
+
+// TC-5153 / FR-5153: main conversation parents graph sub-tasks.
+#[test]
+fn tc_5153_conversation_tree_main_and_subtasks() {
+    run_node_case("tc_5153_conversation_tree_main_and_subtasks");
+}
+
+// TC-5154 / FR-5154: main and sub-task clicks scope the chat, including live logs.
+#[test]
+fn tc_5154_scoped_chat_main_versus_step_stream() {
+    run_node_case("tc_5154_scoped_chat_main_versus_step_stream");
+}
+
+// TC-5155 / FR-5154, NFR-5155: changed-files slot, failed phase, no innerHTML.
+#[test]
+fn tc_5155_changed_files_slot_and_safe_dom() {
+    run_node_case("tc_5155_changed_files_slot_and_safe_dom");
+}
+
+// TC-5156 / UX-5151, FR-5153: phase click selects that step; unknown steps clear.
+#[test]
+fn tc_5156_phase_click_selects_step_and_isolates_conversations() {
+    run_node_case("tc_5156_phase_click_selects_step_and_isolates_conversations");
 }

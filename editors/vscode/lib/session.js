@@ -89,6 +89,9 @@ function createSessionClient(options) {
     state() {
       return request('GET', '/api/state');
     },
+    changes() {
+      return request('GET', '/api/docs/changes');
+    },
     prompt(text, agent, attachments) {
       const trimmed = String(text || '');
       const names = Array.isArray(attachments) ? attachments.filter(Boolean) : [];

@@ -28,8 +28,11 @@
           <div class="status" id="status">Connecting</div>
         </div>
         <div class="header-actions">
+          <nav class="phase-stepper" id="phaseStepper" hidden aria-label="Graph phases"></nav>
+          <button type="button" class="phase-badge" id="phaseBadge" hidden></button>
           <span class="badge badge-awaiting" id="badgeAwaiting" hidden></span>
           <span class="badge badge-running" id="badgeRunning" hidden></span>
+          <button type="button" id="openFullView">↗ 넓게 보기</button>
           <button type="button" id="openDashboard">Dashboard ↗</button>
         </div>
       </header>
@@ -91,6 +94,7 @@
           <button type="button" id="interviewCancel">Cancel</button>
         </div>
       </section>
+      <div class="changed-summary" id="changedSummary" hidden></div>
       <footer class="composer">
         <div class="pickers">
           <label>Agent
@@ -114,6 +118,7 @@
   </div>
   <script src="{{fileLinksUri}}"></script>
   <script src="{{gateUxUri}}"></script>
+  <script src="{{changedFilesUri}}"></script>
   <script src="{{chatMessagesUri}}"></script>
   <script src="{{chatScrollUri}}"></script>
   <script src="{{markdownUri}}"></script>

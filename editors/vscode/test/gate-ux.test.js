@@ -146,4 +146,44 @@ describe('sidebar gate ux', () => {
     const mcp = fs.readFileSync(path.join(root, 'lib', 'mcpConfig.js'), 'utf8');
     assert.doesNotMatch(mcp, /interview_confirm/);
   });
+
+  it('tc_5147_answers_send_clears_confirm_revision', () => {
+    // TC-5147 / UX-5147
+    const composer = gateUx.createInterviewComposer();
+    composer.render({ next: 'answers', canConfirm: false });
+    composer.setValue('1 hello.txt');
+    const sent = composer.send();
+    assert.deepEqual(sent, { type: 'interviewAnswer', text: '1 hello.txt' });
+    assert.equal(composer.value(), '');
+
+    const afterSend = composer.render({ next: 'confirm', canConfirm: true, text: 'Goal: ship login' });
+    assert.equal(afterSend.cleared, true);
+    assert.equal(composer.value(), '');
+    const confirmed = composer.confirm();
+    assert.equal(confirmed.type, 'interviewConfirm');
+    assert.equal(String(confirmed.revision || '').trim(), '');
+
+    composer.render({ next: 'confirm', canConfirm: true });
+    composer.setValue('keep the login copy');
+    const kept = composer.render({ next: 'confirm', canConfirm: true });
+    assert.equal(kept.cleared, false);
+    assert.equal(composer.value(), 'keep the login copy');
+    const revised = composer.confirm();
+    assert.deepEqual(revised, { type: 'interviewConfirm', revision: 'keep the login copy' });
+    assert.equal(composer.value(), '');
+
+    const stale = gateUx.createInterviewComposer();
+    stale.render({ next: 'answers', canConfirm: false });
+    stale.setValue('1 hello.txt');
+    stale.render({ next: 'confirm', canConfirm: true });
+    assert.equal(stale.value(), '');
+    assert.equal(String(stale.confirm().revision || '').trim(), '');
+
+    const sidebar = fs.readFileSync(path.join(root, 'media', 'sidebar.js'), 'utf8');
+    assert.match(sidebar, /createInterviewComposer/);
+    assert.match(sidebar, /clearInterviewAnswer/);
+    assert.match(sidebar, /interviewComposer\.send/);
+    assert.match(sidebar, /interviewComposer\.confirm/);
+    assert.match(sidebar, /interviewComposer\.render/);
+  });
 });

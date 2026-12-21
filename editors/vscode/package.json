@@ -16,7 +16,8 @@
     "onCommand:dmuxai.openDashboard",
     "onCommand:dmuxai.openSettings",
     "onCommand:dmuxai.openChat",
-    "onCommand:dmuxai.openPanel"
+    "onCommand:dmuxai.openPanel",
+    "onCommand:dmuxai.openFullView"
   ],
   "main": "./extension.js",
   "contributes": {
@@ -46,6 +47,10 @@
       {
         "command": "dmuxai.openPanel",
         "title": "DmuxAI: Open Panel"
+      },
+      {
+        "command": "dmuxai.openFullView",
+        "title": "DmuxAI: Open full view"
       },
       {
         "command": "dmuxai.registerCursorMcp",

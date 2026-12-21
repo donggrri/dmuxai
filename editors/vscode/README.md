@@ -39,8 +39,18 @@ full height and the rail opens as a drawer from the top-left toggle. The drawer
 closes on the toggle, backdrop, Escape, or after selecting a conversation.
 
 Use **DmuxAI: Open Chat** to focus the sidebar view. Use **DmuxAI: Open Panel**
-to open the same unified UI in an editor tab; running it again reveals the
-existing panel.
+or **↗ 넓게 보기** / **DmuxAI: Open full view** (`dmuxai.openFullView`) to open
+the same unified UI in an editor tab; running it again reveals the existing
+panel. The sidebar and the editor tab stay on one session: conversation
+switches, sub-task selection, sends, and live updates show in both.
+
+When the active conversation has a graph, the top-right stepper shows
+`인터뷰·SPEC`, `계획`, `구현`, `테스트`, and `리뷰` with `✓` / `●` / `◐` / `○` / `!`
+and the active agent (`cursor-agent`, `agy`, `opencode`, and other runners).
+The narrow sidebar collapses that stepper to a badge such as `● 3/5 구현` and
+folds the sub-task list. The main row is the planning conversation. Executable
+steps sit under it. Clicking the main row shows the planning transcript.
+Clicking a step shows that step's directive, log, and changed-files card.
 
 User messages appear in a rounded card, agent replies sit under an agent badge,
 and system logs stay compact and muted. The transcript follows new output only
@@ -54,6 +64,17 @@ external-URI mapping before opening the browser, so a Windows Cursor WSL
 remote can reach the loopback dashboard. Action errors such as
 `Edit needs feedback.` stay on the banner across the one-second poll until the
 next action, dismiss, or timeout. Dismissing the banner hides the whole row.
+
+When an agent turn changes files, the reply gets a collapsible
+`변경된 파일 (N) +X -Y` card for that turn only. A summary bar above the
+composer lists every file changed in the current conversation, with a badge
+for each editor (`cursor-agent`, `agy`, `opencode`, and any other runner).
+`agent` and `cursor` are shown as `cursor-agent`. Two or more editors add
+filter pills. Click a row to open the file. Click `Diff` to open the editor
+diff of `HEAD` against the working tree. Deleted files, new files, and
+folders that are not a git checkout show a short notice instead of failing.
+The list comes from the dashboard's existing changed-file API. No new MCP
+tool is added.
 
 Assistant chat messages, including a reply that is still streaming, render
 Markdown: headings, bold/italic/strikethrough, inline code, fenced code with
