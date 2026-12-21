@@ -43,6 +43,9 @@ cargo test --locked --lib tc_505 -- --test-threads=1
 cargo test --locked --bin dmuxai tc_505 -- --test-threads=1
   5 passed (includes unrelated tc_505_agy_result_grace_kills_lingering_child_after_result)
 
+cargo test --locked --bin dmuxai submitting_routes_to_the_selected_agent -- --test-threads=1
+  1 passed. The Cursor write-run warning is a system message, so the test finds the user prompt instead of assuming `messages[1]`.
+
 cargo test --locked --test agent_api_cli tc_5053 -- --test-threads=1
   1 passed
 

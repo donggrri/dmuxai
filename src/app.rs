@@ -29817,8 +29817,12 @@ out3
         app.submit_prompt();
 
         assert_eq!(app.input, "");
-        assert_eq!(app.messages[1].role, Role::User);
-        assert_eq!(app.messages[1].content, "Explain ownership");
+        let user = app
+            .messages
+            .iter()
+            .find(|message| message.role == Role::User)
+            .expect("user prompt");
+        assert_eq!(user.content, "Explain ownership");
         let sent = sent.lock().unwrap();
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].0, Agent::Cursor);
