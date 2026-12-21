@@ -141,7 +141,9 @@ describe('sidebar markdown', () => {
     const script = fs.readFileSync(path.join(root, 'media', 'sidebar.js'), 'utf8');
     assert.match(script, /renderMarkdownBody/);
     assert.match(script, /assistantRole/);
-    assert.match(script, /ui\.transcript\.innerHTML = ''/);
+    assert.match(script, /renderTranscriptMessages/);
+    assert.match(script, /msg-agent|renderMarkdownBody/);
+    assert.doesNotMatch(script, /ui\.transcript\.innerHTML/);
     const userBranch = script.slice(script.indexOf('assistantRole'));
     assert.match(userBranch, /renderLinkedText\(body, message\.content, message\.segments\)/);
   });

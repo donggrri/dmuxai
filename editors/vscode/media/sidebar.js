@@ -13,6 +13,7 @@
     notice: document.getElementById('notice'),
     noticeText: document.getElementById('noticeText'),
     transcript: document.getElementById('transcript'),
+    jumpLatest: document.getElementById('jumpLatest'),
     plan: document.getElementById('plan'),
     planBody: document.getElementById('planBody'),
     planFeedback: document.getElementById('planFeedback'),
@@ -57,6 +58,10 @@
   };
   const collapsed = {};
   let railOpen = null;
+  const chatMessages = window.DmuxChatMessages;
+  const chatScroll = window.DmuxChatScroll;
+  const scrollController = chatScroll.createStickyScrollController();
+  let lastConversationId = null;
   const attachmentsApi = window.DmuxComposerAttachments;
   const pending = attachmentsApi ? attachmentsApi.createPendingStore() : null;
 
@@ -100,8 +105,14 @@
     }
   }
 
+  function clearElement(element) {
+    while (element.firstChild) {
+      element.removeChild(element.firstChild);
+    }
+  }
+
   function fillSelect(select, items, value) {
-    select.innerHTML = '';
+    clearElement(select);
     items.forEach(function (item) {
       const option = document.createElement('option');
       option.value = item.id;
@@ -133,7 +144,7 @@
     ui.wslDistroLabel.textContent = model.distroLabel || '';
     setHidden(ui.wslDistroLabel, !model.distroLabel);
     setHidden(ui.wslDistroPicker, !model.showDropdown);
-    ui.wslDistroSelect.innerHTML = '';
+    clearElement(ui.wslDistroSelect);
     (model.distros || []).forEach(function (name) {
       const option = document.createElement('option');
       option.value = name;
@@ -160,7 +171,7 @@
   function renderWorktrees(worktrees) {
     const model = worktrees || { title: 'Worktrees (0)', groups: [] };
     ui.worktreesTitle.textContent = model.title || 'Worktrees (0)';
-    ui.worktreesList.innerHTML = '';
+    clearElement(ui.worktreesList);
     (model.groups || []).forEach(function (group) {
       const wrap = document.createElement('div');
       wrap.className = 'worktree' + (group.missing ? ' worktree-missing' : '');
@@ -372,6 +383,74 @@
     });
   }
 
+  function transcriptMetrics() {
+    return {
+      scrollTop: ui.transcript.scrollTop,
+      clientHeight: ui.transcript.clientHeight,
+      scrollHeight: ui.transcript.scrollHeight,
+    };
+  }
+
+  function syncJumpButton() {
+    setHidden(ui.jumpLatest, !scrollController.jumpVisible());
+    if (ui.jumpLatest) {
+      ui.jumpLatest.textContent = chatScroll.JUMP_LATEST_LABEL;
+    }
+  }
+
+  function withProgrammaticScroll(update) {
+    scrollController.beginProgrammaticScroll();
+    try {
+      update();
+    } finally {
+      const release = function () {
+        scrollController.endProgrammaticScroll();
+      };
+      if (typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(release);
+      } else {
+        release();
+      }
+    }
+  }
+
+  function renderTranscript(messages, conversationId) {
+    const conversationChanged = lastConversationId !== null && String(conversationId || '') !== String(lastConversationId || '');
+    scrollController.onConversationChange(conversationId);
+    lastConversationId = conversationId == null ? '' : String(conversationId);
+    const metrics = transcriptMetrics();
+    const plan = scrollController.planRender(messages, metrics, { conversationChanged: conversationChanged });
+    if (!plan.rebuild) {
+      syncJumpButton();
+      return;
+    }
+    const previous = ui.transcript.scrollTop;
+    withProgrammaticScroll(function () {
+      chatMessages.renderTranscriptMessages(document, ui.transcript, messages, function (body, message) {
+        if (window.DmuxMarkdown && window.DmuxMarkdown.assistantRole(message.role)) {
+          renderMarkdownBody(body, message.content);
+          return;
+        }
+        renderLinkedText(body, message.content, message.segments);
+      });
+      const result = scrollController.afterRender(messages, transcriptMetrics(), plan);
+      if (result.stickToBottom) {
+        ui.transcript.scrollTop = ui.transcript.scrollHeight;
+      } else {
+        ui.transcript.scrollTop = previous;
+      }
+    });
+    syncJumpButton();
+  }
+
+  function jumpToLatest() {
+    scrollController.onJumpToLatest();
+    withProgrammaticScroll(function () {
+      ui.transcript.scrollTop = ui.transcript.scrollHeight;
+    });
+    syncJumpButton();
+  }
+
   function render(view) {
     ui.status.textContent = view.status || '';
     ui.currentWorktree.textContent = view.currentWorktree || '';
@@ -404,23 +483,7 @@
     ui.graphPhase.textContent = graphStatus.phase || '';
     ui.graphSummary.textContent = graphStatus.detail || '';
     renderStepper(graphStatus.stepper);
-    ui.transcript.innerHTML = '';
-    (view.transcript || []).forEach(function (message) {
-      const item = document.createElement('li');
-      const role = document.createElement('div');
-      role.className = 'role';
-      role.textContent = message.role + (message.agent ? ' · ' + message.agent : '');
-      const body = document.createElement('div');
-      body.className = 'message-body';
-      if (window.DmuxMarkdown && window.DmuxMarkdown.assistantRole(message.role)) {
-        renderMarkdownBody(body, message.content);
-      } else {
-        renderLinkedText(body, message.content, message.segments);
-      }
-      item.appendChild(role);
-      item.appendChild(body);
-      ui.transcript.appendChild(item);
-    });
+    renderTranscript(view.transcript || [], view.conversationId);
     const agents = view.agents || [];
     fillSelect(ui.agent, agents.map(function (agent) {
       return { id: agent.id, label: agent.label || agent.id };
@@ -443,7 +506,6 @@
       ui.specReviewBody.textContent = '';
     }
     renderInterview(view.interview);
-    ui.transcript.scrollTop = ui.transcript.scrollHeight;
     applyRail();
   }
 
@@ -551,8 +613,19 @@
     });
   }
 
+  function resumeStickToBottom() {
+    scrollController.onUserSend();
+    withProgrammaticScroll(function () {
+      ui.transcript.scrollTop = ui.transcript.scrollHeight;
+    });
+    syncJumpButton();
+  }
+
   function sendComposer() {
     if (!ui.interview.hidden) {
+      if (String(ui.input.value || '').trim()) {
+        resumeStickToBottom();
+      }
       post({ type: 'interviewAnswer', text: ui.input.value });
       return;
     }
@@ -560,6 +633,7 @@
     if (!ui.input.value.trim() && !images.length) {
       return;
     }
+    resumeStickToBottom();
     post({ type: 'send', text: ui.input.value, attachments: images });
   }
   document.getElementById('send').addEventListener('click', sendComposer);
@@ -618,9 +692,11 @@
     post({ type: 'cancel' });
   });
   document.getElementById('newChat').addEventListener('click', function () {
+    resumeStickToBottom();
     post({ type: 'newConversation' });
   });
   document.getElementById('worktreesNew').addEventListener('click', function () {
+    resumeStickToBottom();
     post({ type: 'newConversation' });
     closeRailIfNarrow();
   });
@@ -643,10 +719,15 @@
     post({ type: 'specReviewDecision', decision: 'reject' });
   });
   document.getElementById('interviewYes').addEventListener('click', function () {
+    resumeStickToBottom();
     post({ type: 'interviewAnswer', text: 'yes', acceptRecommended: true });
   });
   document.getElementById('interviewSend').addEventListener('click', function () {
-    post({ type: 'interviewAnswer', text: ui.interviewAnswer.value || ui.input.value });
+    const answer = ui.interviewAnswer.value || ui.input.value;
+    if (String(answer || '').trim()) {
+      resumeStickToBottom();
+    }
+    post({ type: 'interviewAnswer', text: answer });
   });
   document.getElementById('interviewConfirm').addEventListener('click', function () {
     post({ type: 'interviewConfirm', revision: ui.interviewAnswer ? ui.interviewAnswer.value : '' });
@@ -663,6 +744,16 @@
   document.getElementById('dismissError').addEventListener('click', function () {
     setBanner('');
     post({ type: 'dismissError' });
+  });
+  ui.transcript.addEventListener('scroll', function () {
+    if (scrollController.isProgrammaticScroll()) {
+      return;
+    }
+    scrollController.onUserScroll(transcriptMetrics());
+    syncJumpButton();
+  });
+  ui.jumpLatest.addEventListener('click', function () {
+    jumpToLatest();
   });
   ui.installWslBinary.addEventListener('click', function () {
     if (ui.installWslBinary.disabled) {

@@ -284,6 +284,8 @@ class ChatViewProvider {
     const scriptUri = webview.asWebviewUri(vscode.Uri.joinPath(this.context.extensionUri, 'media', 'sidebar.js'));
     const fileLinksUri = webview.asWebviewUri(vscode.Uri.joinPath(this.context.extensionUri, 'lib', 'fileLinks.js'));
     const gateUxUri = webview.asWebviewUri(vscode.Uri.joinPath(this.context.extensionUri, 'lib', 'gateUx.js'));
+    const chatMessagesUri = webview.asWebviewUri(vscode.Uri.joinPath(this.context.extensionUri, 'lib', 'chatMessages.js'));
+    const chatScrollUri = webview.asWebviewUri(vscode.Uri.joinPath(this.context.extensionUri, 'lib', 'chatScroll.js'));
     const markdownUri = webview.asWebviewUri(vscode.Uri.joinPath(this.context.extensionUri, 'lib', 'markdown.js'));
     const composerAttachmentsUri = webview.asWebviewUri(
       vscode.Uri.joinPath(this.context.extensionUri, 'media', 'composerAttachments.js')
@@ -295,6 +297,8 @@ class ChatViewProvider {
       scriptUri: scriptUri.toString(),
       fileLinksUri: fileLinksUri.toString(),
       gateUxUri: gateUxUri.toString(),
+      chatMessagesUri: chatMessagesUri.toString(),
+      chatScrollUri: chatScrollUri.toString(),
       markdownUri: markdownUri.toString(),
       composerAttachmentsUri: composerAttachmentsUri.toString(),
     });

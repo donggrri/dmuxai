@@ -42,6 +42,11 @@ Use **DmuxAI: Open Chat** to focus the sidebar view. Use **DmuxAI: Open Panel**
 to open the same unified UI in an editor tab; running it again reveals the
 existing panel.
 
+User messages appear in a rounded card, agent replies sit under an agent badge,
+and system logs stay compact and muted. The transcript follows new output only
+while you are near the bottom. If you scroll up, idle polls keep your place and
+a **↓ 최신으로** button jumps back to the latest message.
+
 A one-line graph bar appears above the transcript when the active conversation
 has a graph; **상세 ↗** opens the same dashboard. **Dashboard ↗**, **상세 ↗**,
 and **DmuxAI: Open dashboard** rewrite the dashboard URL with the editor
