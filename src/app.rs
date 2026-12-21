@@ -54314,9 +54314,14 @@ out3
     }
 
     // TC-5042 / FR-5041: headless Cursor write run warns when sandbox is not enforced.
-    #[tokio::test]
-    async fn tc_5042_headless_cursor_write_run_warns_when_sandbox_unenforced() {
+    #[test]
+    fn tc_5042_headless_cursor_write_run_warns_when_sandbox_unenforced() {
         let _guard = dmuxai::state_path::test_env_lock();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _enter = runtime.enter();
         unsafe {
             std::env::set_var(dmuxai::cursor_sandbox::SANDBOX_OVERRIDE_ENV, "unsupported");
         }
@@ -54340,9 +54345,7 @@ out3
             no_grill: true,
             interview_id: None,
         };
-        let outcome = app
-            .run_headless(req, Arc::new(AtomicBool::new(false)))
-            .await;
+        let outcome = runtime.block_on(app.run_headless(req, Arc::new(AtomicBool::new(false))));
         assert!(
             outcome.messages.iter().any(|message| {
                 message.role == "system" && message.content.contains("Cursor sandbox")
@@ -54374,9 +54377,7 @@ out3
             no_grill: true,
             interview_id: None,
         };
-        let outcome = app
-            .run_headless(req, Arc::new(AtomicBool::new(false)))
-            .await;
+        let outcome = runtime.block_on(app.run_headless(req, Arc::new(AtomicBool::new(false))));
         assert!(
             !outcome.messages.iter().any(|message| {
                 message.role == "system" && message.content.contains("Cursor sandbox")
