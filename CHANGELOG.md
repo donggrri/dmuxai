@@ -13,6 +13,7 @@ All notable changes to dmuxai are listed here. Versions follow
 ### Fixed
 
 - Cursor sidebar interview confirm shows **Confirm interview & plan** with Confirm, Cancel, and an optional revision field. The answers stage no longer shows Confirm while `canConfirm` is false. The waiting badge names the phase (Interview, Confirm Plan, Plan Approval, SPEC Review) and the graph status line no longer repeats the raw phase. Plan and confirm cards omit the internal `Approved interview SPEC` instruction (issue #519).
+- Spec-first no longer treats casual chat, acknowledgements, and observations such as `좋아 그러면 다른 에이전트가 대화 나눈거를 잘 파악하는구나` as a write run. Interactive TUI, web, and Cursor sidebar sessions ask `이 요청으로 SPEC을 작성하고 기능 구현을 진행할까요?` before writing `docs/specs/SPEC-*.md`; `아니` / `좀만 나중에` / `그냥 설명만 해줘` / `SPEC 없이 바로 구현해줘` leave no SPEC file. A slash command, New, conversation switch, or Cancel clears a pending confirmation, and `/plan` asks the same question. Headless `dmuxai run` stays automatic (#511).
 - Cursor sidebar chat keeps the transcript scroll position across idle polls and streaming updates while the user is reading earlier messages, and only follows the bottom when the viewport is already near it. Programmatic redraws no longer treat synthetic scroll events as the user leaving the bottom (issue #513).
 - Cursor sidebar **Dashboard ↗**, graph **상세 ↗**, and **DmuxAI: Open dashboard** map the dashboard URL with `vscode.env.asExternalUri` before opening it, so a Windows Cursor WSL remote can forward the loopback port to the host browser (issue #512). If mapping fails, the extension falls back to the original URL or shows a readable error.
 - Cursor extension on Windows decodes `wsl.exe` UTF-16LE stdout/stderr (including Korean locale text) without NUL bytes or mojibake, auto-detects the WSL distro when `dmuxai.wslDistro` is empty, and maps a Windows-drive workspace to `/mnt/<drive>` with a non-blocking performance notice (issue #505).
@@ -20,6 +21,7 @@ All notable changes to dmuxai are listed here. Versions follow
 
 ### Added
 
+- `/spec <prompt>` starts an interactive spec-first run without the pre-SPEC confirmation question (issue #511).
 - Cursor sidebar chat distinguishes user cards, agent badge/body rows, and compact system logs, and shows a `↓ 최신으로` button when auto-scroll is paused (issue #513).
 - Cursor sidebar WSL onboarding: a distro dropdown when several distros are installed, readable `wsl --install` guidance when none are, and an **Install dmuxai in WSL** button that verifies the GitHub Release binary and reconnects the sidebar session.
 - Cursor sidebar assistant messages render sanitized Markdown (issue #507, SPEC-cursor-sidebar-mcp FR-5080..UX-5084): headings, emphasis, lists, quotes, rules, links, tables, and fenced code with Copy. Raw HTML is escaped, only `http:` / `https:` / `mailto:` links stay clickable, and workspace file paths remain openable outside fenced blocks and hrefs.
