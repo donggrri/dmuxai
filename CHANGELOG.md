@@ -8,11 +8,13 @@ All notable changes to dmuxai are listed here. Versions follow
 
 ### Fixed
 
+- Cursor sidebar chat keeps the transcript scroll position across idle polls and streaming updates while the user is reading earlier messages, and only follows the bottom when the viewport is already near it (issue #513).
 - Cursor extension on Windows decodes `wsl.exe` UTF-16LE stdout/stderr (including Korean locale text) without NUL bytes or mojibake, auto-detects the WSL distro when `dmuxai.wslDistro` is empty, and maps a Windows-drive workspace to `/mnt/<drive>` with a non-blocking performance notice (issue #505).
 - Cursor sidebar **Install dmuxai in WSL** runs the verified download asynchronously so the extension host stays responsive, and the button stays hidden when an explicit `dmuxai.binary` path is missing.
 
 ### Added
 
+- Cursor sidebar chat distinguishes user cards, agent badge/body rows, and compact system logs, and shows a `↓ 최신으로` button when auto-scroll is paused (issue #513).
 - Cursor sidebar WSL onboarding: a distro dropdown when several distros are installed, readable `wsl --install` guidance when none are, and an **Install dmuxai in WSL** button that verifies the GitHub Release binary and reconnects the sidebar session.
 
 ## [0.5.3] - 2026-12-21

@@ -21,6 +21,7 @@ fn run_node_case(pattern: &str) {
             pattern,
             "editors/vscode/test/cursor-sidebar.test.js",
             "editors/vscode/test/wsl-onboarding.test.js",
+            "editors/vscode/test/sidebar-chat-ux.test.js",
         ])
         .output()
         .expect("node must be available to run the editor extension tests");
@@ -343,4 +344,34 @@ fn tc_5074_windows_drive_maps_to_mnt() {
 #[test]
 fn tc_5075_wsl_missing_distro_guidance() {
     run_node_case("tc_5075_wsl_missing_distro_guidance");
+}
+
+// TC-5110 / UX-5110: user, agent, and system rows have distinct markup.
+#[test]
+fn tc_5110_sidebar_message_role_styling() {
+    run_node_case("tc_5110_sidebar_message_role_styling");
+}
+
+// TC-5111 / UX-5111: idle polls keep the transcript scroll position.
+#[test]
+fn tc_5111_idle_poll_preserves_scroll_top() {
+    run_node_case("tc_5111_idle_poll_preserves_scroll_top");
+}
+
+// TC-5112 / UX-5112 / UX-5113: streaming pause, jump-to-latest, resume at bottom.
+#[test]
+fn tc_5112_streaming_pause_and_jump_latest() {
+    run_node_case("tc_5112_streaming_pause_and_jump_latest");
+}
+
+// TC-5113 / UX-5114: sending a message resumes stick-to-bottom.
+#[test]
+fn tc_5113_send_resumes_stick_to_bottom() {
+    run_node_case("tc_5113_send_resumes_stick_to_bottom");
+}
+
+// TC-5114 / NFR-5115: transcript rows do not use innerHTML for message text.
+#[test]
+fn tc_5114_transcript_avoids_untrusted_innerhtml() {
+    run_node_case("tc_5114_transcript_avoids_untrusted_innerhtml");
 }

@@ -4,8 +4,8 @@ Status: approved
 Owner: dmuxai
 Created: 2026-12-20
 Baseline: `a7f94be`
-Related: SPEC-agent-api, SPEC-dashboard-parity, SPEC-web-default-mode, SPEC-web-local-access, VISION MCP hold, GitHub #505
-IDs: FR/UX/INT/NFR/BR/TC-5000..5039 and FR/UX/NFR/TC-5070..5079
+Related: SPEC-agent-api, SPEC-dashboard-parity, SPEC-web-default-mode, SPEC-web-local-access, VISION MCP hold, GitHub #505, GitHub #513
+IDs: FR/UX/INT/NFR/BR/TC-5000..5039, FR/UX/NFR/TC-5070..5079, and UX/NFR/TC-5110..5119
 
 ## 1. Decision summary
 
@@ -41,6 +41,9 @@ only through the existing stdio MCP server. No new MCP tools are added.
   that open the file in the IDE editor, limited to the active worktree.
 - Show sidebar controls for `awaiting_spec_review` and `awaiting_interview`,
   and count those states as awaiting human attention.
+- Distinguish User, Agent, and System transcript rows, keep the chat scroll
+  position across idle polls, and auto-scroll only while the user is near the
+  bottom.
 - Fail a runner turn immediately on a JSON error event, a fatal stderr line,
   a stream read error, or a non-zero exit, and surface the root-cause message
   in the transcript, `/api/state`, and the sidebar error banner.
@@ -133,6 +136,12 @@ separate process.
 | UX-5074 | Must | Runtime is WSL and `dmuxai` is missing in the selected distro, auto-install failed, or `dmuxai.autoInstallBinary` is false | The unified sidebar and the editor panel show an **Install dmuxai in WSL** button and, when known, the target distro name | The button is hidden while a session is ready, and also when an explicit `dmuxai.binary` path is missing or invalid. Duplicate clicks are ignored while an install is running | TC-5073 |
 | FR-5075 | Must | The user clicks **Install dmuxai in WSL** | The extension downloads the matching GitHub Release Linux asset (prefer `dmuxai-<ver>-x86_64-linux-musl`, else `-gnu`) asynchronously, verifies `SHA256SUMS`, installs atomically to `~/.local/share/dmuxai/bin/dmuxai`, then starts or attaches the sidebar session. The extension host stays responsive during the download | Checksum, download, or distro failure shows a readable error and leaves the button available. Success clears the onboarding state so chat can start. A manual click still installs when `dmuxai.autoInstallBinary` is false | TC-5073 |
 | FR-5076 | Must | The WSL runtime opens a Windows-drive folder such as `C:\Users\me\proj` | Startup converts the path to `/mnt/c/Users/me/proj` and continues. The sidebar may show a non-blocking notice that `/mnt/<drive>` I/O is slower than the native WSL filesystem | Linux runtime still refuses `C:\...`, `/mnt/c/...`, and non-WSL UNC paths. A WSL UNC workspace stays on the Linux path inside that distro | TC-5074 |
+| UX-5110 | Must | The sidebar transcript contains `user`, `agent`, and `system` messages | A user message is wrapped in a rounded bordered card using `--vscode-*` theme variables. An agent message is a clean body block under a distinct agent badge/role header. A system message uses compact muted secondary styling. The three kinds are visually distinct in light and dark themes | An `activity` row uses the same compact muted treatment as `system`. Unknown roles render as agent rows. Message text is inserted with `textContent` / text nodes, never raw `innerHTML` | TC-5110, TC-5114 |
+| UX-5111 | Must | The user has scrolled up in the transcript and a one-second poll returns the same messages | The transcript `scrollTop` stays at the user's position. The list is not forced to the bottom. When the fingerprint of id/role/agent/content is unchanged, the message DOM is not rebuilt | A poll that only changes header, badges, or error text still leaves `scrollTop` unchanged. Rebuilding the list for a real content change restores the previous `scrollTop` when auto-scroll is paused | TC-5111 |
+| UX-5112 | Must | New transcript content arrives, including a streaming chunk that lengthens the last agent message | If the viewport is within 48px of the bottom, the transcript follows the latest content. If the user has scrolled farther up, auto-scroll pauses and `scrollTop` stays put | Distance exactly 48px still counts as near the bottom. Distance 49px pauses auto-scroll | TC-5112 |
+| UX-5113 | Must | Auto-scroll is paused and later content arrives | A compact `↓ 최신으로` button appears at the bottom of the chat viewport. Clicking it scrolls to the bottom, hides the button, and resumes auto-scroll. Scrolling back to within 48px of the bottom also resumes auto-scroll and hides the button | The button stays hidden while the user remains near the bottom. Idle polls with no new content do not show the button | TC-5112 |
+| UX-5114 | Must | The user submits a new composer message, including an interview answer | The transcript scrolls to the bottom and auto-scroll resumes, even if the user had been reading earlier messages | An empty send that posts nothing does not by itself change scroll. Switching conversation or starting a new conversation also shows the latest messages at the bottom | TC-5113 |
+| NFR-5115 | Must | This change | No new MCP tools. Deterministic tests do not require Cursor credentials or a live provider. Transcript rendering does not assign untrusted message text through `innerHTML` | Rollback is reverting the sidebar chat markup, CSS, scroll helpers, and these requirement IDs | TC-5110, TC-5114 |
 
 ## 5. Acceptance scenarios and test design
 
@@ -178,6 +187,11 @@ separate process.
 | TC-5073 | UX-5074, FR-5075 | unit | Missing WSL binary, auto-install disabled, auto-install failed, and explicit missing `dmuxai.binary` fixtures; mocked async verified install | Render onboarding and click install | Button label is `Install dmuxai in WSL`; target distro is shown; click runs checksum-verified async install without blocking the host, disables a second click, and reconnects on success; explicit `dmuxai.binary` failure hides the button; auto-install disabled still shows it; failure keeps a readable error | `tc_5073_wsl_install_button_reconnects` |
 | TC-5074 | FR-5076, FR-5008 | unit | `C:\Users\me\proj` and `/mnt/c/Users/me/proj` | Resolve WSL and Linux runtime commands | WSL maps the drive path to `/mnt/c/Users/me/proj` and returns ok with a non-blocking notice; Linux `/mnt/c` remains refused | `tc_5074_windows_drive_maps_to_mnt` |
 | TC-5075 | UX-5073, FR-5071 | unit | `wsl.exe -l -q` empty list and missing `wsl.exe` | Resolve the distro | Result is not ok; the message is readable and includes `wsl --install`; no NUL bytes | `tc_5075_wsl_missing_distro_guidance` |
+| TC-5110 | UX-5110, NFR-5115 | unit | User, agent, system, and activity message fixtures plus sidebar CSS/HTML/JS | Build message markup and inspect theme CSS | User rows use `msg-user` and a rounded card; agent rows use `msg-agent` and an agent badge; system/activity rows use `msg-system` compact muted classes; CSS uses `--vscode-*` variables | `node --test editors/vscode/test/*.test.js` `tc_5110_sidebar_message_role_styling` |
+| TC-5111 | UX-5111 | unit | Transcript viewport scrolled to `scrollTop` 120 with a stable message list | Apply the same poll snapshot three times, including a header-only change | `scrollTop` stays 120; rebuild count stays 0 for unchanged fingerprints | `tc_5111_idle_poll_preserves_scroll_top` |
+| TC-5112 | UX-5112, UX-5113 | unit | Viewport 200px tall, content taller than the viewport, user scrolled up beyond 48px | Append a streaming chunk, then click `↓ 최신으로`, then scroll back to the bottom | Auto-scroll pauses, `scrollTop` stays, jump button is shown; click or returning to the bottom resumes stick-to-bottom and hides the button; a later chunk follows the bottom | `tc_5112_streaming_pause_and_jump_latest` |
+| TC-5113 | UX-5114 | unit | User scrolled up with auto-scroll paused | Submit a composer message | Viewport jumps to the bottom and auto-scroll resumes | `tc_5113_send_resumes_stick_to_bottom` |
+| TC-5114 | UX-5110, NFR-5115 | unit | Message body containing `<script>` and a file path | Render the transcript row | Body text is assigned without `innerHTML`; the script text remains literal; file-link rendering still uses text nodes | `tc_5114_transcript_avoids_untrusted_innerhtml` |
 
 ## 6. Data, integration, and safety contracts
 
@@ -194,6 +208,8 @@ See [PLAN-cursor-sidebar-mcp.md](../plans/PLAN-cursor-sidebar-mcp.md) and
 [TASKS-cursor-sidebar-mcp.md](../tasks/TASKS-cursor-sidebar-mcp.md).
 Issue #505 follow-up: [PLAN-wsl-sidebar-onboarding.md](../plans/PLAN-wsl-sidebar-onboarding.md)
 and [TASKS-wsl-sidebar-onboarding.md](../tasks/TASKS-wsl-sidebar-onboarding.md).
+Issue #513 follow-up: [PLAN-cursor-sidebar-chat-ux.md](../plans/PLAN-cursor-sidebar-chat-ux.md)
+and [TASKS-cursor-sidebar-chat-ux.md](../tasks/TASKS-cursor-sidebar-chat-ux.md).
 
 | Order | Change | Files / modules | Requirement IDs | Verification |
 | --- | --- | --- | --- | --- |
@@ -208,6 +224,7 @@ and [TASKS-wsl-sidebar-onboarding.md](../tasks/TASKS-wsl-sidebar-onboarding.md).
 | 9 | Sidebar spec-review and interview gates, plus immediate runner error failure | `editors/vscode`, `src/agent/custom.rs`, `src/app.rs` | UX-5028, UX-5029, FR-5030 | `node --test editors/vscode/test/cursor-sidebar.test.js` and `cargo test --locked --bin dmuxai tc_5030_runner_error_fails_immediately` |
 | 10 | Plan Edit dependency reconcile, grill runner fail-fast, interview Cancel graph phase | `src/graph/plan_doc.rs`, `src/app.rs` | FR-5031, FR-5032, FR-5033 | `cargo test --locked --bin dmuxai tc_5031 tc_5032 tc_5033` |
 | 11 | WSL UTF-16LE decode, distro auto-detect and dropdown, sidebar install button, Windows-drive `/mnt` mapping | `editors/vscode`, `tests/editor_cursor.rs` | NFR-5070, FR-5071, UX-5072, UX-5073, UX-5074, FR-5075, FR-5076, FR-5008 | `node --test editors/vscode/test/*.test.js` |
+| 12 | Distinct User/Agent/System chat styling and sticky-bottom scroll that survives idle polls | `editors/vscode`, `tests/editor_cursor.rs` | UX-5110, UX-5111, UX-5112, UX-5113, UX-5114, NFR-5115 | `node --test editors/vscode/test/*.test.js` |
 
 ## 8. Review and test exit criteria
 

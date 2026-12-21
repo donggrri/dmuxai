@@ -281,12 +281,16 @@ class ChatViewProvider {
     const styleUri = webview.asWebviewUri(vscode.Uri.joinPath(this.context.extensionUri, 'media', 'sidebar.css'));
     const scriptUri = webview.asWebviewUri(vscode.Uri.joinPath(this.context.extensionUri, 'media', 'sidebar.js'));
     const fileLinksUri = webview.asWebviewUri(vscode.Uri.joinPath(this.context.extensionUri, 'lib', 'fileLinks.js'));
+    const chatMessagesUri = webview.asWebviewUri(vscode.Uri.joinPath(this.context.extensionUri, 'lib', 'chatMessages.js'));
+    const chatScrollUri = webview.asWebviewUri(vscode.Uri.joinPath(this.context.extensionUri, 'lib', 'chatScroll.js'));
     const raw = fs.readFileSync(path.join(this.context.extensionPath, 'media', 'sidebar.html'), 'utf8');
     return renderSidebarHtml(raw, {
       cspSource: webview.cspSource,
       styleUri: styleUri.toString(),
       scriptUri: scriptUri.toString(),
       fileLinksUri: fileLinksUri.toString(),
+      chatMessagesUri: chatMessagesUri.toString(),
+      chatScrollUri: chatScrollUri.toString(),
     });
   }
 

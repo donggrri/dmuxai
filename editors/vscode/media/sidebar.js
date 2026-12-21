@@ -13,6 +13,7 @@
     notice: document.getElementById('notice'),
     noticeText: document.getElementById('noticeText'),
     transcript: document.getElementById('transcript'),
+    jumpLatest: document.getElementById('jumpLatest'),
     plan: document.getElementById('plan'),
     planBody: document.getElementById('planBody'),
     planFeedback: document.getElementById('planFeedback'),
@@ -46,6 +47,10 @@
   };
   const collapsed = {};
   let railOpen = null;
+  const chatMessages = window.DmuxChatMessages;
+  const chatScroll = window.DmuxChatScroll;
+  const scrollController = chatScroll.createStickyScrollController();
+  let lastConversationId = null;
 
   function post(message) {
     vscode.postMessage(message);
@@ -284,6 +289,50 @@
     });
   }
 
+  function transcriptMetrics() {
+    return {
+      scrollTop: ui.transcript.scrollTop,
+      clientHeight: ui.transcript.clientHeight,
+      scrollHeight: ui.transcript.scrollHeight,
+    };
+  }
+
+  function syncJumpButton() {
+    setHidden(ui.jumpLatest, !scrollController.jumpVisible());
+    if (ui.jumpLatest) {
+      ui.jumpLatest.textContent = chatScroll.JUMP_LATEST_LABEL;
+    }
+  }
+
+  function renderTranscript(messages, conversationId) {
+    const conversationChanged = lastConversationId !== null && String(conversationId || '') !== String(lastConversationId || '');
+    scrollController.onConversationChange(conversationId);
+    lastConversationId = conversationId == null ? '' : String(conversationId);
+    const metrics = transcriptMetrics();
+    const plan = scrollController.planRender(messages, metrics, { conversationChanged: conversationChanged });
+    if (!plan.rebuild) {
+      syncJumpButton();
+      return;
+    }
+    const previous = ui.transcript.scrollTop;
+    chatMessages.renderTranscriptMessages(document, ui.transcript, messages, function (body, message) {
+      renderLinkedText(body, message.content, message.segments);
+    });
+    const result = scrollController.afterRender(messages, transcriptMetrics(), plan);
+    if (result.stickToBottom) {
+      ui.transcript.scrollTop = ui.transcript.scrollHeight;
+    } else {
+      ui.transcript.scrollTop = previous;
+    }
+    syncJumpButton();
+  }
+
+  function jumpToLatest() {
+    scrollController.onJumpToLatest();
+    ui.transcript.scrollTop = ui.transcript.scrollHeight;
+    syncJumpButton();
+  }
+
   function render(view) {
     ui.status.textContent = view.status || '';
     ui.currentWorktree.textContent = view.currentWorktree || '';
@@ -299,19 +348,7 @@
     setHidden(ui.graphBar, !graph.visible);
     ui.graphPhase.textContent = graph.phase || '';
     ui.graphSummary.textContent = graph.progress || graph.summary || '';
-    ui.transcript.innerHTML = '';
-    (view.transcript || []).forEach(function (message) {
-      const item = document.createElement('li');
-      const role = document.createElement('div');
-      role.className = 'role';
-      role.textContent = message.role + (message.agent ? ' · ' + message.agent : '');
-      const body = document.createElement('div');
-      body.className = 'message-body';
-      renderLinkedText(body, message.content, message.segments);
-      item.appendChild(role);
-      item.appendChild(body);
-      ui.transcript.appendChild(item);
-    });
+    renderTranscript(view.transcript || [], view.conversationId);
     const agents = view.agents || [];
     fillSelect(ui.agent, agents.map(function (agent) {
       return { id: agent.id, label: agent.label || agent.id };
@@ -339,7 +376,6 @@
     } else {
       ui.interviewBody.textContent = '';
     }
-    ui.transcript.scrollTop = ui.transcript.scrollHeight;
     applyRail();
   }
 
@@ -367,10 +403,22 @@
     applyRail();
   });
 
+  function resumeStickToBottom() {
+    scrollController.onUserSend();
+    ui.transcript.scrollTop = ui.transcript.scrollHeight;
+    syncJumpButton();
+  }
+
   function sendComposer() {
     if (!ui.interview.hidden) {
+      if (String(ui.input.value || '').trim()) {
+        resumeStickToBottom();
+      }
       post({ type: 'interviewAnswer', text: ui.input.value });
       return;
+    }
+    if (String(ui.input.value || '').trim()) {
+      resumeStickToBottom();
     }
     post({ type: 'send', text: ui.input.value });
   }
@@ -391,9 +439,11 @@
     post({ type: 'cancel' });
   });
   document.getElementById('newChat').addEventListener('click', function () {
+    resumeStickToBottom();
     post({ type: 'newConversation' });
   });
   document.getElementById('worktreesNew').addEventListener('click', function () {
+    resumeStickToBottom();
     post({ type: 'newConversation' });
     closeRailIfNarrow();
   });
@@ -416,10 +466,15 @@
     post({ type: 'specReviewDecision', decision: 'reject' });
   });
   document.getElementById('interviewYes').addEventListener('click', function () {
+    resumeStickToBottom();
     post({ type: 'interviewAnswer', text: 'yes', acceptRecommended: true });
   });
   document.getElementById('interviewSend').addEventListener('click', function () {
-    post({ type: 'interviewAnswer', text: ui.interviewAnswer.value || ui.input.value });
+    const answer = ui.interviewAnswer.value || ui.input.value;
+    if (String(answer || '').trim()) {
+      resumeStickToBottom();
+    }
+    post({ type: 'interviewAnswer', text: answer });
   });
   document.getElementById('interviewConfirm').addEventListener('click', function () {
     post({ type: 'interviewConfirm' });
@@ -436,6 +491,13 @@
   document.getElementById('dismissError').addEventListener('click', function () {
     setBanner('');
     post({ type: 'dismissError' });
+  });
+  ui.transcript.addEventListener('scroll', function () {
+    scrollController.onUserScroll(transcriptMetrics());
+    syncJumpButton();
+  });
+  ui.jumpLatest.addEventListener('click', function () {
+    jumpToLatest();
   });
   ui.installWslBinary.addEventListener('click', function () {
     if (ui.installWslBinary.disabled) {
