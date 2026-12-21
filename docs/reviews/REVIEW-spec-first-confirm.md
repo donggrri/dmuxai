@@ -10,7 +10,9 @@ Date: 2026-12-21
 | --- | --- | --- |
 | FR-5110 | Met | `is_chat_intent_prompt` accepts the dogfooding sentence and other chat fixtures; write prompts stay false. TC-5110 |
 | FR-5111 | Met | 4+ word casual chat is exempt on every triage source; headless `--agent` stays one plain turn; no `SPEC-*.md`. TC-5111 |
-| FR-5112 | Met | Interactive write request asks `이 요청으로 SPEC을 작성하고 기능 구현을 진행할까요?` and starts no graph. TC-5112 |
+| FR-5112 | Met | Interactive write request, including `/plan`, asks `이 요청으로 SPEC을 작성하고 기능 구현을 진행할까요?` and starts no graph. TC-5112, TC-5118 |
+| FR-5117 | Met | A slash command clears a pending SPEC confirmation so a later `yes` does not resume the stale request. TC-5117 |
+| FR-5118 | Met | Interactive `/plan` asks before planning; headless `/plan` does not ask. TC-5118 |
 | FR-5113 | Met | Positive replies start `spec-1 → step-1 → test-1`. `아니` / `좀만 나중에` / `cancel` write no SPEC. `그냥 설명만 해줘` runs a plain turn. TC-5113, TC-5114 |
 | FR-5114 | Met | `/spec implement x` and headless write runs skip the question and keep the three-step graph. Empty `/spec` prints usage. TC-5115 |
 | UX-5115 | Met | Confirmation and outcome system lines are asserted in TC-5112..TC-5114 |
@@ -41,7 +43,7 @@ cargo test --locked --lib
   1179 passed; 0 failed; 1 ignored
 
 cargo test --locked --bin dmuxai tc_511 -- --test-threads=1
-  6 passed (tc_5111..tc_5116)
+  8 passed (tc_5111..tc_5118)
 
 cargo test --locked --bin dmuxai
   838 passed; 8 failed; 6 ignored
