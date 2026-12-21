@@ -369,14 +369,15 @@ const SPEC_CONFIRM_QUESTION: &str = "이 요청으로 SPEC을 작성하고 기�
 const SPEC_CONFIRM_PROCEED: &str = "SPEC 작성을 진행합니다.";
 const SPEC_CONFIRM_CANCEL: &str = "SPEC 작성을 취소했습니다.";
 const SPEC_CONFIRM_EXPLAIN: &str = "설명만 진행합니다.";
-const SPEC_CONFIRM_AGAIN: &str =
-    "SPEC 작성 여부를 다시 알려 주세요. 진행: 응 / yes. 취소: 아니 / no. 설명만: 그냥 설명만 해줘.";
+const SPEC_CONFIRM_WITHOUT_SPEC: &str = "SPEC 없이 진행합니다.";
+const SPEC_CONFIRM_AGAIN: &str = "SPEC 작성 여부를 다시 알려 주세요. 진행: 응 / yes. 취소: 아니 / no. 설명만: 그냥 설명만 해줘. SPEC 없이: SPEC 없이 바로 구현해줘.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SpecConfirmReply {
     Yes,
     No,
     ExplainOnly,
+    WithoutSpec,
     Unclear,
 }
 
@@ -391,6 +392,7 @@ enum SpecConfirmResume {
 struct PendingSpecConfirm {
     prompt: String,
     resume: SpecConfirmResume,
+    conversation_id: StoredConversationId,
 }
 
 fn classify_spec_confirm_reply(text: &str) -> SpecConfirmReply {
@@ -400,6 +402,14 @@ fn classify_spec_confirm_reply(text: &str) -> SpecConfirmReply {
     }
     let lower = trimmed.to_ascii_lowercase();
     let compact = lower.trim_end_matches(['.', '!', '?']);
+    if compact.contains("spec 없이")
+        || compact.contains("스펙 없이")
+        || compact.contains("without spec")
+        || compact.contains("no spec")
+        || compact.contains("바로 구현")
+    {
+        return SpecConfirmReply::WithoutSpec;
+    }
     if compact.contains("설명만")
         || compact.contains("explain only")
         || compact == "그냥 설명만 해줘"
@@ -1159,6 +1169,8 @@ struct PendingTriage {
     prompt: String,
     run_id: String,
     judge_calls: u32,
+    /// FR-5113: ExplainOnly / without-SPEC survives until judge completion.
+    skip_spec_first: bool,
 }
 
 impl InternalTurn for PendingTriage {
@@ -2301,8 +2313,8 @@ pub struct App {
     pending_spec_confirm: Option<PendingSpecConfirm>,
     /// `/spec` or a positive confirmation: skip the question for this submit.
     spec_first_opt_in: bool,
-    /// Explain-only reply: run the held prompt as a normal conversation turn.
-    spec_first_force_plain: bool,
+    /// Explain-only / without-SPEC prompt whose skip must survive the async judge.
+    spec_first_skip_prompt: Option<String>,
     /// Turn ids that already emitted a notice on failure to save durable activity (FR-1920).
     activity_save_failed_turns: HashSet<String>,
     /// Total busy-retry budget for the conversation saves of one turn
@@ -3734,7 +3746,7 @@ impl App {
             spec_first_confirm_enabled: false,
             pending_spec_confirm: None,
             spec_first_opt_in: false,
-            spec_first_force_plain: false,
+            spec_first_skip_prompt: None,
             activity_save_failed_turns: HashSet::new(),
             conversation_save_budget: dmuxai::conversation::SAVE_RETRY_BUDGET,
             conversation_save_waited: HashMap::new(),
@@ -9270,6 +9282,10 @@ impl App {
     }
 
     fn cancel_selected(&mut self) {
+        if self.pending_spec_confirm.is_some() {
+            self.clear_pending_spec_confirm(Some(SPEC_CONFIRM_CANCEL));
+            return;
+        }
         let agent = self.adapters[self.selected].agent();
         // FR-979: a judge/plan/replan turn waiting for the adapter is cancelled
         // like a running one (the adapter itself has nothing to cancel).
@@ -9495,6 +9511,8 @@ impl App {
         if leaving.as_str() != self.conversation_id.as_str() {
             self.grill = None;
             self.grill_done_confirm = false;
+            self.pending_spec_confirm = None;
+            self.spec_first_skip_prompt = None;
         }
         self.conversation_title = snapshot.title;
         self.session_conversations = None;
@@ -10027,6 +10045,7 @@ impl App {
                 );
                 self.activities
                     .insert(agent, AgentActivity::queued(ActivityKind::Summary, now));
+                let skip_spec_first = self.spec_first_skip_matches(&prompt);
                 self.pending_triage = Some(PendingTriage {
                     defer_origin: None,
                     agent,
@@ -10039,6 +10058,7 @@ impl App {
                     prompt,
                     run_id,
                     judge_calls: 1,
+                    skip_spec_first,
                 });
             }
             Err(error) => {
@@ -10103,39 +10123,56 @@ impl App {
                 self.record_pending_triage_io(&pending, verdict_result.is_ok());
                 match verdict_result {
                     Ok(verdict) => match verdict.route {
-                        Route::Simple => self.start_one_node_run(
-                            pending.prompt,
-                            pending.agent,
-                            Route::Simple,
-                            verdict.reason,
-                            TriageSource::Judge,
-                            None,
-                            None,
-                            pending.run_id,
-                            pending.judge_calls,
-                            elapsed_ms,
-                        ),
-                        Route::Complex => self.begin_planning(
-                            pending.prompt,
-                            pending.agent,
-                            Route::Complex,
-                            verdict.reason,
-                            TriageSource::Judge,
-                            None,
-                            pending.run_id,
-                            pending.judge_calls,
-                            elapsed_ms,
-                            None,
-                        ),
+                        Route::Simple => {
+                            if pending.skip_spec_first {
+                                self.arm_spec_first_skip(pending.prompt.clone());
+                            }
+                            self.start_one_node_run(
+                                pending.prompt,
+                                pending.agent,
+                                Route::Simple,
+                                verdict.reason,
+                                TriageSource::Judge,
+                                None,
+                                None,
+                                pending.run_id,
+                                pending.judge_calls,
+                                elapsed_ms,
+                            );
+                            self.spec_first_skip_prompt = None;
+                        }
+                        Route::Complex => {
+                            if pending.skip_spec_first {
+                                self.arm_spec_first_skip(pending.prompt.clone());
+                            }
+                            self.begin_planning(
+                                pending.prompt,
+                                pending.agent,
+                                Route::Complex,
+                                verdict.reason,
+                                TriageSource::Judge,
+                                None,
+                                pending.run_id,
+                                pending.judge_calls,
+                                elapsed_ms,
+                                None,
+                            );
+                        }
                     },
-                    Err(_) => self.triage_fallback(
-                        pending.prompt,
-                        pending.agent,
-                        FallbackCause::InvalidVerdict,
-                        pending.run_id,
-                        pending.judge_calls,
-                        elapsed_ms,
-                    ),
+                    Err(_) => {
+                        if pending.skip_spec_first {
+                            self.arm_spec_first_skip(pending.prompt.clone());
+                        }
+                        self.triage_fallback(
+                            pending.prompt,
+                            pending.agent,
+                            FallbackCause::InvalidVerdict,
+                            pending.run_id,
+                            pending.judge_calls,
+                            elapsed_ms,
+                        );
+                        self.spec_first_skip_prompt = None;
+                    }
                 }
                 true
             }
@@ -10155,6 +10192,9 @@ impl App {
                 self.end_run_state(pending.agent, false, false);
                 let elapsed_ms = pending.started.elapsed().as_millis() as u64;
                 self.record_pending_triage_io(&pending, false);
+                if pending.skip_spec_first {
+                    self.arm_spec_first_skip(pending.prompt.clone());
+                }
                 self.triage_fallback(
                     pending.prompt,
                     pending.agent,
@@ -10163,6 +10203,7 @@ impl App {
                     pending.judge_calls,
                     elapsed_ms,
                 );
+                self.spec_first_skip_prompt = None;
                 true
             }
             AgentEvent::ModelsListed { .. }
@@ -11500,6 +11541,7 @@ impl App {
             Ok(run) => run,
             Err(error) => {
                 self.debug_spec_first_exempt = None;
+                self.spec_first_skip_prompt = None;
                 self.input = self
                     .direct_display_text
                     .take()
@@ -11510,6 +11552,9 @@ impl App {
             }
         };
         self.debug_spec_first_exempt = None;
+        if self.spec_first_skip_matches(&prompt) {
+            self.spec_first_skip_prompt = None;
+        }
         self.bind_debug_display_node(&run);
         let run_id = run.plan.id.clone();
         self.apply_stored_planner_io(&run_id, &mut run);
@@ -11598,7 +11643,7 @@ impl App {
         if self.in_fanout_run && !self.fanout_write_mode {
             return true;
         }
-        if self.spec_first_force_plain {
+        if self.spec_first_skip_matches(prompt) {
             return true;
         }
         if is_read_intent_prompt(prompt) || is_chat_intent_prompt(prompt) {
@@ -11625,7 +11670,10 @@ impl App {
     }
 
     fn maybe_hold_spec_confirm(&mut self, prompt: &str, resume: SpecConfirmResume) -> bool {
-        if self.spec_first_opt_in || self.spec_first_force_plain || !self.spec_confirm_session() {
+        if self.spec_first_opt_in
+            || self.spec_first_skip_matches(prompt)
+            || !self.spec_confirm_session()
+        {
             return false;
         }
         if self.spec_first_mode() == SpecFirstMode::Off {
@@ -11648,15 +11696,36 @@ impl App {
         self.pending_spec_confirm = Some(PendingSpecConfirm {
             prompt: prompt.to_owned(),
             resume,
+            conversation_id: self.conversation_id.clone(),
         });
         self.push_system(SPEC_CONFIRM_QUESTION);
         true
+    }
+
+    fn spec_first_skip_matches(&self, prompt: &str) -> bool {
+        self.spec_first_skip_prompt.as_deref() == Some(prompt)
+    }
+
+    fn clear_pending_spec_confirm(&mut self, notice: Option<&str>) {
+        if self.pending_spec_confirm.take().is_some()
+            && let Some(notice) = notice
+        {
+            self.push_system(notice);
+        }
+    }
+
+    fn arm_spec_first_skip(&mut self, prompt: String) {
+        self.spec_first_skip_prompt = Some(prompt);
     }
 
     fn answer_spec_confirm(&mut self, reply: String) {
         let Some(pending) = self.pending_spec_confirm.clone() else {
             return;
         };
+        if pending.conversation_id.as_str() != self.conversation_id.as_str() {
+            self.clear_pending_spec_confirm(Some(SPEC_CONFIRM_CANCEL));
+            return;
+        }
         match classify_spec_confirm_reply(&reply) {
             SpecConfirmReply::Yes => {
                 self.pending_spec_confirm = None;
@@ -11684,10 +11753,16 @@ impl App {
             SpecConfirmReply::ExplainOnly => {
                 self.pending_spec_confirm = None;
                 self.push_system(SPEC_CONFIRM_EXPLAIN);
-                self.spec_first_force_plain = true;
+                self.arm_spec_first_skip(pending.prompt.clone());
                 self.input = pending.prompt;
                 self.submit_prompt();
-                self.spec_first_force_plain = false;
+            }
+            SpecConfirmReply::WithoutSpec => {
+                self.pending_spec_confirm = None;
+                self.push_system(SPEC_CONFIRM_WITHOUT_SPEC);
+                self.arm_spec_first_skip(pending.prompt.clone());
+                self.input = pending.prompt;
+                self.submit_prompt();
             }
             SpecConfirmReply::Unclear => {
                 self.push_system(SPEC_CONFIRM_AGAIN);
@@ -11728,7 +11803,9 @@ impl App {
         if self.spec_first_mode() == SpecFirstMode::Off {
             return inserted;
         }
-        if is_chat_intent_prompt(&plan.user_prompt) || self.spec_first_force_plain {
+        if is_chat_intent_prompt(&plan.user_prompt)
+            || self.spec_first_skip_matches(&plan.user_prompt)
+        {
             return inserted;
         }
         inserted.extend(apply_spec_first(plan, &self.settings.workflow));
@@ -12758,6 +12835,9 @@ impl App {
     ) {
         graph_plan.id = pending.run_id.clone();
         let inserted = self.apply_spec_first_invariants(&mut graph_plan);
+        if self.spec_first_skip_matches(&graph_plan.user_prompt) {
+            self.spec_first_skip_prompt = None;
+        }
         let (revision_steps, added) = if inserted.is_empty() {
             (Self::revision_steps_from_doc(doc), Vec::new())
         } else {
@@ -29685,6 +29765,7 @@ out3
             prompt: "hello".to_owned(),
             run_id: "run-judge".to_owned(),
             judge_calls: 1,
+            skip_spec_first: false,
         });
         let frame = spinner_frame(Duration::ZERO, app.reduced_motion());
         let rendered = render_text_at(&mut app, 100, 30);
@@ -51902,6 +51983,187 @@ out3
             !headless.sent.lock().unwrap().is_empty(),
             "headless /plan stays unchanged"
         );
+    }
+
+    fn complete_simple_judge(h: &mut PlanGateHarness) {
+        let judge = h
+            .sent
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(_, request)| request.turn_id.as_str().starts_with("judge-"))
+            .map(|(_, request)| request.clone())
+            .expect("judge turn");
+        assert!(h.app.apply_agent_output(triage_output(
+            Agent::Codex,
+            &judge,
+            AgentEvent::TextDelta("{\"route\":\"simple\",\"reason\":\"one edit\"}".to_owned()),
+        )));
+        assert!(h.app.apply_agent_output(triage_output(
+            Agent::Codex,
+            &judge,
+            AgentEvent::Completed,
+        )));
+    }
+
+    // TC-5119 / FR-5113: ExplainOnly survives async judge completion.
+    #[test]
+    fn tc_5119_explain_only_survives_async_judge() {
+        let mut h = plan_gate_test_app();
+        enable_interactive_spec_confirm(&mut h.app);
+        h.app.skip_judge_for_tests = false;
+        h.app.input = "add a helper function named foo".to_owned();
+        h.app.submit_prompt();
+        assert!(h.app.pending_spec_confirm.is_some());
+        h.app.input = "그냥 설명만 해줘".to_owned();
+        h.app.submit_prompt();
+        assert!(h.app.pending_spec_confirm.is_none());
+        assert!(
+            h.sent
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, request)| request.turn_id.as_str().starts_with("judge-")),
+            "real judge path must run"
+        );
+        complete_simple_judge(&mut h);
+        let nodes = &h
+            .app
+            .graph_session
+            .as_ref()
+            .expect("plain turn after judge")
+            .run()
+            .plan
+            .nodes;
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].role, NodeRole::Implement);
+        assert!(
+            nodes
+                .iter()
+                .all(|node| { !matches!(node.role, NodeRole::Spec | NodeRole::Test) })
+        );
+        assert!(spec_md_names(&h.app.workspace_root).is_empty());
+    }
+
+    // TC-5120 / FR-5120: New and conversation switch drop a pending confirmation.
+    #[test]
+    fn tc_5120_conversation_change_clears_pending_spec_confirm() {
+        let mut h = plan_gate_test_app();
+        enable_interactive_spec_confirm(&mut h.app);
+        h.app.input = "implement the login form".to_owned();
+        h.app.submit_prompt();
+        assert!(h.app.pending_spec_confirm.is_some());
+        let first = h.app.conversation_id.clone();
+        h.app.create_conversation(Some("other".to_owned()));
+        assert!(h.app.pending_spec_confirm.is_none());
+        h.app.input = "yes".to_owned();
+        h.app.submit_prompt();
+        assert!(
+            !h.sent
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, request)| request.prompt.contains("implement the login form"))
+        );
+
+        h.app.select_conversation(first);
+        h.app.input = "implement the login form".to_owned();
+        h.app.submit_prompt();
+        assert!(h.app.pending_spec_confirm.is_some());
+        h.app.create_conversation(Some("third".to_owned()));
+        let third = h.app.conversation_id.clone();
+        h.app.select_conversation(third);
+        // Switching away and back still must not revive a dropped confirm.
+        assert!(h.app.pending_spec_confirm.is_none());
+
+        let mut switched = plan_gate_test_app();
+        enable_interactive_spec_confirm(&mut switched.app);
+        switched.app.input = "implement the login form".to_owned();
+        switched.app.submit_prompt();
+        let original = switched.app.conversation_id.clone();
+        switched
+            .app
+            .create_conversation(Some("switch-target".to_owned()));
+        switched.app.select_conversation(original);
+        assert!(switched.app.pending_spec_confirm.is_none());
+        switched.app.input = "yes".to_owned();
+        switched.app.submit_prompt();
+        assert!(
+            !switched
+                .sent
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, request)| request.prompt.contains("implement the login form"))
+        );
+    }
+
+    // TC-5121 / FR-5121: Cancel clears a pending SPEC confirmation.
+    #[test]
+    fn tc_5121_cancel_clears_pending_spec_confirm() {
+        let mut h = plan_gate_test_app();
+        enable_interactive_spec_confirm(&mut h.app);
+        h.app.input = "implement the login form".to_owned();
+        h.app.submit_prompt();
+        assert!(h.app.pending_spec_confirm.is_some());
+        h.app.cancel_selected();
+        assert!(h.app.pending_spec_confirm.is_none());
+        assert!(last_system(&h.app).contains(SPEC_CONFIRM_CANCEL));
+        h.app.input = "방금 답변 고마워 도움이 많이 됐어".to_owned();
+        h.app.submit_prompt();
+        assert!(h.app.pending_spec_confirm.is_none());
+        assert!(
+            !h.sent
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, request)| request.prompt.contains("implement the login form"))
+        );
+    }
+
+    // TC-5122 / FR-5110, FR-5113: casual declaratives skip confirm; without-SPEC implements plainly.
+    #[test]
+    fn tc_5122_casual_declaratives_and_without_spec_reply() {
+        for prompt in [
+            "방금 답변 고마워 도움이 많이 됐어",
+            "수고했어 오늘은 여기까지 하자",
+            "음 그렇구나 이해했어 다음에 또 보자",
+            "the weather is nice today and I feel relaxed",
+        ] {
+            let mut h = plan_gate_test_app();
+            enable_interactive_spec_confirm(&mut h.app);
+            h.app.input = prompt.to_owned();
+            h.app.submit_prompt();
+            assert!(
+                h.app.pending_spec_confirm.is_none(),
+                "{prompt} must not ask for SPEC confirmation"
+            );
+            assert!(spec_md_names(&h.app.workspace_root).is_empty(), "{prompt}");
+        }
+
+        let mut h = plan_gate_test_app();
+        enable_interactive_spec_confirm(&mut h.app);
+        h.app.skip_judge_for_tests = false;
+        h.app.input = "add a helper function named foo".to_owned();
+        h.app.submit_prompt();
+        h.app.input = "아니, SPEC 없이 바로 구현해줘".to_owned();
+        h.app.submit_prompt();
+        assert!(h.app.pending_spec_confirm.is_none());
+        complete_simple_judge(&mut h);
+        let nodes = &h
+            .app
+            .graph_session
+            .as_ref()
+            .expect("plain implement")
+            .run()
+            .plan
+            .nodes;
+        assert!(
+            nodes
+                .iter()
+                .all(|node| { !matches!(node.role, NodeRole::Spec | NodeRole::Test) })
+        );
+        assert!(spec_md_names(&h.app.workspace_root).is_empty());
     }
 
     #[test]

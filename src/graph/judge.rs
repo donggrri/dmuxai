@@ -108,7 +108,59 @@ pub fn is_chat_intent_prompt(text: &str) -> bool {
     if is_question_prompt(trimmed) {
         return true;
     }
-    chat_intent_markers(trimmed)
+    if chat_intent_markers(trimmed) {
+        return true;
+    }
+    // FR-5110: a 4+ word prompt with no write verb and no work-intent signal
+    // is casual chat (thanks, farewell, small talk). `hi` stays false here.
+    !is_trivial_prompt(trimmed) && !has_work_intent_signal(trimmed)
+}
+
+fn has_work_intent_signal(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    const ENGLISH: &[&str] = &[
+        "code",
+        "feature",
+        "bug",
+        "file",
+        "implement",
+        "function",
+        "module",
+        "test",
+        "spec",
+        "patch",
+        "login",
+        "parser",
+        "verify",
+        "release",
+        "repo",
+        "commit",
+        "refactor",
+        "api",
+    ];
+    if ENGLISH.iter().any(|needle| {
+        lower
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|word| word == *needle)
+    }) {
+        return true;
+    }
+    const KOREAN: &[&str] = &[
+        "코드",
+        "기능",
+        "버그",
+        "파일",
+        "구현",
+        "수정",
+        "함수",
+        "테스트",
+        "스펙",
+        "패치",
+        "로그인",
+        "저장소",
+        "리팩",
+    ];
+    KOREAN.iter().any(|needle| text.contains(needle))
 }
 
 fn chat_intent_markers(trimmed: &str) -> bool {
@@ -843,6 +895,10 @@ DATA-nonce1>>>>
             "다른 에이전트 대화가 잘 공유되는지 궁금해",
             "why is it broken?",
             "이거 뭐야?",
+            "방금 답변 고마워 도움이 많이 됐어",
+            "수고했어 오늘은 여기까지 하자",
+            "음 그렇구나 이해했어 다음에 또 보자",
+            "the weather is nice today and I feel relaxed",
         ] {
             assert!(is_chat_intent_prompt(prompt), "{prompt}");
         }
