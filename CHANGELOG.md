@@ -6,6 +6,10 @@ All notable changes to dmuxai are listed here. Versions follow
 
 ## Unreleased
 
+### Added
+
+- Cursor sidebar assistant messages render sanitized Markdown (issue #507, SPEC-cursor-sidebar-mcp FR-5080..UX-5084): headings, emphasis, lists, quotes, rules, links, tables, and fenced code with Copy. Raw HTML is escaped, only `http:` / `https:` / `mailto:` links stay clickable, and workspace file paths remain openable outside fenced blocks and hrefs.
+
 ## [0.5.3] - 2026-12-21
 
 ### Docs

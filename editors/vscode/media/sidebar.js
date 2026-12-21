@@ -220,7 +220,46 @@
     return [{ type: 'text', text: text || '' }];
   }
 
+  function copyCode(text) {
+    const value = String(text || '');
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      navigator.clipboard.writeText(value).catch(function () {
+        post({ type: 'copyText', text: value });
+      });
+      return;
+    }
+    post({ type: 'copyText', text: value });
+  }
+
+  function openFileLink(part) {
+    const message = { type: 'openFile', path: part.path };
+    if (part.line) {
+      message.line = part.line;
+    }
+    if (part.column) {
+      message.column = part.column;
+    }
+    post(message);
+  }
+
+  function renderMarkdownBody(container, text) {
+    container.textContent = '';
+    container.classList.add('md-body');
+    container.classList.remove('plain');
+    if (window.DmuxMarkdown && typeof window.DmuxMarkdown.mountMarkdown === 'function') {
+      window.DmuxMarkdown.mountMarkdown(container, text || '', {
+        fileLinks: window.DmuxFileLinks,
+        onOpenFile: openFileLink,
+        onCopy: copyCode,
+      });
+      return;
+    }
+    renderLinkedText(container, text, null);
+  }
+
   function renderLinkedText(container, text, segments) {
+    container.classList.add('plain');
+    container.classList.remove('md-body');
     container.textContent = '';
     fileLinkSegments(text, segments).forEach(function (part) {
       if (part && part.type === 'link' && part.path) {
@@ -229,14 +268,7 @@
         button.className = 'file-link';
         button.textContent = part.raw || part.path;
         button.addEventListener('click', function () {
-          const message = { type: 'openFile', path: part.path };
-          if (part.line) {
-            message.line = part.line;
-          }
-          if (part.column) {
-            message.column = part.column;
-          }
-          post(message);
+          openFileLink(part);
         });
         container.appendChild(button);
         return;
@@ -267,7 +299,11 @@
       role.textContent = message.role + (message.agent ? ' · ' + message.agent : '');
       const body = document.createElement('div');
       body.className = 'message-body';
-      renderLinkedText(body, message.content, message.segments);
+      if (window.DmuxMarkdown && window.DmuxMarkdown.assistantRole(message.role)) {
+        renderMarkdownBody(body, message.content);
+      } else {
+        renderLinkedText(body, message.content, message.segments);
+      }
       item.appendChild(role);
       item.appendChild(body);
       ui.transcript.appendChild(item);

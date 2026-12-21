@@ -12,15 +12,10 @@ fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
-fn run_node_case(pattern: &str) {
+fn run_node_file_case(file: &str, pattern: &str) {
     let output = Command::new("node")
         .current_dir(repo_root())
-        .args([
-            "--test",
-            "--test-name-pattern",
-            pattern,
-            "editors/vscode/test/cursor-sidebar.test.js",
-        ])
+        .args(["--test", "--test-name-pattern", pattern, file])
         .output()
         .expect("node must be available to run the editor extension tests");
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -29,6 +24,10 @@ fn run_node_case(pattern: &str) {
         output.status.success(),
         "node test {pattern} failed\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
+}
+
+fn run_node_case(pattern: &str) {
+    run_node_file_case("editors/vscode/test/cursor-sidebar.test.js", pattern);
 }
 
 // TC-5000 / FR-5000
@@ -306,4 +305,40 @@ fn tc_5029_sidebar_interview_gate() {
 #[test]
 fn tc_5030_sidebar_runner_error_banner() {
     run_node_case("tc_5030_sidebar_runner_error_banner");
+}
+
+// TC-5080 / FR-5080: assistant sidebar messages render Markdown elements.
+#[test]
+fn tc_5080_sidebar_markdown_elements() {
+    run_node_file_case(
+        "editors/vscode/test/markdown.test.js",
+        "tc_5080_sidebar_markdown_elements",
+    );
+}
+
+// TC-5081 / NFR-5083: assistant Markdown escapes HTML and blocks dangerous URLs.
+#[test]
+fn tc_5081_sidebar_markdown_xss() {
+    run_node_file_case(
+        "editors/vscode/test/markdown.test.js",
+        "tc_5081_sidebar_markdown_xss",
+    );
+}
+
+// TC-5082 / UX-5082: Markdown keeps workspace file links and streaming updates.
+#[test]
+fn tc_5082_sidebar_markdown_file_links_and_stream() {
+    run_node_file_case(
+        "editors/vscode/test/markdown.test.js",
+        "tc_5082_sidebar_markdown_file_links_and_stream",
+    );
+}
+
+// TC-5083 / UX-5081 / UX-5084: Copy, theme CSS, and CSP stay intact.
+#[test]
+fn tc_5083_sidebar_markdown_copy_style_csp() {
+    run_node_file_case(
+        "editors/vscode/test/markdown.test.js",
+        "tc_5083_sidebar_markdown_copy_style_csp",
+    );
 }

@@ -5,7 +5,7 @@ Owner: dmuxai
 Created: 2026-12-20
 Baseline: `a7f94be`
 Related: SPEC-agent-api, SPEC-dashboard-parity, SPEC-web-default-mode, SPEC-web-local-access, VISION MCP hold
-IDs: FR/UX/INT/NFR/BR/TC-5000..5039
+IDs: FR/UX/INT/NFR/BR/TC-5000..5039, FR/UX/NFR/TC-5080..5089
 
 ## 1. Decision summary
 
@@ -39,6 +39,8 @@ only through the existing stdio MCP server. No new MCP tools are added.
   UI and session.
 - Render file paths in chat messages and Plan/approval text as clickable links
   that open the file in the IDE editor, limited to the active worktree.
+- Render assistant chat messages, including streaming and completed output, as
+  sanitized Markdown in the sidebar while keeping workspace file links.
 - Show sidebar controls for `awaiting_spec_review` and `awaiting_interview`,
   and count those states as awaiting human attention.
 - Fail a runner turn immediately on a JSON error event, a fatal stderr line,
@@ -62,6 +64,10 @@ only through the existing stdio MCP server. No new MCP tools are added.
 - Letting Cursor chat, MCP, or an agent approve a plan, spec review, board
   item, or memory proposal.
 - Publishing to a marketplace in this change.
+- Adding a third-party Markdown or sanitizer runtime dependency to the
+  extension.
+- Rendering user, Plan, spec-review, or interview banner text as Markdown.
+  Those surfaces keep the existing file-link plain-text rendering.
 
 ### Assumptions and open questions
 
@@ -122,6 +128,11 @@ separate process.
 | FR-5031 | Must | A plan Edit produces a step in task B whose `depends_on` names a step in task A, while task B's `depends_on` omits A | Before the new revision is saved, A is added to task B's `depends_on` and the same validation Approve uses accepts the plan. Approve then succeeds | If the edited plan is still invalid after reconcile, including a cycle or a missing step/task reference, the previous revision stays current and a clear error is returned | TC-5031 |
 | FR-5032 | Must | A grill interview turn hits a runner JSON error, fatal stderr, or non-zero exit | The interview leaves `turn_running` immediately. The root-cause error appears in the transcript and `/api/state`, and the Cursor sidebar error banner can show it | The interview is not left in `next=turn_running` until an idle timeout | TC-5032 |
 | FR-5033 | Must | Interview Cancel succeeds | The interview leaves `/api/interviews`, the associated `graph.phase` becomes `cancelled`, and `run_active` is false | A cancelled interview does not stay `interviewing` | TC-5033 |
+| FR-5080 | Must | The sidebar transcript contains an assistant message (`role` `agent`) whose content is Markdown, including a still-streaming reply | The message body shows formatted headings, bold, italic, strikethrough, inline code, fenced code blocks, unordered and ordered lists, blockquotes, horizontal rules, safe links, and GFM tables. User messages stay plain text with file links | An unclosed fence or unmatched marker during streaming still renders without throwing. Empty assistant content stays empty | TC-5080, TC-5082 |
+| UX-5081 | Must | An assistant message contains a fenced code block | The block is visually distinct and has a Copy control. Activating Copy copies the raw fence body, without the fence markers, through the clipboard API or a host clipboard message | Copy does not execute code and does not require a live dashboard. A missing clipboard API falls back to the host message | TC-5083 |
+| UX-5082 | Must | An assistant Markdown message contains a workspace file path such as `plan.md`, `docs/plan.md`, `src/main.rs:42`, or a backtick-wrapped path outside a fenced block or link destination | The path remains a clickable file link that posts the existing `openFile` action. Later streaming snapshots re-render the same message with the updated Markdown | Paths inside fenced code blocks and Markdown `href` values are not turned into file links and are not rewritten. User-message file links stay unchanged | TC-5082 |
+| NFR-5083 | Must | Assistant Markdown contains raw HTML or a dangerous URL | Raw tags such as `<script>`, `<img onerror=...>`, and `<svg onload=...>` appear as escaped text. Links allow only `http:`, `https:`, and `mailto:`. `javascript:`, `data:`, `vbscript:`, and similar schemes are not clickable. The webview CSP stays `default-src 'none'` with no `unsafe-inline` scripts | Entity-encoded or mixed-case dangerous schemes are also blocked. The renderer does not interpret message HTML | TC-5081, TC-5083 |
+| UX-5084 | Must | Markdown is rendered in the sidebar | Headings, code, quotes, tables, links, and the Copy control use VS Code / Cursor theme variables (`--vscode-*`) and remain readable on the existing sidebar background | Narrow sidebars wrap or scroll long code and tables instead of overflowing the chat column | TC-5083 |
 
 ## 5. Acceptance scenarios and test design
 
@@ -161,6 +172,10 @@ separate process.
 | TC-5031 | FR-5031 | unit | Plan with task-2 step depending on a task-1 step, and an unrecoverable cyclic edit | Reconcile, validate, and approve | Task-2 gains task-1 and Approve validation succeeds; a cycle keeps the previous revision | `cargo test --locked --lib tc_5031_plan_edit_reconciles_task_depends_on` and `cargo test --locked --bin dmuxai tc_5031_plan_edit_approve_after_cross_task_dep` |
 | TC-5032 | FR-5032 | unit | Grill interview turn whose runner fails with `Free usage limit reached` | Finish the interview turn with that error | `turn_running` is false, transcript and state include the error, phase is `awaiting_interview` | `cargo test --locked --bin dmuxai tc_5032_grill_runner_error_fails_immediately` |
 | TC-5033 | FR-5033 | unit | Open grill interview cancelled from the dashboard store | Poll the cancel | `graph.phase` is `cancelled`, interview is closed, `run_active` is false | `cargo test --locked --bin dmuxai tc_5033_interview_cancel_clears_graph_phase` |
+| TC-5080 | FR-5080 | unit | Assistant Markdown fixtures covering headings, emphasis, inline code, fences, lists, quotes, `---`, links, and tables | Render Markdown to HTML | The output contains the matching semantic elements and escaped text, not the raw markers as the only representation | `node --test editors/vscode/test/markdown.test.js` `tc_5080_sidebar_markdown_elements` |
+| TC-5081 | NFR-5083 | unit | XSS fixtures: `<script>`, `<img onerror=...>`, `<svg onload=...>`, `[x](javascript:alert(1))`, `[x](data:text/html,...)` | Render Markdown to HTML | No executable tag or dangerous `href` survives; the payload text is escaped or the link is neutralized | `node --test editors/vscode/test/markdown.test.js` `tc_5081_sidebar_markdown_xss` |
+| TC-5082 | FR-5080, UX-5082 | unit | Assistant Markdown with prose paths, backtick paths, a fenced path, a link href path, and a later streaming snapshot | Render the shared sidebar view and Markdown HTML | Prose and inline-code paths stay file links; fenced and href paths stay literal; the updated stream replaces the previous body | `node --test editors/vscode/test/markdown.test.js` `tc_5082_sidebar_markdown_file_links_and_stream` |
+| TC-5083 | UX-5081, UX-5084, NFR-5083 | unit | Fenced code HTML, sidebar CSS, CSP markup, and copy wiring | Inspect Copy control, theme CSS, CSP, and clipboard fallback | Each fence has Copy; CSS uses `--vscode-*`; CSP has `default-src 'none'` and no `unsafe-inline` script; copy uses clipboard API or `copyText` | `node --test editors/vscode/test/markdown.test.js` `tc_5083_sidebar_markdown_copy_style_csp` |
 
 ## 6. Data, integration, and safety contracts
 
@@ -168,13 +183,15 @@ separate process.
 | --- | --- | --- | --- |
 | Persistence | No schema change | Remove the extension | TC-5012 |
 | Provider protocol | Unchanged | Unchanged | TC-5012 |
-| Security / permissions | Sidebar human clicks may `plan_decision`. MCP and Cursor chat cannot approve. Tokens stay in the extension host. File links open only inside the active worktree | Do not weaken dashboard auth. Block path traversal and symlink escape | TC-5005, TC-5010, TC-5011, TC-5027 |
+| Security / permissions | Sidebar human clicks may `plan_decision`. MCP and Cursor chat cannot approve. Tokens stay in the extension host. File links open only inside the active worktree. Assistant Markdown is sanitized: raw HTML is escaped and only `http:`, `https:`, and `mailto:` links are clickable | Do not weaken dashboard auth or the webview CSP. Block path traversal, symlink escape, and script injection from transcript text | TC-5005, TC-5010, TC-5011, TC-5027, TC-5081, TC-5083 |
 | Platform | Linux native; Windows only through WSL | Refuse native Windows | TC-5008 |
 
 ## 7. Implementation plan
 
 See [PLAN-cursor-sidebar-mcp.md](../plans/PLAN-cursor-sidebar-mcp.md) and
 [TASKS-cursor-sidebar-mcp.md](../tasks/TASKS-cursor-sidebar-mcp.md).
+Markdown follow-up: [PLAN-cursor-sidebar-markdown.md](../plans/PLAN-cursor-sidebar-markdown.md)
+and [TASKS-cursor-sidebar-markdown.md](../tasks/TASKS-cursor-sidebar-markdown.md).
 
 | Order | Change | Files / modules | Requirement IDs | Verification |
 | --- | --- | --- | --- | --- |
@@ -188,6 +205,7 @@ See [PLAN-cursor-sidebar-mcp.md](../plans/PLAN-cursor-sidebar-mcp.md) and
 | 8 | Clickable file paths in chat and Plan text that open in the IDE | `editors/vscode`, `tests/editor_cursor.rs` | UX-5026, UX-5027 | `node --test editors/vscode/test/cursor-sidebar.test.js` |
 | 9 | Sidebar spec-review and interview gates, plus immediate runner error failure | `editors/vscode`, `src/agent/custom.rs`, `src/app.rs` | UX-5028, UX-5029, FR-5030 | `node --test editors/vscode/test/cursor-sidebar.test.js` and `cargo test --locked --bin dmuxai tc_5030_runner_error_fails_immediately` |
 | 10 | Plan Edit dependency reconcile, grill runner fail-fast, interview Cancel graph phase | `src/graph/plan_doc.rs`, `src/app.rs` | FR-5031, FR-5032, FR-5033 | `cargo test --locked --bin dmuxai tc_5031 tc_5032 tc_5033` |
+| 11 | Render sanitized Markdown in assistant sidebar messages, keep file links, add Copy and theme styles | `editors/vscode`, `tests/editor_cursor.rs` | FR-5080, UX-5081, UX-5082, NFR-5083, UX-5084 | `node --test editors/vscode/test/*.test.js` |
 
 ## 8. Review and test exit criteria
 
