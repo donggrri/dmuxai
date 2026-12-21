@@ -19,13 +19,13 @@ Issue: #507
 
 | Command | Result |
 | --- | --- |
-| `node --test editors/vscode/test/*.test.js` | 47 passed, 0 failed |
+| `node --test editors/vscode/test/*.test.js` | 53 passed, 0 failed |
 | `python3 scripts/check-spec.py --all` | 151 specs, 151 pass |
-| `python3 scripts/check-tc-links.py` | 1753 defined, 0 orphan, 0 undefined-test, 0 stale |
+| `python3 scripts/check-tc-links.py` | 1759 defined, 0 orphan, 0 undefined-test, 0 stale |
 | `bash scripts/check-spec.sh docs/specs/SPEC-cursor-sidebar-mcp.md` | PASS |
 | `cargo fmt --check` | exit 0 (Rust 1.89.0) |
 | `cargo test --locked --test spec_index` | 20 passed, 0 failed |
-| `cargo test --locked --test editor_cursor` | 34 passed, 0 failed, 1 ignored (`tc_5013` Cursor GUI smoke) |
+| `cargo test --locked --test editor_cursor` | 40 passed, 0 failed, 1 ignored (`tc_5013` Cursor GUI smoke) |
 | `cargo clippy --locked --all-targets --all-features -- -D warnings` | Failed on pre-existing lints in `src/term/serial.rs`, `src/agent_api.rs`, `src/fanout_worktree.rs`, `src/graph/spec_review.rs`, and `src/plugins`. This change does not edit those files. |
 
 ## Residual risk

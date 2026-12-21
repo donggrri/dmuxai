@@ -4,7 +4,7 @@ const vscode = require('vscode');
 const { spawn } = require('child_process');
 const fs = require('fs');
 const path = require('path');
-const { resolveRuntime, runtimeCommand, toLinuxWorkspace, settingsModel } = require('./lib/runtime');
+const { resolveRuntime, runtimeCommand, toLinuxWorkspace, settingsModel, windowsDriveWslNotice } = require('./lib/runtime');
 const { attachSession } = require('./lib/attach');
 const { planGate, createModelLoadTracker } = require('./lib/session');
 const {
@@ -19,7 +19,14 @@ const { sharedViews } = require('./lib/sidebarSession');
 const { pickOpenRoot, resolveOpenFile } = require('./lib/fileLinks');
 const { cursorMcpServer, registerCursorMcp } = require('./lib/mcpConfig');
 const { renderSidebarHtml } = require('./lib/sidebarHtml');
-const { createBinaryResolver } = require('./lib/binaryInstall');
+const { createBinaryResolver, resolveBinaryWslAsync, shouldShowWslInstallButton } = require('./lib/binaryInstall');
+const {
+  decodeWslOutput,
+  resolveWslDistro,
+  persistWslDistroSelection,
+  wslOnboardingModel,
+  runWsl,
+} = require('./lib/wsl');
 
 function workspaceFolder() {
   const folders = vscode.workspace.workspaceFolders;
@@ -55,11 +62,42 @@ function resolveBinaryForConfig(runtime, distro) {
   return binaryResolverFor(runtime, distro).resolve();
 }
 
-function wslExec(distro, args) {
-  const { execFileSync } = require('child_process');
-  return execFileSync('wsl.exe', ['-d', distro || 'Ubuntu', '--'].concat(args), {
-    encoding: 'utf8',
+function workspaceRefs() {
+  const folders = vscode.workspace.workspaceFolders || [];
+  const refs = [];
+  folders.forEach(function (folder) {
+    if (folder && folder.uri) {
+      refs.push(String(folder.uri.toString()));
+      refs.push(String(folder.uri.fsPath || ''));
+    }
   });
+  return refs.filter(Boolean);
+}
+
+function configuredWslDistro() {
+  const inspected = config().inspect('wslDistro') || {};
+  const explicit = inspected.workspaceFolderValue || inspected.workspaceValue || inspected.globalValue;
+  if (explicit != null && String(explicit).trim()) {
+    return String(explicit).trim();
+  }
+  return String(config().get('wslDistro') || '').trim();
+}
+
+function resolveConfiguredWslDistro() {
+  return resolveWslDistro({
+    configured: configuredWslDistro(),
+    workspaceRefs: workspaceRefs(),
+  });
+}
+
+function wslExec(distro, args) {
+  const result = runWsl(['-d', distro || 'Ubuntu', '--'].concat(args));
+  if (result.status !== 0) {
+    const error = new Error(result.stderr || result.stdout || 'wsl.exe failed');
+    error.code = result.error && result.error.code;
+    throw error;
+  }
+  return result.stdout;
 }
 
 function readMaybeWsl(runtime, distro, linuxPath) {
@@ -90,12 +128,12 @@ function wslEnv(distro, name) {
   }
 }
 
-async function startDashboard(runtime, workspacePath, binary) {
+async function startDashboard(runtime, workspacePath, binary, distro) {
   const built = runtimeCommand({
     runtime: runtime.runtime,
     workspacePath,
     binary: binary || config().get('binary') || 'dmuxai',
-    distro: config().get('wslDistro') || 'Ubuntu',
+    distro: distro || 'Ubuntu',
     args: ['--web'],
   });
   if (!built.ok) {
@@ -106,10 +144,14 @@ async function startDashboard(runtime, workspacePath, binary) {
       cwd: built.spec.cwd,
       detached: true,
       stdio: ['ignore', 'pipe', 'pipe'],
+      env: Object.assign({}, process.env, built.spec.env || {}),
     });
-    let output = '';
-    child.stdout.on('data', function (chunk) { output += chunk.toString('utf8'); });
-    child.stderr.on('data', function (chunk) { output += chunk.toString('utf8'); });
+    const chunks = [];
+    child.stdout.on('data', function (chunk) { chunks.push(Buffer.from(chunk)); });
+    child.stderr.on('data', function (chunk) { chunks.push(Buffer.from(chunk)); });
+    function decodedOutput() {
+      return decodeWslOutput(Buffer.concat(chunks));
+    }
     child.on('error', function (error) {
       resolve({ ok: false, error: error.message });
     });
@@ -120,13 +162,13 @@ async function startDashboard(runtime, workspacePath, binary) {
         ? path.posix.join(toLinuxWorkspace(workspacePath), '.dmuxai', 'web.json')
         : path.join(workspacePath, '.dmuxai', 'web.json');
       try {
-        readMaybeWsl(runtime.runtime, config().get('wslDistro'), discovery);
+        readMaybeWsl(runtime.runtime, distro, discovery);
         clearInterval(timer);
         resolve({ ok: true });
       } catch (error) {
         if (Date.now() - started > 20000) {
           clearInterval(timer);
-          resolve({ ok: false, error: output || 'Timed out waiting for dmuxai --web.' });
+          resolve({ ok: false, error: decodedOutput() || 'Timed out waiting for dmuxai --web.' });
         }
       }
     }, 400);
@@ -150,6 +192,11 @@ class ChatViewProvider {
     this.status = 'Idle';
     this.modelLoads = createModelLoadTracker({ maxFailures: 1 });
     this.binaryResolvers = new Map();
+    this.wslDistro = '';
+    this.wslDistros = [];
+    this.wslOnboarding = { visible: false };
+    this.wslNotice = '';
+    this.installingWsl = false;
   }
 
   get error() {
@@ -262,6 +309,8 @@ class ChatViewProvider {
       interview: this.interview,
       status: this.status,
       error: this.errors.display(),
+      wslOnboarding: this.wslOnboarding,
+      notice: this.wslNotice,
     });
   }
 
@@ -313,16 +362,48 @@ class ChatViewProvider {
     this.status = 'Connecting';
     this.errors.dismiss();
     this.modelLoads.reset();
+    this.wslOnboarding = { visible: false };
+    this.wslNotice = runtime.runtime === 'wsl' ? windowsDriveWslNotice(folder) : '';
     this.render();
-    const distro = config().get('wslDistro') || 'Ubuntu';
+    let distro = '';
+    if (runtime.runtime === 'wsl') {
+      const resolved = resolveConfiguredWslDistro();
+      this.wslDistros = resolved.distros || [];
+      if (!resolved.ok) {
+        this.status = 'Error';
+        this.error = resolved.error;
+        this.wslDistro = '';
+        this.wslOnboarding = wslOnboardingModel({
+          runtime: 'wsl',
+          error: resolved.error,
+          distros: this.wslDistros,
+          noDistro: true,
+          message: resolved.error,
+        });
+        this.client = null;
+        this.render();
+        return;
+      }
+      distro = resolved.distro;
+      this.wslDistro = distro;
+    }
     const linuxWorkspace = toLinuxWorkspace(folder);
     let binary;
     try {
       binary = await this.resolveBinary(runtime, distro);
     } catch (error) {
+      const message = error && error.message ? error.message : String(error);
       this.status = 'Error';
-      this.error = error && error.message ? error.message : String(error);
+      this.error = message;
       this.client = null;
+      this.wslOnboarding = wslOnboardingModel({
+        runtime: runtime.runtime,
+        error: message,
+        distro: distro,
+        distros: this.wslDistros,
+        missingBinary: runtime.runtime === 'wsl' && shouldShowWslInstallButton(config().get('binary') || 'dmuxai'),
+        message: message,
+      });
       this.render();
       return;
     }
@@ -338,7 +419,7 @@ class ChatViewProvider {
         : undefined,
       userDiscoveryPath: runtime.runtime === 'wsl' ? wslUserDiscoveryPath(distro) : undefined,
       posix: runtime.runtime === 'wsl',
-      startDashboard: () => startDashboard(runtime, folder, binary),
+      startDashboard: () => startDashboard(runtime, folder, binary, distro),
     });
     if (!result.ok) {
       this.status = 'Error';
@@ -349,6 +430,7 @@ class ChatViewProvider {
     }
     this.client = result.client;
     this.status = result.started ? 'Started dashboard' : 'Attached';
+    this.wslOnboarding = { visible: false };
     await this.refresh();
     this.startPoll();
   }
@@ -596,6 +678,14 @@ class ChatViewProvider {
       this.render();
       return;
     }
+    if (message.type === 'selectWslDistro') {
+      await this.selectWslDistro(message.distro);
+      return;
+    }
+    if (message.type === 'installWslBinary') {
+      await this.installWslBinary();
+      return;
+    }
     if (message.type === 'dismissError') {
       this.errors.dismiss();
       this.render();
@@ -702,6 +792,77 @@ class ChatViewProvider {
     }
   }
 
+  async selectWslDistro(distro) {
+    const persisted = persistWslDistroSelection(distro, this.wslDistros);
+    if (!persisted.ok) {
+      this.errors.onActionError(persisted.error);
+      this.render();
+      return;
+    }
+    await config().update('wslDistro', persisted.value, vscode.ConfigurationTarget.Global);
+    this.binaryResolvers.clear();
+    binaryResolvers.clear();
+    this.client = null;
+    await this.connect();
+  }
+
+  async installWslBinary() {
+    if (this.installingWsl) {
+      return;
+    }
+    const runtime = currentRuntime();
+    if (!runtime.ok || runtime.runtime !== 'wsl') {
+      return;
+    }
+    const distro = this.wslDistro || (resolveConfiguredWslDistro().distro || '');
+    if (!distro) {
+      this.error = 'WSL distro is not resolved. Install WSL with `wsl --install`.';
+      this.render();
+      return;
+    }
+    if (!shouldShowWslInstallButton(config().get('binary') || 'dmuxai')) {
+      return;
+    }
+    this.installingWsl = true;
+    this.status = 'Installing';
+    this.wslOnboarding = wslOnboardingModel({
+      runtime: 'wsl',
+      distro: distro,
+      distros: this.wslDistros,
+      missingBinary: true,
+      installing: true,
+      message: this.errors.display(),
+    });
+    this.render();
+    try {
+      await resolveBinaryWslAsync({
+        runtime: 'wsl',
+        binary: config().get('binary') || 'dmuxai',
+        distro: distro,
+        autoInstall: true,
+      });
+      this.binaryResolvers.clear();
+      binaryResolvers.clear();
+      this.installingWsl = false;
+      this.client = null;
+      await this.connect();
+    } catch (error) {
+      const message = error && error.message ? error.message : String(error);
+      this.installingWsl = false;
+      this.status = 'Error';
+      this.error = message;
+      this.wslOnboarding = wslOnboardingModel({
+        runtime: 'wsl',
+        error: message,
+        distro: distro,
+        distros: this.wslDistros,
+        missingBinary: shouldShowWslInstallButton(config().get('binary') || 'dmuxai'),
+        message: message,
+      });
+      this.render();
+    }
+  }
+
   async openFile(message) {
     this.errors.onUserAction();
     try {
@@ -751,7 +912,17 @@ async function registerMcpForWorkspace(show) {
     }
     return;
   }
-  const distro = config().get('wslDistro') || 'Ubuntu';
+  let distro = '';
+  if (runtime.runtime === 'wsl') {
+    const resolved = resolveConfiguredWslDistro();
+    if (!resolved.ok) {
+      if (show) {
+        vscode.window.showErrorMessage(resolved.error);
+      }
+      return;
+    }
+    distro = resolved.distro;
+  }
   let binary;
   try {
     binary = await resolveBinaryForConfig(runtime, distro);

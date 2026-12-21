@@ -34,6 +34,15 @@
     graphSummary: document.getElementById('graphSummary'),
     worktreesTitle: document.getElementById('worktreesTitle'),
     worktreesList: document.getElementById('worktreesList'),
+    wslNotice: document.getElementById('wslNotice'),
+    wslNoticeText: document.getElementById('wslNoticeText'),
+    wslOnboarding: document.getElementById('wslOnboarding'),
+    wslOnboardingText: document.getElementById('wslOnboardingText'),
+    wslDistroLabel: document.getElementById('wslDistroLabel'),
+    wslDistroPicker: document.getElementById('wslDistroPicker'),
+    wslDistroSelect: document.getElementById('wslDistroSelect'),
+    wslInstallStatus: document.getElementById('wslInstallStatus'),
+    installWslBinary: document.getElementById('installWslBinary'),
   };
   const collapsed = {};
   let railOpen = null;
@@ -96,6 +105,36 @@
     ui.noticeText.textContent = text;
     ui.notice.className = 'notice' + (text ? ' error' : '');
     setHidden(ui.notice, !text);
+  }
+
+  function renderWslOnboarding(view) {
+    const notice = view.notice || '';
+    ui.wslNoticeText.textContent = notice;
+    setHidden(ui.wslNotice, !notice);
+    const model = view.wslOnboarding || { visible: false };
+    setHidden(ui.wslOnboarding, !model.visible);
+    if (!model.visible) {
+      return;
+    }
+    ui.wslOnboardingText.textContent = model.message || '';
+    ui.wslDistroLabel.textContent = model.distroLabel || '';
+    setHidden(ui.wslDistroLabel, !model.distroLabel);
+    setHidden(ui.wslDistroPicker, !model.showDropdown);
+    ui.wslDistroSelect.innerHTML = '';
+    (model.distros || []).forEach(function (name) {
+      const option = document.createElement('option');
+      option.value = name;
+      option.textContent = name;
+      ui.wslDistroSelect.appendChild(option);
+    });
+    if (model.distro) {
+      ui.wslDistroSelect.value = model.distro;
+    }
+    ui.wslInstallStatus.textContent = model.status || '';
+    setHidden(ui.wslInstallStatus, !model.status);
+    setHidden(ui.installWslBinary, !model.showInstall);
+    ui.installWslBinary.disabled = Boolean(model.installDisabled || model.installing);
+    ui.installWslBinary.textContent = model.installLabel || 'Install dmuxai in WSL';
   }
 
   function isCollapsed(group) {
@@ -281,6 +320,7 @@
     ui.status.textContent = view.status || '';
     ui.currentWorktree.textContent = view.currentWorktree || '';
     setBanner(view.error);
+    renderWslOnboarding(view);
     const badges = view.badges || {};
     setBadge(ui.badgeAwaiting, badges.showAwaiting, 'awaiting ' + badges.awaitingLabel);
     setBadge(ui.badgeRunning, badges.showRunning, 'running ' + badges.runningLabel);
@@ -432,6 +472,16 @@
   document.getElementById('dismissError').addEventListener('click', function () {
     setBanner('');
     post({ type: 'dismissError' });
+  });
+  ui.installWslBinary.addEventListener('click', function () {
+    if (ui.installWslBinary.disabled) {
+      return;
+    }
+    ui.installWslBinary.disabled = true;
+    post({ type: 'installWslBinary' });
+  });
+  ui.wslDistroSelect.addEventListener('change', function () {
+    post({ type: 'selectWslDistro', distro: ui.wslDistroSelect.value });
   });
 
   window.addEventListener('message', function (event) {

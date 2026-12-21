@@ -126,6 +126,25 @@ body {
   border-bottom: 1px solid var(--border);
 }
 .notice.error { color: var(--vscode-errorForeground, #f14c4c); }
+.notice-info { color: var(--muted); }
+.wsl-onboarding {
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.wsl-onboarding-text, .wsl-distro-label, .wsl-install-status {
+  white-space: pre-wrap;
+}
+.wsl-distro-picker { color: var(--muted); font-size: 11px; }
+#installWslBinary {
+  align-self: flex-start;
+  background: var(--button);
+  color: var(--button-fg);
+  border-color: transparent;
+}
+#installWslBinary:disabled { opacity: 0.6; cursor: default; }
 .notice-dismiss {
   margin: 0;
   padding: 0 6px;

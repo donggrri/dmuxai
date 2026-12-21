@@ -15,6 +15,10 @@ The extension resolves the `dmuxai` binary automatically (Linux/WSL only):
 - Auto-install downloads the latest release asset for the current Linux architecture (prefers the static `x86_64-linux-musl` build; falls back to `x86_64-linux-gnu`; no aarch64 asset), verifies SHA-256 against `SHA256SUMS`, then installs atomically to `~/.local/share/dmuxai/bin/dmuxai` (mode 0755). Checksum mismatch or missing checksums aborts without running the binary.
 - The resolved absolute binary path is used for internal `dmuxai --web` launch and for `.cursor/mcp.json` (`mcpServers.dmuxai.command` on Linux; on WSL `command` stays `wsl.exe` and args include the resolved Linux binary path).
 - On Windows/WSL, resolution/install happens inside the selected WSL distro (using `wsl.exe`); no native Windows binary is downloaded or run. Native Windows runtime is unsupported.
+- Leave `dmuxai.wslDistro` empty to auto-detect the distro from the open WSL workspace URI/UNC path, otherwise from `wsl.exe -l -q`. `wsl.exe` output is decoded as UTF-16LE or UTF-8 so Korean and English errors stay readable.
+- If several WSL distros are installed, the sidebar onboarding view shows a distro dropdown that saves `dmuxai.wslDistro`. If no distro is installed, the sidebar shows `wsl --install` guidance.
+- If `dmuxai` is missing in WSL, auto-install failed, or `dmuxai.autoInstallBinary` is `false`, the sidebar shows **Install dmuxai in WSL**. The button downloads the verified release binary asynchronously and reconnects the session. An explicit missing `dmuxai.binary` path does not show that button.
+- A Windows-drive folder such as `C:\Users\me\proj` starts through WSL at `/mnt/c/Users/me/proj`. The sidebar may show a non-blocking notice that `/mnt/<drive>` I/O is slower than the native WSL filesystem.
 - If auto-install is not possible (offline, unsupported arch, missing asset/checksums, no downloader), the sidebar/command shows an actionable error. Set `dmuxai.autoInstallBinary` to `false` to disable auto-install.
 
 The chat view attaches to an existing dashboard when `.dmuxai/web.json` or the

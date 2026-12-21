@@ -12,10 +12,12 @@ fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
-fn run_node_file_case(file: &str, pattern: &str) {
+fn run_node_files(files: &[&str], pattern: &str) {
+    let mut args = vec!["--test", "--test-name-pattern", pattern];
+    args.extend(files.iter().copied());
     let output = Command::new("node")
         .current_dir(repo_root())
-        .args(["--test", "--test-name-pattern", pattern, file])
+        .args(&args)
         .output()
         .expect("node must be available to run the editor extension tests");
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -26,8 +28,18 @@ fn run_node_file_case(file: &str, pattern: &str) {
     );
 }
 
+fn run_node_file_case(file: &str, pattern: &str) {
+    run_node_files(&[file], pattern);
+}
+
 fn run_node_case(pattern: &str) {
-    run_node_file_case("editors/vscode/test/cursor-sidebar.test.js", pattern);
+    run_node_files(
+        &[
+            "editors/vscode/test/cursor-sidebar.test.js",
+            "editors/vscode/test/wsl-onboarding.test.js",
+        ],
+        pattern,
+    );
 }
 
 // TC-5000 / FR-5000
@@ -305,6 +317,42 @@ fn tc_5029_sidebar_interview_gate() {
 #[test]
 fn tc_5030_sidebar_runner_error_banner() {
     run_node_case("tc_5030_sidebar_runner_error_banner");
+}
+
+// TC-5070 / NFR-5070: wsl.exe UTF-16LE output is decoded without NULs.
+#[test]
+fn tc_5070_wsl_utf16le_decode() {
+    run_node_case("tc_5070_wsl_utf16le_decode");
+}
+
+// TC-5071 / FR-5071: auto-detect the WSL distro from URI/UNC or wsl -l -q.
+#[test]
+fn tc_5071_wsl_distro_autodetect() {
+    run_node_case("tc_5071_wsl_distro_autodetect");
+}
+
+// TC-5072 / UX-5072: sidebar distro dropdown persists dmuxai.wslDistro.
+#[test]
+fn tc_5072_wsl_distro_dropdown_persists() {
+    run_node_case("tc_5072_wsl_distro_dropdown_persists");
+}
+
+// TC-5073 / UX-5074 / FR-5075: install button verifies the binary and reconnects.
+#[test]
+fn tc_5073_wsl_install_button_reconnects() {
+    run_node_case("tc_5073_wsl_install_button_reconnects");
+}
+
+// TC-5074 / FR-5076: Windows-drive folders map to /mnt/<drive> on WSL.
+#[test]
+fn tc_5074_windows_drive_maps_to_mnt() {
+    run_node_case("tc_5074_windows_drive_maps_to_mnt");
+}
+
+// TC-5075 / UX-5073: missing WSL distro shows readable wsl --install guidance.
+#[test]
+fn tc_5075_wsl_missing_distro_guidance() {
+    run_node_case("tc_5075_wsl_missing_distro_guidance");
 }
 
 // TC-5080 / FR-5080: assistant sidebar messages render Markdown elements.
