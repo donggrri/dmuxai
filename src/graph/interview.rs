@@ -730,10 +730,9 @@ impl InterviewRecord {
         for (index, line) in self.decision_lines().into_iter().enumerate() {
             lines.push(format!("{}. {line} — {agent}", index + 1));
         }
-        let mut n = lines.len() + 1;
-        for title in &self.ungrillable {
+        let start = lines.len() + 1;
+        for (n, title) in (start..).zip(&self.ungrillable) {
             lines.push(format!("{n}. Spike: {title} — {agent}"));
-            n += 1;
         }
         if lines.is_empty() {
             let goal = clip(self.prompt.trim(), 240);
