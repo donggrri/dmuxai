@@ -97,7 +97,7 @@ pub fn is_trivial_prompt(text: &str) -> bool {
 }
 
 /// True when the user text is casual chat: an acknowledgement, exclamation,
-/// observation, or question with no write verb (FR-5110). A write verb wins,
+/// observation, or question with no write verb (FR-5160). A write verb wins,
 /// so `좋아 그러면 이 기능을 구현해줘` is not chat. `hi` stays false here;
 /// greetings use the trivial-prompt exemption.
 pub fn is_chat_intent_prompt(text: &str) -> bool {
@@ -854,9 +854,9 @@ DATA-nonce1>>>>
         }
     }
 
-    // TC-5110 / FR-5110: casual chat is detected; write requests are not.
+    // TC-5160 / FR-5160: casual chat is detected; write requests are not.
     #[test]
-    fn tc_5110_chat_intent_prompt() {
+    fn tc_5160_chat_intent_prompt() {
         for prompt in [
             "좋아 그러면 다른 에이전트가 대화 나눈거를 잘 파악하는구나",
             "그렇구나 잘 되는구나",

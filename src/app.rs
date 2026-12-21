@@ -364,7 +364,7 @@ fn grill_is_yes(text: &str) -> bool {
     )
 }
 
-/// FR-5112: interactive confirmation before spec-first writes a SPEC.
+/// FR-5162: interactive confirmation before spec-first writes a SPEC.
 const SPEC_CONFIRM_QUESTION: &str = "이 요청으로 SPEC을 작성하고 기능 구현을 진행할까요?";
 const SPEC_CONFIRM_PROCEED: &str = "SPEC 작성을 진행합니다.";
 const SPEC_CONFIRM_CANCEL: &str = "SPEC 작성을 취소했습니다.";
@@ -1181,7 +1181,7 @@ struct PendingTriage {
     prompt: String,
     run_id: String,
     judge_calls: u32,
-    /// FR-5113: ExplainOnly / without-SPEC survives until judge completion.
+    /// FR-5163: ExplainOnly / without-SPEC survives until judge completion.
     skip_spec_first: bool,
 }
 
@@ -2319,9 +2319,9 @@ pub struct App {
     /// Run id whose `build_one_node_run` must skip spec-first (`/debug`).
     /// Set with the display text and cleared once that plan is built.
     debug_spec_first_exempt: Option<String>,
-    /// FR-5112: production interactive sessions ask before spec-first.
+    /// FR-5162: production interactive sessions ask before spec-first.
     spec_first_confirm_enabled: bool,
-    /// Held write request waiting for the FR-5112 answer.
+    /// Held write request waiting for the FR-5162 answer.
     pending_spec_confirm: Option<PendingSpecConfirm>,
     /// `/spec` or a positive confirmation: skip the question for this submit.
     spec_first_opt_in: bool,
@@ -8340,7 +8340,7 @@ impl App {
         }
         self.slash_preview = None;
         self.session_picker = None;
-        // FR-5117: an explicit slash command drops a stale SPEC confirmation so
+        // FR-5167: an explicit slash command drops a stale SPEC confirmation so
         // the next plain message is not treated as the answer.
         if is_slash_command(&prompt) {
             self.pending_spec_confirm = None;
@@ -11670,7 +11670,7 @@ impl App {
         false
     }
 
-    /// FR-5112: interactive write requests wait for confirmation.
+    /// FR-5162: interactive write requests wait for confirmation.
     fn spec_confirm_session(&self) -> bool {
         if !self.spec_first_confirm_enabled || self.headless_run {
             return false;
@@ -51666,9 +51666,9 @@ out3
         app.headless_run = false;
     }
 
-    // TC-5111 / FR-5111: 4+ word casual chat never enters spec-first.
+    // TC-5161 / FR-5161: 4+ word casual chat never enters spec-first.
     #[test]
-    fn tc_5111_casual_chat_does_not_trigger_spec_first() {
+    fn tc_5161_casual_chat_does_not_trigger_spec_first() {
         let chat = "좋아 그러면 다른 에이전트가 대화 나눈거를 잘 파악하는구나";
         for prompt in [
             chat,
@@ -51736,9 +51736,9 @@ out3
         });
     }
 
-    // TC-5112 / FR-5112, UX-5115: interactive write asks before any SPEC write.
+    // TC-5162 / FR-5162, UX-5165: interactive write asks before any SPEC write.
     #[test]
-    fn tc_5112_interactive_write_asks_before_spec() {
+    fn tc_5162_interactive_write_asks_before_spec() {
         let mut h = plan_gate_test_app();
         enable_interactive_spec_confirm(&mut h.app);
         h.app.input = "implement the login form".to_owned();
@@ -51756,9 +51756,9 @@ out3
         assert!(spec_md_names(&h.app.workspace_root).is_empty());
     }
 
-    // TC-5113 / FR-5113: positive replies continue the original spec-first run.
+    // TC-5163 / FR-5163: positive replies continue the original spec-first run.
     #[test]
-    fn tc_5113_positive_confirm_starts_spec_first() {
+    fn tc_5163_positive_confirm_starts_spec_first() {
         for reply in [
             "응 만들어줘",
             "진행해",
@@ -51793,9 +51793,9 @@ out3
         }
     }
 
-    // TC-5114 / FR-5113: negative, defer, and explain-only write no SPEC file.
+    // TC-5164 / FR-5163: negative, defer, and explain-only write no SPEC file.
     #[test]
-    fn tc_5114_negative_or_explain_skips_spec_file() {
+    fn tc_5164_negative_or_explain_skips_spec_file() {
         for reply in ["아니", "좀만 나중에", "취소", "no", "n", "cancel", "later"] {
             let mut h = plan_gate_test_app();
             enable_interactive_spec_confirm(&mut h.app);
@@ -51834,9 +51834,9 @@ out3
         }
     }
 
-    // TC-5115 / FR-5114: `/spec` and headless skip the confirmation question.
+    // TC-5165 / FR-5164: `/spec` and headless skip the confirmation question.
     #[test]
-    fn tc_5115_slash_spec_and_headless_skip_confirm() {
+    fn tc_5165_slash_spec_and_headless_skip_confirm() {
         let mut h = plan_gate_test_app();
         enable_interactive_spec_confirm(&mut h.app);
         h.app.input = "/spec".to_owned();
@@ -51886,9 +51886,9 @@ out3
         assert_eq!(ids, vec!["spec-1", "step-1", "test-1"]);
     }
 
-    // TC-5116 / FR-5114, NFR-5116: `/spec` is listed; MCP tools stay unchanged.
+    // TC-5166 / FR-5164, NFR-5166: `/spec` is listed; MCP tools stay unchanged.
     #[test]
-    fn tc_5116_spec_slash_listed_mcp_unchanged() {
+    fn tc_5166_spec_slash_listed_mcp_unchanged() {
         assert!(SLASH_COMMANDS.iter().any(|command| command.name == "/spec"));
         assert_eq!(dmuxai::web::parity::control_for("/spec"), Some("route"));
         let mcp = std::fs::read_to_string("src/mcp_server.rs").expect("mcp_server.rs");
@@ -51898,9 +51898,9 @@ out3
         );
     }
 
-    // TC-5117 / FR-5117: a slash command drops a stale SPEC confirmation.
+    // TC-5167 / FR-5167: a slash command drops a stale SPEC confirmation.
     #[test]
-    fn tc_5117_slash_command_clears_pending_spec_confirm() {
+    fn tc_5167_slash_command_clears_pending_spec_confirm() {
         for slash in [
             "/status",
             "/direct implement parser",
@@ -51957,9 +51957,9 @@ out3
         }
     }
 
-    // TC-5118 / FR-5118: interactive `/plan` asks before planning or writing a SPEC.
+    // TC-5168 / FR-5168: interactive `/plan` asks before planning or writing a SPEC.
     #[test]
-    fn tc_5118_interactive_plan_asks_before_spec() {
+    fn tc_5168_interactive_plan_asks_before_spec() {
         let mut h = plan_gate_test_app();
         enable_interactive_spec_confirm(&mut h.app);
         h.app.input = "/plan implement the login form".to_owned();
@@ -52016,9 +52016,9 @@ out3
         )));
     }
 
-    // TC-5119 / FR-5113: ExplainOnly survives async judge completion.
+    // TC-5169 / FR-5163: ExplainOnly survives async judge completion.
     #[test]
-    fn tc_5119_explain_only_survives_async_judge() {
+    fn tc_5169_explain_only_survives_async_judge() {
         let mut h = plan_gate_test_app();
         enable_interactive_spec_confirm(&mut h.app);
         h.app.skip_judge_for_tests = false;
@@ -52055,9 +52055,9 @@ out3
         assert!(spec_md_names(&h.app.workspace_root).is_empty());
     }
 
-    // TC-5120 / FR-5120: New and conversation switch drop a pending confirmation.
+    // TC-5170 / FR-5170: New and conversation switch drop a pending confirmation.
     #[test]
-    fn tc_5120_conversation_change_clears_pending_spec_confirm() {
+    fn tc_5170_conversation_change_clears_pending_spec_confirm() {
         let mut h = plan_gate_test_app();
         enable_interactive_spec_confirm(&mut h.app);
         h.app.input = "implement the login form".to_owned();
@@ -52108,9 +52108,9 @@ out3
         );
     }
 
-    // TC-5121 / FR-5121: Cancel clears a pending SPEC confirmation.
+    // TC-5171 / FR-5171: Cancel clears a pending SPEC confirmation.
     #[test]
-    fn tc_5121_cancel_clears_pending_spec_confirm() {
+    fn tc_5171_cancel_clears_pending_spec_confirm() {
         let mut h = plan_gate_test_app();
         enable_interactive_spec_confirm(&mut h.app);
         h.app.input = "implement the login form".to_owned();
@@ -52131,9 +52131,9 @@ out3
         );
     }
 
-    // TC-5122 / FR-5110, FR-5113: casual declaratives skip confirm; without-SPEC implements plainly.
+    // TC-5172 / FR-5160, FR-5163: casual declaratives skip confirm; without-SPEC implements plainly.
     #[test]
-    fn tc_5122_casual_declaratives_and_without_spec_reply() {
+    fn tc_5172_casual_declaratives_and_without_spec_reply() {
         for prompt in [
             "방금 답변 고마워 도움이 많이 됐어",
             "수고했어 오늘은 여기까지 하자",
