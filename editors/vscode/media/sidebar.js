@@ -2,6 +2,9 @@
 
 (function () {
   const vscode = acquireVsCodeApi();
+  const changedUi = window.DmuxChangedFiles
+    ? window.DmuxChangedFiles.createSidebarChangedFiles(document)
+    : null;
   const RAIL_BREAKPOINT_PX = 480;
   const ui = {
     shell: document.getElementById('shell'),
@@ -39,6 +42,7 @@
     attachInput: document.getElementById('attachInput'),
     send: document.getElementById('send'),
     composer: document.querySelector('.composer'),
+    changedSummary: document.getElementById('changedSummary'),
     wslNotice: document.getElementById('wslNotice'),
     wslNoticeText: document.getElementById('wslNoticeText'),
     wslOnboarding: document.getElementById('wslOnboarding'),
@@ -317,8 +321,14 @@
       renderLinkedText(body, message.content, message.segments);
       item.appendChild(role);
       item.appendChild(body);
+      if (changedUi && message.changedFiles) {
+        changedUi.renderCard(item, message.changedFiles, post);
+      }
       ui.transcript.appendChild(item);
     });
+    if (changedUi && ui.changedSummary) {
+      changedUi.renderSummary(ui.changedSummary, view.changedFiles || { visible: false }, post);
+    }
     const agents = view.agents || [];
     fillSelect(ui.agent, agents.map(function (agent) {
       return { id: agent.id, label: agent.label || agent.id };

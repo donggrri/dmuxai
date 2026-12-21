@@ -50,6 +50,17 @@ remote can reach the loopback dashboard. Action errors such as
 `Edit needs feedback.` stay on the banner across the one-second poll until the
 next action, dismiss, or timeout. Dismissing the banner hides the whole row.
 
+When an agent turn changes files, the reply gets a collapsible
+`변경된 파일 (N) +X -Y` card for that turn only. A summary bar above the
+composer lists every file changed in the current conversation, with a badge
+for each editor (`cursor-agent`, `agy`, `opencode`, and any other runner).
+`agent` and `cursor` are shown as `cursor-agent`. Two or more editors add
+filter pills. Click a row to open the file. Click `Diff` to open the editor
+diff of `HEAD` against the working tree. Deleted files, new files, and
+folders that are not a git checkout show a short notice instead of failing.
+The list comes from the dashboard's existing changed-file API. No new MCP
+tool is added.
+
 File paths in chat messages and Plan/approval text, such as `plan.md`,
 `docs/plan.md`, `src/main.rs:42`, and `` `src/main.rs:42` ``, render as
 clickable links. Clicking a link opens that file in the editor, relative to

@@ -14,6 +14,7 @@ All notable changes to dmuxai are listed here. Versions follow
 
 ### Added
 
+- Cursor sidebar shows the files each agent changed (issue #517). Under an agent reply, a collapsible `변경된 파일 (N) +X -Y` card lists only that turn or graph step, with `M` / `A` / `D` and `+N -M`. A summary bar above the composer stays visible while the transcript scrolls (`N files changed +X -Y`), with an agent badge per editor and `전체` / agent filters when two or more agents edited files. `cursor-agent`, `agent`, and `cursor` share the `cursor-agent` badge. Clicking a row opens the file; `Diff` opens the editor diff of `HEAD` against the working tree. The data is the existing `GET /api/docs/changes` payload. No new MCP tool.
 - Cursor sidebar WSL onboarding: a distro dropdown when several distros are installed, readable `wsl --install` guidance when none are, and an **Install dmuxai in WSL** button that verifies the GitHub Release binary and reconnects the sidebar session.
 - Cursor sidebar composer accepts clipboard image paste (`Ctrl+V` / `Cmd+V`), an attach button, and drag-and-drop for PNG/JPEG/WebP/GIF. Thumbnails can be removed before send. Images are written to `<workspace>/.dmuxai/attachments/` (through WSL on Windows) and posted with the existing dashboard attachment names so the agent can read a Linux path. Files over 10 MiB and non-images are refused. Attachments older than 24 hours are pruned (issue #508).
 

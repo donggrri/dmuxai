@@ -17,6 +17,7 @@ const {
 } = require('./lib/sidebarView');
 const { sharedViews } = require('./lib/sidebarSession');
 const { pickOpenRoot, resolveOpenFile } = require('./lib/fileLinks');
+const { planWorkingTreeDiff, gitShowHead } = require('./lib/changedFiles');
 const { cursorMcpServer, registerCursorMcp } = require('./lib/mcpConfig');
 const { renderSidebarHtml } = require('./lib/sidebarHtml');
 const { createBinaryResolver, resolveBinaryWslAsync, shouldShowWslInstallButton } = require('./lib/binaryInstall');
@@ -185,6 +186,11 @@ class ChatViewProvider {
     this.client = null;
     this.timer = null;
     this.snapshot = null;
+    this.changes = null;
+    this.diffTexts = new Map();
+    context.subscriptions.push(vscode.workspace.registerTextDocumentContentProvider('dmuxai-diff', {
+      provideTextDocumentContent: (uri) => this.diffTexts.get(uri.toString()) || '',
+    }));
     this.specReview = null;
     this.interview = null;
     this.lastFailedSince = 0;
@@ -283,6 +289,7 @@ class ChatViewProvider {
     const styleUri = webview.asWebviewUri(vscode.Uri.joinPath(this.context.extensionUri, 'media', 'sidebar.css'));
     const scriptUri = webview.asWebviewUri(vscode.Uri.joinPath(this.context.extensionUri, 'media', 'sidebar.js'));
     const fileLinksUri = webview.asWebviewUri(vscode.Uri.joinPath(this.context.extensionUri, 'lib', 'fileLinks.js'));
+    const changedFilesUri = webview.asWebviewUri(vscode.Uri.joinPath(this.context.extensionUri, 'lib', 'changedFiles.js'));
     const composerAttachmentsUri = webview.asWebviewUri(
       vscode.Uri.joinPath(this.context.extensionUri, 'media', 'composerAttachments.js')
     );
@@ -292,6 +299,7 @@ class ChatViewProvider {
       styleUri: styleUri.toString(),
       scriptUri: scriptUri.toString(),
       fileLinksUri: fileLinksUri.toString(),
+      changedFilesUri: changedFilesUri.toString(),
       composerAttachmentsUri: composerAttachmentsUri.toString(),
     });
   }
@@ -308,6 +316,7 @@ class ChatViewProvider {
   viewModels() {
     return sharedViews({
       snapshot: this.snapshot,
+      changes: this.changes,
       extraSnapshots: this.extraSnapshots,
       specReview: this.specReview,
       interview: this.interview,
@@ -568,6 +577,13 @@ class ChatViewProvider {
     }
     try {
       this.snapshot = await this.client.state();
+      try {
+        this.changes = await this.client.changes();
+      } catch (changesError) {
+        if (!this.changes) {
+          this.changes = null;
+        }
+      }
       this.errors.onPollSuccess();
       await this.refreshGates();
       this.surfaceRunnerFailure();
@@ -715,6 +731,10 @@ class ChatViewProvider {
     }
     if (message.type === 'openFile') {
       await this.openFile(message);
+      return;
+    }
+    if (message.type === 'openDiff') {
+      await this.openDiff(message);
       return;
     }
     if (!this.client) {
@@ -894,6 +914,48 @@ class ChatViewProvider {
         missingBinary: shouldShowWslInstallButton(config().get('binary') || 'dmuxai'),
         message: message,
       });
+      this.render();
+    }
+  }
+
+  virtualDiffUri(label, relative, token) {
+    return vscode.Uri.parse(
+      'dmuxai-diff:' + encodeURIComponent(label) + '/' + encodeURIComponent(relative) + '?t=' + encodeURIComponent(token)
+    );
+  }
+
+  async openDiff(message) {
+    this.errors.onUserAction();
+    try {
+      const root = pickOpenRoot(this.snapshot, workspaceFolder(), fs);
+      const planned = await planWorkingTreeDiff({
+        root: root,
+        requestPath: message && message.path,
+        status: message && message.status,
+        binary: Boolean(message && message.binary),
+        fs: fs,
+        path: path,
+        gitShow: gitShowHead,
+      });
+      if (!planned.ok) {
+        throw new Error(planned.notice);
+      }
+      const token = String(Date.now());
+      const relative = planned.relative || (message && message.path) || 'file';
+      const leftUri = this.virtualDiffUri(planned.left.label || 'HEAD', relative, token);
+      this.diffTexts.set(leftUri.toString(), planned.left.content || '');
+      let rightUri;
+      if (planned.right.virtual) {
+        rightUri = this.virtualDiffUri(planned.right.label || 'empty', relative, token);
+        this.diffTexts.set(rightUri.toString(), planned.right.content || '');
+      } else {
+        rightUri = vscode.Uri.file(planned.right.fsPath);
+      }
+      await vscode.commands.executeCommand('vscode.diff', leftUri, rightUri, planned.title);
+      this.render();
+    } catch (error) {
+      this.errors.onActionError(error.message);
+      this.scheduleActionErrorExpiry();
       this.render();
     }
   }

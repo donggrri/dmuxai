@@ -4,8 +4,8 @@ Status: approved
 Owner: dmuxai
 Created: 2026-12-20
 Baseline: `a7f94be`
-Related: SPEC-agent-api, SPEC-dashboard-parity, SPEC-web-default-mode, SPEC-web-local-access, VISION MCP hold, GitHub #505, GitHub #508, GitHub #512
-IDs: FR/UX/INT/NFR/BR/TC-5000..5039, FR/UX/NFR/TC-5070..5079, FR/UX/INT/NFR/BR/TC-5090..5099, and UX/FR/NFR/TC-5100..5109
+Related: SPEC-agent-api, SPEC-dashboard-parity, SPEC-web-default-mode, SPEC-web-local-access, SPEC-chat-turn-diff, SPEC-docs-preview, VISION MCP hold, GitHub #505, GitHub #508, GitHub #512, GitHub #517, GitHub #485
+IDs: FR/UX/INT/NFR/BR/TC-5000..5039, FR/UX/NFR/TC-5070..5079, FR/UX/INT/NFR/BR/TC-5090..5099, UX/FR/NFR/TC-5100..5109, and FR/UX/NFR/TC-5130..5139
 
 ## 1. Decision summary
 
@@ -63,6 +63,12 @@ only through the existing stdio MCP server. No new MCP tools are added.
   drag-and-drop image files, thumbnail strip with per-image remove, and
   delivery of those images through the existing dashboard attachment store
   so the Linux/WSL agent can read them.
+- Per-agent changed-file cards and a sticky summary above the composer,
+  reusing `GET /api/docs/changes` (issue #485). Cards stay on the agent turn
+  or graph step that edited the files. The summary shows agent badges and,
+  when two or more agents edited files, filter pills. A row opens the file;
+  `Diff` opens the editor diff. Primary agents are `cursor-agent` (including
+  the `agent` and `cursor` aliases), `agy`, and `opencode`.
 
 ### Out of scope / non-goals
 
@@ -77,6 +83,10 @@ only through the existing stdio MCP server. No new MCP tools are added.
   besides `POST /api/attachments` names resolved under
   `<workspace>/.dmuxai/attachments/`.
 - Non-image file attachments.
+- New MCP tools, including any tool that lists changed files.
+- Copying unattributed `working_tree` git status into agent badges.
+- An inline patch viewer in the sidebar. The web chat keeps its own diff;
+  the sidebar opens the editor's native diff.
 
 ### Assumptions and open questions
 
@@ -96,6 +106,9 @@ only through the existing stdio MCP server. No new MCP tools are added.
 | Live dashboard | A reachable `dmuxai --web` process recorded in discovery files | View-only `dmuxai serve` |
 | Chat session | The dashboard `session` object: conversation, transcript, pickers, turn | An MCP `run` child process |
 | Cursor MCP config | Project `.cursor/mcp.json` `mcpServers.dmuxai` | DmuxAI `[[mcp.servers]]` |
+| Changed-file card | The collapsible list under one agent message for that turn's files | The summary bar, which aggregates the conversation |
+| Summary bar | The sticky `N files changed` row above the composer | A per-turn card |
+| Cursor runner badge | The display id `cursor-agent` for runner ids `cursor-agent`, `cursor`, and `agent` | A second runner |
 
 Sidebar attach states: `idle` → `connecting` → `ready` or `error`. From `ready`,
 a lost dashboard returns to `connecting`. A plan wait is a session flag, not a
@@ -158,6 +171,13 @@ separate process.
 | UX-5101 | Must | Opening the dashboard and the external-URI mapping throws or rejects | The command does not leave an unhandled rejection. It falls back to opening the original parsed dashboard URI. If that open also fails or is refused, the user sees a readable error that names the dashboard URL | A mapping failure is not silent. The sidebar session stays attached | TC-5101 |
 | FR-5102 | Must | `DmuxAI: Open dashboard` runs with no attached dashboard client or base URL | The user sees `No live DmuxAI dashboard is attached.` External-URI mapping and `openExternal` are not called | An empty URL is treated as no attached dashboard | TC-5102 |
 | NFR-5103 | Must | This change | MCP tool lists, dashboard HTTP, and conversation persistence stay unchanged. Deterministic tests inject the editor URI APIs and do not need Cursor GUI or a live WSL browser | Rollback is reverting the dashboard-open helper and the #512 spec rows | TC-5100, TC-5103 |
+| FR-5130 | Must | An agent transcript message has a matching `GET /api/docs/changes` turn (`message_id` equals that message id) whose `files` list is non-empty | The sidebar renders one collapsible card under that message titled `변경된 파일 (N) +X -Y` when the turn has line counts, otherwise `변경된 파일 (N)`. The card lists only that turn's files, each with status `M`, `A`, or `D` and `+N -M` when that file has counts | A turn with no files renders no card. The card starts collapsed. Counts omitted by the #485 API stay omitted | TC-5130 |
+| FR-5131 | Must | `cursor-agent` (recorded as `agent`, `cursor`, or `cursor-agent`), `agy`, `opencode`, or any other runner each finish a turn or graph step in one conversation | Each card stays on that agent's message and lists only that step's files. `agent`, `cursor`, and `cursor-agent` display as the single badge `cursor-agent`. A turn whose `message_id` is not an agent message in the current transcript is omitted | A turn whose agent does not match the message agent is not merged into that card. Another conversation's turn is excluded | TC-5131 |
+| UX-5132 | Must | The current conversation has at least one attributed changed file | A summary bar above the composer, outside the scrolling transcript, reads `N files changed +X -Y` (singular `1 file changed`; counts omitted when unknown). Expanding it lists every attributed file. A file edited by more than one agent shows one badge per agent in transcript order. When two or more distinct agents edited files, pills `전체` plus each agent id are shown, with `cursor-agent`, `agy`, and `opencode` before other ids. Choosing an agent lists only files that agent edited | Zero attributed files hides the bar. One distinct agent hides the pills. The bar title stays the full-conversation total while a filter is active | TC-5132 |
+| UX-5133 | Must | The user clicks a changed-file row or its `Diff` button | A row for `M` or `A` posts `openFile` and the host opens it with the existing worktree resolver, including the WSL root fallback. `Diff` posts `openDiff`. The host opens `vscode.diff` with a read-only `dmuxai-diff` document for `HEAD` or empty before-content against the working-tree file. `A` compares empty before-content to the new file. `D` compares `HEAD` to an empty after-document, and a deleted row click opens that diff instead of `vscode.open` | Non-git `M` or `D` shows `Diff unavailable: not a git workspace.` A missing added file shows `File not found: <path>`. A binary file shows `Binary file, no diff shown.` These paths do not throw | TC-5133 |
+| NFR-5134 | Must | A changed-file path is resolved for open or diff | `..`, absolute paths, and symlinks that leave the worktree are rejected with `File path is invalid.` or `File is outside the active worktree.` Changed-file cards, rows, and badges are built with `createElement` and `textContent` only | The path is not passed through a shell. `editors/vscode/lib/changedFiles.js` contains no `innerHTML` | TC-5134 |
+| UX-5135 | Must | The sidebar is about 400–420px wide and a changed path is long | Each row shows the basename as the primary line and the directory in muted text. Both ellipsize, and the row, badges, and `Diff` button stay inside the column (`min-width: 0`) | The summary bar stays above the composer while the transcript scrolls | TC-5135 |
+| NFR-5136 | Must | The sidebar loads changed files for the open conversation | It reads the existing `GET /api/docs/changes` payload (`turns`, `message_id`, `agent`, `files`, `change`, `insertions`, `deletions`, `binary`) and does not add an MCP tool | A failed changes request leaves the transcript in place. With no loaded payload, cards and the summary stay hidden. `working_tree` entries are not copied into agent badges | TC-5136 |
 
 ## 5. Acceptance scenarios and test design
 
@@ -213,6 +233,13 @@ separate process.
 | TC-5101 | UX-5101 | unit | `asExternalUri` rejects; then a second case where fallback `openExternal` also fails | Open the dashboard | First case opens the original URI; second case shows a readable error naming the URL; neither case rejects the caller | `tc_5101_open_dashboard_as_external_uri_fallback` |
 | TC-5102 | FR-5102 | unit | Missing client URL and empty URL | Open the dashboard | Error is `No live DmuxAI dashboard is attached.`; mapper and `openExternal` are not called | `tc_5102_open_dashboard_requires_attached_url` |
 | TC-5103 | UX-5100, NFR-5103 | unit | Sidebar markup, webview script, and extension command source | Read Dashboard and graph details open paths | `Dashboard ↗` and `상세 ↗` post `openDashboard`; the host command uses `asExternalUri` before `openExternal`; MCP tool names stay unchanged | `tc_5103_dashboard_open_paths_use_external_uri` |
+| TC-5130 | FR-5130 | unit | One `opencode` turn with created, modified, and deleted files plus line counts, and a later `agy` turn | Build the card and toggle it in a DOM double | Title is `변경된 파일 (3) +10 -4`; only that turn's paths and `A`/`M`/`D` appear; the list starts collapsed; a deleted row posts `openDiff` | `editors/vscode/test/changed-files.test.js` `tc_5130_turn_card_lists_only_that_agents_files` |
+| TC-5131 | FR-5131 | unit | Transcript turns for `agent` (cursor-agent), `agy`, `opencode`, and `grok`, plus a mismatched agent on the cursor message and a turn from another conversation | Build per-message cards and the summary | Each card lists only its step. The shared file's badges are `cursor-agent` then `agy`. `should-not-mix.js`, `other.js`, and unscoped `working_tree` paths are absent. `agent` and `cursor` canonicalize to `cursor-agent` | `tc_5131_multi_agent_steps_stay_on_their_own_turns` |
+| TC-5132 | UX-5132 | unit | `opencode` and `agy` edit `extension.js`; `cursor-agent` adds another file. A second fixture records only `agent` and `cursor` | Build the summary, expand it, and choose the `agy` pill | Title is `2 files changed +46 -9`. The shared row is `extension.js` with badges `opencode` `agy` and `+42 -8`. Pills are `전체`, `cursor-agent`, `agy`, `opencode`. The `agy` pill leaves `extension.js`. Alias-only runs show one `cursor-agent` badge and no pills | `tc_5132_summary_bar_badges_and_agent_filters` |
+| TC-5133 | UX-5133 | unit | Temp git repo with a modified tracked file, an untracked add, and a deleted tracked file; a non-git directory | Plan `HEAD` vs working tree diffs | Modified left side is `HEAD` text. Added left side is empty. Deleted right side is an empty virtual document. Non-git `M` and `D` return `Diff unavailable: not a git workspace.` Missing `A` and binary files return the specified notices. The host source calls `vscode.diff` through `dmuxai-diff` | `tc_5133_open_diff_handles_added_deleted_and_non_git` |
+| TC-5134 | NFR-5134 | unit | Temp directory with a symlink to `/etc`, traversal paths, and a file name that looks like HTML | Resolve the path and mount a card | Symlink escape and `..` / absolute paths are rejected and git is not run. The renderer source has no `innerHTML`. The HTML-looking name is a text node, not an `img` element | `tc_5134_blocks_traversal_symlinks_and_inner_html` |
+| TC-5135 | UX-5135 | unit | A long workspace-relative path, sidebar HTML, and sidebar CSS | Split the path and read layout | Basename and directory are split. CSS ellipsizes both and sets `min-width: 0` on the row. `#changedSummary` sits after the transcript and before the composer | `tc_5135_narrow_sidebar_truncates_paths_above_composer` |
+| TC-5136 | NFR-5136 | unit | Mock fetch, a snapshot whose turn matches one changes record, and `src/mcp_server.rs` | Call `changes()` and build the shared view | The host requests `GET /api/docs/changes` with the dashboard client header. The matching card and `1 file changed +1 -0` summary appear. A `working_tree` path is absent. MCP source has no changed-file tool | `tc_5136_reuses_changes_api_without_new_mcp_tools` |
 
 ## 6. Data, integration, and safety contracts
 
@@ -220,7 +247,7 @@ separate process.
 | --- | --- | --- | --- |
 | Persistence | No schema change | Remove the extension | TC-5012 |
 | Provider protocol | Unchanged | Unchanged | TC-5012 |
-| Security / permissions | Sidebar human clicks may `plan_decision`. MCP and Cursor chat cannot approve. Tokens stay in the extension host. File links open only inside the active worktree. Image bytes are sniffed and written only under the workspace attachments directory with generated names | Do not weaken dashboard auth. Block path traversal and symlink escape. Do not pass image bytes through a shell command string | TC-5005, TC-5010, TC-5011, TC-5027, TC-5093 |
+| Security / permissions | Sidebar human clicks may `plan_decision`. MCP and Cursor chat cannot approve. Tokens stay in the extension host. File links and changed-file open/diff stay inside the active worktree. Changed-file text is inserted with `textContent`. Image bytes are sniffed and written only under the workspace attachments directory with generated names | Do not weaken dashboard auth. Block path traversal and symlink escape. Do not pass image bytes or changed-file paths through a shell command string | TC-5005, TC-5010, TC-5011, TC-5027, TC-5093, TC-5134 |
 | Platform | Linux native; Windows only through WSL. `wsl.exe` output is decoded as UTF-16LE or UTF-8. Unset `dmuxai.wslDistro` auto-detects. Windows-drive folders map to `/mnt/<drive>`. WSL image writes use `wsl.exe` stdin into the Linux workspace attachments directory. Dashboard open uses the editor external-URI mapping so WSL/SSH loopback URLs can reach the host browser | Refuse native Windows. Linux runtime still refuses Windows-mounted paths. A mapping failure falls back or shows a readable error | TC-5008, TC-5070, TC-5071, TC-5074, TC-5092, TC-5100, TC-5101 |
 
 ## 7. Implementation plan
@@ -233,6 +260,8 @@ Image paste follow-up: [PLAN-cursor-sidebar-image-paste.md](../plans/PLAN-cursor
 and [TASKS-cursor-sidebar-image-paste.md](../tasks/TASKS-cursor-sidebar-image-paste.md).
 Issue #512 follow-up: [PLAN-cursor-wsl-dashboard-external-uri.md](../plans/PLAN-cursor-wsl-dashboard-external-uri.md)
 and [TASKS-cursor-wsl-dashboard-external-uri.md](../tasks/TASKS-cursor-wsl-dashboard-external-uri.md).
+Issue #517 follow-up: [PLAN-cursor-sidebar-changed-files.md](../plans/PLAN-cursor-sidebar-changed-files.md)
+and [TASKS-cursor-sidebar-changed-files.md](../tasks/TASKS-cursor-sidebar-changed-files.md).
 
 | Order | Change | Files / modules | Requirement IDs | Verification |
 | --- | --- | --- | --- | --- |
@@ -249,6 +278,7 @@ and [TASKS-cursor-wsl-dashboard-external-uri.md](../tasks/TASKS-cursor-wsl-dashb
 | 11 | WSL UTF-16LE decode, distro auto-detect and dropdown, sidebar install button, Windows-drive `/mnt` mapping | `editors/vscode`, `tests/editor_cursor.rs` | NFR-5070, FR-5071, UX-5072, UX-5073, UX-5074, FR-5075, FR-5076, FR-5008 | `node --test editors/vscode/test/*.test.js` |
 | 12 | Sidebar image paste, attach, WSL-readable delivery, validation, and prune | `editors/vscode`, `src/web/server.rs`, `src/app.rs` | FR-5090..NFR-5098 | `node --test editors/vscode/test/*.test.js` |
 | 13 | Open Dashboard / graph details through `asExternalUri` before `openExternal` | `editors/vscode`, `tests/editor_cursor.rs` | UX-5100, UX-5101, FR-5102, NFR-5103 | `node --test editors/vscode/test/*.test.js` |
+| 14 | Sidebar changed-file cards, summary badges and filters, and editor diff | `editors/vscode`, `tests/editor_cursor.rs` | FR-5130, FR-5131, UX-5132, UX-5133, NFR-5134, UX-5135, NFR-5136 | `node --test editors/vscode/test/*.test.js` |
 
 ## 8. Review and test exit criteria
 
@@ -260,3 +290,4 @@ and [TASKS-cursor-wsl-dashboard-external-uri.md](../tasks/TASKS-cursor-wsl-dashb
 - [ ] `../reviews/REVIEW-cursor-sidebar-mcp.md` records commands, result, residual risk, and rollback
   notes. Image paste follow-up: `../reviews/REVIEW-cursor-sidebar-image-paste.md`.
   Dashboard external URI follow-up: `../reviews/REVIEW-cursor-wsl-dashboard-external-uri.md`.
+Changed files follow-up: `../reviews/REVIEW-cursor-sidebar-changed-files.md`.

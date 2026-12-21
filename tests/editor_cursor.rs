@@ -23,6 +23,7 @@ fn run_node_case(pattern: &str) {
             "editors/vscode/test/image-attachments.test.js",
             "editors/vscode/test/wsl-onboarding.test.js",
             "editors/vscode/test/open-dashboard.test.js",
+            "editors/vscode/test/changed-files.test.js",
         ])
         .output()
         .expect("node must be available to run the editor extension tests");
@@ -405,4 +406,46 @@ fn tc_5102_open_dashboard_requires_attached_url() {
 #[test]
 fn tc_5103_dashboard_open_paths_use_external_uri() {
     run_node_case("tc_5103_dashboard_open_paths_use_external_uri");
+}
+
+// TC-5130 / FR-5130: one agent turn's changed files stay on that card.
+#[test]
+fn tc_5130_turn_card_lists_only_that_agents_files() {
+    run_node_case("tc_5130_turn_card_lists_only_that_agents_files");
+}
+
+// TC-5131 / FR-5131: cursor-agent, agy, and opencode steps do not mix.
+#[test]
+fn tc_5131_multi_agent_steps_stay_on_their_own_turns() {
+    run_node_case("tc_5131_multi_agent_steps_stay_on_their_own_turns");
+}
+
+// TC-5132 / UX-5132: summary badges and agent filter pills.
+#[test]
+fn tc_5132_summary_bar_badges_and_agent_filters() {
+    run_node_case("tc_5132_summary_bar_badges_and_agent_filters");
+}
+
+// TC-5133 / UX-5133: open and diff for added, deleted, and non-git files.
+#[test]
+fn tc_5133_open_diff_handles_added_deleted_and_non_git() {
+    run_node_case("tc_5133_open_diff_handles_added_deleted_and_non_git");
+}
+
+// TC-5134 / NFR-5134: path traversal, symlink escape, and no innerHTML.
+#[test]
+fn tc_5134_blocks_traversal_symlinks_and_inner_html() {
+    run_node_case("tc_5134_blocks_traversal_symlinks_and_inner_html");
+}
+
+// TC-5135 / UX-5135: narrow path ellipsis and a summary above the composer.
+#[test]
+fn tc_5135_narrow_sidebar_truncates_paths_above_composer() {
+    run_node_case("tc_5135_narrow_sidebar_truncates_paths_above_composer");
+}
+
+// TC-5136 / NFR-5136: reuse GET /api/docs/changes and add no MCP tool.
+#[test]
+fn tc_5136_reuses_changes_api_without_new_mcp_tools() {
+    run_node_case("tc_5136_reuses_changes_api_without_new_mcp_tools");
 }
