@@ -12,6 +12,7 @@ All notable changes to dmuxai are listed here. Versions follow
 
 ### Added
 
+- Cursor sandbox check and workspace-boundary guard (issue #486, SPEC-cursor-sandbox-workspace-guard): write runs warn when this host cannot enforce Cursor `--sandbox enabled`; `runners` / `status` show the sandbox status; destructive `rm`/`mount` outside the workspace fail the turn; spec, implement, and test node prompts tell the agent to stay inside the workspace.
 - Cursor-first editor extension (`editors/vscode`, SPEC-cursor-sidebar-mcp): a sidebar chat that attaches to the live `dmuxai --web` session, plus Cursor MCP registration for the shipped `dmuxai mcp` server. Windows uses WSL. No new MCP tools.
 - Cursor sidebar UX: header `awaiting_approval` / `running` badges, `Dashboard ↗`, collapsible worktree conversation sections, a one-line graph status bar, and action errors that survive the one-second poll.
 - Cursor sidebar layout: Worktrees and Chat are separate views that share one session. Inactive missing worktrees are hidden, the error banner hides completely when dismissed, and narrow sidebars keep one-line headers.

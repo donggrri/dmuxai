@@ -545,8 +545,10 @@ pub fn lite_directive(spec_dir: &str, wf: &WorkflowSettings) -> String {
     parts.push(implement_after_spec_directive());
     parts.push(test_node_directive(wf));
     format!(
-        "Spec first in one turn: {}\nThen implement.\n{}",
-        parts[0], parts[2]
+        "Spec first in one turn: {}\nThen implement.\n{}\n\n{}",
+        parts[0],
+        parts[2],
+        crate::graph::WORKSPACE_BOUNDARY_RULE
     )
 }
 

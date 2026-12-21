@@ -6543,6 +6543,12 @@ pub async fn execute(command: AgentCommand) -> i32 {
                     println!(
                         "{id}\t{label} ({kind})\tallowed: {allowed}\tgraph_allowed: {graph_allowed}\tinstalled: {installed}\tenabled: {enabled}\tdefault: {default_model}\tpolicy: {policy}"
                     );
+                    if let Some(sandbox) = runner.get("sandbox").and_then(Value::as_str) {
+                        println!("  sandbox: {sandbox}");
+                    }
+                    if let Some(warning) = runner.get("sandbox_warning").and_then(Value::as_str) {
+                        println!("  warning: {warning}");
+                    }
                 }
             }
             exit::OK
@@ -6591,6 +6597,12 @@ pub async fn execute(command: AgentCommand) -> i32 {
                     );
                     if let Some(hint) = &row.hint {
                         println!("  {hint}");
+                    }
+                    if let Some(sandbox) = &row.sandbox {
+                        println!("  sandbox: {sandbox}");
+                    }
+                    if let Some(warning) = &row.sandbox_warning {
+                        println!("  warning: {warning}");
                     }
                 }
             }
@@ -8087,6 +8099,18 @@ async fn run_headless(
     let settings = DmuxSettings::load_with_env(workspace_root, &env);
     for warning in &settings.config_warnings {
         eprintln!("warning: {warning}");
+    }
+    if !options.read_only {
+        let runner = options
+            .agent
+            .as_deref()
+            .map(dmuxai::runner_id::canonical_runner_id)
+            .unwrap_or_else(|| dmuxai::runner_id::CURSOR_RUNNER_ID.to_owned());
+        if dmuxai::cursor_sandbox::is_cursor_runner(&runner)
+            && let Some(warning) = dmuxai::cursor_sandbox::write_run_warning()
+        {
+            eprintln!("warning: {warning}");
+        }
     }
     let (db_path, notice) =
         dmuxai::state_path::prepare_repo_db(workspace_root).map_err(|e| internal(&e))?;

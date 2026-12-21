@@ -1393,3 +1393,50 @@ fn tc_2831_runners_spawns_nothing() {
         "fake agy on PATH must report installed: true"
     );
 }
+
+// TC-5043 / FR-5042: CLI runners and status show Cursor sandbox status.
+#[test]
+fn tc_5043_cli_runners_and_status_show_cursor_sandbox() {
+    let sandbox = Sandbox::bare();
+    let env = [(
+        "DMUXAI_CURSOR_SANDBOX",
+        std::ffi::OsString::from("degraded"),
+    )];
+    let runners = sandbox.run_in_env(&["runners", "--json"], None, &env);
+    assert_eq!(runners.status.code(), Some(0));
+    let runners_json = stdout_json(&runners);
+    let cursor = runners_json["runners"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == "cursor-agent")
+        .expect("cursor-agent");
+    assert_eq!(cursor["sandbox"], "degraded");
+    assert!(
+        cursor["sandbox_warning"]
+            .as_str()
+            .is_some_and(|text| text.contains("Cursor sandbox"))
+    );
+
+    let status_rows = sandbox.run_in_env(&["runners", "status", "--json"], None, &env);
+    assert_eq!(status_rows.status.code(), Some(0));
+    let status_json = stdout_json(&status_rows);
+    let cursor_status = status_json["runners"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == "cursor-agent")
+        .expect("cursor-agent status");
+    assert_eq!(cursor_status["sandbox"], "degraded");
+
+    let workspace_status = sandbox.run_in_env(&["status", "--json"], None, &env);
+    assert_eq!(workspace_status.status.code(), Some(0));
+    let workspace_json = stdout_json(&workspace_status);
+    let warnings = workspace_json["warnings"].as_array().expect("warnings");
+    assert!(
+        warnings.iter().any(|item| item
+            .as_str()
+            .is_some_and(|text| text.contains("Cursor sandbox"))),
+        "{warnings:?}"
+    );
+}

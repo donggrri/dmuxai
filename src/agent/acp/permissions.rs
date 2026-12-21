@@ -35,6 +35,10 @@ pub fn choose_permission_option(params: &Value, ctx: &PermissionContext) -> Opti
     if path_outside_workspace(params, workspace) {
         return deny_option(options);
     }
+    // FR-5044: deny destructive commands aimed outside the workspace.
+    if dmuxai::workspace_guard::check_event(params, Path::new(workspace)).is_some() {
+        return deny_option(options);
+    }
 
     allow_workspace_option(options)
 }
@@ -247,6 +251,38 @@ mod tests {
         assert_eq!(
             choose_permission_option(&params, &ctx).as_deref(),
             Some("deny")
+        );
+    }
+
+    // TC-5047 / FR-5044: ACP denies destructive commands outside the workspace.
+    #[test]
+    fn tc_5047_acp_denies_outside_destructive_command() {
+        let deny_params = json!({
+            "options": [
+                {"optionId": "allow", "kind": "allow"},
+                {"optionId": "deny", "kind": "deny"}
+            ],
+            "toolCall": { "command": "rm -rf /outside/target" }
+        });
+        let ctx = PermissionContext {
+            workspace: "/tmp/ws".to_owned(),
+            sensitive_gate_active: false,
+            read_only_fail_closed: false,
+        };
+        assert_eq!(
+            choose_permission_option(&deny_params, &ctx).as_deref(),
+            Some("deny")
+        );
+        let allow_params = json!({
+            "options": [
+                {"optionId": "allow", "kind": "allow"},
+                {"optionId": "deny", "kind": "deny"}
+            ],
+            "toolCall": { "command": "rm -rf target" }
+        });
+        assert_eq!(
+            choose_permission_option(&allow_params, &ctx).as_deref(),
+            Some("allow")
         );
     }
 

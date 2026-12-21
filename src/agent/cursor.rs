@@ -934,7 +934,15 @@ async fn run_turn_with_child(
         .map_err(|e| AgentError::provider(e.to_string()))?;
     drop(stdin);
 
-    stream_child(&mut supervised, event_tx, &context, mode, terminal_seen).await
+    stream_child(
+        &mut supervised,
+        event_tx,
+        &context,
+        mode,
+        terminal_seen,
+        cwd,
+    )
+    .await
 }
 
 fn configure_command(
@@ -950,7 +958,9 @@ fn configure_command(
             command.args(["--mode", "ask"]);
         }
         TurnPolicy::Agent => {
+            // INT-5043: write turns keep sandbox + workspace as the allowed write root.
             command.args(["--force", "--sandbox", "enabled"]);
+            let _ = dmuxai::cursor_sandbox::report();
         }
     }
     command
@@ -986,6 +996,7 @@ async fn stream_child(
     context: &OutputContext,
     mode: TurnPolicy,
     terminal_seen: &std::sync::atomic::AtomicBool,
+    cwd: &Path,
 ) -> Result<Option<String>, AgentError> {
     let mut state = CursorStreamState::default();
     let mut implement_tracker = ImplementTurnTracker::new(mode);
@@ -1003,6 +1014,13 @@ async fn stream_child(
                 let message: Value = serde_json::from_str(&line).map_err(|error| {
                     AgentError::provider(format!("invalid Cursor NDJSON: {error}"))
                 })?;
+                // FR-5044: refuse destructive commands aimed outside the workspace.
+                if mode == TurnPolicy::Agent
+                    && let Some(hit) = dmuxai::workspace_guard::check_event(&message, cwd)
+                {
+                    let _ = supervised.stop().await;
+                    return Err(AgentError::policy(hit.policy_message()));
+                }
                 // FR-4780: every parsed stdout JSON line counts as runner output.
                 // Transcript events stay in `normalize_event` (FR-3892/FR-3893).
                 send_event(event_tx, Some(context), cursor_output_line(&message)).await;
@@ -2861,6 +2879,58 @@ pub(crate) mod tests {
         assert!(!write.iter().any(|arg| arg == "--mode"));
     }
 
+    // TC-5044 / INT-5043: write turns keep sandbox and workspace write root.
+    #[test]
+    fn tc_5044_cursor_write_turn_keeps_sandbox_and_workspace() {
+        let cwd = Path::new("/tmp/ws");
+        let args_for = |mode| {
+            let mut command = tokio::process::Command::new("cursor-agent");
+            configure_command(&mut command, None, None, mode, cwd);
+            command
+                .as_std()
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        };
+        let write = args_for(TurnPolicy::Agent);
+        assert!(write.iter().any(|arg| arg == "--force"));
+        assert!(
+            write
+                .windows(2)
+                .any(|args| args == ["--sandbox", "enabled"])
+        );
+        assert!(write.iter().any(|arg| arg == "--trust"));
+        assert!(
+            write
+                .windows(2)
+                .any(|pair| pair[0] == "--workspace" && pair[1] == "/tmp/ws")
+        );
+        let read_only = args_for(TurnPolicy::ReadOnly);
+        assert!(read_only.windows(2).any(|args| args == ["--mode", "ask"]));
+        assert!(!read_only.iter().any(|arg| arg == "--force"));
+    }
+
+    // TC-5046 / FR-5044: a Cursor tool_call that rms outside the workspace is a policy hit.
+    #[test]
+    fn tc_5046_cursor_stream_blocks_outside_rm() {
+        let event = json!({
+            "type": "tool_call",
+            "subtype": "started",
+            "command": "rm -rf /outside/target"
+        });
+        let hit =
+            dmuxai::workspace_guard::check_event(&event, Path::new("/tmp/ws")).expect("outside rm");
+        let message = hit.policy_message();
+        assert!(message.contains("rm -rf /outside/target"), "{message}");
+        assert!(message.contains("outside"), "{message}");
+        let inside = json!({
+            "type": "tool_call",
+            "subtype": "started",
+            "command": "rm -rf target"
+        });
+        assert!(dmuxai::workspace_guard::check_event(&inside, Path::new("/tmp/ws")).is_none());
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "requires a locally installed and authenticated Cursor Agent CLI"]
     async fn real_cursor_turn_streams_to_completion() {
@@ -2962,8 +3032,10 @@ pub(crate) mod tests {
                      echo \"EXIT_EARLY $PID\" >> \"$LOG_FILE\"\n\
                      exit 1\n\
                  fi\n\
-                 if read -r line; then\n\
-                     echo \"PROMPT $PID $line\" >> \"$LOG_FILE\"\n\
+                 prompt=$(cat)\n\
+                 if [ -n \"$prompt\" ]; then\n\
+                     printf '%s' \"$prompt\" > \"$LOG_FILE.$PID.prompt\"\n\
+                     echo \"PROMPT $PID\" >> \"$LOG_FILE\"\n\
                      echo '{{\"type\":\"assistant\",\"session_id\":\"sess-1\",\"message\":{{\"content\":[{{\"type\":\"text\",\"text\":\"OK\"}}]}}}}'\n\
                      echo '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"OK\",\"session_id\":\"sess-1\"}}'\n\
                      exit 0\n\
@@ -3042,7 +3114,15 @@ pub(crate) mod tests {
                     if let Some(rest) = line.strip_prefix("PROMPT ") {
                         let mut parts = rest.splitn(2, ' ');
                         let pid = parts.next()?.parse::<u32>().ok()?;
-                        let prompt = parts.next()?.to_owned();
+                        let prompt = if let Some(inline) = parts.next() {
+                            inline.to_owned()
+                        } else {
+                            std::fs::read_to_string(format!(
+                                "{}.{pid}.prompt",
+                                self.log_path.display()
+                            ))
+                            .unwrap_or_default()
+                        };
                         Some((pid, prompt))
                     } else {
                         None

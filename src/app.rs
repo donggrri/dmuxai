@@ -8167,7 +8167,30 @@ impl App {
             return;
         }
 
+        self.warn_cursor_sandbox_if_needed();
         self.submit_text(prompt);
+    }
+
+    /// FR-5041: one warning per process when a Cursor write turn starts and
+    /// the host cannot enforce `--sandbox enabled`.
+    fn warn_cursor_sandbox_if_needed(&mut self) {
+        if self.adapters.is_empty() {
+            return;
+        }
+        if self.adapters[self.selected].agent() != Agent::Cursor {
+            return;
+        }
+        if self.pending_turn_policy == Some(TurnPolicy::ReadOnly) || self.headless_read_only {
+            return;
+        }
+        if let Some(warning) = dmuxai::cursor_sandbox::write_run_warning()
+            && !self
+                .messages
+                .iter()
+                .any(|message| message.role == Role::System && message.content == warning)
+        {
+            self.push_system(warning);
+        }
     }
 
     fn submit_text(&mut self, mut prompt: String) {
@@ -8550,7 +8573,7 @@ impl App {
             .map(str::trim)
             .filter(|text| !text.is_empty())
             .map(str::to_owned)
-            .unwrap_or_else(|| prompt.to_owned())
+            .unwrap_or_else(|| dmuxai::graph::strip_workspace_boundary_rule(prompt).to_owned())
     }
 
     fn try_submit_to_agent(
@@ -8574,7 +8597,7 @@ impl App {
         let fallback_original_prompt = pending_fallback
             .as_ref()
             .map(|fallback| fallback.original_prompt.clone())
-            .unwrap_or_else(|| prompt.clone());
+            .unwrap_or_else(|| dmuxai::graph::strip_workspace_boundary_rule(&prompt).to_owned());
         let fallback_display_text = pending_display_text.clone();
         if self.turn_busy_here(agent) {
             if restore_input_on_failure {
@@ -8675,11 +8698,16 @@ impl App {
         let outcome = self.engine.begin_turn(BeginTurn {
             agent: agent_key(agent),
             model_id,
-            prompt: prompt.clone(),
+            prompt: dmuxai::graph::strip_workspace_boundary_rule(&prompt).to_owned(),
             display_text: pending_display_text.clone(),
         });
         let request = match outcome {
-            Ok(BeginTurnOutcome::Ready(request)) => request,
+            Ok(BeginTurnOutcome::Ready(mut request)) => {
+                // Persist the job text; the adapter still receives the node prompt
+                // including the workspace boundary rule (FR-5045).
+                request.prompt = prompt.clone();
+                request
+            }
             Ok(BeginTurnOutcome::NeedsSummary(job)) => {
                 if allow_defer {
                     self.start_summary(
@@ -8726,7 +8754,8 @@ impl App {
             self.clear_pending_turn_policy();
             return Err(RunTodoError::Internal(message.to_owned()));
         }
-        let simple_question = self.simple_question_turn_active(&prompt);
+        let simple_question =
+            self.simple_question_turn_active(dmuxai::graph::strip_workspace_boundary_rule(&prompt));
         let mut policy = if self.headless_read_only {
             TurnPolicy::ReadOnly
         } else {
@@ -8936,7 +8965,7 @@ impl App {
         let shown_text = pending_display_text
             .clone()
             .filter(|t| !t.trim().is_empty())
-            .unwrap_or_else(|| prompt.clone());
+            .unwrap_or_else(|| dmuxai::graph::strip_workspace_boundary_rule(&prompt).to_owned());
         let mut user_message = Message::new(Role::User, shown_text.clone());
         let attachments_dir = dmuxai::attachments::attachments_dir(&self.workspace_root);
         user_message.images = image_paths_for_message
@@ -16839,7 +16868,9 @@ impl App {
         let debug_label = run_id
             .as_deref()
             .and_then(|run_id| self.take_debug_display(run_id, &assignment.node_id));
-        let shown = debug_label.clone().unwrap_or_else(|| raw_prompt.clone());
+        let shown = debug_label.clone().unwrap_or_else(|| {
+            dmuxai::graph::strip_workspace_boundary_rule(&raw_prompt).to_owned()
+        });
         // Read-only turns earlier in the conversation (planning interview, explore
         // nodes) can leave replies such as "I'm in ask mode" in the context; a
         // write step must not mimic them.
@@ -21720,6 +21751,8 @@ impl App {
         }
 
         let start_msg_count = self.messages.len();
+        // FR-5041: warn at write-run start when Cursor sandbox is not enforced.
+        self.warn_cursor_sandbox_if_needed();
 
         let mut approved_plan = false;
         let mut prompt_submitted = false;
@@ -25339,6 +25372,10 @@ mod tests {
 
     use super::*;
     use crate::agent::AdapterError;
+
+    fn job_prompt(prompt: &str) -> &str {
+        dmuxai::graph::strip_workspace_boundary_rule(prompt)
+    }
 
     type SentRequests = Arc<Mutex<Vec<(Agent, AgentRequest)>>>;
     type CancelRequests = Arc<Mutex<Vec<Agent>>>;
@@ -29767,7 +29804,7 @@ out3
         let requests = sent.lock().unwrap();
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].0, Agent::Codex);
-        assert_eq!(requests[0].1.prompt, "via alias");
+        assert_eq!(job_prompt(&requests[0].1.prompt), "via alias");
     }
 
     #[test]
@@ -29785,7 +29822,7 @@ out3
         let sent = sent.lock().unwrap();
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].0, Agent::Cursor);
-        assert_eq!(sent[0].1.prompt, "Explain ownership");
+        assert_eq!(job_prompt(&sent[0].1.prompt), "Explain ownership");
         assert_eq!(
             sent[0].1.conversation_id.as_str(),
             app.conversation_id.as_str()
@@ -30053,7 +30090,7 @@ out3
 
         let sent = sent.lock().unwrap();
         assert_eq!(sent[1].1.resume_session.as_deref(), Some("codex-thread"));
-        assert_eq!(sent[1].1.prompt, "second");
+        assert_eq!(job_prompt(&sent[1].1.prompt), "second");
     }
 
     #[test]
@@ -30082,7 +30119,7 @@ out3
 
         let sent = sent.lock().unwrap();
         assert_eq!(sent[1].1.resume_session.as_deref(), Some("codex-thread"));
-        assert_eq!(sent[1].1.prompt, "second");
+        assert_eq!(job_prompt(&sent[1].1.prompt), "second");
         assert_eq!(sent[1].1.policy, TurnPolicy::Agent);
     }
 
@@ -30149,7 +30186,7 @@ out3
         assert!(sent[1].1.resume_session.is_none());
         assert!(sent[1].1.prompt.contains("[DmuxAI shared context]"));
         assert!(sent[1].1.prompt.contains("first answer"));
-        assert!(sent[1].1.prompt.ends_with("Current request:\nfollow up"));
+        assert!(job_prompt(&sent[1].1.prompt).ends_with("Current request:\nfollow up"));
     }
 
     #[test]
@@ -30298,7 +30335,7 @@ out3
         assert!(retried.prompt.contains("Recent shared turns:"));
         assert!(retried.prompt.contains("codex answer"));
         assert!(retried.prompt.contains("cursor answer"));
-        assert!(retried.prompt.ends_with("Current request:\ncodex third"));
+        assert!(job_prompt(&retried.prompt).ends_with("Current request:\ncodex third"));
         drop(sent_requests);
 
         let snapshot = app
@@ -30579,6 +30616,7 @@ out3
             codex_again
                 .prompt
                 .ends_with("Current request:\ncontinue here")
+                || job_prompt(&codex_again.prompt).ends_with("Current request:\ncontinue here")
         );
     }
 
@@ -31067,6 +31105,7 @@ out3
                 .1
                 .prompt
                 .ends_with("Current request:\ndeferred once")
+                || job_prompt(&sent[2].1.prompt).ends_with("Current request:\ndeferred once")
         );
         assert_eq!(
             app.messages
@@ -32383,7 +32422,7 @@ out3
         );
         let sent = sent.lock().unwrap();
         assert_eq!(sent.len(), 1);
-        assert_eq!(sent[0].1.prompt, burst);
+        assert_eq!(job_prompt(&sent[0].1.prompt), burst);
     }
 
     #[test]
@@ -32396,7 +32435,7 @@ out3
         );
         let sent = sent.lock().unwrap();
         assert_eq!(sent.len(), 1);
-        assert_eq!(sent[0].1.prompt, "hello world");
+        assert_eq!(job_prompt(&sent[0].1.prompt), "hello world");
     }
 
     #[test]
@@ -32410,7 +32449,7 @@ out3
         );
         let sent = sent.lock().unwrap();
         assert_eq!(sent.len(), 1);
-        assert_eq!(sent[0].1.prompt, "some input");
+        assert_eq!(job_prompt(&sent[0].1.prompt), "some input");
     }
 
     fn render_test_buffer(app: &mut App) -> String {
@@ -32655,7 +32694,7 @@ out3
                 request.prompt
             );
             assert!(request.prompt.contains("Use cargo nextest here"));
-            assert!(request.prompt.ends_with("\n\nhello"));
+            assert!(job_prompt(&request.prompt).ends_with("\n\nhello"));
         }
         drop(requests);
         let users: Vec<_> = app
@@ -32696,7 +32735,7 @@ out3
         // Empty memory: unchanged.
         let mut r = request(None);
         inject_and_record(&mut app, Agent::Agy, &mut r);
-        assert_eq!(r.prompt, "next");
+        assert_eq!(job_prompt(&r.prompt), "next");
 
         app.remember_command("first note");
         let mut r = request(None);
@@ -32770,7 +32809,7 @@ out3
         app.submit_prompt();
         let requests = sent.lock().unwrap();
         assert_eq!(requests.len(), 2);
-        assert!(requests.iter().all(|(_, r)| r.prompt == "hi"));
+        assert!(requests.iter().all(|(_, r)| job_prompt(&r.prompt) == "hi"));
     }
 
     #[test]
@@ -40778,7 +40817,7 @@ out3
                 drop(sent);
                 assert_eq!(agent, Agent::Codex);
                 assert!(
-                    request.prompt.ends_with(text),
+                    job_prompt(&request.prompt).ends_with(text),
                     "prompt ends with the user text"
                 );
                 assert!(!request.turn_id.as_str().starts_with("judge-"));
@@ -48874,7 +48913,7 @@ out3
             let reqs = sent.lock().unwrap();
             assert_eq!(reqs.len(), 2);
             assert!(!reqs[1].1.prompt.starts_with("<agent-instructions>"));
-            assert_eq!(reqs[1].1.prompt, "second");
+            assert_eq!(job_prompt(&reqs[1].1.prompt), "second");
         }
         let second = sent.lock().unwrap()[1].1.clone();
         assert!(app.apply_agent_output(AgentOutput {
@@ -49936,7 +49975,7 @@ out3
                 .count(),
             1
         );
-        assert!(requests[1].1.prompt.ends_with("analyze the codebase"));
+        assert!(job_prompt(&requests[1].1.prompt).ends_with("analyze the codebase"));
         // Second hop: one preface again, not the previous hop's preface too.
         assert_eq!(requests[2].0, Agent::Cursor);
         assert_eq!(
@@ -49947,7 +49986,7 @@ out3
                 .count(),
             1
         );
-        assert!(requests[2].1.prompt.ends_with("analyze the codebase"));
+        assert!(job_prompt(&requests[2].1.prompt).ends_with("analyze the codebase"));
         drop(requests);
 
         // The transcript shows the original user text, never a preface.
@@ -54272,6 +54311,83 @@ out3
                 out.push(text);
             }
         }
+    }
+
+    // TC-5042 / FR-5041: headless Cursor write run warns when sandbox is not enforced.
+    #[tokio::test]
+    async fn tc_5042_headless_cursor_write_run_warns_when_sandbox_unenforced() {
+        let _guard = dmuxai::state_path::test_env_lock();
+        unsafe {
+            std::env::set_var(dmuxai::cursor_sandbox::SANDBOX_OVERRIDE_ENV, "unsupported");
+        }
+        let (mut app, sent, event_tx) = test_app_with_event_sender();
+        app.selected = adapter_index(Agent::Cursor);
+        app.set_headless(true);
+        complete_first_headless_request(&sent, event_tx, "done");
+        let req = HeadlessRequest {
+            prompt: "hello".to_owned(),
+            agent: Some("cursor".to_owned()),
+            mode: None,
+            graph: false,
+            approve_plan: false,
+            approve_plan_id: None,
+            allow_sensitive: false,
+            todo_id: None,
+            model: None,
+            no_spec_first: true,
+            no_spec_review: true,
+            plan_only: false,
+            no_grill: true,
+            interview_id: None,
+        };
+        let outcome = app
+            .run_headless(req, Arc::new(AtomicBool::new(false)))
+            .await;
+        assert!(
+            outcome.messages.iter().any(|message| {
+                message.role == "system" && message.content.contains("Cursor sandbox")
+            }),
+            "{:?}",
+            outcome.messages
+        );
+
+        unsafe {
+            std::env::set_var(dmuxai::cursor_sandbox::SANDBOX_OVERRIDE_ENV, "enforced");
+        }
+        let (mut app, sent, event_tx) = test_app_with_event_sender();
+        app.selected = adapter_index(Agent::Cursor);
+        app.set_headless(true);
+        complete_first_headless_request(&sent, event_tx, "done");
+        let req = HeadlessRequest {
+            prompt: "hello".to_owned(),
+            agent: Some("cursor".to_owned()),
+            mode: None,
+            graph: false,
+            approve_plan: false,
+            approve_plan_id: None,
+            allow_sensitive: false,
+            todo_id: None,
+            model: None,
+            no_spec_first: true,
+            no_spec_review: true,
+            plan_only: false,
+            no_grill: true,
+            interview_id: None,
+        };
+        let outcome = app
+            .run_headless(req, Arc::new(AtomicBool::new(false)))
+            .await;
+        assert!(
+            !outcome.messages.iter().any(|message| {
+                message.role == "system" && message.content.contains("Cursor sandbox")
+            }),
+            "{:?}",
+            outcome.messages
+        );
+        unsafe {
+            std::env::remove_var(dmuxai::cursor_sandbox::SANDBOX_OVERRIDE_ENV);
+        }
+        dmuxai::cursor_sandbox::reset_cache_for_tests();
     }
 }
 

@@ -16,7 +16,10 @@ mod types;
 pub use dynamic::{
     DynamicNodeSpec, parse_add_nodes_marker, strip_add_nodes_marker, validate_add_nodes,
 };
-pub use executor::{GraphAction, GraphRunSession, GraphSession, GraphStopReason, NodeAssignment};
+pub use executor::{
+    GraphAction, GraphRunSession, GraphSession, GraphStopReason, NodeAssignment,
+    WORKSPACE_BOUNDARY_RULE, strip_workspace_boundary_rule,
+};
 pub use judge::{
     FallbackCause, JUDGE_PROMPT, OverrideKind, PromptBlocked, QUESTION_ANSWER_HINT, Route,
     TriageSource, Verdict, build_judge_prompt, is_question_prompt, is_read_intent_prompt,

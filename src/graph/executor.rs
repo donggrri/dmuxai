@@ -16,6 +16,18 @@ Test and verify waits
 - Bound every wait or poll loop to about 10 minutes; never wait forever.
 - If the job was not accepted or a wait exceeds the bound, fail with a clear message naming the job and the timeout.";
 
+/// FR-5045: default workspace boundary for spec, implement, and test nodes.
+pub const WORKSPACE_BOUNDARY_RULE: &str = "Never delete or modify anything outside this workspace/worktree. On disk-full or link errors, stop and report; do not clean up outside the workspace.";
+
+/// Drop the default boundary suffix so question/display checks see the job text.
+pub fn strip_workspace_boundary_rule(prompt: &str) -> &str {
+    prompt
+        .trim_end()
+        .strip_suffix(WORKSPACE_BOUNDARY_RULE)
+        .map(str::trim_end)
+        .unwrap_or(prompt)
+}
+
 fn workflow_settings_from_snapshot(snap: &super::types::WorkflowSnapshot) -> WorkflowSettings {
     WorkflowSettings {
         spec_dir: snap.spec_dir.clone(),
@@ -61,6 +73,13 @@ fn node_prompt(
             }
             _ => {}
         }
+    }
+    if matches!(
+        role,
+        NodeRole::Spec | NodeRole::Implement | NodeRole::Draft | NodeRole::Test
+    ) {
+        prompt.push_str("\n\n");
+        prompt.push_str(WORKSPACE_BOUNDARY_RULE);
     }
     if role == NodeRole::Test {
         format!("{prompt}\n\n{TEST_NODE_WAIT_GUARD}")
@@ -1190,5 +1209,33 @@ mod tests {
                 "wait guard must stay scoped to test/verify nodes"
             );
         }
+    }
+
+    // TC-5048 / FR-5045: spec, implement, and test prompts carry the workspace boundary rule.
+    #[test]
+    fn tc_5048_spec_impl_test_prompts_include_workspace_boundary() {
+        let json = r#"{"tasks":[
+            {"id":"task-1","title":"work","done_check":"d","size":"small"}
+        ],"steps":[
+            {"id":"spec-step","role":"spec","job":"write the spec","runner":"grok","model":"grok-4.7","depends_on":[],"task":"task-1"},
+            {"id":"impl-step","role":"implement","job":"write the code","runner":"grok","model":"grok-4.7","depends_on":["spec-step"],"task":"task-1"},
+            {"id":"verify-step","role":"test","job":"run tests","runner":"grok","model":"grok-4.7","depends_on":["impl-step"],"task":"task-1"},
+            {"id":"research-step","role":"research","job":"read the code","runner":"grok","model":"grok-4.7","depends_on":[],"task":"task-1"}
+        ]}"#;
+        let session = session_for(plan_from_json(json, 4));
+        for id in ["spec-step", "impl-step", "verify-step"] {
+            let prompt = session.assignment_for_node(id).expect(id).prompt;
+            assert!(
+                prompt.contains(WORKSPACE_BOUNDARY_RULE),
+                "{id} missing boundary rule: {prompt}"
+            );
+        }
+        let research = session
+            .assignment_for_node("research-step")
+            .expect("research")
+            .prompt;
+        assert!(!research.contains(WORKSPACE_BOUNDARY_RULE));
+        let lite = crate::graph::lite_directive("docs/specs", &WorkflowSettings::default());
+        assert!(lite.contains(WORKSPACE_BOUNDARY_RULE), "{lite}");
     }
 }
