@@ -119,6 +119,11 @@ pub const PARITY: &[ParityEntry] = &[
         action: "prompt",
     },
     ParityEntry {
+        tui: "/spec",
+        control: "route",
+        action: "prompt",
+    },
+    ParityEntry {
         tui: "/debug",
         control: "debug",
         action: "prompt",
