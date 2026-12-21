@@ -8157,7 +8157,12 @@ impl App {
             self.push_system("Workspace switch in progress.".to_owned());
             return false;
         }
-        !text.trim().is_empty()
+        if !text.trim().is_empty() {
+            return true;
+        }
+        // FR-5092: a dashboard image-only prompt is allowed when attachments
+        // were already ingested into the pending image store.
+        self.submitting_dashboard_prompt && !self.pending_images.is_empty()
     }
 
     pub fn submit_prompt(&mut self) {

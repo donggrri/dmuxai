@@ -5,7 +5,7 @@ Owner: dmuxai
 Created: 2026-12-20
 Baseline: `a7f94be`
 Related: SPEC-agent-api, SPEC-dashboard-parity, SPEC-web-default-mode, SPEC-web-local-access, VISION MCP hold
-IDs: FR/UX/INT/NFR/BR/TC-5000..5039
+IDs: FR/UX/INT/NFR/BR/TC-5000..5039, FR/UX/INT/NFR/BR/TC-5090..5099
 
 ## 1. Decision summary
 
@@ -52,6 +52,10 @@ only through the existing stdio MCP server. No new MCP tools are added.
 - On Windows, run DmuxAI inside WSL. Native Windows is refused.
 - Deterministic tests for MCP handshake, Cursor MCP config, session attach,
   binary resolution/install, and the Windows/WSL runtime choice.
+- Sidebar composer image paste (`Ctrl+V` / `Cmd+V`), attach-button and
+  drag-and-drop image files, thumbnail strip with per-image remove, and
+  delivery of those images through the existing dashboard attachment store
+  so the Linux/WSL agent can read them.
 
 ### Out of scope / non-goals
 
@@ -62,6 +66,10 @@ only through the existing stdio MCP server. No new MCP tools are added.
 - Letting Cursor chat, MCP, or an agent approve a plan, spec review, board
   item, or memory proposal.
 - Publishing to a marketplace in this change.
+- New MCP tools, native Windows DmuxAI, or a second attachment protocol
+  besides `POST /api/attachments` names resolved under
+  `<workspace>/.dmuxai/attachments/`.
+- Non-image file attachments.
 
 ### Assumptions and open questions
 
@@ -122,6 +130,15 @@ separate process.
 | FR-5031 | Must | A plan Edit produces a step in task B whose `depends_on` names a step in task A, while task B's `depends_on` omits A | Before the new revision is saved, A is added to task B's `depends_on` and the same validation Approve uses accepts the plan. Approve then succeeds | If the edited plan is still invalid after reconcile, including a cycle or a missing step/task reference, the previous revision stays current and a clear error is returned | TC-5031 |
 | FR-5032 | Must | A grill interview turn hits a runner JSON error, fatal stderr, or non-zero exit | The interview leaves `turn_running` immediately. The root-cause error appears in the transcript and `/api/state`, and the Cursor sidebar error banner can show it | The interview is not left in `next=turn_running` until an idle timeout | TC-5032 |
 | FR-5033 | Must | Interview Cancel succeeds | The interview leaves `/api/interviews`, the associated `graph.phase` becomes `cancelled`, and `run_active` is false | A cancelled interview does not stay `interviewing` | TC-5033 |
+| FR-5090 | Must | The sidebar composer textarea is focused and the clipboard holds one or more `image/png`, `image/jpeg`, `image/webp`, or `image/gif` items | Paste (`Ctrl+V` / `Cmd+V`) does not insert broken binary text. Each accepted image appears in a pending attachments strip with a thumbnail preview and a remove (`×`) control. Removing an image drops only that preview | A clipboard with only text keeps ordinary paste. An unsupported or oversized image is refused with a readable error and is not added | TC-5090, TC-5093 |
+| UX-5091 | Must | The sidebar is `ready` | An attach control (`+`) opens a local image picker for PNG/JPEG/WebP/GIF. Chosen files join the same pending strip. Dropping image files onto the composer also adds them | Non-image picks are refused with a readable error. Canceling the picker changes nothing | TC-5091 |
+| FR-5092 | Must | The sidebar is `ready` and the composer has text, pending images, or both | Send is allowed when pending images exist even if the text is empty. The host writes each validated image into `<workspace>/.dmuxai/attachments/` using the dashboard name shape `web-<uuid>.<ext>`, then posts `POST /api/prompt` with `{ text, attachments: [names] }`. The dashboard resolves those names to absolute paths the agent can read. Image-only send is accepted | Empty text with no images posts nothing. Interview-open composer Send still answers the interview and does not attach images. HTTP or write failure keeps the composer text and pending images and shows the error | TC-5092 |
+| INT-5093 | Must | The editor host is Windows and the runtime is WSL | Image bytes are written through `wsl.exe` into the Linux workspace attachments directory. The prompt payload carries attachment names that resolve to Linux paths (`/…/.dmuxai/attachments/web-….ext`), never a `C:\` or `\\` path | A Windows-drive workspace stays refused by the existing WSL workspace rule. A WSL write failure is shown and the prompt is not posted | TC-5092 |
+| NFR-5094 | Must | The user pastes, picks, drops, or sends an image | The webview and the extension host both accept only PNG, JPEG, WebP, and GIF, at most 10 MiB per image, and at most 10 images per prompt. The host sniffs magic bytes and does not trust a claimed MIME type alone | A non-image, a mismatched type, an oversized file, or an 11th image is refused with a readable error such as `Only PNG, JPEG, WebP, or GIF images are allowed.` or `Image is larger than 10 MiB.` | TC-5093 |
+| NFR-5095 | Must | The sidebar webview renders attachment thumbnails | CSP keeps `default-src 'none'` and `script-src {{cspSource}}`. `img-src` allows `blob:` and `data:` only so local previews can render | Remote image URLs stay blocked. Scripts stay limited to the extension webview source | TC-5094 |
+| BR-5096 | Must | The sidebar connects or sends attachments | Attachment files in the workspace attachments directory older than 24 hours are deleted. Fresh files written for the current send stay | A prune error does not block send. Files newer than 24 hours are kept so an in-flight turn can still read them | TC-5094 |
+| UX-5097 | Should | Pending images exist and the composer text is empty | The Send button stays enabled | Send stays a no-op when both text and pending images are empty | TC-5092 |
+| NFR-5098 | Must | This image-attachment change | `dmuxai mcp` tool names stay unchanged. No new MCP tool is added | Rollback is reverting the sidebar attachment UI and the empty-text-with-attachments prompt allowance | TC-5094 |
 
 ## 5. Acceptance scenarios and test design
 
@@ -161,6 +178,11 @@ separate process.
 | TC-5031 | FR-5031 | unit | Plan with task-2 step depending on a task-1 step, and an unrecoverable cyclic edit | Reconcile, validate, and approve | Task-2 gains task-1 and Approve validation succeeds; a cycle keeps the previous revision | `cargo test --locked --lib tc_5031_plan_edit_reconciles_task_depends_on` and `cargo test --locked --bin dmuxai tc_5031_plan_edit_approve_after_cross_task_dep` |
 | TC-5032 | FR-5032 | unit | Grill interview turn whose runner fails with `Free usage limit reached` | Finish the interview turn with that error | `turn_running` is false, transcript and state include the error, phase is `awaiting_interview` | `cargo test --locked --bin dmuxai tc_5032_grill_runner_error_fails_immediately` |
 | TC-5033 | FR-5033 | unit | Open grill interview cancelled from the dashboard store | Poll the cancel | `graph.phase` is `cancelled`, interview is closed, `run_active` is false | `cargo test --locked --bin dmuxai tc_5033_interview_cancel_clears_graph_phase` |
+| TC-5090 | FR-5090 | unit | Composer markup, paste helper, and a PNG clipboard fixture | Paste an image, then remove it | The strip shows a thumbnail and `×`; remove drops that image; text-only paste is ignored by the image helper | `node --test editors/vscode/test/*.test.js` `tc_5090_clipboard_image_paste_preview_and_remove` |
+| TC-5091 | UX-5091 | unit | Composer markup and a local PNG file fixture | Attach-button pick and drop | The image joins the pending strip; a `.txt` pick is refused | `tc_5091_attach_button_picks_local_images` |
+| TC-5092 | FR-5092, INT-5093, UX-5097 | unit | Temp workspace, PNG bytes, Linux and WSL writers, mock dashboard | Send text+image and image-only, including WSL write | Prompt body has attachment names; WSL path is a Linux `/…/.dmuxai/attachments/web-….png` path; empty send without images posts nothing | `tc_5092_send_text_and_image_including_wsl_path` |
+| TC-5093 | NFR-5094, FR-5090 | unit | PDF bytes, oversized PNG, and a claimed `image/png` with non-image bytes | Validate on the composer helper and the host | Both sides refuse with readable errors; no file is written | `tc_5093_rejects_non_image_and_oversized_files` |
+| TC-5094 | NFR-5095, BR-5096, NFR-5098 | unit | Sidebar CSP, stale attachment fixture, MCP tool list source | Render CSP, prune, inspect tools | CSP keeps `default-src 'none'` and adds preview `img-src`; files older than 24h are removed; MCP tools stay unchanged | `tc_5094_csp_prune_and_mcp_tools_unchanged` |
 
 ## 6. Data, integration, and safety contracts
 
@@ -168,13 +190,15 @@ separate process.
 | --- | --- | --- | --- |
 | Persistence | No schema change | Remove the extension | TC-5012 |
 | Provider protocol | Unchanged | Unchanged | TC-5012 |
-| Security / permissions | Sidebar human clicks may `plan_decision`. MCP and Cursor chat cannot approve. Tokens stay in the extension host. File links open only inside the active worktree | Do not weaken dashboard auth. Block path traversal and symlink escape | TC-5005, TC-5010, TC-5011, TC-5027 |
-| Platform | Linux native; Windows only through WSL | Refuse native Windows | TC-5008 |
+| Security / permissions | Sidebar human clicks may `plan_decision`. MCP and Cursor chat cannot approve. Tokens stay in the extension host. File links open only inside the active worktree. Image bytes are sniffed and written only under the workspace attachments directory with generated names | Do not weaken dashboard auth. Block path traversal and symlink escape. Do not pass image bytes through a shell command string | TC-5005, TC-5010, TC-5011, TC-5027, TC-5093 |
+| Platform | Linux native; Windows only through WSL. WSL image writes use `wsl.exe` stdin into the Linux workspace attachments directory | Refuse native Windows | TC-5008, TC-5092 |
 
 ## 7. Implementation plan
 
 See [PLAN-cursor-sidebar-mcp.md](../plans/PLAN-cursor-sidebar-mcp.md) and
 [TASKS-cursor-sidebar-mcp.md](../tasks/TASKS-cursor-sidebar-mcp.md).
+Image paste follow-up: [PLAN-cursor-sidebar-image-paste.md](../plans/PLAN-cursor-sidebar-image-paste.md)
+and [TASKS-cursor-sidebar-image-paste.md](../tasks/TASKS-cursor-sidebar-image-paste.md).
 
 | Order | Change | Files / modules | Requirement IDs | Verification |
 | --- | --- | --- | --- | --- |
@@ -188,6 +212,7 @@ See [PLAN-cursor-sidebar-mcp.md](../plans/PLAN-cursor-sidebar-mcp.md) and
 | 8 | Clickable file paths in chat and Plan text that open in the IDE | `editors/vscode`, `tests/editor_cursor.rs` | UX-5026, UX-5027 | `node --test editors/vscode/test/cursor-sidebar.test.js` |
 | 9 | Sidebar spec-review and interview gates, plus immediate runner error failure | `editors/vscode`, `src/agent/custom.rs`, `src/app.rs` | UX-5028, UX-5029, FR-5030 | `node --test editors/vscode/test/cursor-sidebar.test.js` and `cargo test --locked --bin dmuxai tc_5030_runner_error_fails_immediately` |
 | 10 | Plan Edit dependency reconcile, grill runner fail-fast, interview Cancel graph phase | `src/graph/plan_doc.rs`, `src/app.rs` | FR-5031, FR-5032, FR-5033 | `cargo test --locked --bin dmuxai tc_5031 tc_5032 tc_5033` |
+| 11 | Sidebar image paste, attach, WSL-readable delivery, validation, and prune | `editors/vscode`, `src/web/server.rs`, `src/app.rs` | FR-5090..NFR-5098 | `node --test editors/vscode/test/*.test.js` |
 
 ## 8. Review and test exit criteria
 
@@ -197,4 +222,4 @@ See [PLAN-cursor-sidebar-mcp.md](../plans/PLAN-cursor-sidebar-mcp.md) and
 - [ ] External-provider smoke tests are marked run, skipped, or blocked with a
   reason; skipped is never reported as passing.
 - [ ] `../reviews/REVIEW-cursor-sidebar-mcp.md` records commands, result, residual risk, and rollback
-  notes.
+  notes. Image paste follow-up: `../reviews/REVIEW-cursor-sidebar-image-paste.md`.

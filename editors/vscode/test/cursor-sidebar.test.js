@@ -206,7 +206,7 @@ describe('cursor sidebar and mcp', () => {
     assert.doesNotMatch(rendered, /{{cspSource}}/);
     assert.match(
       rendered,
-      /Content-Security-Policy" content="default-src 'none'; style-src vscode-webview:\/\/nonce 'unsafe-inline'; script-src vscode-webview:\/\/nonce;"/
+      /Content-Security-Policy" content="default-src 'none'; img-src blob: data:; style-src vscode-webview:\/\/nonce 'unsafe-inline'; script-src vscode-webview:\/\/nonce;"/
     );
     assert.match(rendered, /href="vscode-resource:\/media\/sidebar.css"/);
     assert.match(rendered, /src="vscode-resource:\/media\/sidebar.js"/);

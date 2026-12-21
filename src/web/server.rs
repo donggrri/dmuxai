@@ -1944,7 +1944,7 @@ async fn post_prompt(
         }
     }
 
-    if body.text.trim().is_empty() {
+    if body.text.trim().is_empty() && body.attachments.is_empty() {
         return error_json(StatusCode::BAD_REQUEST, "text is required");
     }
 
