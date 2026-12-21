@@ -6,21 +6,24 @@ All notable changes to dmuxai are listed here. Versions follow
 
 ## Unreleased
 
+## [0.5.3] - 2026-12-21
+
 ### Docs
 
 - [docs/CORE.md](docs/CORE.md) classifies shipped and planned behavior (core, built-in dashboard plugin, plugin candidate, planned plugin, on hold, deprecated). README and [docs/API.md](docs/API.md) now describe `--requester` / `--request-note` and how run status `abandoned` appears in `runs`, `runs list`, and `runs show`.
 
 ### Fixed
 
-- Plugin trust, install, and untrust refuse with exit 2 inside a dmuxai PTY or when `DMUXAI_RUN_ID` / `DMUXAI_PLUGIN_NAME` is set (#451). `term open --env` cannot clear `DMUXAI_AGENT_PTY`. `plugin doctor` detects a hand-edited `trusted-plugins.json` (sidecar plus in-file digest) and those records are not executed.
+- Plugin trust, install, and untrust refuse with exit 2 inside a dmuxai PTY or when `DMUXAI_RUN_ID` / `DMUXAI_PLUGIN_NAME` is set (PR #501, #451). `term open --env` cannot clear `DMUXAI_AGENT_PTY`. `plugin doctor` detects a hand-edited `trusted-plugins.json` (sidecar plus in-file digest) and those records are not executed.
 
 ### Added
 
-- Cursor sandbox check and workspace-boundary guard (issue #486, SPEC-cursor-sandbox-workspace-guard): write runs warn when Cursor `--sandbox enabled` is not live-verified (`unverified` when only static host heuristics pass); `runners` / `status` show the sandbox status; destructive `rm`/`mount` outside the workspace fail the turn, including pipes, shell wrappers, `cd`, `xargs`, and symlink escapes; spec, implement, and test node prompts tell the agent to stay inside the workspace.
+- Cursor sandbox check and workspace-boundary guard (PR #503, issue #486, SPEC-cursor-sandbox-workspace-guard): write runs warn when Cursor `--sandbox enabled` is not live-verified (`unverified` when only static host heuristics pass); `runners` / `status` show the sandbox status; destructive `rm`/`mount` outside the workspace fail the turn, including pipes, shell wrappers, `cd`, `xargs`, and symlink escapes; spec, implement, and test node prompts tell the agent to stay inside the workspace.
 - Cursor-first editor extension (`editors/vscode`, SPEC-cursor-sidebar-mcp): a sidebar chat that attaches to the live `dmuxai --web` session, plus Cursor MCP registration for the shipped `dmuxai mcp` server. Windows uses WSL. No new MCP tools.
 - Cursor sidebar UX: header `awaiting_approval` / `running` badges, `Dashboard ↗`, collapsible worktree conversation sections, a one-line graph status bar, and action errors that survive the one-second poll.
 - Cursor sidebar layout: Worktrees and Chat are separate views that share one session. Inactive missing worktrees are hidden, the error banner hides completely when dismissed, and narrow sidebars keep one-line headers.
 - Cursor sidebar unified layout: one DmuxAI view with a left worktrees rail and right full-height chat, a 480px rail/drawer breakpoint, and **DmuxAI: Open Panel** for the same UI in an editor tab.
+- Cursor sidebar chat and MCP bridge (PR #500, SPEC-cursor-sidebar-mcp): `awaiting_spec_review` shows spec path links with Approve / Edit / Reject; `awaiting_interview` shows the current questions, `yes`, Send, Confirm, and Cancel, and composer Send answers the interview. Plan Edit copies a cross-task step dependency onto the task `depends_on` and revalidates before saving so Approve no longer 409s. A grill interview runner error fails immediately, leaves `turn_running`, and surfaces the message; interview Cancel sets `graph.phase` to `cancelled` and clears `run_active`. Chat messages and Plan/approval text render workspace file paths as clickable links.
 - Same agent, several conversations (#476, SPEC-per-conversation-sessions): `[agents] max_sessions_per_agent` (default 3, range 1..8) lets one agent run in that many conversations at once, each with its own session. At the limit a new conversation is told to wait or pick another agent. An extra session idle for 10 minutes is stopped; the startup session is not.
 - `/debug <bug>` in the TUI slash list and the dashboard Ctrl+K palette (issue #484): one quiet run on the selected agent, like `/direct` (no judge, no planner, no spec-first expansion), with a built-in prompt that reports reproduce, root cause, minimal fix, and verify.
 - Web chat shows what each agent turn changed, GitHub style (issue #485, SPEC-chat-turn-diff): the document card under a reply gets an `N files changed +X −Y` summary, green `+N` / red `−M` per file, and a per-file toggle that expands the turn's own diff inline (added lines green, removed red). Computed from git tree snapshots at turn start and end (pre-existing edits excluded), masked, capped at 256 KiB per turn, binary files marked; new `GET /api/docs/changes/patch`. Non-git workspaces keep the file list only.
@@ -43,7 +46,7 @@ All notable changes to dmuxai are listed here. Versions follow
 
 ### Fixed
 
-- Spec-first `test_command` no longer hangs after timeout or a normal exit when a descendant ignores SIGTERM and holds stdout/stderr. After the grace window the process group is SIGKILLed, leftover descendants are cleaned up, and output-tail collection is bounded (#465, SPEC-test-gate-process-group).
+- Spec-first `test_command` no longer hangs after timeout or a normal exit when a descendant ignores SIGTERM and holds stdout/stderr. After a 200 ms grace window the process group is SIGKILLed, leftover descendants are cleaned up, and output-tail join is bounded (PR #502, #465, SPEC-test-gate-process-group).
 - Two conversations on one agent no longer share lifecycle or stall state (#476): each turn writes its own `completed` (and `error` / `cancelled`), one conversation's output does not reset the other's stall timer, a `stalled` event names that conversation, and a finished turn does not emit `stalled`. `dmuxai status` stays `running` while any of that agent's conversations is still active. A tool-progress event for a turn that already finished is dropped, and ending a turn removes its stall entry. A legacy no-id `started` does not keep status `running` once an id-bearing turn exists. Cancel, a runner crash, quit, and the end of a graph write a terminal event for each open turn.
 - cursor-agent tool calls now count as runner output, so busy runs are no longer reported stalled; Run detail collapses consecutive heartbeat rows (#479).
 - Headless runs stopped by a spec review now report error_kind `spec_rejected`, `spec_review_timeout` or `spec_review_cancelled` (#482).
@@ -1043,6 +1046,7 @@ Changes since v0.1.1 (2026-08-24), PRs #1-#38.
   - the non-Windows `dmuxai-launcher` stub (#17)
   - bash-only spec-index tests are gated on Windows (#24)
 
+[0.5.3]: https://github.com/donggrri/dmuxai/compare/v0.5.2...v0.5.3
 [0.5.2]: https://github.com/donggrri/dmuxai/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/donggrri/dmuxai/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/donggrri/dmuxai/compare/v0.4.1...v0.5.0
