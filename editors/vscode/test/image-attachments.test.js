@@ -84,7 +84,7 @@ describe('sidebar image attachments', () => {
     assert.equal(composer.createPendingStore().canSend(''), false);
 
     const workspace = tempDir();
-    const linux = deliverAttachments({
+    const linux = await deliverAttachments({
       items: [{ mime: 'image/png', bytes: Array.from(PNG) }],
       runtime: 'linux',
       workspaceRoot: workspace,
@@ -97,7 +97,7 @@ describe('sidebar image attachments', () => {
 
     const wslRoot = tempDir();
     const writes = [];
-    const wsl = (distro, args, input) => {
+    const wsl = async (distro, args, input) => {
       writes.push({ distro, args, input: input ? Buffer.from(input) : null });
       if (args[0] === 'mkdir') {
         fs.mkdirSync(args[2], { recursive: true });
@@ -121,12 +121,12 @@ describe('sidebar image attachments', () => {
       }
       throw new Error('unexpected wsl args ' + args.join(' '));
     };
-    const wslDelivered = deliverAttachments({
+    const wslDelivered = await deliverAttachments({
       items: [{ mime: 'image/png', bytes: Array.from(PNG) }],
       runtime: 'wsl',
       workspaceRoot: 'C:\\\\unused',
       linuxWorkspace: wslRoot,
-      distro: 'Ubuntu',
+      distro: 'Debian',
       wsl,
     });
     assert.equal(wslDelivered.ok, true);
@@ -135,6 +135,7 @@ describe('sidebar image attachments', () => {
     assert.equal(wslDelivered.paths[0], linuxAttachmentPath(wslRoot, wslDelivered.names[0]));
     assert.equal(fs.existsSync(wslDelivered.paths[0]), true);
     assert.equal(writes.some((entry) => entry.args[0] === 'tee'), true);
+    assert.equal(writes.every((entry) => entry.distro === 'Debian'), true);
 
     const posted = [];
     const client = createSessionClient({
@@ -155,7 +156,7 @@ describe('sidebar image attachments', () => {
     assert.equal(posted[1].body.attachments[0].includes('\\'), false);
   });
 
-  it('tc_5093_rejects_non_image_and_oversized_files', () => {
+  it('tc_5093_rejects_non_image_and_oversized_files', async () => {
     // TC-5093 / NFR-5094, FR-5090
     const pdf = composer.validateImage({
       mime: 'application/pdf',
@@ -178,7 +179,7 @@ describe('sidebar image attachments', () => {
     assert.equal(oversized.error, 'Image is larger than 10 MiB.');
 
     const workspace = tempDir();
-    const refused = deliverAttachments({
+    const refused = await deliverAttachments({
       items: [{ mime: 'image/png', bytes: Array.from(Buffer.from('%PDF-1.4')) }],
       runtime: 'linux',
       workspaceRoot: workspace,
@@ -221,5 +222,122 @@ describe('sidebar image attachments', () => {
     const mcp = fs.readFileSync(path.join(root, '..', '..', 'src', 'mcp_server.rs'), 'utf8');
     assert.match(mcp, /"status"/);
     assert.doesNotMatch(mcp, /image_attach|attach_image/);
+  });
+
+  it('tc_5095_wsl_attachment_distro_async_cleanup_and_decode', async () => {
+    // TC-5095 / INT-5093, BR-5096, NFR-5070
+    const extension = fs.readFileSync(path.join(root, 'extension.js'), 'utf8');
+    const source = fs.readFileSync(path.join(root, 'lib', 'imageAttachments.js'), 'utf8');
+    assert.match(extension, /this\.wslDistro \|\| \(resolveConfiguredWslDistro\(\)\.distro \|\| ''\)/);
+    assert.doesNotMatch(extension, /wslDistro'\) \|\| 'Ubuntu'/);
+    assert.match(source, /WSL_UTF8/);
+    assert.match(source, /decodeWslOutput/);
+    assert.doesNotMatch(source, /spawnSync/);
+    assert.match(source, /require\('child_process'\)/);
+    assert.match(source, /spawn/);
+
+    const {
+      defaultWsl,
+      pruneWslAttachments,
+      wslFindPruneArgs,
+      wslSpawnEnv,
+    } = require('../lib/imageAttachments');
+    const { decodeWslOutput } = require('../lib/wsl');
+
+    assert.equal(wslSpawnEnv().WSL_UTF8, '1');
+    const findArgs = wslFindPruneArgs('/home/me/proj/.dmuxai/attachments', 1440);
+    assert.deepEqual(findArgs.slice(0, 4), ['find', '/home/me/proj/.dmuxai/attachments', '-type', 'f']);
+    assert.equal(findArgs.includes('web-*'), true);
+    assert.equal(findArgs.includes('clip-*'), true);
+    assert.equal(findArgs.includes('attach-*'), true);
+    assert.equal(findArgs.includes('-delete'), true);
+
+    const calls = [];
+    let resolveSpawn;
+    const spawned = new Promise((resolve) => {
+      resolveSpawn = resolve;
+    });
+    const fakeChild = {
+      stdout: { on() {} },
+      stderr: { on() {} },
+      stdin: { end() {} },
+      on(event, handler) {
+        if (event === 'close') {
+          setImmediate(() => handler(0));
+        }
+      },
+    };
+    const pending = defaultWsl('Debian', ['tee', '/home/me/proj/.dmuxai/attachments/web-x.png'], Buffer.from(PNG), {
+      spawn(command, args, options) {
+        calls.push({ command, args, options });
+        resolveSpawn();
+        return fakeChild;
+      },
+    });
+    await spawned;
+    assert.equal(calls[0].command, 'wsl.exe');
+    assert.deepEqual(calls[0].args.slice(0, 3), ['-d', 'Debian', '--']);
+    assert.equal(calls[0].options.env.WSL_UTF8, '1');
+    await pending;
+
+    const pruneCalls = [];
+    const pruned = await pruneWslAttachments({
+      runtime: 'wsl',
+      linuxWorkspace: '/home/me/proj',
+      distro: 'Debian',
+      wsl: async (distro, args) => {
+        pruneCalls.push({ distro, args });
+        return '';
+      },
+    });
+    assert.equal(pruned.ok, true);
+    assert.equal(pruneCalls[0].distro, 'Debian');
+    assert.equal(pruneCalls[0].args.includes('web-*'), true);
+    assert.equal(pruneCalls[0].args.includes('-delete'), true);
+    assert.equal(pruneCalls[0].args.includes('/home/me/proj/.dmuxai/attachments'), true);
+
+    const missing = await deliverAttachments({
+      items: [{ mime: 'image/png', bytes: Array.from(PNG) }],
+      runtime: 'wsl',
+      linuxWorkspace: '/home/me/proj',
+      distro: '',
+      wsl: async () => '',
+    });
+    assert.equal(missing.ok, false);
+    assert.match(missing.error, /WSL distro is not resolved/);
+
+    const korean = '지정한 이름의 배포가 없습니다.';
+    const utf16 = Buffer.from(korean, 'utf16le');
+    const decoded = decodeWslOutput(utf16);
+    assert.equal(decoded, korean);
+    assert.equal(decoded.includes('\u0000'), false);
+
+    const failing = defaultWsl('Debian', ['tee', '/tmp/x'], Buffer.from(PNG), {
+      spawn() {
+        const listeners = {};
+        return {
+          stdout: { on() {} },
+          stderr: {
+            on(event, handler) {
+              if (event === 'data') {
+                setImmediate(() => handler(utf16));
+              }
+            },
+          },
+          stdin: { end() {} },
+          on(event, handler) {
+            listeners[event] = handler;
+            if (event === 'close') {
+              setImmediate(() => handler(1));
+            }
+          },
+        };
+      },
+    });
+    await assert.rejects(failing, (error) => {
+      assert.equal(error.message, korean);
+      assert.equal(error.message.includes('\u0000'), false);
+      return true;
+    });
   });
 });

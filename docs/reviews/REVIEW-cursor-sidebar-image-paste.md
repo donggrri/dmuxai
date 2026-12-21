@@ -20,6 +20,7 @@ Spec: [SPEC-cursor-sidebar-mcp.md](../specs/SPEC-cursor-sidebar-mcp.md)
 
 - Cursor GUI paste/drop was not exercised on this VM (`tc_5013` remains a manual smoke).
 - Real `wsl.exe` was not available here; WSL writes are covered with an injectable fake that records argv and writes the Linux path.
+- After merging PR #506, WSL attachment writes use the resolved distro, async `spawn`, prefix-scoped cleanup, and UTF-16LE-safe error decoding. Covered by `tc_5095_wsl_attachment_distro_async_cleanup_and_decode`.
 - Pruning the shared attachments directory after 24 hours can hide older dashboard image previews.
 - `cargo clippy --locked --all-targets --all-features -- -D warnings` failed on pre-existing lints in `src/term/serial.rs`, `src/agent_api.rs`, `src/fanout_worktree.rs`, `src/graph/spec_review.rs`, and `src/plugins/*`. Those files are unchanged.
 
@@ -27,12 +28,12 @@ Spec: [SPEC-cursor-sidebar-mcp.md](../specs/SPEC-cursor-sidebar-mcp.md)
 
 | Command | Result |
 | --- | --- |
-| `node --test editors/vscode/test/*.test.js` | 48 passed, 0 failed |
+| `node --test editors/vscode/test/*.test.js` | 55 passed, 0 failed |
 | `python3 scripts/check-spec.py --all` | 151 specs, 151 pass |
-| `python3 scripts/check-tc-links.py` | 1754 defined, 0 orphan, 0 undefined-test, 0 stale |
+| `python3 scripts/check-tc-links.py` | 1761 defined, 0 orphan, 0 undefined-test, 0 stale |
 | `cargo fmt --check` | exit 0 (Rust 1.89.0) |
 | `cargo test --locked --test spec_index` | 20 passed |
-| `cargo test --locked --test editor_cursor` | 35 passed, 1 ignored (`tc_5013` Cursor GUI smoke) |
+| `cargo test --locked --test editor_cursor` | 42 passed, 1 ignored (`tc_5013` Cursor GUI smoke) |
 | `cargo clippy --locked --all-targets --all-features -- -D warnings` | failed on pre-existing unrelated lints; see residual risk |
 
 ## Rollback

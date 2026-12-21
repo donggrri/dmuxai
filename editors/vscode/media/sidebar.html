@@ -37,6 +37,18 @@
         <span id="noticeText"></span>
         <button type="button" id="dismissError" class="notice-dismiss" aria-label="Dismiss error">×</button>
       </div>
+      <div class="notice notice-info" id="wslNotice" hidden>
+        <span id="wslNoticeText"></span>
+      </div>
+      <section class="wsl-onboarding" id="wslOnboarding" hidden>
+        <div class="wsl-onboarding-text" id="wslOnboardingText"></div>
+        <div class="wsl-distro-label" id="wslDistroLabel" hidden></div>
+        <label class="wsl-distro-picker" id="wslDistroPicker" hidden>WSL distro
+          <select id="wslDistroSelect"></select>
+        </label>
+        <div class="wsl-install-status" id="wslInstallStatus" hidden></div>
+        <button type="button" id="installWslBinary" hidden>Install dmuxai in WSL</button>
+      </section>
       <div class="graph-bar" id="graphBar" hidden>
         <span class="graph-label">Graph</span>
         <span class="graph-phase" id="graphPhase"></span>

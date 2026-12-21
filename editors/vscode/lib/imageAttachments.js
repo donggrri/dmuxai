@@ -5,12 +5,14 @@
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
-const { spawnSync } = require('child_process');
+const { spawn } = require('child_process');
 const { toLinuxWorkspace } = require('./runtime');
+const { decodeWslOutput } = require('./wsl');
 const composer = require('../media/composerAttachments');
 
 const STALE_MS = 24 * 60 * 60 * 1000;
 const STATE_GITIGNORE = '*\n';
+const MANAGED_PREFIX = /^(web|clip|attach)-/;
 
 function attachmentsDir(workspaceRoot, posix) {
   return posix
@@ -30,6 +32,10 @@ function generateAttachmentName(ext) {
 
 function isValidAttachmentName(name) {
   return /^web-[0-9a-f]{32}\.(png|jpg|jpeg|gif|webp)$/.test(String(name || ''));
+}
+
+function isManagedAttachmentName(name) {
+  return isValidAttachmentName(name) || MANAGED_PREFIX.test(String(name || ''));
 }
 
 function decodePayloadBytes(item) {
@@ -64,6 +70,14 @@ function linuxAttachmentPath(linuxWorkspace, name) {
   return path.posix.join(toLinuxWorkspace(linuxWorkspace), '.dmuxai', 'attachments', name);
 }
 
+function requireWslDistro(distro) {
+  const value = String(distro || '').trim();
+  if (!value) {
+    throw new Error('WSL distro is not resolved. Install WSL with `wsl --install`.');
+  }
+  return value;
+}
+
 function ensureLinuxStateDir(workspaceRoot) {
   const dir = stateDir(workspaceRoot, false);
   fs.mkdirSync(dir, { recursive: true });
@@ -74,29 +88,63 @@ function ensureLinuxStateDir(workspaceRoot) {
   fs.mkdirSync(attachmentsDir(workspaceRoot, false), { recursive: true });
 }
 
-function defaultWsl(distro, args, input) {
-  const result = spawnSync('wsl.exe', ['-d', distro || 'Ubuntu', '--'].concat(args), {
-    input: input,
-    encoding: input ? null : 'utf8',
-    maxBuffer: composer.MAX_IMAGE_BYTES + 1024 * 1024,
-  });
-  if (result.error) {
-    throw result.error;
-  }
-  if (result.status !== 0) {
-    const err = result.stderr ? result.stderr.toString('utf8') : 'WSL command failed.';
-    throw new Error(err.trim() || 'WSL command failed.');
-  }
-  return result.stdout;
+function wslSpawnEnv() {
+  return Object.assign({}, process.env, { WSL_UTF8: '1' });
 }
 
-function ensureWslStateDir(linuxWorkspace, distro, wsl) {
+function defaultWsl(distro, args, input, deps) {
+  const spawnImpl = (deps && deps.spawn) || spawn;
+  const resolved = requireWslDistro(distro);
+  return new Promise(function (resolve, reject) {
+    const child = spawnImpl('wsl.exe', ['-d', resolved, '--'].concat(args), {
+      env: wslSpawnEnv(),
+      windowsHide: true,
+    });
+    const stdout = [];
+    const stderr = [];
+    if (child.stdout) {
+      child.stdout.on('data', function (chunk) {
+        stdout.push(Buffer.from(chunk));
+      });
+    }
+    if (child.stderr) {
+      child.stderr.on('data', function (chunk) {
+        stderr.push(Buffer.from(chunk));
+      });
+    }
+    child.on('error', function (error) {
+      reject(error);
+    });
+    child.on('close', function (status) {
+      const errText = decodeWslOutput(Buffer.concat(stderr));
+      const outText = decodeWslOutput(Buffer.concat(stdout));
+      if (status !== 0) {
+        reject(new Error((errText || outText || 'WSL command failed.').trim()));
+        return;
+      }
+      resolve(outText);
+    });
+    if (child.stdin) {
+      if (input) {
+        child.stdin.end(Buffer.from(input));
+      } else {
+        child.stdin.end();
+      }
+    }
+  });
+}
+
+async function callWsl(wsl, distro, args, input) {
   const run = wsl || defaultWsl;
+  return Promise.resolve(run(distro, args, input));
+}
+
+async function ensureWslStateDir(linuxWorkspace, distro, wsl) {
   const linuxRoot = toLinuxWorkspace(linuxWorkspace);
   const dir = attachmentsDir(linuxRoot, true);
   const ignore = path.posix.join(stateDir(linuxRoot, true), '.gitignore');
-  run(distro, ['mkdir', '-p', dir]);
-  run(distro, ['sh', '-c', 'test -f "$1" || printf "*\\n" > "$1"', '--', ignore]);
+  await callWsl(wsl, distro, ['mkdir', '-p', dir]);
+  await callWsl(wsl, distro, ['sh', '-c', 'test -f "$1" || printf "*\\n" > "$1"', '--', ignore]);
 }
 
 function writeLinuxAttachment(workspaceRoot, validated) {
@@ -113,14 +161,13 @@ function writeLinuxAttachment(workspaceRoot, validated) {
   };
 }
 
-function writeWslAttachment(options) {
+async function writeWslAttachment(options) {
   const linuxRoot = toLinuxWorkspace(options.linuxWorkspace || options.workspaceRoot);
-  const distro = options.distro || 'Ubuntu';
-  const wsl = options.wsl || defaultWsl;
-  ensureWslStateDir(linuxRoot, distro, wsl);
+  const distro = requireWslDistro(options.distro);
+  await ensureWslStateDir(linuxRoot, distro, options.wsl);
   const name = generateAttachmentName(options.validated.ext);
   const linuxPath = linuxAttachmentPath(linuxRoot, name);
-  wsl(distro, ['tee', linuxPath], Buffer.from(options.validated.bytes));
+  await callWsl(options.wsl, distro, ['tee', linuxPath], Buffer.from(options.validated.bytes));
   return {
     name: name,
     path: linuxPath,
@@ -138,7 +185,7 @@ function pruneLinuxAttachments(workspaceRoot, now, maxAgeMs) {
   const cutoff = (now || Date.now()) - (maxAgeMs || STALE_MS);
   const removed = [];
   fs.readdirSync(dir).forEach(function (name) {
-    if (!isValidAttachmentName(name) && !/^(web|clip|attach)-/.test(name)) {
+    if (!isManagedAttachmentName(name)) {
       return;
     }
     const file = path.join(dir, name);
@@ -157,28 +204,41 @@ function pruneLinuxAttachments(workspaceRoot, now, maxAgeMs) {
   return removed;
 }
 
-function pruneWslAttachments(options) {
+function wslFindPruneArgs(dir, minutes) {
+  return [
+    'find',
+    dir,
+    '-type',
+    'f',
+    '(',
+    '-name',
+    'web-*',
+    '-o',
+    '-name',
+    'clip-*',
+    '-o',
+    '-name',
+    'attach-*',
+    ')',
+    '-mmin',
+    '+' + minutes,
+    '-delete',
+  ];
+}
+
+async function pruneWslAttachments(options) {
   const linuxRoot = toLinuxWorkspace(options.linuxWorkspace || options.workspaceRoot);
   const dir = attachmentsDir(linuxRoot, true);
-  const wsl = options.wsl || defaultWsl;
   const minutes = Math.max(1, Math.round((options.maxAgeMs || STALE_MS) / 60000));
   try {
-    wsl(options.distro || 'Ubuntu', [
-      'find',
-      dir,
-      '-type',
-      'f',
-      '-mmin',
-      '+' + minutes,
-      '-delete',
-    ]);
+    await callWsl(options.wsl, options.distro, wslFindPruneArgs(dir, minutes));
   } catch (error) {
     return { ok: false, error: error.message };
   }
   return { ok: true };
 }
 
-function pruneAttachments(options) {
+async function pruneAttachments(options) {
   try {
     if (options.runtime === 'wsl') {
       return pruneWslAttachments(options);
@@ -189,7 +249,7 @@ function pruneAttachments(options) {
   }
 }
 
-function deliverAttachments(options) {
+async function deliverAttachments(options) {
   const items = Array.isArray(options.items) ? options.items : [];
   if (items.length > composer.MAX_ATTACHMENTS) {
     return { ok: false, error: composer.ERROR_COUNT };
@@ -202,7 +262,7 @@ function deliverAttachments(options) {
     }
     try {
       const saved = options.runtime === 'wsl'
-        ? writeWslAttachment({
+        ? await writeWslAttachment({
           workspaceRoot: options.workspaceRoot,
           linuxWorkspace: options.linuxWorkspace,
           distro: options.distro,
@@ -215,7 +275,7 @@ function deliverAttachments(options) {
       return { ok: false, error: error && error.message ? error.message : String(error) };
     }
   }
-  pruneAttachments(options);
+  await pruneAttachments(options);
   return {
     ok: true,
     names: written.map(function (item) { return item.name; }),
@@ -229,13 +289,18 @@ module.exports = {
   attachmentsDir,
   generateAttachmentName,
   isValidAttachmentName,
+  isManagedAttachmentName,
   decodePayloadBytes,
   validateHostAttachment,
   linuxAttachmentPath,
+  requireWslDistro,
   writeLinuxAttachment,
   writeWslAttachment,
   pruneLinuxAttachments,
+  pruneWslAttachments,
   pruneAttachments,
   deliverAttachments,
   defaultWsl,
+  wslFindPruneArgs,
+  wslSpawnEnv,
 };

@@ -517,8 +517,10 @@ conversation. Cursor's own chat talks to DmuxAI through the shipped
 No new MCP tools are added. Plan approval stays a human click in the sidebar or
 the dashboard.
 
-On Windows the runtime is WSL. Open the project from the WSL filesystem.
-Native Windows is unsupported.
+On Windows the runtime is WSL. Leave `dmuxai.wslDistro` empty to auto-detect the
+distro. A Windows-drive folder such as `C:\Users\me\proj` is mapped to
+`/mnt/c/Users/me/proj`; the native WSL filesystem is still faster. Native
+Windows is unsupported.
 
 ## Attach any agent CLI
 
