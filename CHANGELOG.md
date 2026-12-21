@@ -42,6 +42,7 @@ All notable changes to dmuxai are listed here. Versions follow
 
 ### Fixed
 
+- Spec-first `test_command` no longer hangs after timeout or a normal exit when a descendant ignores SIGTERM and holds stdout/stderr. After the grace window the process group is SIGKILLed, leftover descendants are cleaned up, and output-tail collection is bounded (#465, SPEC-test-gate-process-group).
 - Two conversations on one agent no longer share lifecycle or stall state (#476): each turn writes its own `completed` (and `error` / `cancelled`), one conversation's output does not reset the other's stall timer, a `stalled` event names that conversation, and a finished turn does not emit `stalled`. `dmuxai status` stays `running` while any of that agent's conversations is still active. A tool-progress event for a turn that already finished is dropped, and ending a turn removes its stall entry. A legacy no-id `started` does not keep status `running` once an id-bearing turn exists. Cancel, a runner crash, quit, and the end of a graph write a terminal event for each open turn.
 - cursor-agent tool calls now count as runner output, so busy runs are no longer reported stalled; Run detail collapses consecutive heartbeat rows (#479).
 - Headless runs stopped by a spec review now report error_kind `spec_rejected`, `spec_review_timeout` or `spec_review_cancelled` (#482).
