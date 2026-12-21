@@ -23,6 +23,7 @@ fn run_node_case(pattern: &str) {
             "editors/vscode/test/image-attachments.test.js",
             "editors/vscode/test/wsl-onboarding.test.js",
             "editors/vscode/test/open-dashboard.test.js",
+            "editors/vscode/test/gate-ux.test.js",
         ])
         .output()
         .expect("node must be available to run the editor extension tests");
@@ -405,4 +406,11 @@ fn tc_5102_open_dashboard_requires_attached_url() {
 #[test]
 fn tc_5103_dashboard_open_paths_use_external_uri() {
     run_node_case("tc_5103_dashboard_open_paths_use_external_uri");
+}
+
+// TC-5142 / TC-5143 / TC-5144 / TC-5145: confirm-stage actions, phase badge,
+// unduplicated graph status, and plan text without internal directives.
+#[test]
+fn tc_5142_5143_5144_5145_sidebar_gate_ux() {
+    run_node_case("tc_514");
 }

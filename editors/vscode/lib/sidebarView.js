@@ -255,6 +255,7 @@ function headerBadges(snapshot, extraSnapshots) {
     showRunning: running > 0,
     awaitingLabel: String(awaitingApproval),
     runningLabel: String(running),
+    phase: awaitingPhase(snapshot),
   };
 }
 

@@ -356,8 +356,10 @@ function boardRenderInterview(drawer, item) {
       });
       body.appendChild(list);
     } else if (st === nextEnum.CONFIRM) {
+      if (record.summary) { body.appendChild(boardEl('p', 'board-interview-status', record.summary)); }
+      var lines = (record.plan_preview && record.plan_preview.length) ? record.plan_preview : (record.decisions || []);
       var ul = boardEl('ul', 'board-interview-decisions');
-      (record.decisions || []).forEach(function (d) { ul.appendChild(boardEl('li', null, d)); });
+      lines.forEach(function (d) { ul.appendChild(boardEl('li', null, d)); });
       body.appendChild(ul);
     } else if (st === nextEnum.DONE) {
       body.appendChild(boardEl('p', 'board-interview-status', 'Interview complete.'));
@@ -380,12 +382,20 @@ function boardRenderInterview(drawer, item) {
       });
       body.appendChild(ta);
     }
+    if (st === nextEnum.CONFIRM) {
+      ta = document.createElement('textarea');
+      ta.id = 'board-interview-revision';
+      ta.rows = 2;
+      ta.placeholder = 'Optional revision (keeps plan and SPEC review)';
+      ta.setAttribute('aria-label', 'Interview revision');
+      body.appendChild(ta);
+    }
     var actions = boardEl('div', 'board-spec-review-actions');
     var specs = st === nextEnum.ANSWERS
       ? [['Send answers', 'answer', 'btn btn-small btn-primary'], ['Accept all recommended', 'accept', 'btn btn-small'],
         ['Wrap up', 'wrap', 'btn btn-small'], ['Cancel', 'cancel', 'btn btn-small btn-danger']]
       : st === nextEnum.CONFIRM
-        ? [['Confirm and write SPEC + PLAN', 'confirm', 'btn btn-small btn-primary'], ['Cancel', 'cancel', 'btn btn-small btn-danger']]
+        ? [['Confirm', 'confirm', 'btn btn-small btn-primary'], ['Cancel', 'cancel', 'btn btn-small btn-danger']]
         : [];
     specs.forEach(function (spec) {
       var btn = boardEl('button', spec[2], spec[0]);
@@ -405,6 +415,9 @@ function boardRenderInterview(drawer, item) {
         } else {
           action = 'confirm';
           payload.wrap_up = spec[1] === 'wrap';
+          if (spec[1] === 'confirm' && ta && ta.value.trim()) {
+            payload.revision = ta.value.trim();
+          }
         }
         boardFetchJson('POST', '/api/interviews/' + encodeURIComponent(id) + '/' + action, payload, true)
           .then(function (updated) {

@@ -1196,6 +1196,8 @@ mod tests {
             wrap_up: false,
             confirmed_by: None,
             confirmed_ms: None,
+            strict_review: false,
+            revision_note: None,
             created_ms: asked_ms.saturating_sub(3_600_000),
             updated_ms: asked_ms,
         }

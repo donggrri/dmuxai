@@ -312,10 +312,11 @@ fn describe(output: &Output) -> String {
 // TC-3912 / FR-3911: a plan-only run that reaches the grill ends with exit 8,
 // `error_kind = interview_required`, the interview id, round, questions and a
 // CLI hint (never exit 7). After a TTY answer, `interview continue` asks the
-// next round (exit 8 with the confirmation due); a TTY `interview confirm`
-// writes SPEC+PLAN and reaches exit 7 with `plan_hash`, and a later
+// next round (exit 8 with the confirmation due). The card includes the SPEC
+// summary and execution plan (FR-5140). A TTY `interview confirm --strict-review`
+// writes SPEC+PLAN and reaches exit 7 with `plan_hash` (FR-5141); a later
 // `run --graph --plan-only --interview <id>` returns the same plan without
-// re-grilling.
+// re-grilling. The default confirm, without `--strict-review`, is TC-5140.
 #[test]
 fn tc_3912_exit_8_then_exit_7() {
     let sandbox = Sandbox::new();
@@ -372,13 +373,22 @@ fn tc_3912_exit_8_then_exit_7() {
     let next_json = stdout_json(&next);
     assert_eq!(next_json["interview_id"], id.as_str());
     assert_eq!(next_json["confirmation_due"], true, "{next_json}");
+    let card = next_json["text"].as_str().unwrap_or("");
+    assert!(
+        card.contains("Execution plan:") && card.contains("SPEC summary:"),
+        "confirm card: {card}"
+    );
     assert!(
         !sandbox.workspace.join("docs").exists(),
         "no docs before confirm"
     );
 
-    // The owner confirms on a TTY: docs written, plan parked (exit 7).
-    let (code, text) = sandbox.run_tty(&["interview", "confirm", &id, "--json"], None);
+    // Strict review keeps the historical plan gate (exit 7). The default
+    // confirm executes instead; see `tc_5140_headless_confirm_executes`.
+    let (code, text) = sandbox.run_tty(
+        &["interview", "confirm", &id, "--strict-review", "--json"],
+        None,
+    );
     assert_eq!(code, 7, "{text}");
     let confirmed = tty_json(&text);
     let hash = confirmed["plan_hash"]
@@ -425,6 +435,47 @@ fn tc_3912_exit_8_then_exit_7() {
         fs::read_to_string(sandbox.root.join("grill-count")).unwrap(),
         grills,
         "no re-grill"
+    );
+}
+
+// TC-5140 / FR-5140: a TTY confirm without strict review writes the docs and
+// starts the implement step instead of parking at plan approval.
+#[test]
+fn tc_5140_headless_confirm_executes() {
+    let sandbox = Sandbox::new();
+    let (id, _) = sandbox.start();
+    let (code, text) = sandbox.run_tty(
+        &[
+            "interview",
+            "answer",
+            &id,
+            "--text",
+            "1 yes, 2 no, every report page",
+        ],
+        None,
+    );
+    assert_eq!(code, 0, "{text}");
+    let next = sandbox.run(&["interview", "continue", &id, "--json"], "", None);
+    assert_eq!(next.status.code(), Some(8), "{}", describe(&next));
+    let (code, text) = sandbox.run_tty(&["interview", "confirm", &id, "--json"], None);
+    assert_ne!(
+        code, 7,
+        "default confirm does not stop for plan approval: {text}"
+    );
+    assert_eq!(code, 0, "{text}");
+    assert!(
+        sandbox
+            .workspace
+            .join("docs/specs/SPEC-demo-flow.md")
+            .is_file()
+    );
+    assert!(
+        text.contains("Execution started without another approval stop"),
+        "execution started: {text}"
+    );
+    assert_ne!(
+        tty_json(&text)["error_kind"].as_str(),
+        Some("plan_approval_required")
     );
 }
 

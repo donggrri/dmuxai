@@ -2677,6 +2677,15 @@ function approvalUnassignedSteps(steps, tasks) {
   return out;
 }
 
+function humanApprovalJob(job) {
+  var text = job ? String(job).trim() : '';
+  if (!text) { return ''; }
+  if (!/Approved interview SPEC:|Keep it as the spec of this run/i.test(text)) { return text; }
+  var matched = /Approved interview SPEC:\s*(\S+)/i.exec(text);
+  var path = matched && matched[1] ? matched[1].replace(/[.)]+$/, '') : '';
+  return path ? 'Confirmed SPEC ' + path : 'Confirmed SPEC';
+}
+
 function appendApprovalStep(panel, step) {
   var stepRow = el('div', 'graph-approval-step');
   var mark = approvalStepMarker(step.rev_change);
@@ -2692,7 +2701,7 @@ function appendApprovalStep(panel, step) {
     approvalDepsSuffix(step.depends_on)
   ));
   panel.appendChild(stepRow);
-  var job = step.job ? String(step.job) : '';
+  var job = humanApprovalJob(step.job);
   if (job) {
     panel.appendChild(el('div', 'graph-approval-job', job));
   }

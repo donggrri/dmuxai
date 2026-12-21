@@ -4,7 +4,7 @@ Status: approved
 Owner: dmuxai
 Created: 2026-12-20
 Baseline: `a7f94be`
-Related: SPEC-agent-api, SPEC-dashboard-parity, SPEC-web-default-mode, SPEC-web-local-access, VISION MCP hold, GitHub #505, GitHub #508, GitHub #512
+Related: SPEC-agent-api, SPEC-dashboard-parity, SPEC-web-default-mode, SPEC-web-local-access, VISION MCP hold, GitHub #505, GitHub #508, GitHub #512, SPEC-consolidate-human-gates (GitHub #519)
 IDs: FR/UX/INT/NFR/BR/TC-5000..5039, FR/UX/NFR/TC-5070..5079, FR/UX/INT/NFR/BR/TC-5090..5099, and UX/FR/NFR/TC-5100..5109
 
 ## 1. Decision summary

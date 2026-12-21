@@ -2108,6 +2108,16 @@ pub struct App {
     headless_no_spec_first: bool,
     /// FR-3701: headless `--no-spec-review` skips the human spec review.
     headless_no_spec_review: bool,
+    /// FR-5141: `--strict-review` keeps plan approval and spec review after
+    /// an interview confirmation.
+    strict_review: bool,
+    /// FR-5141: the interview record asked to keep those gates (revision note
+    /// or `strict_review` on the record).
+    interview_keep_gates: bool,
+    /// FR-5140: run id whose interview confirmation already approved SPEC and plan.
+    consolidated_interview_run: Option<String>,
+    /// FR-3866 / FR-5146: headless `--plan-only` still stops at plan approval.
+    headless_plan_only: bool,
     /// True while `run_headless` drives a run.
     headless_run: bool,
     /// SPEC-headless-interview-busy FR-4700: a headless prompt was not sent
@@ -3246,9 +3256,32 @@ impl App {
     /// FR-3907: interview runs always pass spec review unless it is skipped
     /// for this run or turned off in config.
     fn interview_spec_review_wanted(&self) -> bool {
+        if self.interview_gates_consolidated() {
+            return false;
+        }
         !self.headless_no_spec_review
             && !self.headless_read_only
             && self.settings.workflow.spec_review != Some(false)
+    }
+
+    /// FR-5140: an interview confirmation already accepted the SPEC and the
+    /// plan, so the separate gates stay closed.
+    fn interview_gates_consolidated(&self) -> bool {
+        self.consolidated_interview_run.as_ref().is_some_and(|id| {
+            self.last_graph_run
+                .as_ref()
+                .is_some_and(|run| &run.plan.id == id)
+        })
+    }
+
+    /// FR-5141: strict review, a revision note, or `--plan-only` keeps the
+    /// plan and SPEC gates.
+    fn interview_keeps_separate_gates(&self) -> bool {
+        self.strict_review || self.interview_keep_gates || self.headless_plan_only
+    }
+
+    pub fn set_strict_review(&mut self, enabled: bool) {
+        self.strict_review = enabled;
     }
 
     /// Shows the TUI spec review panel for a newly pending round and drops it
@@ -3748,6 +3781,10 @@ impl App {
             headless_resume_mode: None,
             graph_node_spec_snapshot: HashMap::new(),
             headless_no_spec_review: false,
+            strict_review: false,
+            interview_keep_gates: false,
+            consolidated_interview_run: None,
+            headless_plan_only: false,
             headless_run: false,
             headless_grill_busy_id: None,
             headless_grill_runner_failure: None,
@@ -12587,13 +12624,37 @@ impl App {
         let plan_id = run.plan.id.clone();
         if let Some(triage) = run.triage.as_ref() {
             self.emit_headless_meta(
-                Some(plan_id),
+                Some(plan_id.clone()),
                 Some(triage.runner.clone()),
                 Some(triage.model.clone()),
             );
         }
         self.last_graph_run = Some(run);
-        self.push_plan_waiting_approval_transcript_line();
+        let consolidate = pending.doc_write.is_some() && !self.interview_keeps_separate_gates();
+        if consolidate {
+            self.consolidated_interview_run = Some(plan_id);
+            let by = if self.headless_run {
+                DecisionBy::Cli
+            } else {
+                DecisionBy::Tui
+            };
+            match self.approve_awaiting_plan(by) {
+                Ok(()) => self.push_system(
+                    "Interview confirmation covers the SPEC and the plan. Execution started without another approval stop.".to_owned(),
+                ),
+                Err(error) => {
+                    self.consolidated_interview_run = None;
+                    self.push_system(format!(
+                        "Could not start after interview confirmation: {}. The plan is waiting for approval.",
+                        Self::plan_decision_notice(error)
+                    ));
+                    self.push_plan_waiting_approval_transcript_line();
+                }
+            }
+        } else {
+            self.consolidated_interview_run = None;
+            self.push_plan_waiting_approval_transcript_line();
+        }
     }
 
     fn finish_validated_plan_edit(
@@ -17794,7 +17855,7 @@ impl App {
             .ok()
             .map(|id| id.trim().to_owned())
             .filter(|id| !id.is_empty());
-        let record = InterviewRecord::new(
+        let mut record = InterviewRecord::new(
             new_interview_id(),
             run_id.to_owned(),
             self.conversation_id.as_str().to_owned(),
@@ -17804,6 +17865,9 @@ impl App {
             &runner,
             max_rounds,
         );
+        record.strict_review = self.strict_review;
+        self.interview_keep_gates = self.strict_review;
+        self.consolidated_interview_run = None;
         // FR-3902: other interactive planner skills join the built-in.
         let overrides = self
             .skill_overrides
@@ -18358,6 +18422,12 @@ impl App {
             self.grill_doc_write_failed(&record.run_id, &format!("{agent} is busy"));
             return;
         }
+        self.interview_keep_gates = self.strict_review
+            || record.strict_review
+            || record
+                .revision_note
+                .as_ref()
+                .is_some_and(|note| !note.trim().is_empty());
         let spec_dir = self.settings.workflow.spec_dir.clone();
         let (slug, prefix) = match record.docs.as_ref() {
             Some(docs) => (
@@ -18496,8 +18566,13 @@ impl App {
                 )
             })
             .unwrap_or_default();
+        let follow = if self.interview_keeps_separate_gates() {
+            "Plan review and spec review follow before any implementation."
+        } else {
+            "Interview confirmation covers this SPEC and plan, so execution continues without another approval stop."
+        };
         self.push_system(format!(
-            "Wrote {} (sha256 {}) and {} (sha256 {}){tasks}. Plan review and spec review follow before any implementation.",
+            "Wrote {} (sha256 {}) and {} (sha256 {}){tasks}. {follow}",
             docs.spec_path, docs.spec_hash, docs.plan_path, docs.plan_hash
         ));
         self.emit_interview_event(&record, true);
@@ -19842,7 +19917,7 @@ impl App {
     fn headless_plan_text(plan: &HeadlessPlan) -> String {
         plan.steps
             .iter()
-            .map(|step| step.job.trim())
+            .map(|step| dmuxai::graph::human_step_job(step.job.trim()))
             .filter(|line| !line.is_empty())
             .collect::<Vec<_>>()
             .join("\n")
@@ -20186,6 +20261,7 @@ impl App {
         self.headless_read_only = false;
         self.headless_no_spec_first = false;
         self.headless_no_spec_review = false;
+        self.headless_plan_only = false;
         self.headless_run = false;
         self.headless_approved = false;
     }
@@ -21651,6 +21727,7 @@ impl App {
         self.headless_read_only = read_only_run;
         self.headless_no_spec_first = req.no_spec_first || continuation.is_some();
         self.headless_no_spec_review = req.no_spec_review;
+        self.headless_plan_only = req.plan_only;
         self.headless_no_grill = req.no_grill;
         self.headless_run = true;
         self.headless_grill_busy_id = None;
@@ -51807,16 +51884,31 @@ out3
         grill_to_confirmation(&mut h, "build a login page");
         assert!(requests_with_prefix(&h.sent, "plan-").is_empty());
         assert_eq!(run_phase(&h), GraphRunPhase::AwaitingInterview);
+        let card = last_system(&h.app);
         assert!(
-            last_system(&h.app).contains("SPEC-login-page.md"),
-            "card lists the slugs"
+            card.contains("SPEC-login-page.md"),
+            "card lists the slugs: {card}"
+        );
+        assert!(
+            card.contains("SPEC summary:") && card.contains("Execution plan:"),
+            "card shows the SPEC and the plan: {card}"
+        );
+        assert!(
+            card.contains("codex"),
+            "card names the assigned runner: {card}"
         );
         h.app.input = "y".to_owned();
         h.app.submit_prompt();
         finish_doc_write(&mut h, "login-page");
         assert!(h.app.grill.is_none(), "the interview is done");
         let run = h.app.last_graph_run.as_ref().unwrap();
-        assert_eq!(run.phase, GraphRunPhase::AwaitingApproval);
+        assert_ne!(
+            run.phase,
+            GraphRunPhase::AwaitingApproval,
+            "FR-5140: default confirm does not stop for plan approval"
+        );
+        assert_ne!(run.phase, GraphRunPhase::AwaitingSpecReview);
+        assert!(h.app.spec_review_gate.is_none());
         let docs = run
             .interview
             .as_ref()
@@ -51960,6 +52052,8 @@ out3
     #[test]
     fn tc_3908_both_gates_before_execute() {
         let mut h = grill_harness();
+        // FR-5141: strict review keeps the separate plan and SPEC gates.
+        h.app.set_strict_review(true);
         grill_to_confirmation(&mut h, "build a login page with gates");
         h.app.input = "y".to_owned();
         h.app.submit_prompt();
@@ -52016,6 +52110,81 @@ out3
             after.iter().any(|r| r.prompt.contains("ship")),
             "implement starts after both gates: {after:?}"
         );
+    }
+
+    // TC-5140 / FR-5140: interview confirmation shows the SPEC summary and the
+    // assigned steps, then execution starts without plan or SPEC review.
+    #[test]
+    fn tc_5140_interview_confirm_starts_execution() {
+        let mut h = grill_harness();
+        grill_to_confirmation(&mut h, "build a login page");
+        let card = last_system(&h.app);
+        assert!(card.contains("GitHub OAuth"), "{card}");
+        assert!(card.contains(" — codex"), "{card}");
+        h.app.input = "y".to_owned();
+        h.app.submit_prompt();
+        let before = h.sent.lock().unwrap().len();
+        finish_doc_write(&mut h, "login-page");
+        let run = h.app.last_graph_run.as_ref().unwrap();
+        assert_ne!(run.phase, GraphRunPhase::AwaitingApproval);
+        assert_ne!(run.phase, GraphRunPhase::AwaitingSpecReview);
+        assert!(h.app.spec_review_gate.is_none());
+        assert!(
+            h.app.graph_session.is_some()
+                || h.sent.lock().unwrap().len() > before
+                || last_system(&h.app).contains("confirm sensitive step"),
+            "execution started: phase {:?} system {}",
+            run.phase,
+            last_system(&h.app)
+        );
+    }
+
+    // TC-5141 / FR-5141: a revision note or strict review keeps both gates.
+    #[test]
+    fn tc_5141_strict_or_revision_keeps_plan_and_spec_gates() {
+        let mut strict = grill_harness();
+        strict.app.set_strict_review(true);
+        grill_to_confirmation(&mut strict, "build a login page");
+        strict.app.input = "y".to_owned();
+        strict.app.submit_prompt();
+        finish_doc_write(&mut strict, "login-page");
+        assert_eq!(
+            strict.app.last_graph_run.as_ref().unwrap().phase,
+            GraphRunPhase::AwaitingApproval
+        );
+        assert!(strict.app.spec_review_gate.is_none());
+
+        let mut revised = grill_harness();
+        grill_to_confirmation(&mut revised, "build a signup page");
+        revised.app.grill.as_mut().unwrap().record.revision_note = Some("use postgres".to_owned());
+        revised.app.input = "y".to_owned();
+        revised.app.submit_prompt();
+        let plan_req = requests_with_prefix(&revised.sent, "plan-")
+            .pop()
+            .expect("doc write");
+        assert!(
+            plan_req.prompt.contains("use postgres"),
+            "revision reaches the doc write"
+        );
+        finish_doc_write(&mut revised, "login-page");
+        assert_eq!(
+            revised.app.last_graph_run.as_ref().unwrap().phase,
+            GraphRunPhase::AwaitingApproval
+        );
+    }
+
+    // TC-5146 / BR-5146: a plan that did not come from interview confirmation
+    // still waits at plan approval.
+    #[test]
+    fn tc_5146_non_interview_plan_still_awaits_approval() {
+        let mut h = plan_gate_test_app();
+        assert!(!h.app.settings.workflow.grill_interview);
+        reach_awaiting_approval(&mut h);
+        assert_eq!(
+            h.app.last_graph_run.as_ref().unwrap().phase,
+            GraphRunPhase::AwaitingApproval
+        );
+        assert!(h.app.graph_session.is_none());
     }
 
     // TC-4343 / FR-4341, FR-3704: a LIVE run waiting for spec review resumes

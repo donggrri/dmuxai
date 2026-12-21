@@ -493,6 +493,9 @@ struct InterviewActionBody {
     accept_recommended: bool,
     #[serde(default)]
     wrap_up: bool,
+    /// FR-5141: non-empty revision keeps plan approval and SPEC review.
+    #[serde(default)]
+    revision: Option<String>,
 }
 
 /// FR-3910 / FR-3913: answer, confirm or cancel an interview. Owner-only
@@ -520,7 +523,19 @@ async fn post_interview_action(
     let result = store.update(&id, |record| match action.as_str() {
         "answer" if body.accept_recommended => record.accept_all("dashboard"),
         "answer" => record.record_answers(body.text.as_deref().unwrap_or_default(), "dashboard"),
-        "confirm" => record.confirm("dashboard", body.wrap_up),
+        "confirm" => {
+            if let Some(text) = body
+                .revision
+                .as_deref()
+                .or(body.text.as_deref())
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+            {
+                record.revision_note = Some(text.to_owned());
+                record.strict_review = true;
+            }
+            record.confirm("dashboard", body.wrap_up)
+        }
         "cancel" => {
             record.cancel();
             Ok(())

@@ -230,6 +230,19 @@ body {
   min-width: 0;
 }
 .graph-summary { flex: 1; }
+.gate-stepper {
+  display: flex;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: 11px;
+  color: var(--muted);
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+}
+.gate-stepper li.current { color: var(--fg); font-weight: 600; }
 .transcript {
   list-style: none;
   margin: 0;

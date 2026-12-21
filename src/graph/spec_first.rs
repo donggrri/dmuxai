@@ -412,6 +412,25 @@ pub fn spec_node_directive(spec_dir: &str) -> String {
 /// (SPEC-grill-interview FR-3905, FR-3908).
 pub const INTERVIEW_SPEC_JOB_PREFIX: &str = "Approved interview SPEC: ";
 
+/// Display form of a step job. The stored interview spec job keeps its
+/// binding prefix; the card shows only the confirmed path (UX-5144).
+pub fn human_step_job(job: &str) -> String {
+    let Some(rest) = job.trim().strip_prefix(INTERVIEW_SPEC_JOB_PREFIX) else {
+        return job.trim().to_owned();
+    };
+    let path = rest
+        .split(" (sha256 ")
+        .next()
+        .unwrap_or(rest)
+        .trim()
+        .trim_end_matches('.');
+    if path.is_empty() {
+        "Confirmed SPEC".to_owned()
+    } else {
+        format!("Confirmed SPEC {path}")
+    }
+}
+
 pub fn interview_spec_job(spec_path: &str, spec_hash: &str) -> String {
     format!(
         "{INTERVIEW_SPEC_JOB_PREFIX}{spec_path} (sha256 {spec_hash}). Keep it as the spec of this run: if reviewer feedback is attached, revise that file to address it; otherwise do not rewrite it."
@@ -1205,6 +1224,29 @@ pub fn check_marker_gate(reply: &str, require_tests: bool) -> Result<Option<Test
 mod tests {
     use super::*;
     use crate::settings::WorkflowSettings;
+
+    // TC-5144 / UX-5144: the stored spec job keeps its binding prefix, and the
+    // card text drops the internal instruction.
+    #[test]
+    fn tc_5144_human_step_job_hides_internal_directive() {
+        let job = interview_spec_job("docs/specs/SPEC-login.md", "abcdef1234567890");
+        assert!(job.contains("Keep it as the spec of this run"));
+        assert_eq!(
+            human_step_job(&job),
+            "Confirmed SPEC docs/specs/SPEC-login.md"
+        );
+        assert_eq!(human_step_job("ship the login page"), "ship the login page");
+        let (id, path, hash) = interview_spec_binding(&{
+            let mut plan = sample_write_plan();
+            plan.nodes[0].role = NodeRole::Spec;
+            plan.nodes[0].job = job;
+            plan
+        })
+        .expect("binding still parses the stored job");
+        assert_eq!(id, "step-1");
+        assert_eq!(path, "docs/specs/SPEC-login.md");
+        assert_eq!(hash, "abcdef1234567890");
+    }
 
     fn sample_write_plan() -> GraphPlan {
         GraphPlan {

@@ -1271,7 +1271,7 @@
       head.appendChild(el('span', 'spinner'));
     }
     var title = !record ? 'Interviewing\u2026'
-      : st === nextEnum.CONFIRM ? 'Confirm the interview decisions'
+      : st === nextEnum.CONFIRM ? 'Confirm interview & plan'
       : st === nextEnum.ANSWERS ? 'Grill interview \u00b7 round ' + record.round + ' of ' + record.max_rounds
       : record.next === nextEnum.WRITE_DOCS ? 'Writing the SPEC and PLAN\u2026'
       : st === nextEnum.DONE ? 'Interview complete'
@@ -1291,13 +1291,23 @@
       });
       li.appendChild(list);
     } else if (st === nextEnum.CONFIRM) {
+      if (record.summary) { li.appendChild(el('div', 'chat-aux-note', record.summary)); }
+      var lines = (record.plan_preview && record.plan_preview.length) ? record.plan_preview : (record.decisions || []);
       var decisions = el('ul', 'chat-aux-interview-decisions');
-      (record.decisions || []).forEach(function (d) { decisions.appendChild(el('li', null, d)); });
+      lines.forEach(function (d) { decisions.appendChild(el('li', null, d)); });
       li.appendChild(decisions);
     }
     if (record.error) { li.appendChild(el('div', 'chat-aux-note', record.error)); }
     if (!waiting) { return li; }
     var ta = null;
+    if (st === nextEnum.CONFIRM && !viewOnly) {
+      ta = document.createElement('textarea');
+      ta.className = 'chat-aux-interview-answer';
+      ta.rows = 2;
+      ta.placeholder = 'Optional revision (keeps plan and SPEC review)';
+      ta.setAttribute('aria-label', 'Interview revision');
+      li.appendChild(ta);
+    }
     if (st === nextEnum.ANSWERS) {
       ta = document.createElement('textarea');
       ta.className = 'chat-aux-interview-answer';
@@ -1324,7 +1334,7 @@
     var specs = st === nextEnum.ANSWERS
       ? [['Send answers', 'answer', 'btn-primary'], ['Accept all recommended', 'accept', ''],
         ['Wrap up', 'wrap', ''], ['Cancel', 'cancel', 'btn-danger']]
-      : [['Confirm and write SPEC + PLAN', 'confirm', 'btn-primary'], ['Cancel', 'cancel', 'btn-danger']];
+      : [['Confirm', 'confirm', 'btn-primary'], ['Cancel', 'cancel', 'btn-danger']];
     specs.forEach(function (spec) {
       var b = el('button', 'btn btn-small chat-aux-interview-' + spec[1] + (spec[2] ? ' ' + spec[2] : ''), spec[0]);
       b.type = 'button';
@@ -1340,7 +1350,8 @@
           if (!window.confirm('Write the SPEC and PLAN from the answers so far?')) { return; }
           interviewAction(record, 'confirm', { wrap_up: true });
         } else if (spec[1] === 'confirm') {
-          interviewAction(record, 'confirm', {});
+          var revision = ta ? ta.value.trim() : '';
+          interviewAction(record, 'confirm', revision ? { revision: revision } : {});
         } else if (window.confirm('Cancel the interview? Nothing is planned.')) {
           interviewAction(record, 'cancel', {});
         }
