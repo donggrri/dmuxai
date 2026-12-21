@@ -974,6 +974,7 @@ and [docs/API.md](docs/API.md). For each normal prompt the **selected agent** ju
 
 - `/plan <prompt>` — plan first (skips judge), same approval gate as complex.
 - `/direct <prompt>` — selected agent only, no judge (`triage.source: override`).
+- `/spec <prompt>` — selected agent spec-first run with no confirmation question (interactive opt-in).
 - `/debug <bug>` — selected agent only, no judge, with a built-in prompt that reports reproduce, root cause, minimal fix, and verify (issue #484).
 - `/graph continue` — resume after a sensitive step gate (merge/DB/auth-class jobs).
 - `/graph override <node> <runner> <model-id>` — change a pending node's runner/model.
@@ -1001,9 +1002,11 @@ save `waiting_gate` and exit **7** unless you pass `--allow-sensitive`, or you s
 `--agent` together with `--approve-plan` on a one-step explicit-agent run (both
 confirm the sensitive gate). `--graph` selects the graph planner (required with
 `--plan-only` and `--approve-plan-id`). JSON output includes `triage`
-and `plan`. Questions, greetings, short prompts and read-only requests
+and `plan`. Questions, greetings, short prompts, casual chat, and read-only requests
 (explain/summarize/list …, 설명/요약/알려줘 …) without a write verb run as one
-plain turn; pass `--no-spec-first` to force a plain turn. A spec review that is rejected, times out, or is cancelled still exits 1, with `error_kind` `spec_rejected`, `spec_review_timeout`, or `spec_review_cancelled`.
+plain turn; pass `--no-spec-first` to force a plain turn. Interactive TUI, web,
+and Cursor sidebar sessions ask before a write request enters spec-first;
+`/spec <prompt>` skips that question. Headless `dmuxai run` keeps auto spec-first. A spec review that is rejected, times out, or is cancelled still exits 1, with `error_kind` `spec_rejected`, `spec_review_timeout`, or `spec_review_cancelled`.
 
 Headless `--model M` (requires `--agent`): validated with the runner/model policy;
 a disallowed model is rejected before any turn starts (exit **5**; usage errors such as

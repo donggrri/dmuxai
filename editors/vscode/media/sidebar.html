@@ -55,7 +55,10 @@
         <span class="graph-summary" id="graphSummary"></span>
         <button type="button" id="graphDetails">상세 ↗</button>
       </div>
-      <ol class="transcript" id="transcript"></ol>
+      <div class="chat-viewport" id="chatViewport">
+        <ol class="transcript" id="transcript"></ol>
+        <button type="button" id="jumpLatest" class="jump-latest" hidden>↓ 최신으로</button>
+      </div>
       <section class="plan" id="plan" hidden>
         <div class="plan-title">Plan waiting for your approval</div>
         <div class="plan-body" id="planBody"></div>
@@ -110,7 +113,10 @@
     </section>
   </div>
   <script src="{{fileLinksUri}}"></script>
-  <script src="{{changedFilesUri}}"></script>
+<script src="{{changedFilesUri}}"></script>
+  <script src="{{chatMessagesUri}}"></script>
+  <script src="{{chatScrollUri}}"></script>
+  <script src="{{markdownUri}}"></script>
   <script src="{{composerAttachmentsUri}}"></script>
   <script src="{{scriptUri}}"></script>
 </body>
