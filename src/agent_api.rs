@@ -2525,9 +2525,9 @@ mod tests {
         }
     }
 
-    // TC-5043 / FR-5042: runners and status surface Cursor sandbox status.
+    // TC-5053 / FR-5052: runners and status surface Cursor sandbox status.
     #[test]
-    fn tc_5043_runners_and_status_surface_cursor_sandbox() {
+    fn tc_5053_runners_and_status_surface_cursor_sandbox() {
         let _guard = crate::state_path::test_env_lock();
         unsafe {
             std::env::set_var(crate::cursor_sandbox::SANDBOX_OVERRIDE_ENV, "degraded");

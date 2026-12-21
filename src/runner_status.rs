@@ -54,7 +54,7 @@ pub struct RunnerStatusRow {
     /// Cursor sandbox status (`enforced` / `degraded` / `unsupported` / `unverified`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox: Option<String>,
-    /// Warning when Cursor sandbox is not enforced (FR-5042).
+    /// Warning when Cursor sandbox is not enforced (FR-5052).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox_warning: Option<String>,
 }
@@ -1358,9 +1358,9 @@ fi
         assert_eq!(calls(), 3);
     }
 
-    // TC-5043 / FR-5042: runners status rows include Cursor sandbox fields.
+    // TC-5053 / FR-5052: runners status rows include Cursor sandbox fields.
     #[test]
-    fn tc_5043_collect_status_includes_cursor_sandbox() {
+    fn tc_5053_collect_status_includes_cursor_sandbox() {
         let _guard = crate::state_path::test_env_lock();
         unsafe {
             std::env::set_var(crate::cursor_sandbox::SANDBOX_OVERRIDE_ENV, "degraded");

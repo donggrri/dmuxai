@@ -1,8 +1,10 @@
-//! Cursor CLI sandbox host check (SPEC-cursor-sandbox-workspace-guard FR-5040).
+//! Cursor CLI sandbox host check (SPEC-cursor-sandbox-workspace-guard FR-5050).
 //!
 //! Cursor `--sandbox enabled` uses Landlock on Linux (kernel 6.2+) and Seatbelt
-//! on macOS. DmuxAI cannot make a missing host sandbox work; it reports whether
-//! those facilities are present and warns when they are not.
+//! on macOS. Static host facts can show that those facilities are missing, but
+//! they cannot prove that a live Cursor process actually confined a command.
+//! DmuxAI therefore never reports `enforced` from kernel/Landlock/userns or
+//! `sandbox-exec` presence alone.
 
 use std::sync::{Mutex, OnceLock};
 
@@ -67,7 +69,7 @@ fn cache() -> &'static Mutex<Option<CursorSandboxReport>> {
     HOST_CACHE.get_or_init(|| Mutex::new(None))
 }
 
-/// Warning text when Cursor sandbox is not enforced (FR-5041).
+/// Warning text when Cursor sandbox is not enforced (FR-5051).
 pub fn warning_for(status: CursorSandboxStatus) -> Option<String> {
     if status.is_enforced() {
         None
@@ -79,12 +81,15 @@ pub fn warning_for(status: CursorSandboxStatus) -> Option<String> {
     }
 }
 
-/// Classify sandbox support from explicit host facts (TC-5040).
+/// Classify sandbox support from explicit host facts (TC-5050).
+///
+/// Passing static heuristics yield `unverified`, never `enforced`. `enforced`
+/// is reserved for a live confinement check or the test override.
 pub fn classify(facts: &HostSandboxFacts) -> CursorSandboxStatus {
     match facts.os.as_str() {
         "linux" => classify_linux(facts),
         "macos" => match facts.sandbox_exec {
-            Some(true) => CursorSandboxStatus::Enforced,
+            Some(true) => CursorSandboxStatus::Unverified,
             Some(false) => CursorSandboxStatus::Unsupported,
             None => CursorSandboxStatus::Unverified,
         },
@@ -110,7 +115,9 @@ fn classify_linux(facts: &HostSandboxFacts) -> CursorSandboxStatus {
             if facts.unprivileged_userns == Some(false) {
                 CursorSandboxStatus::Degraded
             } else {
-                CursorSandboxStatus::Enforced
+                // Kernel, Landlock, and userns look present, but issue #486
+                // reproduced an outside-workspace delete on such a host.
+                CursorSandboxStatus::Unverified
             }
         }
     }
@@ -177,6 +184,15 @@ fn read_linux_userns() -> Option<bool> {
     }
 }
 
+/// Live Cursor confinement probe.
+///
+/// A model turn is required to exercise Cursor `--sandbox enabled`, and runner
+/// status probes must not start one. Until a non-model live check exists, this
+/// returns `None` and the host stays `unverified` when static facts pass.
+fn live_confinement_status() -> Option<CursorSandboxStatus> {
+    None
+}
+
 fn override_status() -> Option<CursorSandboxStatus> {
     std::env::var(SANDBOX_OVERRIDE_ENV)
         .ok()
@@ -190,8 +206,19 @@ fn report_from_status(status: CursorSandboxStatus) -> CursorSandboxReport {
     }
 }
 
+fn host_status() -> CursorSandboxStatus {
+    let classified = classify(&read_host_facts());
+    if matches!(
+        classified,
+        CursorSandboxStatus::Unsupported | CursorSandboxStatus::Degraded
+    ) {
+        return classified;
+    }
+    live_confinement_status().unwrap_or(CursorSandboxStatus::Unverified)
+}
+
 /// Current Cursor sandbox report. Override env wins and is not cached.
-/// Host probe results are cached for the process (FR-5040).
+/// Host probe results are cached for the process (FR-5050).
 pub fn report() -> CursorSandboxReport {
     if let Some(status) = override_status() {
         return report_from_status(status);
@@ -200,7 +227,7 @@ pub fn report() -> CursorSandboxReport {
     if let Some(cached) = slot.as_ref() {
         return cached.clone();
     }
-    let computed = report_from_status(classify(&read_host_facts()));
+    let computed = report_from_status(host_status());
     *slot = Some(computed.clone());
     computed
 }
@@ -211,7 +238,7 @@ pub fn reset_cache_for_tests() {
     *slot = None;
 }
 
-/// Run-start warning for a Cursor write run, or `None` when enforced (FR-5041).
+/// Run-start warning for a Cursor write run, or `None` when enforced (FR-5051).
 pub fn write_run_warning() -> Option<String> {
     report().warning
 }
@@ -239,10 +266,14 @@ mod tests {
         }
     }
 
-    // TC-5040 / FR-5040, NFR-5046
+    // TC-5050 / FR-5050, NFR-5056
     #[test]
-    fn tc_5040_cursor_sandbox_probe_classifies_host() {
+    fn tc_5050_cursor_sandbox_probe_classifies_host() {
         assert_eq!(
+            classify(&linux(Some("6.12.120"), Some(true), Some(true))),
+            CursorSandboxStatus::Unverified
+        );
+        assert_ne!(
             classify(&linux(Some("6.12.120"), Some(true), Some(true))),
             CursorSandboxStatus::Enforced
         );
@@ -270,7 +301,7 @@ mod tests {
                 unprivileged_userns: None,
                 sandbox_exec: Some(true),
             }),
-            CursorSandboxStatus::Enforced
+            CursorSandboxStatus::Unverified
         );
         assert_eq!(
             classify(&HostSandboxFacts {
@@ -306,12 +337,14 @@ mod tests {
         let first = report();
         let second = report();
         assert_eq!(first, second);
+        assert_ne!(first.status, CursorSandboxStatus::Enforced);
+        assert!(first.warning.is_some());
         reset_cache_for_tests();
     }
 
-    // TC-5041 / FR-5040, FR-5041
+    // TC-5051 / FR-5050, FR-5051
     #[test]
-    fn tc_5041_write_run_warning_only_when_not_enforced() {
+    fn tc_5051_write_run_warning_only_when_not_enforced() {
         let _guard = crate::state_path::test_env_lock();
         unsafe {
             std::env::set_var(SANDBOX_OVERRIDE_ENV, "unsupported");
@@ -320,12 +353,21 @@ mod tests {
         assert!(warning.contains("Cursor sandbox"), "{warning}");
         assert!(warning.contains("unsupported"), "{warning}");
         unsafe {
+            std::env::set_var(SANDBOX_OVERRIDE_ENV, "unverified");
+        }
+        let unverified = write_run_warning().expect("unverified warning");
+        assert!(unverified.contains("unverified"), "{unverified}");
+        unsafe {
             std::env::set_var(SANDBOX_OVERRIDE_ENV, "enforced");
         }
         assert!(write_run_warning().is_none());
         unsafe {
             std::env::remove_var(SANDBOX_OVERRIDE_ENV);
         }
+        reset_cache_for_tests();
+        let live = report();
+        assert_ne!(live.status, CursorSandboxStatus::Enforced);
+        assert!(live.warning.is_some());
         reset_cache_for_tests();
     }
 }

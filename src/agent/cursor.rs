@@ -958,7 +958,7 @@ fn configure_command(
             command.args(["--mode", "ask"]);
         }
         TurnPolicy::Agent => {
-            // INT-5043: write turns keep sandbox + workspace as the allowed write root.
+            // INT-5053: write turns keep sandbox + workspace as the allowed write root.
             command.args(["--force", "--sandbox", "enabled"]);
             let _ = dmuxai::cursor_sandbox::report();
         }
@@ -1014,7 +1014,7 @@ async fn stream_child(
                 let message: Value = serde_json::from_str(&line).map_err(|error| {
                     AgentError::provider(format!("invalid Cursor NDJSON: {error}"))
                 })?;
-                // FR-5044: refuse destructive commands aimed outside the workspace.
+                // FR-5054: refuse destructive commands aimed outside the workspace.
                 if mode == TurnPolicy::Agent
                     && let Some(hit) = dmuxai::workspace_guard::check_event(&message, cwd)
                 {
@@ -2879,9 +2879,9 @@ pub(crate) mod tests {
         assert!(!write.iter().any(|arg| arg == "--mode"));
     }
 
-    // TC-5044 / INT-5043: write turns keep sandbox and workspace write root.
+    // TC-5054 / INT-5053: write turns keep sandbox and workspace write root.
     #[test]
-    fn tc_5044_cursor_write_turn_keeps_sandbox_and_workspace() {
+    fn tc_5054_cursor_write_turn_keeps_sandbox_and_workspace() {
         let cwd = Path::new("/tmp/ws");
         let args_for = |mode| {
             let mut command = tokio::process::Command::new("cursor-agent");
@@ -2910,9 +2910,9 @@ pub(crate) mod tests {
         assert!(!read_only.iter().any(|arg| arg == "--force"));
     }
 
-    // TC-5046 / FR-5044: a Cursor tool_call that rms outside the workspace is a policy hit.
+    // TC-5056 / FR-5054: a Cursor tool_call that rms outside the workspace is a policy hit.
     #[test]
-    fn tc_5046_cursor_stream_blocks_outside_rm() {
+    fn tc_5056_cursor_stream_blocks_outside_rm() {
         let event = json!({
             "type": "tool_call",
             "subtype": "started",

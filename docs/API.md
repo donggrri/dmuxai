@@ -263,7 +263,7 @@ In `agents[]`:
 - `installed`: bool indicating executable lookup without running a process (or null if unknown)
 - `default_model`: default model string or null
 - `model_policy`: human-readable policy summary
-- `sandbox` / `sandbox_warning`: Cursor only; host sandbox status (`enforced`, `degraded`, `unsupported`, `unverified`) and a warning when it is not `enforced`
+- `sandbox` / `sandbox_warning`: Cursor only; host sandbox status (`enforced`, `degraded`, `unsupported`, `unverified`) and a warning when it is not `enforced`. Static kernel/Landlock checks report `unverified`, not `enforced`.
 
 `dmuxai models [--agent ID] [--json]` lists models per runner:
 - `id`: runner id

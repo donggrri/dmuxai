@@ -8171,7 +8171,7 @@ impl App {
         self.submit_text(prompt);
     }
 
-    /// FR-5041: one warning per process when a Cursor write turn starts and
+    /// FR-5051: one warning per process when a Cursor write turn starts and
     /// the host cannot enforce `--sandbox enabled`.
     fn warn_cursor_sandbox_if_needed(&mut self) {
         if self.adapters.is_empty() {
@@ -8704,7 +8704,7 @@ impl App {
         let request = match outcome {
             Ok(BeginTurnOutcome::Ready(mut request)) => {
                 // Persist the job text; the adapter still receives the node prompt
-                // including the workspace boundary rule (FR-5045).
+                // including the workspace boundary rule (FR-5055).
                 request.prompt = prompt.clone();
                 request
             }
@@ -21751,7 +21751,7 @@ impl App {
         }
 
         let start_msg_count = self.messages.len();
-        // FR-5041: warn at write-run start when Cursor sandbox is not enforced.
+        // FR-5051: warn at write-run start when Cursor sandbox is not enforced.
         self.warn_cursor_sandbox_if_needed();
 
         let mut approved_plan = false;
@@ -54313,9 +54313,9 @@ out3
         }
     }
 
-    // TC-5042 / FR-5041: headless Cursor write run warns when sandbox is not enforced.
+    // TC-5052 / FR-5051: headless Cursor write run warns when sandbox is not enforced.
     #[test]
-    fn tc_5042_headless_cursor_write_run_warns_when_sandbox_unenforced() {
+    fn tc_5052_headless_cursor_write_run_warns_when_sandbox_unenforced() {
         let _guard = dmuxai::state_path::test_env_lock();
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()

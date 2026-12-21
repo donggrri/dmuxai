@@ -35,7 +35,7 @@ pub fn choose_permission_option(params: &Value, ctx: &PermissionContext) -> Opti
     if path_outside_workspace(params, workspace) {
         return deny_option(options);
     }
-    // FR-5044: deny destructive commands aimed outside the workspace.
+    // FR-5054: deny destructive commands aimed outside the workspace.
     if dmuxai::workspace_guard::check_event(params, Path::new(workspace)).is_some() {
         return deny_option(options);
     }
@@ -254,9 +254,9 @@ mod tests {
         );
     }
 
-    // TC-5047 / FR-5044: ACP denies destructive commands outside the workspace.
+    // TC-5057 / FR-5054: ACP denies destructive commands outside the workspace.
     #[test]
-    fn tc_5047_acp_denies_outside_destructive_command() {
+    fn tc_5057_acp_denies_outside_destructive_command() {
         let deny_params = json!({
             "options": [
                 {"optionId": "allow", "kind": "allow"},

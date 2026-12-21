@@ -16,7 +16,7 @@ Test and verify waits
 - Bound every wait or poll loop to about 10 minutes; never wait forever.
 - If the job was not accepted or a wait exceeds the bound, fail with a clear message naming the job and the timeout.";
 
-/// FR-5045: default workspace boundary for spec, implement, and test nodes.
+/// FR-5055: default workspace boundary for spec, implement, and test nodes.
 pub const WORKSPACE_BOUNDARY_RULE: &str = "Never delete or modify anything outside this workspace/worktree. On disk-full or link errors, stop and report; do not clean up outside the workspace.";
 
 /// Drop the default boundary suffix so question/display checks see the job text.
@@ -1211,9 +1211,9 @@ mod tests {
         }
     }
 
-    // TC-5048 / FR-5045: spec, implement, and test prompts carry the workspace boundary rule.
+    // TC-5058 / FR-5055: spec, implement, and test prompts carry the workspace boundary rule.
     #[test]
-    fn tc_5048_spec_impl_test_prompts_include_workspace_boundary() {
+    fn tc_5058_spec_impl_test_prompts_include_workspace_boundary() {
         let json = r#"{"tasks":[
             {"id":"task-1","title":"work","done_check":"d","size":"small"}
         ],"steps":[
