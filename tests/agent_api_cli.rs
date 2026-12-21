@@ -84,7 +84,8 @@ impl Sandbox {
             .env("DMUXAI_TRUST_WORKSPACE_CONFIG", "1")
             .env_remove("DMUXAI_WEB_TOKEN")
             .env_remove("DMUXAI_OPENCODE_BIN")
-            .env_remove("DMUXAI_GROK_BIN");
+            .env_remove("DMUXAI_GROK_BIN")
+            .env_remove("DMUXAI_CURSOR_SANDBOX");
         cmd.envs(env.iter().map(|(key, value)| (*key, value.clone())));
         cmd
     }
@@ -971,9 +972,16 @@ fn tc_813_init_writes_starter_config() {
         assert!(text.contains(key), "missing {key}");
     }
     // The starter parses cleanly: no config warnings, and the built-in runner
-    // is still registered from PATH.
+    // is still registered from PATH. Cursor sandbox may add its own warning
+    // when enforcement is unverified (FR-5052).
     let status = stdout_json(&sandbox.run_in_env(&["status", "--json"], None, &env));
-    assert_eq!(status["warnings"], serde_json::json!([]), "{status}");
+    let warnings = status["warnings"].as_array().expect("warnings");
+    assert!(
+        warnings.iter().all(|item| item
+            .as_str()
+            .is_some_and(|text| text.contains("Cursor sandbox"))),
+        "{status}"
+    );
     let listed = status["agents"]
         .as_array()
         .unwrap()
@@ -1391,5 +1399,86 @@ fn tc_2831_runners_spawns_nothing() {
     assert_eq!(
         agy["installed"], true,
         "fake agy on PATH must report installed: true"
+    );
+}
+
+// TC-5053 / FR-5052: CLI runners and status show Cursor sandbox status.
+#[test]
+fn tc_5053_cli_runners_and_status_show_cursor_sandbox() {
+    let sandbox = Sandbox::bare();
+    let env = [(
+        "DMUXAI_CURSOR_SANDBOX",
+        std::ffi::OsString::from("degraded"),
+    )];
+    let runners = sandbox.run_in_env(&["runners", "--json"], None, &env);
+    assert_eq!(runners.status.code(), Some(0));
+    let runners_json = stdout_json(&runners);
+    let cursor = runners_json["runners"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == "cursor-agent")
+        .expect("cursor-agent");
+    assert_eq!(cursor["sandbox"], "degraded");
+    assert!(
+        cursor["sandbox_warning"]
+            .as_str()
+            .is_some_and(|text| text.contains("Cursor sandbox"))
+    );
+
+    let status_rows = sandbox.run_in_env(&["runners", "status", "--json"], None, &env);
+    assert_eq!(status_rows.status.code(), Some(0));
+    let status_json = stdout_json(&status_rows);
+    let cursor_status = status_json["runners"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == "cursor-agent")
+        .expect("cursor-agent status");
+    assert_eq!(cursor_status["sandbox"], "degraded");
+
+    let workspace_status = sandbox.run_in_env(&["status", "--json"], None, &env);
+    assert_eq!(workspace_status.status.code(), Some(0));
+    let workspace_json = stdout_json(&workspace_status);
+    let warnings = workspace_json["warnings"].as_array().expect("warnings");
+    assert!(
+        warnings.iter().any(|item| item
+            .as_str()
+            .is_some_and(|text| text.contains("Cursor sandbox"))),
+        "{warnings:?}"
+    );
+}
+
+// TC-5060 / FR-5050, FR-5052: default host probe never reports enforced.
+#[test]
+fn tc_5060_cli_default_cursor_sandbox_is_not_enforced() {
+    let sandbox = Sandbox::bare();
+    let runners = sandbox.run(&["runners", "--json"]);
+    assert_eq!(runners.status.code(), Some(0));
+    let runners_json = stdout_json(&runners);
+    let cursor = runners_json["runners"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == "cursor-agent")
+        .expect("cursor-agent");
+    let sandbox_status = cursor["sandbox"].as_str().expect("sandbox");
+    assert_ne!(sandbox_status, "enforced", "{cursor}");
+    assert!(
+        cursor["sandbox_warning"]
+            .as_str()
+            .is_some_and(|text| text.contains("Cursor sandbox")),
+        "{cursor}"
+    );
+
+    let workspace_status = sandbox.run(&["status", "--json"]);
+    assert_eq!(workspace_status.status.code(), Some(0));
+    let workspace_json = stdout_json(&workspace_status);
+    let warnings = workspace_json["warnings"].as_array().expect("warnings");
+    assert!(
+        warnings.iter().any(|item| item
+            .as_str()
+            .is_some_and(|text| text.contains("Cursor sandbox"))),
+        "{warnings:?}"
     );
 }

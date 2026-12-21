@@ -243,7 +243,7 @@ dmuxai events --follow --json
 `status --json` keys: `workspace`, `version`, `agents` (`{id, label, allowed, graph_allowed, run}` where running runs include `started_at_ms` and `last_output_at_ms`),
 `allowed_runners`, `graph_enabled`, `todos` (`{open, running, done}` or `null`),
 `last_graph` (`{id, phase, counts}` or `null`), `events` (`{path, last_seq}`),
-`dashboard` (`{base_url, port, pid, token_file}` or `null`) and `warnings` (array).
+`dashboard` (`{base_url, port, pid, token_file}` or `null`) and `warnings` (array). When the Cursor sandbox is not enforced on this host, `warnings` includes that sandbox warning.
 
 In `agents[]`:
 - `id`: runner id (`cursor-agent`, `agy`, `codex`, or custom agent name)
@@ -263,6 +263,7 @@ In `agents[]`:
 - `installed`: bool indicating executable lookup without running a process (or null if unknown)
 - `default_model`: default model string or null
 - `model_policy`: human-readable policy summary
+- `sandbox` / `sandbox_warning`: Cursor only; host sandbox status (`enforced`, `degraded`, `unsupported`, `unverified`) and a warning when it is not `enforced`. Static kernel/Landlock checks report `unverified`, not `enforced`.
 
 `dmuxai models [--agent ID] [--json]` lists models per runner:
 - `id`: runner id

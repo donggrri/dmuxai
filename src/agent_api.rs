@@ -375,6 +375,9 @@ fn fold_agent_status(mut runs: Vec<TrackedRun>) -> Value {
 pub fn status_json(workspace_root: &Path) -> Value {
     let settings = DmuxSettings::load(workspace_root);
     let mut warnings: Vec<String> = settings.config_warnings.clone();
+    if let Some(warning) = crate::cursor_sandbox::write_run_warning() {
+        warnings.push(warning);
+    }
     let workspace = crate::workspace::normalize_workspace_path(workspace_root)
         .unwrap_or_else(|_| workspace_root.display().to_string());
 
@@ -606,6 +609,13 @@ pub fn runners_json(settings: &DmuxSettings) -> Value {
             entry.insert("installed".to_owned(), json!(installed));
             entry.insert("default_model".to_owned(), json!(default_model));
             entry.insert("model_policy".to_owned(), json!(model_policy));
+            if crate::cursor_sandbox::is_cursor_runner(&id) {
+                let report = crate::cursor_sandbox::report();
+                entry.insert("sandbox".to_owned(), json!(report.status.as_str()));
+                if let Some(warning) = report.warning {
+                    entry.insert("sandbox_warning".to_owned(), json!(warning));
+                }
+            }
             Value::Object(entry)
         })
         .collect();
@@ -2513,5 +2523,50 @@ mod tests {
                 None => std::env::remove_var("DMUXAI_CONFIG"),
             }
         }
+    }
+
+    // TC-5053 / FR-5052: runners and status surface Cursor sandbox status.
+    #[test]
+    fn tc_5053_runners_and_status_surface_cursor_sandbox() {
+        let _guard = crate::state_path::test_env_lock();
+        unsafe {
+            std::env::set_var(crate::cursor_sandbox::SANDBOX_OVERRIDE_ENV, "degraded");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let settings = DmuxSettings::load(dir.path());
+        let runners = runners_json(&settings);
+        let cursor = runners["runners"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == crate::runner_id::CURSOR_RUNNER_ID)
+            .expect("cursor");
+        assert_eq!(cursor["sandbox"], "degraded");
+        assert!(
+            cursor["sandbox_warning"]
+                .as_str()
+                .is_some_and(|text| text.contains("Cursor sandbox")),
+            "{cursor}"
+        );
+        let agy = runners["runners"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == "agy")
+            .expect("agy");
+        assert!(agy.get("sandbox").is_none());
+
+        let status = status_json(dir.path());
+        let warnings = status["warnings"].as_array().expect("warnings");
+        assert!(
+            warnings.iter().any(|item| item
+                .as_str()
+                .is_some_and(|text| text.contains("Cursor sandbox"))),
+            "{warnings:?}"
+        );
+        unsafe {
+            std::env::remove_var(crate::cursor_sandbox::SANDBOX_OVERRIDE_ENV);
+        }
+        crate::cursor_sandbox::reset_cache_for_tests();
     }
 }

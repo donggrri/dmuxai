@@ -51,6 +51,12 @@ pub struct RunnerStatusRow {
     pub checked_at: String,
     pub duration_ms: u64,
     pub cached: bool,
+    /// Cursor sandbox status (`enforced` / `degraded` / `unsupported` / `unverified`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<String>,
+    /// Warning when Cursor sandbox is not enforced (FR-5052).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_warning: Option<String>,
 }
 
 /// Parsed result of `cursor-agent status --format json`.
@@ -381,6 +387,8 @@ fn error_row(
         checked_at: format_utc_rfc3339(SystemTime::now()),
         duration_ms: started.elapsed().as_millis() as u64,
         cached: false,
+        sandbox: None,
+        sandbox_warning: None,
     }
 }
 
@@ -468,6 +476,8 @@ async fn probe_cursor(
             checked_at: format_utc_rfc3339(SystemTime::now()),
             duration_ms: started.elapsed().as_millis() as u64,
             cached: false,
+            sandbox: None,
+            sandbox_warning: None,
         },
         CursorAuth::Error(msg) => error_row(id, label, enabled, path_str, version, msg, started),
         CursorAuth::NotLoggedIn => {
@@ -488,6 +498,8 @@ async fn probe_cursor(
                     checked_at: format_utc_rfc3339(SystemTime::now()),
                     duration_ms: started.elapsed().as_millis() as u64,
                     cached: false,
+                    sandbox: None,
+                    sandbox_warning: None,
                 };
             }
 
@@ -508,6 +520,8 @@ async fn probe_cursor(
                     checked_at: format_utc_rfc3339(SystemTime::now()),
                     duration_ms: started.elapsed().as_millis() as u64,
                     cached: false,
+                    sandbox: None,
+                    sandbox_warning: None,
                 },
                 Ok(_) | Err(ProbeExecError::SpawnFailed) => RunnerStatusRow {
                     id,
@@ -525,6 +539,8 @@ async fn probe_cursor(
                     checked_at: format_utc_rfc3339(SystemTime::now()),
                     duration_ms: started.elapsed().as_millis() as u64,
                     cached: false,
+                    sandbox: None,
+                    sandbox_warning: None,
                 },
                 Err(ProbeExecError::TimedOut) => error_row(
                     id,
@@ -614,6 +630,8 @@ async fn probe_agy(
             checked_at: format_utc_rfc3339(SystemTime::now()),
             duration_ms: started.elapsed().as_millis() as u64,
             cached: false,
+            sandbox: None,
+            sandbox_warning: None,
         },
         AuthState::NotLoggedIn => RunnerStatusRow {
             id,
@@ -631,6 +649,8 @@ async fn probe_agy(
             checked_at: format_utc_rfc3339(SystemTime::now()),
             duration_ms: started.elapsed().as_millis() as u64,
             cached: false,
+            sandbox: None,
+            sandbox_warning: None,
         },
         AuthState::Error | AuthState::Unknown => {
             let code = models_out.status.code().unwrap_or(-1);
@@ -681,6 +701,8 @@ async fn collect_one_runner(
             checked_at: format_utc_rfc3339(SystemTime::now()),
             duration_ms: 0,
             cached: false,
+            sandbox: None,
+            sandbox_warning: None,
         };
     };
 
@@ -716,6 +738,8 @@ async fn collect_one_runner(
             checked_at: format_utc_rfc3339(SystemTime::now()),
             duration_ms: 0,
             cached: false,
+            sandbox: None,
+            sandbox_warning: None,
         },
         Some(program) => match kind {
             ProbeKind::Cursor => probe_cursor(id, label, enabled, program, timeout).await,
@@ -787,7 +811,20 @@ pub async fn collect_status_with(
             ordered[idx] = Some(row);
         }
     }
-    ordered.into_iter().flatten().collect()
+    ordered
+        .into_iter()
+        .flatten()
+        .map(attach_cursor_sandbox)
+        .collect()
+}
+
+fn attach_cursor_sandbox(mut row: RunnerStatusRow) -> RunnerStatusRow {
+    if crate::cursor_sandbox::is_cursor_runner(&row.id) {
+        let report = crate::cursor_sandbox::report();
+        row.sandbox = Some(report.status.as_str().to_owned());
+        row.sandbox_warning = report.warning;
+    }
+    row
 }
 
 /// Formats status rows into the `{ "ok": true, "runners": [...] }` JSON envelope (FR-3306).
@@ -1319,5 +1356,35 @@ fi
         .await;
         assert!(!r5[0].cached);
         assert_eq!(calls(), 3);
+    }
+
+    // TC-5053 / FR-5052: runners status rows include Cursor sandbox fields.
+    #[test]
+    fn tc_5053_collect_status_includes_cursor_sandbox() {
+        let _guard = crate::state_path::test_env_lock();
+        unsafe {
+            std::env::set_var(crate::cursor_sandbox::SANDBOX_OVERRIDE_ENV, "degraded");
+        }
+        clear_status_cache();
+        let dir = tempfile::tempdir().unwrap();
+        let settings = DmuxSettings::load(dir.path());
+        let rows = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(collect_status(&settings, Some("cursor-agent"), true));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].sandbox.as_deref(), Some("degraded"));
+        assert!(
+            rows[0]
+                .sandbox_warning
+                .as_deref()
+                .is_some_and(|text| text.contains("Cursor sandbox"))
+        );
+        unsafe {
+            std::env::remove_var(crate::cursor_sandbox::SANDBOX_OVERRIDE_ENV);
+        }
+        crate::cursor_sandbox::reset_cache_for_tests();
+        clear_status_cache();
     }
 }
