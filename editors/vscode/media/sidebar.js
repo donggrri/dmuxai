@@ -36,6 +36,8 @@
     graphBar: document.getElementById('graphBar'),
     graphPhase: document.getElementById('graphPhase'),
     graphSummary: document.getElementById('graphSummary'),
+    phaseStepper: document.getElementById('phaseStepper'),
+    phaseBadge: document.getElementById('phaseBadge'),
     worktreesTitle: document.getElementById('worktreesTitle'),
     worktreesList: document.getElementById('worktreesList'),
     attachTray: document.getElementById('attachTray'),
@@ -55,12 +57,15 @@
     installWslBinary: document.getElementById('installWslBinary'),
   };
   const collapsed = {};
+  const collapsedSubs = {};
   let railOpen = null;
   const chatMessages = window.DmuxChatMessages;
   const chatScroll = window.DmuxChatScroll;
   const scrollController = chatScroll.createStickyScrollController();
   let lastConversationId = null;
   let lastChangesKey = '';
+  let lastView = null;
+  let compactPhaseId = '';
   const attachmentsApi = window.DmuxComposerAttachments;
   const pending = attachmentsApi ? attachmentsApi.createPendingStore() : null;
 
@@ -70,6 +75,15 @@
 
   function isNarrow() {
     return window.innerWidth < RAIL_BREAKPOINT_PX;
+  }
+
+  function clearElement(element) {
+    if (!element) {
+      return;
+    }
+    while (element.firstChild) {
+      element.removeChild(element.firstChild);
+    }
   }
 
   function setHidden(element, hidden) {
@@ -220,9 +234,34 @@
         list.className = 'conversation-list';
         (group.conversations || []).forEach(function (conversation) {
           const item = document.createElement('li');
+          const treeEntry = lastView && lastView.conversationTree && lastView.conversationTree.byId
+            ? lastView.conversationTree.byId[conversation.id]
+            : null;
+          const children = treeEntry && treeEntry.hasSubtasks ? (treeEntry.children || []) : [];
+          const selectedStep = lastView && lastView.selection ? lastView.selection.stepId : '';
+          const branch = document.createElement('div');
+          branch.className = 'conversation-branch';
+          if (children.length) {
+            const toggle = document.createElement('button');
+            toggle.type = 'button';
+            toggle.className = 'subtask-toggle';
+            const collapsedNow = subtasksCollapsed(conversation.id);
+            toggle.textContent = collapsedNow ? '▶' : '▼';
+            toggle.setAttribute('aria-expanded', collapsedNow ? 'false' : 'true');
+            toggle.setAttribute('aria-label', '하위 작업');
+            toggle.addEventListener('click', function (event) {
+              event.stopPropagation();
+              collapsedSubs[conversation.id] = !collapsedNow;
+              renderWorktrees(model);
+            });
+            branch.appendChild(toggle);
+          }
           const row = document.createElement('button');
           row.type = 'button';
           row.className = 'conversation-row';
+          if (conversation.active && !selectedStep) {
+            row.classList.add('scope-active');
+          }
           const marker = document.createElement('span');
           marker.textContent = conversation.marker || (conversation.active ? '●' : '○');
           const title = document.createElement('span');
@@ -235,16 +274,53 @@
           row.appendChild(title);
           row.appendChild(status);
           row.addEventListener('click', function () {
-            post({
-              type: 'switchConversation',
-              path: group.path,
-              current: group.current,
-              available: group.available,
-              id: conversation.id,
-            });
+            if (!conversation.active) {
+              post({
+                type: 'switchConversation',
+                path: group.path,
+                current: group.current,
+                available: group.available,
+                id: conversation.id,
+              });
+            }
+            post({ type: 'selectScope', stepId: '', conversationId: conversation.id });
             closeRailIfNarrow();
           });
-          item.appendChild(row);
+          branch.appendChild(row);
+          item.appendChild(branch);
+          if (children.length && !subtasksCollapsed(conversation.id)) {
+            const sub = document.createElement('ul');
+            sub.className = 'subtask-list';
+            children.forEach(function (child) {
+              const subItem = document.createElement('li');
+              const subRow = document.createElement('button');
+              subRow.type = 'button';
+              subRow.className = 'subtask-row';
+              if (child.active) {
+                subRow.classList.add('scope-active');
+              }
+              const subMarker = document.createElement('span');
+              subMarker.textContent = child.marker || '○';
+              const subTitle = document.createElement('span');
+              subTitle.className = 'conversation-title';
+              subTitle.textContent = child.title || child.id;
+              subRow.appendChild(subMarker);
+              subRow.appendChild(subTitle);
+              if (child.agent) {
+                const badge = document.createElement('span');
+                badge.className = 'agent-badge';
+                badge.textContent = child.agent;
+                subRow.appendChild(badge);
+              }
+              subRow.addEventListener('click', function () {
+                post({ type: 'selectScope', stepId: child.id, conversationId: conversation.id });
+                closeRailIfNarrow();
+              });
+              subItem.appendChild(subRow);
+              sub.appendChild(subItem);
+            });
+            item.appendChild(sub);
+          }
           list.appendChild(item);
         });
         wrap.appendChild(list);
@@ -265,6 +341,82 @@
       }
       ui.worktreesList.appendChild(wrap);
     });
+  }
+
+  function subtasksCollapsed(conversationId) {
+    if (Object.prototype.hasOwnProperty.call(collapsedSubs, conversationId)) {
+      return collapsedSubs[conversationId];
+    }
+    const selection = lastView && lastView.selection;
+    if (selection && selection.stepId && selection.conversationId === conversationId) {
+      return false;
+    }
+    return isNarrow();
+  }
+
+  function renderPhaseStepper(model) {
+    const stepper = model || { visible: false, phases: [], compact: {} };
+    const narrow = isNarrow();
+    const showStepper = Boolean(stepper.visible) && !narrow;
+    const showBadge = Boolean(stepper.visible) && narrow;
+    setHidden(ui.phaseStepper, !showStepper);
+    setHidden(ui.phaseBadge, !showBadge);
+    clearElement(ui.phaseStepper);
+    compactPhaseId = stepper.compact && stepper.compact.phaseId ? stepper.compact.phaseId : '';
+    ui.phaseBadge.textContent = showBadge && stepper.compact ? (stepper.compact.text || '') : '';
+    ui.phaseBadge.className = 'phase-badge' + (stepper.compact && stepper.compact.status ? ' phase-' + stepper.compact.status : '');
+    (stepper.phases || []).forEach(function (phase, index) {
+      if (index > 0) {
+        const sep = document.createElement('span');
+        sep.className = 'phase-sep';
+        sep.textContent = '›';
+        ui.phaseStepper.appendChild(sep);
+      }
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'phase-pill phase-' + (phase.status || 'pending');
+      button.textContent = phase.text || '';
+      if (phase.current) {
+        button.setAttribute('aria-current', 'step');
+      }
+      button.addEventListener('click', function () {
+        post({ type: 'selectPhase', phaseId: phase.id });
+      });
+      ui.phaseStepper.appendChild(button);
+    });
+  }
+
+  function renderChangedFiles(card) {
+    if (!card || !Array.isArray(card.files) || !card.files.length) {
+      return;
+    }
+    const section = document.createElement('li');
+    section.className = 'changed-files-card';
+    section.setAttribute('data-slot', card.slot || 'changed-files');
+    const title = document.createElement('div');
+    title.className = 'role';
+    title.textContent = '변경 파일';
+    section.appendChild(title);
+    const list = document.createElement('ul');
+    card.files.forEach(function (file) {
+      const item = document.createElement('li');
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'file-link';
+      button.textContent = file.path || '';
+      button.addEventListener('click', function () {
+        post({ type: 'openFile', path: file.path });
+      });
+      item.appendChild(button);
+      if (file.additions != null || file.deletions != null) {
+        const stats = document.createElement('span');
+        stats.textContent = ' +' + (file.additions || 0) + ' −' + (file.deletions || 0);
+        item.appendChild(stats);
+      }
+      list.appendChild(item);
+    });
+    section.appendChild(list);
+    ui.transcript.appendChild(section);
   }
 
   function setBadge(element, show, text) {
@@ -390,13 +542,13 @@
         renderLinkedText(body, message.content, message.segments);
       }
     });
-    if (!changedUi) {
-      return;
-    }
     const items = ui.transcript.children;
     (messages || []).forEach(function (message, index) {
       const item = items[index];
-      if (item && message && message.changedFiles) {
+      if (item && message && message.streaming) {
+        item.classList.add('streaming');
+      }
+      if (changedUi && item && message && message.changedFiles) {
         changedUi.renderCard(item, message.changedFiles, post);
       }
     });
@@ -441,6 +593,7 @@
   }
 
   function render(view) {
+    lastView = view || {};
     ui.status.textContent = view.status || '';
     ui.currentWorktree.textContent = view.currentWorktree || '';
     setBanner(view.error);
@@ -455,7 +608,16 @@
     setHidden(ui.graphBar, !graph.visible);
     ui.graphPhase.textContent = graph.phase || '';
     ui.graphSummary.textContent = graph.progress || graph.summary || '';
-renderTranscript(view.transcript || [], view.conversationId);
+    const lines = Array.isArray(view.scopedTranscript) ? view.scopedTranscript : (view.transcript || []);
+    const scopeKey = String(view.conversationId || '') + ':' + ((view.selection && view.selection.stepId) || 'main');
+    renderTranscript(lines, scopeKey);
+    const existingSlot = ui.transcript.querySelector('.changed-files-card');
+    if (existingSlot) {
+      existingSlot.remove();
+    }
+    if (view.selection && view.selection.scope === 'step') {
+      renderChangedFiles(view.stepChangedFiles);
+    }
     if (changedUi && ui.changedSummary) {
       changedUi.renderSummary(ui.changedSummary, view.changedFiles || { visible: false }, post);
     }
@@ -468,25 +630,27 @@ renderTranscript(view.transcript || [], view.conversationId);
     fillSelect(ui.model, models.map(function (model) {
       return { id: model.id, label: model.label || model.id };
     }), selected && selected.model);
-    ui.plan.hidden = !view.plan;
+    const stepScope = view.selection && view.selection.scope === 'step';
+    ui.plan.hidden = stepScope || !view.plan;
     if (view.plan) {
       renderLinkedText(ui.planBody, view.plan.text || '', view.plan.segments);
     } else {
       ui.planBody.textContent = '';
     }
-    ui.specReview.hidden = !view.specReview;
+    ui.specReview.hidden = stepScope || !view.specReview;
     if (view.specReview) {
       renderLinkedText(ui.specReviewBody, view.specReview.text || '', view.specReview.segments);
     } else {
       ui.specReviewBody.textContent = '';
     }
-    ui.interview.hidden = !view.interview;
+    ui.interview.hidden = stepScope || !view.interview;
     if (view.interview) {
       ui.interviewBody.textContent = view.interview.text || '';
     } else {
       ui.interviewBody.textContent = '';
     }
     applyRail();
+    renderPhaseStepper(view.phaseStepper);
   }
 
   ui.railToggle.addEventListener('click', function () {
@@ -511,6 +675,10 @@ renderTranscript(view.transcript || [], view.conversationId);
       railOpen = false;
     }
     applyRail();
+    if (lastView) {
+      renderPhaseStepper(lastView.phaseStepper);
+      renderWorktrees(lastView.worktrees);
+    }
   });
 
   function composerError(text) {
@@ -717,6 +885,15 @@ renderTranscript(view.transcript || [], view.conversationId);
   });
   document.getElementById('openDashboard').addEventListener('click', function () {
     post({ type: 'openDashboard' });
+  });
+  document.getElementById('openFullView').addEventListener('click', function () {
+    post({ type: 'openFullView' });
+  });
+  ui.phaseBadge.addEventListener('click', function () {
+    if (!compactPhaseId) {
+      return;
+    }
+    post({ type: 'selectPhase', phaseId: compactPhaseId });
   });
   document.getElementById('graphDetails').addEventListener('click', function () {
     post({ type: 'openDashboard' });

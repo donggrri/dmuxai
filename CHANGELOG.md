@@ -20,6 +20,7 @@ All notable changes to dmuxai are listed here. Versions follow
 
 ### Added
 
+- Cursor extension full view (issue #518): **↗ 넓게 보기** and **DmuxAI: Open full view** open the sidebar session in an editor tab. The sidebar and the tab stay in sync. A top-right phase stepper shows interview, plan, implement, test, and review with the active agent. The narrow sidebar uses a compact badge and a collapsible sub-task tree. Main shows the planning conversation; a sub-task shows that step's directive, log, and changed-files card.
 - Cursor sidebar shows the files each agent changed (issue #517). Under an agent reply, a collapsible `변경된 파일 (N) +X -Y` card lists only that turn or graph step, with `M` / `A` / `D` and `+N -M`. A summary bar above the composer stays visible while the transcript scrolls (`N files changed +X -Y`), with an agent badge per editor and `전체` / agent filters when two or more agents edited files. `cursor-agent`, `agent`, and `cursor` share the `cursor-agent` badge. Clicking a row opens the file; `Diff` opens the editor diff of `HEAD` against the working tree. The data is the existing `GET /api/docs/changes` payload. No new MCP tool.
 - Cursor sidebar chat distinguishes user cards, agent badge/body rows, and compact system logs, and shows a `↓ 최신으로` button when auto-scroll is paused (issue #513).
 - Cursor sidebar WSL onboarding: a distro dropdown when several distros are installed, readable `wsl --install` guidance when none are, and an **Install dmuxai in WSL** button that verifies the GitHub Release binary and reconnects the sidebar session.

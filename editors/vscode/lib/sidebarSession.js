@@ -4,6 +4,9 @@
 
 const { transcriptLines, planGate, specReviewGate, interviewGate } = require('./session');
 const { tokenizeFileLinks } = require('./fileLinks');
+const { phaseStepper } = require('./phaseStepper');
+const { conversationTree, scopedChat } = require('./conversationTree');
+const { reconcileScope } = require('./fullViewPanel');
 const { buildChangedFilesView } = require('./changedFiles');
 const {
   chatViewModel,
@@ -32,6 +35,28 @@ function withPlanLinks(plan) {
   });
 }
 
+function graphChrome(snapshot, selection, changes) {
+  const scope = reconcileScope(selection, snapshot);
+  const scoped = scopedChat(snapshot, scope);
+  const linked = buildChangedFilesView({
+    messages: withFileLinks(scoped.messages),
+    changes: changes,
+    conversationId: scope.conversationId,
+  });
+  return {
+    phaseStepper: phaseStepper(snapshot),
+    conversationTree: conversationTree(snapshot, scope),
+    selection: {
+      conversationId: scope.conversationId,
+      stepId: scope.stepId,
+      scope: scope.stepId ? 'step' : 'main',
+    },
+    scopedTranscript: linked.transcript,
+    stepChangedFiles: scoped.changedFiles,
+    streaming: scoped.streaming,
+  };
+}
+
 function sharedViews(options) {
   const snapshot = options && options.snapshot;
   const extras = { extraSnapshots: options && options.extraSnapshots };
@@ -47,6 +72,7 @@ function sharedViews(options) {
   });
   const transcript = linked.transcript;
   const changedFiles = linked.summary;
+  const chrome = graphChrome(snapshot, options && options.selection, options && options.changes);
   const plan = withPlanLinks(planGate(snapshot));
   const specReview = withPlanLinks(specReviewGate(snapshot, options && options.specReview));
   const interview = interviewGate(snapshot, options && options.interview);
@@ -65,6 +91,12 @@ function sharedViews(options) {
       currentWorktree: chatBits.currentWorktree,
       badges: chatBits.badges,
       graphBar: chatBits.graphBar,
+      phaseStepper: chrome.phaseStepper,
+      conversationTree: chrome.conversationTree,
+      selection: chrome.selection,
+      scopedTranscript: chrome.scopedTranscript,
+      stepChangedFiles: chrome.stepChangedFiles,
+      streaming: chrome.streaming,
       conversationId: session && session.conversation_id,
       wslOnboarding: (options && options.wslOnboarding) || { visible: false },
       notice: (options && options.notice) || '',
@@ -94,6 +126,12 @@ function sharedViews(options) {
       currentWorktree: chatBits.currentWorktree,
       badges: chatBits.badges,
       graphBar: chatBits.graphBar,
+      phaseStepper: chrome.phaseStepper,
+      conversationTree: chrome.conversationTree,
+      selection: chrome.selection,
+      scopedTranscript: chrome.scopedTranscript,
+      stepChangedFiles: chrome.stepChangedFiles,
+      streaming: chrome.streaming,
       worktrees: worktreeBits.worktrees,
       conversationId: session && session.conversation_id,
     },
