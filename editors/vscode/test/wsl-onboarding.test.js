@@ -16,7 +16,11 @@ const {
   createWslInstallController,
   WSL_INSTALL_GUIDANCE,
 } = require('../lib/wsl');
-const { resolveBinaryWsl } = require('../lib/binaryInstall');
+const {
+  resolveBinaryWsl,
+  resolveBinaryWslAsync,
+  shouldShowWslInstallButton,
+} = require('../lib/binaryInstall');
 const {
   runtimeCommand,
   windowsDriveWslNotice,
@@ -43,11 +47,20 @@ describe('wsl onboarding', () => {
     const bom = decodeWslOutput(utf16le(korean, true));
     const alt = decodeWslOutput(utf16le(english, false));
     const utf8 = decodeWslOutput(Buffer.from(english, 'utf8'));
+    const pureKorean = '지정한 이름의 배포가 없습니다.';
+    const bomlessKorean = decodeWslOutput(Buffer.from(pureKorean, 'utf16le'));
+    const utf8Korean = decodeWslOutput(Buffer.from(pureKorean, 'utf8'));
+    const emoji = decodeWslOutput(Buffer.from('ready ✅ 한글', 'utf8'));
     assert.equal(bom, korean);
     assert.equal(alt, english);
     assert.equal(utf8, english);
+    assert.equal(bomlessKorean, pureKorean);
+    assert.equal(utf8Korean, pureKorean);
+    assert.equal(emoji, 'ready ✅ 한글');
     assertClean(bom);
     assertClean(alt);
+    assertClean(bomlessKorean);
+    assertClean(utf8Korean);
     assert.match(bom, /Wsl\/Service\/WSL_E_DISTRO_NOT_FOUND/);
     assert.match(bom, /지정된 배포가 없습니다/);
   });
@@ -188,6 +201,65 @@ describe('wsl onboarding', () => {
     );
     assert.equal(resolved, '/home/me/.local/share/dmuxai/bin/dmuxai');
     assert.deepEqual(calls[1].slice(0, 3), ['-d', 'Debian', '--']);
+
+    const asyncCalls = [];
+    let releaseInstall;
+    const installGate = new Promise((resolve) => { releaseInstall = resolve; });
+    let hostTicked = false;
+    const asyncPending = resolveBinaryWslAsync(
+      { runtime: 'wsl', binary: 'dmuxai', distro: 'Debian', autoInstall: true },
+      {
+        execFile: (_cmd, args, options) => {
+          asyncCalls.push({ args, options });
+          if (asyncCalls.length === 1) {
+            return Promise.resolve({ status: 127, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) });
+          }
+          return installGate.then(() => ({
+            status: 0,
+            stdout: Buffer.from('/home/me/.local/share/dmuxai/bin/dmuxai\n', 'utf8'),
+            stderr: Buffer.alloc(0),
+          }));
+        },
+      }
+    );
+    await Promise.resolve();
+    hostTicked = true;
+    releaseInstall();
+    const asyncResolved = await asyncPending;
+    assert.equal(hostTicked, true);
+    assert.equal(asyncResolved, '/home/me/.local/share/dmuxai/bin/dmuxai');
+    assert.equal(asyncCalls[0].options.encoding, 'buffer');
+    assert.equal(asyncCalls[0].options.env.WSL_UTF8, '1');
+    assert.match(asyncCalls[1].args[asyncCalls[1].args.length - 1], /SHA256SUMS/);
+
+    const extension = fs.readFileSync(path.join(root, 'extension.js'), 'utf8');
+    assert.match(extension, /await resolveBinaryWslAsync/);
+    assert.doesNotMatch(extension, /resolveBinaryWsl\(/);
+
+    assert.equal(shouldShowWslInstallButton('dmuxai'), true);
+    assert.equal(shouldShowWslInstallButton('/home/me/bin/dmuxai'), false);
+    const explicitHidden = wslOnboardingModel({
+      runtime: 'wsl',
+      error: 'Configured dmuxai.binary path was not found in WSL distro Debian: /home/me/bin/dmuxai.',
+      distro: 'Debian',
+      distros: ['Debian'],
+      missingBinary: shouldShowWslInstallButton('/home/me/bin/dmuxai'),
+    });
+    assert.equal(explicitHidden.showInstall, false);
+    const disabledStillShows = wslOnboardingModel({
+      runtime: 'wsl',
+      error: 'dmuxai was not found in WSL distro Debian and auto-install is disabled.',
+      distro: 'Debian',
+      distros: ['Debian'],
+      missingBinary: shouldShowWslInstallButton('dmuxai'),
+    });
+    assert.equal(disabledStillShows.showInstall, true);
+    await assert.rejects(() => resolveBinaryWslAsync(
+      { runtime: 'wsl', binary: '/home/me/bin/dmuxai', distro: 'Debian', autoInstall: true },
+      {
+        execFile: async () => ({ status: 127, stdout: '', stderr: '' }),
+      }
+    ), /Configured dmuxai\.binary path was not found/);
 
     const failController = createWslInstallController({
       install: async () => {

@@ -19,7 +19,7 @@ const { sharedViews } = require('./lib/sidebarSession');
 const { pickOpenRoot, resolveOpenFile } = require('./lib/fileLinks');
 const { cursorMcpServer, registerCursorMcp } = require('./lib/mcpConfig');
 const { renderSidebarHtml } = require('./lib/sidebarHtml');
-const { createBinaryResolver, resolveBinaryWsl } = require('./lib/binaryInstall');
+const { createBinaryResolver, resolveBinaryWslAsync, shouldShowWslInstallButton } = require('./lib/binaryInstall');
 const {
   decodeWslOutput,
   resolveWslDistro,
@@ -399,7 +399,7 @@ class ChatViewProvider {
         error: message,
         distro: distro,
         distros: this.wslDistros,
-        missingBinary: runtime.runtime === 'wsl',
+        missingBinary: runtime.runtime === 'wsl' && shouldShowWslInstallButton(config().get('binary') || 'dmuxai'),
         message: message,
       });
       this.render();
@@ -814,6 +814,9 @@ class ChatViewProvider {
       this.render();
       return;
     }
+    if (!shouldShowWslInstallButton(config().get('binary') || 'dmuxai')) {
+      return;
+    }
     this.installingWsl = true;
     this.status = 'Installing';
     this.wslOnboarding = wslOnboardingModel({
@@ -826,7 +829,7 @@ class ChatViewProvider {
     });
     this.render();
     try {
-      resolveBinaryWsl({
+      await resolveBinaryWslAsync({
         runtime: 'wsl',
         binary: config().get('binary') || 'dmuxai',
         distro: distro,
@@ -847,7 +850,7 @@ class ChatViewProvider {
         error: message,
         distro: distro,
         distros: this.wslDistros,
-        missingBinary: true,
+        missingBinary: shouldShowWslInstallButton(config().get('binary') || 'dmuxai'),
         message: message,
       });
       this.render();

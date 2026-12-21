@@ -14,11 +14,15 @@ function stripNulsAndBom(text) {
   return String(text || '').replace(/^\uFEFF/, '').replace(/\u0000/g, '');
 }
 
+function hasUtf16LeBom(buf) {
+  return Boolean(buf && buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xfe);
+}
+
 function looksLikeUtf16Le(buf) {
   if (!buf || buf.length < 2) {
     return false;
   }
-  if (buf[0] === 0xff && buf[1] === 0xfe) {
+  if (hasUtf16LeBom(buf)) {
     return true;
   }
   if (buf.length >= 4 && buf.length % 2 === 0) {
@@ -47,6 +51,10 @@ function looksLikeUtf16Le(buf) {
   return false;
 }
 
+function decodeUtf8Strict(buf) {
+  return new TextDecoder('utf-8', { fatal: true }).decode(buf);
+}
+
 function decodeWslOutput(value) {
   if (value == null) {
     return '';
@@ -58,8 +66,17 @@ function decodeWslOutput(value) {
   if (!buf.length) {
     return '';
   }
-  const text = looksLikeUtf16Le(buf) ? buf.toString('utf16le') : buf.toString('utf8');
-  return stripNulsAndBom(text);
+  if (looksLikeUtf16Le(buf)) {
+    return stripNulsAndBom(buf.toString('utf16le'));
+  }
+  try {
+    return stripNulsAndBom(decodeUtf8Strict(buf));
+  } catch (_) {
+    if (buf.length >= 2 && buf.length % 2 === 0) {
+      return stripNulsAndBom(buf.toString('utf16le'));
+    }
+    return stripNulsAndBom(buf.toString('utf8'));
+  }
 }
 
 function wslExecOptions(extra) {

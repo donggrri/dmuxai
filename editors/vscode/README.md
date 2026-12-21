@@ -17,7 +17,7 @@ The extension resolves the `dmuxai` binary automatically (Linux/WSL only):
 - On Windows/WSL, resolution/install happens inside the selected WSL distro (using `wsl.exe`); no native Windows binary is downloaded or run. Native Windows runtime is unsupported.
 - Leave `dmuxai.wslDistro` empty to auto-detect the distro from the open WSL workspace URI/UNC path, otherwise from `wsl.exe -l -q`. `wsl.exe` output is decoded as UTF-16LE or UTF-8 so Korean and English errors stay readable.
 - If several WSL distros are installed, the sidebar onboarding view shows a distro dropdown that saves `dmuxai.wslDistro`. If no distro is installed, the sidebar shows `wsl --install` guidance.
-- If `dmuxai` is missing in WSL, auto-install failed, or `dmuxai.autoInstallBinary` is `false`, the sidebar shows **Install dmuxai in WSL**. The button downloads the verified release binary and reconnects the session.
+- If `dmuxai` is missing in WSL, auto-install failed, or `dmuxai.autoInstallBinary` is `false`, the sidebar shows **Install dmuxai in WSL**. The button downloads the verified release binary asynchronously and reconnects the session. An explicit missing `dmuxai.binary` path does not show that button.
 - A Windows-drive folder such as `C:\Users\me\proj` starts through WSL at `/mnt/c/Users/me/proj`. The sidebar may show a non-blocking notice that `/mnt/<drive>` I/O is slower than the native WSL filesystem.
 - If auto-install is not possible (offline, unsupported arch, missing asset/checksums, no downloader), the sidebar/command shows an actionable error. Set `dmuxai.autoInstallBinary` to `false` to disable auto-install.
 
