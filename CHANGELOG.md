@@ -15,6 +15,7 @@ All notable changes to dmuxai are listed here. Versions follow
 ### Added
 
 - Cursor sidebar WSL onboarding: a distro dropdown when several distros are installed, readable `wsl --install` guidance when none are, and an **Install dmuxai in WSL** button that verifies the GitHub Release binary and reconnects the sidebar session.
+- Cursor sidebar composer accepts clipboard image paste (`Ctrl+V` / `Cmd+V`), an attach button, and drag-and-drop for PNG/JPEG/WebP/GIF. Thumbnails can be removed before send. Images are written to `<workspace>/.dmuxai/attachments/` (through WSL on Windows) and posted with the existing dashboard attachment names so the agent can read a Linux path. Files over 10 MiB and non-images are refused. Attachments older than 24 hours are pruned (issue #508).
 
 ## [0.5.3] - 2026-12-21
 
