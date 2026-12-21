@@ -2,6 +2,9 @@
 
 (function () {
   const vscode = acquireVsCodeApi();
+  const changedUi = window.DmuxChangedFiles
+    ? window.DmuxChangedFiles.createSidebarChangedFiles(document)
+    : null;
   const RAIL_BREAKPOINT_PX = 480;
   const ui = {
     shell: document.getElementById('shell'),
@@ -13,6 +16,7 @@
     notice: document.getElementById('notice'),
     noticeText: document.getElementById('noticeText'),
     transcript: document.getElementById('transcript'),
+    jumpLatest: document.getElementById('jumpLatest'),
     plan: document.getElementById('plan'),
     planBody: document.getElementById('planBody'),
     planFeedback: document.getElementById('planFeedback'),
@@ -41,6 +45,7 @@
     attachInput: document.getElementById('attachInput'),
     send: document.getElementById('send'),
     composer: document.querySelector('.composer'),
+    changedSummary: document.getElementById('changedSummary'),
     wslNotice: document.getElementById('wslNotice'),
     wslNoticeText: document.getElementById('wslNoticeText'),
     wslOnboarding: document.getElementById('wslOnboarding'),
@@ -54,6 +59,11 @@
   const collapsed = {};
   const collapsedSubs = {};
   let railOpen = null;
+  const chatMessages = window.DmuxChatMessages;
+  const chatScroll = window.DmuxChatScroll;
+  const scrollController = chatScroll.createStickyScrollController();
+  let lastConversationId = null;
+  let lastChangesKey = '';
   let lastView = null;
   let compactPhaseId = '';
   const attachmentsApi = window.DmuxComposerAttachments;
@@ -108,8 +118,14 @@
     }
   }
 
+  function clearElement(element) {
+    while (element.firstChild) {
+      element.removeChild(element.firstChild);
+    }
+  }
+
   function fillSelect(select, items, value) {
-    select.innerHTML = '';
+    clearElement(select);
     items.forEach(function (item) {
       const option = document.createElement('option');
       option.value = item.id;
@@ -141,7 +157,7 @@
     ui.wslDistroLabel.textContent = model.distroLabel || '';
     setHidden(ui.wslDistroLabel, !model.distroLabel);
     setHidden(ui.wslDistroPicker, !model.showDropdown);
-    ui.wslDistroSelect.innerHTML = '';
+    clearElement(ui.wslDistroSelect);
     (model.distros || []).forEach(function (name) {
       const option = document.createElement('option');
       option.value = name;
@@ -418,7 +434,46 @@
     return [{ type: 'text', text: text || '' }];
   }
 
+  function copyCode(text) {
+    const value = String(text || '');
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      navigator.clipboard.writeText(value).catch(function () {
+        post({ type: 'copyText', text: value });
+      });
+      return;
+    }
+    post({ type: 'copyText', text: value });
+  }
+
+  function openFileLink(part) {
+    const message = { type: 'openFile', path: part.path };
+    if (part.line) {
+      message.line = part.line;
+    }
+    if (part.column) {
+      message.column = part.column;
+    }
+    post(message);
+  }
+
+  function renderMarkdownBody(container, text) {
+    container.textContent = '';
+    container.classList.add('md-body');
+    container.classList.remove('plain');
+    if (window.DmuxMarkdown && typeof window.DmuxMarkdown.mountMarkdown === 'function') {
+      window.DmuxMarkdown.mountMarkdown(container, text || '', {
+        fileLinks: window.DmuxFileLinks,
+        onOpenFile: openFileLink,
+        onCopy: copyCode,
+      });
+      return;
+    }
+    renderLinkedText(container, text, null);
+  }
+
   function renderLinkedText(container, text, segments) {
+    container.classList.add('plain');
+    container.classList.remove('md-body');
     container.textContent = '';
     fileLinkSegments(text, segments).forEach(function (part) {
       if (part && part.type === 'link' && part.path) {
@@ -427,20 +482,114 @@
         button.className = 'file-link';
         button.textContent = part.raw || part.path;
         button.addEventListener('click', function () {
-          const message = { type: 'openFile', path: part.path };
-          if (part.line) {
-            message.line = part.line;
-          }
-          if (part.column) {
-            message.column = part.column;
-          }
-          post(message);
+          openFileLink(part);
         });
         container.appendChild(button);
         return;
       }
       container.appendChild(document.createTextNode((part && part.text) || ''));
     });
+  }
+
+  function transcriptMetrics() {
+    return {
+      scrollTop: ui.transcript.scrollTop,
+      clientHeight: ui.transcript.clientHeight,
+      scrollHeight: ui.transcript.scrollHeight,
+    };
+  }
+
+  function syncJumpButton() {
+    setHidden(ui.jumpLatest, !scrollController.jumpVisible());
+    if (ui.jumpLatest) {
+      ui.jumpLatest.textContent = chatScroll.JUMP_LATEST_LABEL;
+    }
+  }
+
+  function withProgrammaticScroll(update) {
+    scrollController.beginProgrammaticScroll();
+    try {
+      update();
+    } finally {
+      const release = function () {
+        scrollController.endProgrammaticScroll();
+      };
+      if (typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(release);
+      } else {
+        release();
+      }
+    }
+  }
+
+  function changesKeyOf(messages) {
+    return (messages || []).map(function (message) {
+      const card = message && message.changedFiles;
+      if (!card || !card.files || !card.files.length) {
+        return '';
+      }
+      return String(card.messageId || '') + ':' + card.title + ':' + card.files.map(function (file) {
+        return [file.path, file.status, file.stats || ''].join('@');
+      }).join(',');
+    }).join('|');
+  }
+
+  function paintTranscript(messages) {
+    chatMessages.renderTranscriptMessages(document, ui.transcript, messages, function (body, message) {
+      if (window.DmuxMarkdown && window.DmuxMarkdown.assistantRole(message.role)) {
+        renderMarkdownBody(body, message.content);
+      } else {
+        renderLinkedText(body, message.content, message.segments);
+      }
+    });
+    const items = ui.transcript.children;
+    (messages || []).forEach(function (message, index) {
+      const item = items[index];
+      if (item && message && message.streaming) {
+        item.classList.add('streaming');
+      }
+      if (changedUi && item && message && message.changedFiles) {
+        changedUi.renderCard(item, message.changedFiles, post);
+      }
+    });
+  }
+
+  function renderTranscript(messages, conversationId) {
+    const conversationChanged = lastConversationId !== null && String(conversationId || '') !== String(lastConversationId || '');
+    scrollController.onConversationChange(conversationId);
+    lastConversationId = conversationId == null ? '' : String(conversationId);
+    const metrics = transcriptMetrics();
+    const plan = scrollController.planRender(messages, metrics, { conversationChanged: conversationChanged });
+    const changesKey = changesKeyOf(messages);
+    const changesChanged = changesKey !== lastChangesKey;
+    if (!plan.rebuild && !changesChanged) {
+      syncJumpButton();
+      return;
+    }
+    lastChangesKey = changesKey;
+    const previous = ui.transcript.scrollTop;
+    withProgrammaticScroll(function () {
+      paintTranscript(messages);
+      if (!plan.rebuild) {
+        ui.transcript.scrollTop = previous;
+        return;
+      }
+      const result = scrollController.afterRender(messages, transcriptMetrics(), plan);
+      if (result.stickToBottom) {
+        ui.transcript.scrollTop = ui.transcript.scrollHeight;
+      } else {
+        ui.transcript.scrollTop = previous;
+      }
+    });
+    syncJumpButton();
+  }
+
+  function jumpToLatest() {
+    scrollController.onJumpToLatest();
+    withProgrammaticScroll(function () {
+      ui.transcript.scrollTop = ui.transcript.scrollHeight;
+    });
+    syncJumpButton();
   }
 
   function render(view) {
@@ -460,23 +609,18 @@
     ui.graphPhase.textContent = graph.phase || '';
     ui.graphSummary.textContent = graph.progress || graph.summary || '';
     const lines = Array.isArray(view.scopedTranscript) ? view.scopedTranscript : (view.transcript || []);
-    clearElement(ui.transcript);
-    lines.forEach(function (message) {
-      const item = document.createElement('li');
-      if (message.streaming) {
-        item.classList.add('streaming');
-      }
-      const role = document.createElement('div');
-      role.className = 'role';
-      role.textContent = message.role + (message.agent ? ' · ' + message.agent : '');
-      const body = document.createElement('div');
-      body.className = 'message-body';
-      renderLinkedText(body, message.content, message.segments);
-      item.appendChild(role);
-      item.appendChild(body);
-      ui.transcript.appendChild(item);
-    });
-    renderChangedFiles(view.changedFiles);
+    const scopeKey = String(view.conversationId || '') + ':' + ((view.selection && view.selection.stepId) || 'main');
+    renderTranscript(lines, scopeKey);
+    const existingSlot = ui.transcript.querySelector('.changed-files-card');
+    if (existingSlot) {
+      existingSlot.remove();
+    }
+    if (view.selection && view.selection.scope === 'step') {
+      renderChangedFiles(view.stepChangedFiles);
+    }
+    if (changedUi && ui.changedSummary) {
+      changedUi.renderSummary(ui.changedSummary, view.changedFiles || { visible: false }, post);
+    }
     const agents = view.agents || [];
     fillSelect(ui.agent, agents.map(function (agent) {
       return { id: agent.id, label: agent.label || agent.id };
@@ -505,7 +649,6 @@
     } else {
       ui.interviewBody.textContent = '';
     }
-    ui.transcript.scrollTop = ui.transcript.scrollHeight;
     applyRail();
     renderPhaseStepper(view.phaseStepper);
   }
@@ -618,8 +761,19 @@
     });
   }
 
+  function resumeStickToBottom() {
+    scrollController.onUserSend();
+    withProgrammaticScroll(function () {
+      ui.transcript.scrollTop = ui.transcript.scrollHeight;
+    });
+    syncJumpButton();
+  }
+
   function sendComposer() {
     if (!ui.interview.hidden) {
+      if (String(ui.input.value || '').trim()) {
+        resumeStickToBottom();
+      }
       post({ type: 'interviewAnswer', text: ui.input.value });
       return;
     }
@@ -627,6 +781,7 @@
     if (!ui.input.value.trim() && !images.length) {
       return;
     }
+    resumeStickToBottom();
     post({ type: 'send', text: ui.input.value, attachments: images });
   }
   document.getElementById('send').addEventListener('click', sendComposer);
@@ -685,9 +840,11 @@
     post({ type: 'cancel' });
   });
   document.getElementById('newChat').addEventListener('click', function () {
+    resumeStickToBottom();
     post({ type: 'newConversation' });
   });
   document.getElementById('worktreesNew').addEventListener('click', function () {
+    resumeStickToBottom();
     post({ type: 'newConversation' });
     closeRailIfNarrow();
   });
@@ -710,10 +867,15 @@
     post({ type: 'specReviewDecision', decision: 'reject' });
   });
   document.getElementById('interviewYes').addEventListener('click', function () {
+    resumeStickToBottom();
     post({ type: 'interviewAnswer', text: 'yes', acceptRecommended: true });
   });
   document.getElementById('interviewSend').addEventListener('click', function () {
-    post({ type: 'interviewAnswer', text: ui.interviewAnswer.value || ui.input.value });
+    const answer = ui.interviewAnswer.value || ui.input.value;
+    if (String(answer || '').trim()) {
+      resumeStickToBottom();
+    }
+    post({ type: 'interviewAnswer', text: answer });
   });
   document.getElementById('interviewConfirm').addEventListener('click', function () {
     post({ type: 'interviewConfirm' });
@@ -739,6 +901,16 @@
   document.getElementById('dismissError').addEventListener('click', function () {
     setBanner('');
     post({ type: 'dismissError' });
+  });
+  ui.transcript.addEventListener('scroll', function () {
+    if (scrollController.isProgrammaticScroll()) {
+      return;
+    }
+    scrollController.onUserScroll(transcriptMetrics());
+    syncJumpButton();
+  });
+  ui.jumpLatest.addEventListener('click', function () {
+    jumpToLatest();
   });
   ui.installWslBinary.addEventListener('click', function () {
     if (ui.installWslBinary.disabled) {

@@ -20,17 +20,18 @@ Issue: GitHub #518
 
 | Command | Result |
 | --- | --- |
-| `node --test editors/vscode/test/*.test.js` | 66 passed, 0 failed |
-| `python3 scripts/check-spec.py --all` | 151 specs, 151 pass |
-| `python3 scripts/check-tc-links.py` | 1772 defined, 1639 strong, 0 orphan, 0 undefined-test, 0 stale |
-| `bash scripts/check-spec.sh docs/specs/SPEC-cursor-sidebar-mcp.md` | PASS |
-| `cargo fmt --check` | exit 0 (`rustup run stable`, rustc 1.100.1) |
-| `cargo test --locked --test editor_cursor` | 53 passed, 0 failed, 1 ignored (`tc_5013` Cursor GUI smoke) |
+| `node --test editors/vscode/test/*.test.js` | 86 passed, 0 failed |
+| `python3 scripts/check-spec.py --all` | 152 specs, 152 pass |
+| `python3 scripts/check-tc-links.py` | 1802 defined, 1669 strong, 0 orphan, 0 undefined-test, 0 stale |
+| `rustup run stable cargo fmt --check` | exit 0 (rustc 1.100.1) |
+| `rustup run stable cargo clippy --locked --all-targets -- -D warnings` | exit 0 |
+| `rustup run stable cargo test --locked --lib` | 1179 passed, 0 failed, 1 ignored |
+| `rustup run stable cargo test --locked --test editor_cursor` | 70 passed, 0 failed, 1 ignored (`tc_5013` Cursor GUI smoke) |
 
 ## Residual risk
 
 - Live Cursor was not exercised: this environment has no Cursor GUI, so the webview was not opened in an editor tab. The host posts one payload to both views, and the stepper, tree, and scope are covered as data.
-- Issue #517 is not in this branch. Until it lands, the card uses `node.detail.changed_files` unless a snapshot already carries `step_changes`.
+- After merging `origin/main` at `13f8523`, the per-agent changed-file cards and the summary bar from #520 stay on `changedFiles`. The step slot is `stepChangedFiles`, so selecting a sub-task does not replace the #520 summary.
 - TC-5013 stays ignored for the same GUI reason.
 
 ## Intentionally untested

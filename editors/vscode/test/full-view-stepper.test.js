@@ -344,14 +344,15 @@ describe('cursor full view, phase stepper, and conversation tree', () => {
     assert.equal(state.stepId, 'test-1');
     view = sharedViews({ snapshot, selection: state, status: 'Attached' });
     assert.equal(view.unified.scopedTranscript[0].content, 'Run tests');
-    assert.equal(view.unified.changedFiles.stepId, 'test-1');
-    assert.deepEqual(view.unified.changedFiles.files, []);
+    assert.equal(view.unified.stepChangedFiles.stepId, 'test-1');
+    assert.deepEqual(view.unified.stepChangedFiles.files, []);
 
     state = reduceScope(state, { type: 'selectPhase', phaseId: 'plan' }, snapshot);
     assert.equal(state.stepId, '');
     view = sharedViews({ snapshot, selection: state, status: 'Attached' });
     assert.equal(view.unified.selection.scope, 'main');
-    assert.equal(view.unified.changedFiles, null);
+    assert.equal(view.unified.stepChangedFiles, null);
+    assert.equal(view.unified.changedFiles.visible, false);
     assert.ok(view.unified.scopedTranscript.some((message) => message.content === 'SPEC confirmed'));
 
     state = reduceScope(createScopeState(), { type: 'selectScope', stepId: 'missing-step' }, snapshot);
