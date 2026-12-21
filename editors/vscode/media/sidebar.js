@@ -2,6 +2,9 @@
 
 (function () {
   const vscode = acquireVsCodeApi();
+  const changedUi = window.DmuxChangedFiles
+    ? window.DmuxChangedFiles.createSidebarChangedFiles(document)
+    : null;
   const RAIL_BREAKPOINT_PX = 480;
   const ui = {
     shell: document.getElementById('shell'),
@@ -40,6 +43,7 @@
     attachInput: document.getElementById('attachInput'),
     send: document.getElementById('send'),
     composer: document.querySelector('.composer'),
+    changedSummary: document.getElementById('changedSummary'),
     wslNotice: document.getElementById('wslNotice'),
     wslNoticeText: document.getElementById('wslNoticeText'),
     wslOnboarding: document.getElementById('wslOnboarding'),
@@ -56,6 +60,7 @@
   const chatScroll = window.DmuxChatScroll;
   const scrollController = chatScroll.createStickyScrollController();
   let lastConversationId = null;
+  let lastChangesKey = '';
   const attachmentsApi = window.DmuxComposerAttachments;
   const pending = attachmentsApi ? attachmentsApi.createPendingStore() : null;
 
@@ -365,25 +370,58 @@
     }
   }
 
+  function changesKeyOf(messages) {
+    return (messages || []).map(function (message) {
+      const card = message && message.changedFiles;
+      if (!card || !card.files || !card.files.length) {
+        return '';
+      }
+      return String(card.messageId || '') + ':' + card.title + ':' + card.files.map(function (file) {
+        return [file.path, file.status, file.stats || ''].join('@');
+      }).join(',');
+    }).join('|');
+  }
+
+  function paintTranscript(messages) {
+    chatMessages.renderTranscriptMessages(document, ui.transcript, messages, function (body, message) {
+      if (window.DmuxMarkdown && window.DmuxMarkdown.assistantRole(message.role)) {
+        renderMarkdownBody(body, message.content);
+      } else {
+        renderLinkedText(body, message.content, message.segments);
+      }
+    });
+    if (!changedUi) {
+      return;
+    }
+    const items = ui.transcript.children;
+    (messages || []).forEach(function (message, index) {
+      const item = items[index];
+      if (item && message && message.changedFiles) {
+        changedUi.renderCard(item, message.changedFiles, post);
+      }
+    });
+  }
+
   function renderTranscript(messages, conversationId) {
     const conversationChanged = lastConversationId !== null && String(conversationId || '') !== String(lastConversationId || '');
     scrollController.onConversationChange(conversationId);
     lastConversationId = conversationId == null ? '' : String(conversationId);
     const metrics = transcriptMetrics();
     const plan = scrollController.planRender(messages, metrics, { conversationChanged: conversationChanged });
-    if (!plan.rebuild) {
+    const changesKey = changesKeyOf(messages);
+    const changesChanged = changesKey !== lastChangesKey;
+    if (!plan.rebuild && !changesChanged) {
       syncJumpButton();
       return;
     }
+    lastChangesKey = changesKey;
     const previous = ui.transcript.scrollTop;
     withProgrammaticScroll(function () {
-      chatMessages.renderTranscriptMessages(document, ui.transcript, messages, function (body, message) {
-        if (window.DmuxMarkdown && window.DmuxMarkdown.assistantRole(message.role)) {
-          renderMarkdownBody(body, message.content);
-          return;
-        }
-        renderLinkedText(body, message.content, message.segments);
-      });
+      paintTranscript(messages);
+      if (!plan.rebuild) {
+        ui.transcript.scrollTop = previous;
+        return;
+      }
       const result = scrollController.afterRender(messages, transcriptMetrics(), plan);
       if (result.stickToBottom) {
         ui.transcript.scrollTop = ui.transcript.scrollHeight;
@@ -417,7 +455,10 @@
     setHidden(ui.graphBar, !graph.visible);
     ui.graphPhase.textContent = graph.phase || '';
     ui.graphSummary.textContent = graph.progress || graph.summary || '';
-    renderTranscript(view.transcript || [], view.conversationId);
+renderTranscript(view.transcript || [], view.conversationId);
+    if (changedUi && ui.changedSummary) {
+      changedUi.renderSummary(ui.changedSummary, view.changedFiles || { visible: false }, post);
+    }
     const agents = view.agents || [];
     fillSelect(ui.agent, agents.map(function (agent) {
       return { id: agent.id, label: agent.label || agent.id };

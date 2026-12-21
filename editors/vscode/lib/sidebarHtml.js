@@ -6,6 +6,7 @@ function renderSidebarHtml(template, options) {
     styleUri: options.styleUri,
     scriptUri: options.scriptUri,
     fileLinksUri: options.fileLinksUri || options.scriptUri,
+    changedFilesUri: options.changedFilesUri || options.scriptUri,
     chatMessagesUri: options.chatMessagesUri || options.scriptUri,
     chatScrollUri: options.chatScrollUri || options.scriptUri,
     markdownUri: options.markdownUri || options.scriptUri,

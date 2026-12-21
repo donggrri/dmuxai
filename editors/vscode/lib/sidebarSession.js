@@ -4,6 +4,7 @@
 
 const { transcriptLines, planGate, specReviewGate, interviewGate } = require('./session');
 const { tokenizeFileLinks } = require('./fileLinks');
+const { buildChangedFilesView } = require('./changedFiles');
 const {
   chatViewModel,
   worktreesViewModel,
@@ -39,7 +40,13 @@ function sharedViews(options) {
   const banner = errorBannerModel(error);
   const chatBits = chatViewModel(snapshot, extras);
   const worktreeBits = worktreesViewModel(snapshot, extras);
-  const transcript = withFileLinks(transcriptLines(snapshot));
+  const linked = buildChangedFilesView({
+    messages: withFileLinks(transcriptLines(snapshot)),
+    changes: options && options.changes,
+    conversationId: (session && session.conversation_id) || '',
+  });
+  const transcript = linked.transcript;
+  const changedFiles = linked.summary;
   const plan = withPlanLinks(planGate(snapshot));
   const specReview = withPlanLinks(specReviewGate(snapshot, options && options.specReview));
   const interview = interviewGate(snapshot, options && options.interview);
@@ -49,6 +56,7 @@ function sharedViews(options) {
       error: banner.hidden ? '' : banner.text,
       bannerHidden: banner.hidden,
       transcript: transcript,
+      changedFiles: changedFiles,
       agents: (session && session.agents) || [],
       selectedAgent: session && session.selected_agent,
       plan: plan,
@@ -77,6 +85,7 @@ function sharedViews(options) {
       wslOnboarding: (options && options.wslOnboarding) || { visible: false },
       notice: (options && options.notice) || '',
       transcript: transcript,
+      changedFiles: changedFiles,
       agents: (session && session.agents) || [],
       selectedAgent: session && session.selected_agent,
       plan: plan,
