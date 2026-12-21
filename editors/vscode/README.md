@@ -43,7 +43,10 @@ to open the same unified UI in an editor tab; running it again reveals the
 existing panel.
 
 A one-line graph bar appears above the transcript when the active conversation
-has a graph; **상세 ↗** opens the same dashboard. Action errors such as
+has a graph; **상세 ↗** opens the same dashboard. **Dashboard ↗**, **상세 ↗**,
+and **DmuxAI: Open dashboard** rewrite the dashboard URL with the editor
+external-URI mapping before opening the browser, so a Windows Cursor WSL
+remote can reach the loopback dashboard. Action errors such as
 `Edit needs feedback.` stay on the banner across the one-second poll until the
 next action, dismiss, or timeout. Dismissing the banner hides the whole row.
 
@@ -62,6 +65,15 @@ prompt. Header and worktree badges count both states as awaiting.
 If a runner reports an error such as `Free usage limit reached`, the turn
 fails immediately and the message appears in the transcript and the sidebar
 error banner.
+
+Paste a screenshot into the composer (`Ctrl+V` / `Cmd+V`), use **+** to pick
+local PNG/JPEG/WebP/GIF files, or drop images onto the composer. Each image
+shows a thumbnail with **×** to remove it. Send works with text and images,
+or with images alone. The extension writes validated files under
+`<workspace>/.dmuxai/attachments/` (on Windows, through WSL into the Linux
+workspace) and sends the dashboard attachment names so the agent reads a
+Linux path. Non-images and files over 10 MiB are refused. Attachment files
+older than 24 hours are pruned on connect and send.
 
 **DmuxAI: Register Cursor MCP** writes `.cursor/mcp.json` so Cursor chat can
 call `status`, `run`, `todo_list`, and the other shipped tools. Plan approval

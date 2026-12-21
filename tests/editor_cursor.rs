@@ -20,7 +20,9 @@ fn run_node_case(pattern: &str) {
             "--test-name-pattern",
             pattern,
             "editors/vscode/test/cursor-sidebar.test.js",
+            "editors/vscode/test/image-attachments.test.js",
             "editors/vscode/test/wsl-onboarding.test.js",
+            "editors/vscode/test/open-dashboard.test.js",
         ])
         .output()
         .expect("node must be available to run the editor extension tests");
@@ -343,4 +345,64 @@ fn tc_5074_windows_drive_maps_to_mnt() {
 #[test]
 fn tc_5075_wsl_missing_distro_guidance() {
     run_node_case("tc_5075_wsl_missing_distro_guidance");
+}
+
+// TC-5090 / FR-5090: clipboard image paste shows a removable thumbnail.
+#[test]
+fn tc_5090_clipboard_image_paste_preview_and_remove() {
+    run_node_case("tc_5090_clipboard_image_paste_preview_and_remove");
+}
+
+// TC-5091 / UX-5091: attach button picks local images.
+#[test]
+fn tc_5091_attach_button_picks_local_images() {
+    run_node_case("tc_5091_attach_button_picks_local_images");
+}
+
+// TC-5092 / FR-5092, INT-5093: send text+image and image-only, including WSL paths.
+#[test]
+fn tc_5092_send_text_and_image_including_wsl_path() {
+    run_node_case("tc_5092_send_text_and_image_including_wsl_path");
+}
+
+// TC-5093 / NFR-5094: reject non-image and oversized files.
+#[test]
+fn tc_5093_rejects_non_image_and_oversized_files() {
+    run_node_case("tc_5093_rejects_non_image_and_oversized_files");
+}
+
+// TC-5094 / NFR-5095, BR-5096, NFR-5098: CSP, prune, MCP tools unchanged.
+#[test]
+fn tc_5094_csp_prune_and_mcp_tools_unchanged() {
+    run_node_case("tc_5094_csp_prune_and_mcp_tools_unchanged");
+}
+
+// TC-5095 / INT-5093, BR-5096, NFR-5070: resolved distro, async WSL I/O, prefix prune, UTF-16LE errors.
+#[test]
+fn tc_5095_wsl_attachment_distro_async_cleanup_and_decode() {
+    run_node_case("tc_5095_wsl_attachment_distro_async_cleanup_and_decode");
+}
+
+// TC-5100 / UX-5100: dashboard open maps the URI with asExternalUri first.
+#[test]
+fn tc_5100_open_dashboard_uses_as_external_uri() {
+    run_node_case("tc_5100_open_dashboard_uses_as_external_uri");
+}
+
+// TC-5101 / UX-5101: asExternalUri failure falls back or shows a readable error.
+#[test]
+fn tc_5101_open_dashboard_as_external_uri_fallback() {
+    run_node_case("tc_5101_open_dashboard_as_external_uri_fallback");
+}
+
+// TC-5102 / FR-5102: missing dashboard URL does not call asExternalUri.
+#[test]
+fn tc_5102_open_dashboard_requires_attached_url() {
+    run_node_case("tc_5102_open_dashboard_requires_attached_url");
+}
+
+// TC-5103 / UX-5100: Dashboard and graph details still open through the command.
+#[test]
+fn tc_5103_dashboard_open_paths_use_external_uri() {
+    run_node_case("tc_5103_dashboard_open_paths_use_external_uri");
 }

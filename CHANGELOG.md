@@ -13,14 +13,14 @@ All notable changes to dmuxai are listed here. Versions follow
 ### Fixed
 
 - Spec-first no longer treats casual chat, acknowledgements, and observations such as `좋아 그러면 다른 에이전트가 대화 나눈거를 잘 파악하는구나` as a write run. Interactive TUI, web, and Cursor sidebar sessions ask `이 요청으로 SPEC을 작성하고 기능 구현을 진행할까요?` before writing `docs/specs/SPEC-*.md`; `아니` / `좀만 나중에` / `그냥 설명만 해줘` leave no SPEC file. Headless `dmuxai run` stays automatic (#511).
-
-
+- Cursor sidebar **Dashboard ↗**, graph **상세 ↗**, and **DmuxAI: Open dashboard** map the dashboard URL with `vscode.env.asExternalUri` before opening it, so a Windows Cursor WSL remote can forward the loopback port to the host browser (issue #512). If mapping fails, the extension falls back to the original URL or shows a readable error.
 - Cursor extension on Windows decodes `wsl.exe` UTF-16LE stdout/stderr (including Korean locale text) without NUL bytes or mojibake, auto-detects the WSL distro when `dmuxai.wslDistro` is empty, and maps a Windows-drive workspace to `/mnt/<drive>` with a non-blocking performance notice (issue #505).
 - Cursor sidebar **Install dmuxai in WSL** runs the verified download asynchronously so the extension host stays responsive, and the button stays hidden when an explicit `dmuxai.binary` path is missing.
 
 ### Added
 
 - Cursor sidebar WSL onboarding: a distro dropdown when several distros are installed, readable `wsl --install` guidance when none are, and an **Install dmuxai in WSL** button that verifies the GitHub Release binary and reconnects the sidebar session.
+- Cursor sidebar composer accepts clipboard image paste (`Ctrl+V` / `Cmd+V`), an attach button, and drag-and-drop for PNG/JPEG/WebP/GIF. Thumbnails can be removed before send. Images are written to `<workspace>/.dmuxai/attachments/` (through WSL on Windows) and posted with the existing dashboard attachment names so the agent can read a Linux path. Files over 10 MiB and non-images are refused. Attachments older than 24 hours are pruned (issue #508).
 
 ## [0.5.3] - 2026-12-21
 
