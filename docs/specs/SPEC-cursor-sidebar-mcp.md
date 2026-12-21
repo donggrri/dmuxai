@@ -1,0 +1,200 @@
+# SPEC: Cursor sidebar chat and MCP bridge
+
+Status: approved
+Owner: dmuxai
+Created: 2026-12-20
+Baseline: `a7f94be`
+Related: SPEC-agent-api, SPEC-dashboard-parity, SPEC-web-default-mode, SPEC-web-local-access, VISION MCP hold
+IDs: FR/UX/INT/NFR/BR/TC-5000..5039
+
+## 1. Decision summary
+
+The owner wants a Roo Code style chat panel in Cursor, with the same DmuxAI
+session the web dashboard already uses, and wants Cursor's own chat to reach
+DmuxAI through the shipped `dmuxai mcp` server. This change adds a Cursor-first
+editor extension under `editors/vscode`. The extension is a client: it does not
+reimplement runners, conversations, or approvals. Cursor chat talks to DmuxAI
+only through the existing stdio MCP server. No new MCP tools are added.
+
+## 2. Scope
+
+### In scope
+
+- A Cursor / VS Code extension that opens a DmuxAI chat view in the secondary
+  sidebar.
+- Attach to a live user `dmuxai --web` dashboard, or start one, and share that
+  workspace chat session with the web UI.
+- Send prompts, stream the session transcript, switch agent and model, cancel,
+  start a new conversation, and apply a human plan decision from the sidebar.
+- Show header summary badges for `awaiting_approval` and `running` counts
+  across worktrees, a `Dashboard ↗` action, collapsible worktree conversation
+  groups, a one-line graph status bar, and action errors that survive the
+  one-second state poll.
+- Keep Worktrees in the primary DmuxAI sidebar view and Chat in a separate
+  view that can sit in the secondary sidebar, sharing one `dmuxai --web`
+  session. Hide inactive missing worktrees, hide the error banner completely
+  when empty, and keep compact headers on a 280–300px sidebar.
+- Present one unified DmuxAI sidebar view with a left worktrees rail and a
+  right full-height chat column, plus an editor-tab panel that reuses the same
+  UI and session.
+- Render file paths in chat messages and Plan/approval text as clickable links
+  that open the file in the IDE editor, limited to the active worktree.
+- Show sidebar controls for `awaiting_spec_review` and `awaiting_interview`,
+  and count those states as awaiting human attention.
+- Fail a runner turn immediately on a JSON error event, a fatal stderr line,
+  a stream read error, or a non-zero exit, and surface the root-cause message
+  in the transcript, `/api/state`, and the sidebar error banner.
+- Reconcile plan Edit task dependencies before saving a new revision, fail a
+  grill interview turn immediately on runner errors, and cancel the graph run
+  when the interview is cancelled.
+- Write or merge Cursor project MCP config so Cursor chat can call `dmuxai mcp`.
+- Auto-resolve/install a verified Linux `dmuxai` binary (Linux/WSL) when missing, and use an absolute binary path for extension launch and Cursor MCP config.
+- On Windows, run DmuxAI inside WSL. Native Windows is refused.
+- Deterministic tests for MCP handshake, Cursor MCP config, session attach,
+  binary resolution/install, and the Windows/WSL runtime choice.
+
+### Out of scope / non-goals
+
+- New MCP tools or any change to `dmuxai mcp` / `dmuxai mcp-memory`.
+- Rebuilding graph, to-do, docs, board, or memory panels in the sidebar. A
+  one-line graph status bar that opens the existing web dashboard is in scope.
+- Native Windows DmuxAI.
+- Letting Cursor chat, MCP, or an agent approve a plan, spec review, board
+  item, or memory proposal.
+- Publishing to a marketplace in this change.
+
+### Assumptions and open questions
+
+| ID | Assumption or question | Owner | Needed by |
+| --- | --- | --- | --- |
+| OQ-5000 | Cursor first; the same extension package also loads in VS Code. Decided by the 2026-12-20 request. | owner | Spec approval |
+| OQ-5001 | Windows default runtime is WSL. Decided: DmuxAI is Linux/WSL only. | owner | Spec approval |
+| OQ-5002 | Sidebar v1 is chat only; other dashboard views stay in the web UI. Follow-up SQA split Worktrees into its own view; graph/to-do/docs/board/memory stay in the web UI. | owner | Spec approval |
+| OQ-5003 | Reuse a live user dashboard instead of starting `--new`. Decided. | owner | Spec approval |
+
+## 3. Terms and state model
+
+| Term | Meaning | Not to be confused with |
+| --- | --- | --- |
+| Editor extension | The Cursor/VS Code package in `editors/vscode` | A DmuxAI `plugin.toml` plugin |
+| Live dashboard | A reachable `dmuxai --web` process recorded in discovery files | View-only `dmuxai serve` |
+| Chat session | The dashboard `session` object: conversation, transcript, pickers, turn | An MCP `run` child process |
+| Cursor MCP config | Project `.cursor/mcp.json` `mcpServers.dmuxai` | DmuxAI `[[mcp.servers]]` |
+
+Sidebar attach states: `idle` → `connecting` → `ready` or `error`. From `ready`,
+a lost dashboard returns to `connecting`. A plan wait is a session flag, not a
+separate process.
+
+## 4. Requirements
+
+| ID | Priority | Preconditions / trigger | Required observable result | Failure or boundary behavior | Evidence |
+| --- | --- | --- | --- | --- | --- |
+| FR-5000 | Must | The extension is installed in Cursor | The activity bar shows one DmuxAI sidebar view. That view contains the worktrees rail and the chat area with transcript, agent picker, model picker, composer, and Send | If the workspace folder is missing, the panel shows that a folder must be open and does not start DmuxAI | TC-5000 |
+| FR-5001 | Must | A workspace is open and a live user `--web` dashboard already hosts it | The sidebar attaches to that dashboard and does not start a second `--new` server | A stale discovery file or unreachable `/api/ping` is treated as no live dashboard | TC-5001 |
+| FR-5002 | Must | No live dashboard is reachable | The extension resolves a runnable `dmuxai` binary (absolute path) and starts `dmuxai --web` for the workspace, waits until `/api/ping` succeeds, then attaches | Start failure leaves the panel in `error` with the command output; it does not retry forever. Binary resolution failure is actionable and does not launch an unverified command | TC-5002, TC-5014 |
+| FR-5003 | Must | The sidebar is `ready` | `GET /api/state` session transcript is rendered. Send posts `POST /api/prompt` with the composer text. Later snapshots update the transcript | Empty send is ignored. HTTP errors stay in the panel and keep the composer text | TC-5003 |
+| FR-5004 | Must | The sidebar is `ready` | Changing agent or model posts `select_agent` / `select_model`. Cancel posts `cancel`. New conversation posts `new_conversation` | A 409 busy response is shown and does not clear the transcript | TC-5004 |
+| FR-5005 | Must | The session turn is `awaiting_approval` | The sidebar shows Approve, Edit, and Reject. A click posts `plan_decision` for the current plan id and revision | MCP, Cursor chat, and a missing plan id cannot approve. Edit with empty feedback is refused | TC-5005 |
+| INT-5006 | Must | The user runs Register Cursor MCP, or the extension activates with auto-register on | `.cursor/mcp.json` contains `mcpServers.dmuxai` with a stdio command that starts `dmuxai mcp` in the workspace using a resolved absolute Linux binary path (or `wsl.exe` args that include that resolved Linux path). Existing other servers are kept | Invalid existing JSON is left unchanged and the error is shown | TC-5006, TC-5014 |
+| INT-5007 | Must | `dmuxai mcp` is started as Cursor would start it | `initialize` succeeds, `tools/list` includes `status`, `run`, `todo_list`, and `events_since`, and `tools/call` `status` returns the shipped status JSON with `workspace` and `agents` | Unknown tools stay JSON-RPC errors. No new tool names are added | TC-5007 |
+| FR-5008 | Must | The editor host is Windows | Runtime commands use `wsl.exe` and a Linux `dmuxai`. The settings default is WSL. Binary resolution/install runs inside the WSL distro and returns an absolute Linux path | Native Windows `dmuxai.exe` is not launched or downloaded. A workspace on a Windows drive is refused with a WSL path hint | TC-5008, TC-5014 |
+| UX-5009 | Must | The user opens DmuxAI settings | Settings show runtime (`linux` or `wsl`), auto-start, auto-register MCP, and an Open dashboard action | Windows native is shown as unsupported and cannot be selected | TC-5009 |
+| BR-5010 | Must | Cursor chat calls MCP `run` | The call uses the shipped MCP server and does not send plan approval unless the human already passed those CLI flags through a human-controlled path. The sidebar never asks MCP to approve | `board_decide` remains absent from `tools/list` | TC-5007, TC-5010 |
+| NFR-5011 | Must | Any sidebar HTTP write | The extension host sends `X-Dmuxai-Client: 1` and the discovery token when `token_required` is true. The webview does not call the dashboard origin directly | A missing token when required is an attach error | TC-5011 |
+| FR-5014 | Must | `dmuxai` is not available via the configured name/path in Linux/WSL | The extension resolves in order: explicit `dmuxai.binary` path (must exist) -> PATH/common locations -> previously auto-installed copy -> download matching Linux release asset (prefer musl), verify SHA-256 against `SHA256SUMS`, install atomically to `~/.local/share/dmuxai/bin/dmuxai` (0755), and return the resolved absolute path. WSL resolution/install runs inside the distro | Unsupported arch, missing asset/checksums, offline/download failure, or checksum mismatch gives an actionable error and never runs an unverified binary. Native Windows never downloads a Windows binary. Repeated calls reuse the resolved/installed copy | TC-5014 |
+| NFR-5012 | Must | This change | MCP tool lists stay unchanged. Runner error handling may change only to fail a turn immediately and surface the root-cause message | Rollback is removing `editors/vscode` and the Cursor MCP docs, and reverting the runner error-exit change | TC-5012, TC-5030 |
+| UX-5015 | Must | Chat is `ready` and `/api/state` (plus other open worktree snapshots when available) is known | The Chat header keeps `DmuxAI`, the current worktree name, and the connection status, and shows an amber `awaiting_approval` count pill when that count is greater than 0 and a blue `running` count pill when that count is greater than 0. Counts aggregate conversations across visible worktrees. `Dashboard ↗` runs the existing `dmuxai.openDashboard` command | A count of 0 hides that pill. A missing extra worktree snapshot falls back to that worktree's conversation `running` flags and the focused snapshot's turn/graph | TC-5015 |
+| UX-5016 | Must | Worktrees is `ready` | The Worktrees view shows `Worktrees (N)` with `+ New` on one line. Conversations are grouped under collapsible worktree sections (`▶` / `▼`). Each worktree shows name, short path, status dot, and a right-aligned badge (`idle` / `running` / `running X/Y` / `awaiting_approval`) even when collapsed. An expanded worktree lists conversations with active `●` or `○`, title, compact status (`Plan 대기` / `running` / `idle`), and `+ New in this worktree` | Clicking a conversation in the current worktree posts `load_conversation`. Clicking another worktree or its conversation uses `prepare_open_conversation` when needed and `POST /api/workspace/switch`. `+ New` posts `new_conversation` in the current worktree. `+ New in this worktree` starts a new conversation in that worktree after a switch when required. An unavailable inactive worktree is omitted from the list | TC-5016, TC-5021 |
+| UX-5017 | Must | The active conversation snapshot has a `graph` object | A one-line bar above the transcript shows `Graph`, `graph.phase`, a step progress summary such as `step-a ✓ → step-b 대기`, and a right-aligned `상세 ↗` control that runs `dmuxai.openDashboard`. The bar stays one line and truncates with ellipsis on a narrow sidebar | When `graph` is absent or null, the bar is hidden | TC-5017, TC-5022 |
+| UX-5018 | Must | A sidebar action fails validation or the dashboard, for example Edit with empty feedback showing `Edit needs feedback.` | The error banner keeps that action error across successful one-second `/api/state` polls | The action error clears on the next user action (send, edit, approve, reject, switch, new, and the other composer actions), on the banner dismiss control, or after 9 seconds. After dismiss or when there is no error, the entire banner is hidden, including the `×` control. A poll/connection error may still replace the banner when the dashboard is unreachable | TC-5018, TC-5020 |
+| UX-5019 | Must | The extension is installed | The primary `dmuxai` container contributes a single `dmuxai.chat` view. That unified webview shows a left worktrees rail and a right full-height chat column that share one dashboard session. A worktree, conversation, or `+ New` click updates the chat column. `dmuxai.openChat` focuses the sidebar view | The sidebar `views` list does not stack a separate Worktrees view above Chat. Unified HTML replaces every `{{...}}` placeholder | TC-5019 |
+| UX-5020 | Must | An error banner is visible | Dismissing the banner or rendering with an empty error hides the whole banner element | An empty banner does not leave a leftover line or `×` button | TC-5020 |
+| UX-5021 | Must | `/api/state` includes a worktree with `available: false` | Inactive missing worktrees are omitted from Worktrees. The current worktree stays listed even if it is missing | A missing inactive worktree is not shown as a normal `idle` row | TC-5021 |
+| UX-5022 | Must | Worktrees or Chat is about 280–300px wide | The Worktrees header stays one line as `Worktrees (N)` and `+ New`. The mini graph bar stays one line with truncated summary and compact `상세 ↗` | Long titles do not wrap the header onto a second line | TC-5022 |
+| UX-5023 | Must | The unified view is at least 480px wide | The worktrees rail and chat column sit side by side. The chat header has a rail collapse/expand toggle | Collapsing the rail leaves the chat column full height | TC-5023 |
+| UX-5024 | Must | The unified view is narrower than 480px | Chat is full height by default. A top-left toggle opens the worktrees rail as a drawer/overlay and shows awaiting/running indicators when those counts are greater than 0 | The drawer closes on toggle, backdrop, Escape, or after selecting a conversation | TC-5024 |
+| UX-5025 | Must | The user runs `DmuxAI: Open Panel` | An editor tab opens the same unified two-column UI and shares the sidebar session. A second run reveals the existing panel | `dmuxai.openChat` still focuses the sidebar view. `dmuxai.openDashboard` still opens the web dashboard | TC-5025 |
+| UX-5026 | Must | A chat message or Plan/approval banner contains a file path such as `plan.md`, `docs/plan.md`, `src/main.rs:42`, `src/main.rs:42:5`, or a backtick-wrapped path | The path is rendered as a clickable link using text nodes and link elements, never `innerHTML` | `http://` and `https://` URLs, version strings such as `v0.5.2`, and plain prose such as `1.2.3` stay ordinary text | TC-5026 |
+| UX-5027 | Must | The user clicks a file link | The webview posts `{ type: 'openFile', path, line, column }`, omitting `line`/`column` when absent. The host resolves the path against the active worktree root, falling back to the workspace folder, and opens the file in the editor. A 1-based line and column jump to and reveal that position | Paths that escape the root, including `..` and absolute paths outside the root, and missing files show an action error banner that survives the one-second poll and can be dismissed | TC-5027 |
+| UX-5028 | Must | `/api/state` `graph.phase` is `awaiting_spec_review` | The sidebar shows a spec-review banner with the target spec path(s) as clickable file links, plus Approve, Edit, and Reject. Approve posts `POST /api/spec-reviews/{review_id}` with `verdict: approve`. Edit requires feedback and posts `verdict: request_changes`. Reject posts `verdict: reject`. Header and collapsed worktree badges count this state as awaiting human attention | Empty Edit feedback shows `Edit needs feedback.` on the action error banner and posts nothing. MCP and Cursor chat cannot decide the review | TC-5028 |
+| UX-5029 | Must | `/api/state` `graph.phase` is `awaiting_interview` or `interviewing` and `GET /api/interviews` has the open record | The sidebar shows the current question summary, an answer field, Send, a quick `yes` button, Confirm, and Cancel. Send and `yes` post `POST /api/interviews/{id}/answer`. Confirm posts `/confirm`. Cancel posts `/cancel`. While this gate is open, the main composer Send is routed to the interview answer instead of `POST /api/prompt`. Header and collapsed worktree badges count this state as awaiting human attention | Empty answer is refused. A 409 from `/api/prompt` is not the interview answer path | TC-5029 |
+| FR-5030 | Must | A custom/JSONL runner emits an error event such as `Free usage limit reached`, a fatal stderr line, a stream read error, or a non-zero exit | The turn leaves `running`/`planning` immediately and becomes failed. The exact root-cause message appears in the chat transcript and `/api/state` session transcript. The Cursor sidebar shows that message on the error banner | The runner is not left waiting for idle timeout or EOF after the error is already known. A later successful turn is unaffected | TC-5030 |
+| FR-5031 | Must | A plan Edit produces a step in task B whose `depends_on` names a step in task A, while task B's `depends_on` omits A | Before the new revision is saved, A is added to task B's `depends_on` and the same validation Approve uses accepts the plan. Approve then succeeds | If the edited plan is still invalid after reconcile, including a cycle or a missing step/task reference, the previous revision stays current and a clear error is returned | TC-5031 |
+| FR-5032 | Must | A grill interview turn hits a runner JSON error, fatal stderr, or non-zero exit | The interview leaves `turn_running` immediately. The root-cause error appears in the transcript and `/api/state`, and the Cursor sidebar error banner can show it | The interview is not left in `next=turn_running` until an idle timeout | TC-5032 |
+| FR-5033 | Must | Interview Cancel succeeds | The interview leaves `/api/interviews`, the associated `graph.phase` becomes `cancelled`, and `run_active` is false | A cancelled interview does not stay `interviewing` | TC-5033 |
+
+## 5. Acceptance scenarios and test design
+
+| Test ID | Requirement IDs | Type | Setup / Given | Action / When | Oracle / Then | Automated location or command |
+| --- | --- | --- | --- | --- | --- | --- |
+| TC-5000 | FR-5000 | unit | Extension manifest and sidebar HTML | Read package contributions and panel markup | Single view id `dmuxai.chat`, worktrees rail, composer, agent and model pickers, Send exist | `node --test editors/vscode/test` `tc_5000_manifest_and_sidebar_markup` |
+| TC-5001 | FR-5001 | unit | Fake discovery file and ping server for the workspace | Attach | Uses the discovered `base_url`; start is not called | `tc_5001_attaches_to_live_dashboard` |
+| TC-5002 | FR-5002 | unit | No discovery file; start stub becomes healthy | Attach | Start is called once; attach succeeds after ping | `tc_5002_starts_dashboard_when_missing` |
+| TC-5003 | FR-5003 | unit | Mock dashboard with a session transcript | Render state, send a prompt, apply a later snapshot | Transcript text appears; prompt body is posted; empty send posts nothing | `tc_5003_prompt_and_transcript` |
+| TC-5004 | FR-5004 | unit | Mock dashboard | select_agent, select_model, cancel, new_conversation, then a 409 | Commands are posted; 409 message is returned | `tc_5004_session_commands_and_busy` |
+| TC-5005 | FR-5005 | unit | Session `awaiting_approval` with plan id and revision | Approve, empty edit, reject | Approve and reject post `plan_decision`; empty edit is refused | `tc_5005_plan_decision_from_sidebar` |
+| TC-5006 | INT-5006 | unit | Temp workspace, existing other MCP server, and a broken JSON file | Register Cursor MCP | `dmuxai` entry is written; other server kept; broken JSON unchanged | `tc_5006_cursor_mcp_config_merge` |
+| TC-5007 | INT-5007, BR-5010 | integration | Built `dmuxai` binary | Spawn `dmuxai mcp`, initialize, list tools, call `status` | Protocol succeeds; required tools exist; `board_decide` is absent; status JSON includes `workspace` and `agents` | `cargo test --test editor_cursor tc_5007_mcp_stdio_handshake_for_cursor` |
+| TC-5008 | FR-5008 | unit | `win32` and `linux` platform fixtures, Windows-drive workspace path | Resolve runtime command | Linux uses `dmuxai`; Windows uses `wsl.exe`; `/mnt/c/...` workspace is refused | `tc_5008_windows_defaults_to_wsl` |
+| TC-5009 | UX-5009 | unit | Settings model | Read defaults and Windows native option | Default runtime is `wsl` on Windows and `linux` elsewhere; native Windows is unsupported | `tc_5009_settings_defaults` |
+| TC-5010 | BR-5010 | unit | MCP config writer and tools list fixture | Inspect generated Cursor config and shipped tool names | Config starts `mcp` only; no approve helper tool is invented | `tc_5010_mcp_config_does_not_add_approve_tool` |
+| TC-5011 | NFR-5011 | unit | Token-required discovery | Build request headers | `X-Dmuxai-Client: 1` and bearer token are set; webview markup has no dashboard origin fetch | `tc_5011_host_sends_client_and_token` |
+| TC-5012 | NFR-5012 | unit | `src/mcp_server.rs` tool list | Compare to the documented shipped names | No new tool name is introduced by this change | `tc_5012_mcp_tool_list_unchanged` |
+| TC-5013 | FR-5001, FR-5003 | manual | Cursor with the extension and a live dashboard | Send from the sidebar, then open the web Chat | Both show the same conversation. Manual: this VM has no Cursor GUI and WSL needs a reboot | manual Cursor smoke |
+| TC-5014 | FR-5014, FR-5002, INT-5006, FR-5008 | unit | Mocked fs/network/exec and mocked release metadata/assets | Resolve/install on Linux and WSL | PATH/explicit paths are respected, auto-install verifies checksum and installs atomically, checksum mismatch/unsupported arch/offline are actionable, WSL resolves inside distro, MCP/launch use absolute path, native Windows never downloads, generated WSL sh parses compact release JSON | `cargo test --test editor_cursor tc_5014_binary_resolve_and_install` |
+| TC-5015 | UX-5015 | unit | Snapshot fixtures with current and other worktree conversations, including `awaiting_approval` and `running` | Aggregate header badges and read Chat markup | Amber and blue counts match the conversations; zero hides a pill; Chat markup keeps `DmuxAI`, current worktree name, status, badges, and `Dashboard ↗` | `cargo test --test editor_cursor tc_5015_header_summary_badges` |
+| TC-5016 | UX-5016 | unit | `/api/state` fixture with `session.workspaces` and `session.conversations` | Group worktrees, format collapsed badges, and build switch/new payloads | Current conversations come from `session.conversations`; other groups keep their own lists; collapsed badges stay visible; payloads match `load_conversation`, `new_conversation`, `prepare_open_conversation`, and `/api/workspace/switch` | `cargo test --test editor_cursor tc_5016_worktree_conversation_sections` |
+| TC-5017 | UX-5017 | unit | Snapshot with a graph of completed and waiting steps, and a snapshot with `graph: null` | Format the mini graph bar | With a graph the summary includes phase and `step-a ✓ → step-b 대기`; without a graph the bar is hidden; details label is `상세 ↗` | `cargo test --test editor_cursor tc_5017_mini_graph_status_bar` |
+| TC-5018 | UX-5018, FR-5005 | unit | Action error `Edit needs feedback.` then a successful poll | Apply poll success, then a later user action, dismiss, and timeout | The action error remains after poll success and clears on the next user action, dismiss, or 9s timeout | `cargo test --test editor_cursor tc_5018_action_error_persists_across_poll` |
+| TC-5019 | UX-5019, FR-5000 | unit | Unified sidebar HTML plus a shared session fixture | Render the template and apply a worktree conversation switch | The rendered view has no leftover `{{...}}` placeholders; the rail and chat column share one view model; after the switch the unified model shows the new conversation | `cargo test --test editor_cursor tc_5019_unified_worktrees_and_chat_layout` |
+| TC-5020 | UX-5020, UX-5018 | unit | Error banner markup and dismiss/empty error state | Dismiss or render with no error | The banner model is hidden and CSS keeps `[hidden]` banners `display: none` | `cargo test --test editor_cursor tc_5020_error_banner_hidden_when_empty` |
+| TC-5021 | UX-5021, UX-5016 | unit | Snapshot with an inactive `available: false` worktree and a current worktree | Build Worktrees sections | The missing inactive worktree is omitted; the current worktree remains | `cargo test --test editor_cursor tc_5021_hide_unavailable_worktrees` |
+| TC-5022 | UX-5022, UX-5016, UX-5017 | unit | Compact header and graph helpers plus CSS | Format `Worktrees (N)` and the mini graph bar | Title is `Worktrees (N)`; graph details label is `상세 ↗`; CSS uses nowrap/ellipsis and `min-width: 0` | `cargo test --test editor_cursor tc_5022_compact_narrow_sidebar_layout` |
+| TC-5023 | UX-5023 | unit | Layout helper and CSS for width 480 and above | Compute wide layout | Mode is `wide`, rail defaults open, CSS uses a side-by-side shell and a rail toggle | `cargo test --test editor_cursor tc_5023_wide_two_column_layout` |
+| TC-5024 | UX-5024 | unit | Layout helper, markup, and script for width below 480 | Compute narrow layout and inspect drawer controls | Mode is `narrow`, rail defaults closed, markup has toggle/backdrop, script closes on Escape and conversation select | `cargo test --test editor_cursor tc_5024_narrow_worktree_drawer` |
+| TC-5025 | UX-5025 | unit | Extension manifest and controller source | Read Open Panel command and panel reuse | `dmuxai.openPanel` exists, `createWebviewPanel` is used, an existing panel is revealed, `dmuxai.openChat` and `dmuxai.openDashboard` remain | `cargo test --test editor_cursor tc_5025_open_editor_panel` |
+| TC-5026 | UX-5026 | unit | Message and plan text fixtures | Tokenize file paths | Relative paths, nested paths, `:line`, `:line:col`, and backtick-wrapped paths become links; URLs, `v0.5.2`, and `1.2.3` do not | `cargo test --test editor_cursor tc_5026_file_link_tokenization` |
+| TC-5027 | UX-5027 | unit | Temp worktree with a nested file, plus traversal and missing-file requests | Resolve `openFile` paths | Relative paths resolve inside the worktree; `../` and `/etc/passwd` are blocked; a missing file returns a clear error | `cargo test --test editor_cursor tc_5027_open_file_path_resolution` |
+| TC-5028 | UX-5028 | unit | Snapshot in `awaiting_spec_review` plus a pending spec-review record | Build the banner, badges, and decision payloads | Spec paths are links; Approve/Edit/Reject payloads match the dashboard; empty Edit is refused; badges count the state | `cargo test --test editor_cursor tc_5028_sidebar_spec_review_gate` |
+| TC-5029 | UX-5029 | unit | Snapshot in `awaiting_interview` plus an open interview record | Build the interview banner, badges, and answer payloads | Question summary is shown; `yes`, Send, Confirm, and Cancel payloads match `/api/interviews`; composer send is routed to answer | `cargo test --test editor_cursor tc_5029_sidebar_interview_gate` |
+| TC-5030 | FR-5030 | unit | Fake runner that prints `Free usage limit reached` and then sleeps, plus stderr and non-zero exit fixtures; sidebar failed-turn snapshot | Run the custom-agent turn and read the sidebar error helper | The turn fails within a few seconds with the root-cause message and does not stay running until idle timeout; the sidebar banner can keep that message across a poll | `cargo test --locked --bin dmuxai tc_5030_runner_error_fails_immediately` and `cargo test --test editor_cursor tc_5030_sidebar_runner_error_banner` |
+| TC-5031 | FR-5031 | unit | Plan with task-2 step depending on a task-1 step, and an unrecoverable cyclic edit | Reconcile, validate, and approve | Task-2 gains task-1 and Approve validation succeeds; a cycle keeps the previous revision | `cargo test --locked --lib tc_5031_plan_edit_reconciles_task_depends_on` and `cargo test --locked --bin dmuxai tc_5031_plan_edit_approve_after_cross_task_dep` |
+| TC-5032 | FR-5032 | unit | Grill interview turn whose runner fails with `Free usage limit reached` | Finish the interview turn with that error | `turn_running` is false, transcript and state include the error, phase is `awaiting_interview` | `cargo test --locked --bin dmuxai tc_5032_grill_runner_error_fails_immediately` |
+| TC-5033 | FR-5033 | unit | Open grill interview cancelled from the dashboard store | Poll the cancel | `graph.phase` is `cancelled`, interview is closed, `run_active` is false | `cargo test --locked --bin dmuxai tc_5033_interview_cancel_clears_graph_phase` |
+
+## 6. Data, integration, and safety contracts
+
+| Area | Contract / change | Compatibility and rollback | Evidence |
+| --- | --- | --- | --- |
+| Persistence | No schema change | Remove the extension | TC-5012 |
+| Provider protocol | Unchanged | Unchanged | TC-5012 |
+| Security / permissions | Sidebar human clicks may `plan_decision`. MCP and Cursor chat cannot approve. Tokens stay in the extension host. File links open only inside the active worktree | Do not weaken dashboard auth. Block path traversal and symlink escape | TC-5005, TC-5010, TC-5011, TC-5027 |
+| Platform | Linux native; Windows only through WSL | Refuse native Windows | TC-5008 |
+
+## 7. Implementation plan
+
+See [PLAN-cursor-sidebar-mcp.md](../plans/PLAN-cursor-sidebar-mcp.md) and
+[TASKS-cursor-sidebar-mcp.md](../tasks/TASKS-cursor-sidebar-mcp.md).
+
+| Order | Change | Files / modules | Requirement IDs | Verification |
+| --- | --- | --- | --- | --- |
+| 1 | Spec, plan, tasks | `docs/specs`, `docs/plans`, `docs/tasks` | all | `python3 scripts/check-spec.py docs/specs/SPEC-cursor-sidebar-mcp.md` |
+| 2 | Extension runtime, session, MCP config, sidebar, binary resolution/install | `editors/vscode` | FR-5000..UX-5009, NFR-5011, FR-5014 | `node --test editors/vscode/test` |
+| 3 | Cursor MCP handshake against the real binary, and TC-5014 link to the binary install tests | `tests/editor_cursor.rs` | INT-5007, BR-5010, NFR-5012, FR-5014 | `cargo test --test editor_cursor` |
+| 4 | Header badges, worktree sections, mini graph bar, and action-error persistence | `editors/vscode`, `tests/editor_cursor.rs` | UX-5015, UX-5016, UX-5017, UX-5018 | `node --test editors/vscode/test/cursor-sidebar.test.js` |
+| 5 | Docs | README, `docs/API.md`, CHANGELOG | INT-5006, UX-5015, UX-5016, UX-5017, UX-5018 | spec gate |
+| 6 | Split Worktrees and Chat views, hide missing worktrees, compact narrow layout, fully hide the error banner | `editors/vscode`, `tests/editor_cursor.rs` | UX-5019, UX-5020, UX-5021, UX-5022 | `node --test editors/vscode/test/cursor-sidebar.test.js` |
+| 7 | Unified two-column sidebar, responsive rail/drawer, and editor-tab panel | `editors/vscode`, `tests/editor_cursor.rs` | UX-5019, UX-5023, UX-5024, UX-5025 | `node --test editors/vscode/test/cursor-sidebar.test.js` |
+| 8 | Clickable file paths in chat and Plan text that open in the IDE | `editors/vscode`, `tests/editor_cursor.rs` | UX-5026, UX-5027 | `node --test editors/vscode/test/cursor-sidebar.test.js` |
+| 9 | Sidebar spec-review and interview gates, plus immediate runner error failure | `editors/vscode`, `src/agent/custom.rs`, `src/app.rs` | UX-5028, UX-5029, FR-5030 | `node --test editors/vscode/test/cursor-sidebar.test.js` and `cargo test --locked --bin dmuxai tc_5030_runner_error_fails_immediately` |
+| 10 | Plan Edit dependency reconcile, grill runner fail-fast, interview Cancel graph phase | `src/graph/plan_doc.rs`, `src/app.rs` | FR-5031, FR-5032, FR-5033 | `cargo test --locked --bin dmuxai tc_5031 tc_5032 tc_5033` |
+
+## 8. Review and test exit criteria
+
+- [ ] All Must requirements map to passing evidence.
+- [ ] The diff has been reviewed against scope and non-goals.
+- [ ] Required Rust checks pass: format, all targets test, and clippy.
+- [ ] External-provider smoke tests are marked run, skipped, or blocked with a
+  reason; skipped is never reported as passing.
+- [ ] `../reviews/REVIEW-cursor-sidebar-mcp.md` records commands, result, residual risk, and rollback
+  notes.

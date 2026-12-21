@@ -1440,6 +1440,28 @@ fn failure_signal(
     None
 }
 
+/// FR-5030: a live stderr tail that already names a fatal runner error.
+pub fn fatal_stderr_reason(spec: &CustomAgentSpec, stderr: &str) -> Option<String> {
+    let trimmed = stderr.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(pattern) = &spec.failure_stderr
+        && let Ok(re) = Regex::new(pattern)
+        && re.is_match(trimmed)
+    {
+        return Some(trimmed.to_string());
+    }
+    let fatal = Regex::new(
+        r"(?i)(free usage limit(?: reached)?|usage limit reached|quota (?:exceeded|depleted)|rate limit exceeded)",
+    )
+    .ok()?;
+    if fatal.is_match(trimmed) {
+        return Some(trimmed.to_string());
+    }
+    None
+}
+
 /// Determines whether a turn failed and returns an error reason if so.
 pub fn failure_reason(
     spec: &CustomAgentSpec,

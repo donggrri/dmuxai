@@ -8,9 +8,9 @@ use std::{
 use dmuxai::activity::{ActivityItem, ToolStatus};
 use dmuxai::custom_agent::{
     BUILTIN_MODELS_TIMEOUT, CustomAgentOutput, CustomAgentSpec, SubstitutionContext, build_argv,
-    builtin_probe_error_kind, grok_no_allowed_model_message, is_builtin_grok, is_builtin_opencode,
-    list_model_ids, parse_jsonl_line, policy_message, select_grok_model, spec_at, substitute,
-    timeout_parts,
+    builtin_probe_error_kind, fatal_stderr_reason, grok_no_allowed_model_message, is_builtin_grok,
+    is_builtin_opencode, list_model_ids, parse_jsonl_line, policy_message, select_grok_model,
+    spec_at, substitute, timeout_parts,
 };
 use tokio::{io::AsyncWriteExt, sync::mpsc, task::JoinHandle};
 
@@ -21,6 +21,20 @@ use super::{
 
 const COMMAND_CHANNEL_CAPACITY: usize = 8;
 const STDERR_LIMIT: usize = 16 * 1024;
+
+fn stderr_failure_error(spec: &CustomAgentSpec, reason: String) -> AgentError {
+    let message = format!("{} failed: {reason}", spec.label());
+    let is_policy = spec
+        .failure_stderr
+        .as_deref()
+        .and_then(|pattern| regex::Regex::new(pattern).ok())
+        .is_some_and(|re| re.is_match(&reason));
+    if is_policy {
+        AgentError::policy(message)
+    } else {
+        AgentError::provider(message)
+    }
+}
 
 fn builtin_probe_agent_error(spec: &CustomAgentSpec, message: String) -> AgentError {
     match builtin_probe_error_kind(spec, &message) {
@@ -863,26 +877,23 @@ async fn run_turn(
         .and_then(|p| regex::Regex::new(p).ok());
 
     let status = loop {
-        let event = if stall_detector.is_some() {
-            match supervised.next_line_with_tick(Duration::from_secs(1)).await {
-                Ok(event) => event,
-                Err(e) => {
-                    let _ = supervised.stop().await;
-                    return Err(AgentError::process_exit(e.to_string()));
-                }
-            }
-        } else {
-            match supervised.next_line().await {
-                Ok(event) => event,
-                Err(e) => {
-                    let _ = supervised.stop().await;
-                    return Err(AgentError::process_exit(e.to_string()));
-                }
+        // FR-5030: tick even without a stall policy so a fatal stderr line can
+        // fail the turn while stdout stays open.
+        let event = match supervised.next_line_with_tick(Duration::from_secs(1)).await {
+            Ok(event) => event,
+            Err(e) => {
+                let _ = supervised.stop().await;
+                return Err(AgentError::process_exit(e.to_string()));
             }
         };
 
         match event {
             dmuxai::process::supervisor::LineEvent::Tick => {
+                if let Some(reason) = fatal_stderr_reason(spec, &supervised.stderr_snapshot()) {
+                    let _ = supervised.stop().await;
+                    flush_reply_text(&mut reply, event_tx, agent, context).await;
+                    return Err(stderr_failure_error(spec, reason));
+                }
                 if let Some(detector) = &stall_detector
                     && let Some(reason) = detector.check(std::time::Instant::now())
                 {
@@ -1041,6 +1052,10 @@ async fn run_turn(
                                     line_produced_text || last_stdout_produced_text;
                             }
                             jsonl_error = Some(error);
+                            // FR-5030: a JSON error is terminal even if the
+                            // runner keeps stdout open.
+                            let _ = supervised.stop().await;
+                            break supervised.finish(DONE_EXIT_GRACE).await;
                         }
                         if parsed.done {
                             done = true;
@@ -1050,6 +1065,11 @@ async fn run_turn(
                 }
                 if is_non_empty {
                     last_stdout_produced_text = line_produced_text;
+                }
+                if let Some(reason) = fatal_stderr_reason(spec, &supervised.stderr_snapshot()) {
+                    let _ = supervised.stop().await;
+                    flush_reply_text(&mut reply, event_tx, agent, context).await;
+                    return Err(stderr_failure_error(spec, reason));
                 }
             }
         }
@@ -3309,5 +3329,50 @@ command = ["sh", "-c", "echo 'API error (attempt 1): request failed'; echo 'API 
             err.message
                 .contains("3 consecutive provider API retries without progress")
         );
+    }
+
+    // TC-5030 / FR-5030: JSON, stderr, and non-zero exits fail immediately.
+    #[tokio::test]
+    async fn tc_5030_runner_error_fails_immediately() {
+        let jsonl = "output = \"jsonl\"\ntext_path = \"/part/text\"\nerror_path = [\"/error/data/message\", \"/error/message\"]\nidle_timeout_secs = 20\ntimeout_secs = 30";
+        let started = std::time::Instant::now();
+        let (json_hang, _) = run(spec("hang-json-error", jsonl), None).await;
+        let json_err = json_hang.unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(8),
+            "JSON error must not wait for idle/EOF: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            json_err.to_string().contains("Free usage limit reached"),
+            "{}",
+            json_err
+        );
+
+        let started = std::time::Instant::now();
+        let (stderr_hang, _) = run(
+            spec(
+                "hang-stderr-error",
+                "idle_timeout_secs = 20\ntimeout_secs = 30",
+            ),
+            None,
+        )
+        .await;
+        let stderr_err = stderr_hang.unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(8),
+            "stderr error must not wait for idle/EOF: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            stderr_err.to_string().contains("Free usage limit reached"),
+            "{}",
+            stderr_err
+        );
+
+        let (fail, _) = run(spec("fail", ""), None).await;
+        let fail_err = fail.unwrap_err();
+        assert!(fail_err.to_string().contains("boom"), "{}", fail_err);
+        assert_eq!(fail_err.kind, AgentErrorKind::ProcessExit);
     }
 }

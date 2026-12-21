@@ -895,6 +895,19 @@ impl Supervised {
         status
     }
 
+    /// Current stderr tail without waiting for the drain task to finish.
+    pub fn stderr_snapshot(&self) -> String {
+        let buf = self
+            .stderr_tail_buf
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (s1, s2) = buf.as_slices();
+        let mut bytes = Vec::with_capacity(buf.len());
+        bytes.extend_from_slice(s1);
+        bytes.extend_from_slice(s2);
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
     /// Waits at most `stderr_drain_grace` for the stderr drain task to complete,
     /// and returns the lossy UTF-8 tail string.
     pub async fn stderr_tail(&mut self) -> String {

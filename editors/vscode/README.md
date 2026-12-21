@@ -1,0 +1,66 @@
+# DmuxAI editor extension
+
+Cursor-first sidebar chat for a live `dmuxai --web` session. The same package
+loads in VS Code. Cursor's own chat reaches DmuxAI through the shipped
+`dmuxai mcp` server.
+
+## Install for development
+
+1. In Cursor, run **Extensions: Install from Location** and choose `editors/vscode`.
+2. Open a project folder. On Windows, open the WSL filesystem path.
+
+The extension resolves the `dmuxai` binary automatically (Linux/WSL only):
+
+- Resolution order: explicit `dmuxai.binary` path (used as-is; missing path errors) -> `dmuxai` on `PATH` (and common locations like `~/.local/bin`) -> previously auto-installed copy -> download a matching prebuilt Linux binary from GitHub Releases (`donggrri/dmuxai`).
+- Auto-install downloads the latest release asset for the current Linux architecture (prefers the static `x86_64-linux-musl` build; falls back to `x86_64-linux-gnu`; no aarch64 asset), verifies SHA-256 against `SHA256SUMS`, then installs atomically to `~/.local/share/dmuxai/bin/dmuxai` (mode 0755). Checksum mismatch or missing checksums aborts without running the binary.
+- The resolved absolute binary path is used for internal `dmuxai --web` launch and for `.cursor/mcp.json` (`mcpServers.dmuxai.command` on Linux; on WSL `command` stays `wsl.exe` and args include the resolved Linux binary path).
+- On Windows/WSL, resolution/install happens inside the selected WSL distro (using `wsl.exe`); no native Windows binary is downloaded or run. Native Windows runtime is unsupported.
+- If auto-install is not possible (offline, unsupported arch, missing asset/checksums, no downloader), the sidebar/command shows an actionable error. Set `dmuxai.autoInstallBinary` to `false` to disable auto-install.
+
+The chat view attaches to an existing dashboard when `.dmuxai/web.json` or the
+user-level `web.json` is live. Otherwise it starts `dmuxai --web`.
+
+DmuxAI contributes one sidebar view, `dmuxai.chat`, with a unified two-column
+UI that shares one `dmuxai --web` session:
+
+- **Left rail:** `Worktrees (N)` with `+ New`, collapsible groups, and status
+  badges. Inactive worktrees whose folders are gone (`available: false`) are
+  hidden.
+- **Right chat column:** current worktree name, connection status,
+  `awaiting_approval` / `running` badges, **Dashboard ↗**, a rail toggle, the
+  transcript, and the composer.
+
+At 480px and wider the rail and chat sit side by side. Below 480px, chat stays
+full height and the rail opens as a drawer from the top-left toggle. The drawer
+closes on the toggle, backdrop, Escape, or after selecting a conversation.
+
+Use **DmuxAI: Open Chat** to focus the sidebar view. Use **DmuxAI: Open Panel**
+to open the same unified UI in an editor tab; running it again reveals the
+existing panel.
+
+A one-line graph bar appears above the transcript when the active conversation
+has a graph; **상세 ↗** opens the same dashboard. Action errors such as
+`Edit needs feedback.` stay on the banner across the one-second poll until the
+next action, dismiss, or timeout. Dismissing the banner hides the whole row.
+
+File paths in chat messages and Plan/approval text, such as `plan.md`,
+`docs/plan.md`, `src/main.rs:42`, and `` `src/main.rs:42` ``, render as
+clickable links. Clicking a link opens that file in the editor, relative to
+the active worktree. Paths that leave the worktree, and missing files, show
+an action error on the banner.
+
+When a run waits in `awaiting_spec_review`, the sidebar shows the spec path
+links with Approve, Edit, and Reject. When a grill interview is waiting, the
+sidebar shows the current questions, a `yes` shortcut, Send, Confirm, and
+Cancel. The main composer Send answers the interview instead of posting a new
+prompt. Header and worktree badges count both states as awaiting.
+
+If a runner reports an error such as `Free usage limit reached`, the turn
+fails immediately and the message appears in the transcript and the sidebar
+error banner.
+
+**DmuxAI: Register Cursor MCP** writes `.cursor/mcp.json` so Cursor chat can
+call `status`, `run`, `todo_list`, and the other shipped tools. Plan approval
+stays a human click in the sidebar or the web dashboard.
+
+Native Windows is unsupported. The Windows runtime is WSL.

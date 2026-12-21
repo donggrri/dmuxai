@@ -1,0 +1,815 @@
+'use strict';
+
+const vscode = require('vscode');
+const { spawn } = require('child_process');
+const fs = require('fs');
+const path = require('path');
+const { resolveRuntime, runtimeCommand, toLinuxWorkspace, settingsModel } = require('./lib/runtime');
+const { attachSession } = require('./lib/attach');
+const { planGate, createModelLoadTracker } = require('./lib/session');
+const {
+  createSidebarErrorState,
+  conversationSwitchPlan,
+  worktreeSwitchPlan,
+  newConversationPlan,
+  worktreeGroups,
+  ACTION_ERROR_TIMEOUT_MS,
+} = require('./lib/sidebarView');
+const { sharedViews } = require('./lib/sidebarSession');
+const { pickOpenRoot, resolveOpenFile } = require('./lib/fileLinks');
+const { cursorMcpServer, registerCursorMcp } = require('./lib/mcpConfig');
+const { renderSidebarHtml } = require('./lib/sidebarHtml');
+const { createBinaryResolver } = require('./lib/binaryInstall');
+
+function workspaceFolder() {
+  const folders = vscode.workspace.workspaceFolders;
+  return folders && folders[0] ? folders[0].uri.fsPath : '';
+}
+
+function config() {
+  return vscode.workspace.getConfiguration('dmuxai');
+}
+
+function currentRuntime() {
+  return resolveRuntime(process.platform, config().get('runtime') || 'auto');
+}
+
+const binaryResolvers = new Map();
+
+function binaryResolverFor(runtime, distro) {
+  const binarySetting = config().get('binary') || 'dmuxai';
+  const autoInstall = config().get('autoInstallBinary') !== false;
+  const key = [runtime.runtime, distro, binarySetting, autoInstall].join('|');
+  if (!binaryResolvers.has(key)) {
+    binaryResolvers.set(key, createBinaryResolver({
+      runtime: runtime.runtime,
+      binary: binarySetting,
+      distro,
+      autoInstall,
+    }));
+  }
+  return binaryResolvers.get(key);
+}
+
+function resolveBinaryForConfig(runtime, distro) {
+  return binaryResolverFor(runtime, distro).resolve();
+}
+
+function wslExec(distro, args) {
+  const { execFileSync } = require('child_process');
+  return execFileSync('wsl.exe', ['-d', distro || 'Ubuntu', '--'].concat(args), {
+    encoding: 'utf8',
+  });
+}
+
+function readMaybeWsl(runtime, distro, linuxPath) {
+  if (runtime !== 'wsl') {
+    return fs.readFileSync(linuxPath, 'utf8');
+  }
+  return wslExec(distro, ['cat', linuxPath]);
+}
+
+function wslUserDiscoveryPath(distro) {
+  const stateDir = wslEnv(distro, 'DMUXAI_STATE_DIR');
+  if (stateDir) {
+    return stateDir.replace(/\/$/, '') + '/web.json';
+  }
+  const xdg = wslEnv(distro, 'XDG_STATE_HOME');
+  if (xdg) {
+    return xdg.replace(/\/$/, '') + '/dmuxai/web.json';
+  }
+  const home = wslEnv(distro, 'HOME') || '/root';
+  return home.replace(/\/$/, '') + '/.local/state/dmuxai/web.json';
+}
+
+function wslEnv(distro, name) {
+  try {
+    return wslExec(distro, ['printenv', name]).trim();
+  } catch (error) {
+    return '';
+  }
+}
+
+async function startDashboard(runtime, workspacePath, binary) {
+  const built = runtimeCommand({
+    runtime: runtime.runtime,
+    workspacePath,
+    binary: binary || config().get('binary') || 'dmuxai',
+    distro: config().get('wslDistro') || 'Ubuntu',
+    args: ['--web'],
+  });
+  if (!built.ok) {
+    return built;
+  }
+  return new Promise(function (resolve) {
+    const child = spawn(built.spec.command, built.spec.args, {
+      cwd: built.spec.cwd,
+      detached: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let output = '';
+    child.stdout.on('data', function (chunk) { output += chunk.toString('utf8'); });
+    child.stderr.on('data', function (chunk) { output += chunk.toString('utf8'); });
+    child.on('error', function (error) {
+      resolve({ ok: false, error: error.message });
+    });
+    child.unref();
+    const started = Date.now();
+    const timer = setInterval(function () {
+      const discovery = runtime.runtime === 'wsl'
+        ? path.posix.join(toLinuxWorkspace(workspacePath), '.dmuxai', 'web.json')
+        : path.join(workspacePath, '.dmuxai', 'web.json');
+      try {
+        readMaybeWsl(runtime.runtime, config().get('wslDistro'), discovery);
+        clearInterval(timer);
+        resolve({ ok: true });
+      } catch (error) {
+        if (Date.now() - started > 20000) {
+          clearInterval(timer);
+          resolve({ ok: false, error: output || 'Timed out waiting for dmuxai --web.' });
+        }
+      }
+    }, 400);
+  });
+}
+
+class ChatViewProvider {
+  constructor(context) {
+    this.context = context;
+    this.chatView = null;
+    this.panel = null;
+    this.client = null;
+    this.timer = null;
+    this.snapshot = null;
+    this.specReview = null;
+    this.interview = null;
+    this.lastFailedSince = 0;
+    this.extraSnapshots = {};
+    this.errors = createSidebarErrorState({ timeoutMs: ACTION_ERROR_TIMEOUT_MS });
+    this.errorTimer = null;
+    this.status = 'Idle';
+    this.modelLoads = createModelLoadTracker({ maxFailures: 1 });
+    this.binaryResolvers = new Map();
+  }
+
+  get error() {
+    return this.errors.display();
+  }
+
+  set error(value) {
+    if (value) {
+      this.errors.onActionError(value);
+    } else {
+      this.errors.dismiss();
+    }
+  }
+
+  resolveChatView(webviewView) {
+    this.chatView = webviewView;
+    this.bindWebview(webviewView.webview);
+    webviewView.onDidDispose(() => {
+      if (this.chatView === webviewView) {
+        this.chatView = null;
+      }
+      if (!this.chatView && !this.panel) {
+        this.stopPoll();
+      }
+    });
+    this.ensureConnected();
+  }
+
+  openPanel() {
+    if (this.panel) {
+      this.panel.reveal(vscode.ViewColumn.Active);
+      this.render();
+      return;
+    }
+    const panel = vscode.window.createWebviewPanel(
+      'dmuxai.panel',
+      'DmuxAI',
+      vscode.ViewColumn.Active,
+      {
+        enableScripts: true,
+        retainContextWhenHidden: true,
+        localResourceRoots: [
+          vscode.Uri.joinPath(this.context.extensionUri, 'media'),
+          vscode.Uri.joinPath(this.context.extensionUri, 'lib'),
+        ],
+      }
+    );
+    this.panel = panel;
+    this.bindWebview(panel.webview);
+    panel.onDidDispose(() => {
+      if (this.panel === panel) {
+        this.panel = null;
+      }
+      if (!this.chatView && !this.panel) {
+        this.stopPoll();
+      }
+    });
+    this.ensureConnected();
+  }
+
+  ensureConnected() {
+    if (!this.client) {
+      this.connect();
+    } else {
+      this.render();
+    }
+  }
+
+  bindWebview(webview) {
+    webview.options = {
+      enableScripts: true,
+      localResourceRoots: [
+        vscode.Uri.joinPath(this.context.extensionUri, 'media'),
+        vscode.Uri.joinPath(this.context.extensionUri, 'lib'),
+      ],
+    };
+    webview.html = this.html(webview);
+    webview.onDidReceiveMessage((message) => this.onMessage(message));
+  }
+
+  html(webview) {
+    const styleUri = webview.asWebviewUri(vscode.Uri.joinPath(this.context.extensionUri, 'media', 'sidebar.css'));
+    const scriptUri = webview.asWebviewUri(vscode.Uri.joinPath(this.context.extensionUri, 'media', 'sidebar.js'));
+    const fileLinksUri = webview.asWebviewUri(vscode.Uri.joinPath(this.context.extensionUri, 'lib', 'fileLinks.js'));
+    const raw = fs.readFileSync(path.join(this.context.extensionPath, 'media', 'sidebar.html'), 'utf8');
+    return renderSidebarHtml(raw, {
+      cspSource: webview.cspSource,
+      styleUri: styleUri.toString(),
+      scriptUri: scriptUri.toString(),
+      fileLinksUri: fileLinksUri.toString(),
+    });
+  }
+
+  post(message) {
+    if (this.chatView) {
+      this.chatView.webview.postMessage(message);
+    }
+    if (this.panel) {
+      this.panel.webview.postMessage(message);
+    }
+  }
+
+  viewModels() {
+    return sharedViews({
+      snapshot: this.snapshot,
+      extraSnapshots: this.extraSnapshots,
+      specReview: this.specReview,
+      interview: this.interview,
+      status: this.status,
+      error: this.errors.display(),
+    });
+  }
+
+  render() {
+    const views = this.viewModels();
+    const payload = { type: 'view', view: views.unified };
+    if (this.chatView) {
+      this.chatView.webview.postMessage(payload);
+    }
+    if (this.panel) {
+      this.panel.webview.postMessage(payload);
+    }
+  }
+
+  binaryResolver(runtime, distro) {
+    const binarySetting = config().get('binary') || 'dmuxai';
+    const autoInstall = config().get('autoInstallBinary') !== false;
+    const key = [runtime.runtime, distro, binarySetting, autoInstall].join('|');
+    if (!this.binaryResolvers.has(key)) {
+      this.binaryResolvers.set(key, createBinaryResolver({
+        runtime: runtime.runtime,
+        binary: binarySetting,
+        distro,
+        autoInstall,
+      }));
+    }
+    return this.binaryResolvers.get(key);
+  }
+
+  async resolveBinary(runtime, distro) {
+    return this.binaryResolver(runtime, distro).resolve();
+  }
+
+  async connect() {
+    const folder = workspaceFolder();
+    if (!folder) {
+      this.status = 'No folder';
+      this.error = 'Open a folder before starting DmuxAI.';
+      this.render();
+      return;
+    }
+    const runtime = currentRuntime();
+    if (!runtime.ok) {
+      this.status = 'Error';
+      this.error = runtime.error;
+      this.render();
+      return;
+    }
+    this.status = 'Connecting';
+    this.errors.dismiss();
+    this.modelLoads.reset();
+    this.render();
+    const distro = config().get('wslDistro') || 'Ubuntu';
+    const linuxWorkspace = toLinuxWorkspace(folder);
+    let binary;
+    try {
+      binary = await this.resolveBinary(runtime, distro);
+    } catch (error) {
+      this.status = 'Error';
+      this.error = error && error.message ? error.message : String(error);
+      this.client = null;
+      this.render();
+      return;
+    }
+    const result = await attachSession({
+      workspacePath: folder,
+      discoveryRoot: runtime.runtime === 'wsl' ? linuxWorkspace : folder,
+      linuxWorkspace,
+      runtime: runtime.runtime,
+      platform: process.platform,
+      autoStart: config().get('autoStart') !== false,
+      readFile: runtime.runtime === 'wsl'
+        ? (file) => readMaybeWsl('wsl', distro, file)
+        : undefined,
+      userDiscoveryPath: runtime.runtime === 'wsl' ? wslUserDiscoveryPath(distro) : undefined,
+      posix: runtime.runtime === 'wsl',
+      startDashboard: () => startDashboard(runtime, folder, binary),
+    });
+    if (!result.ok) {
+      this.status = 'Error';
+      this.error = result.error;
+      this.client = null;
+      this.render();
+      return;
+    }
+    this.client = result.client;
+    this.status = result.started ? 'Started dashboard' : 'Attached';
+    await this.refresh();
+    this.startPoll();
+  }
+
+  selectedAgent() {
+    const session = this.snapshot && this.snapshot.session;
+    const agents = (session && session.agents) || [];
+    if (!agents.length) {
+      return null;
+    }
+    return agents.find((agent) => agent.id === session.selected_agent) || agents[0];
+  }
+
+  async maybeLoadModels(agentId) {
+    if (!this.client || !agentId) {
+      return;
+    }
+    const session = this.snapshot && this.snapshot.session;
+    const agents = (session && session.agents) || [];
+    const agent = agents.find((item) => item.id === agentId);
+    if (!this.modelLoads.shouldRequest(agent)) {
+      return;
+    }
+    this.modelLoads.markRequested(agentId);
+    try {
+      await this.client.loadModels(agentId);
+      this.modelLoads.markLoaded(agentId);
+    } catch (error) {
+      this.modelLoads.markFailed(agentId);
+      this.errors.onActionError(error.message);
+      this.scheduleActionErrorExpiry();
+      this.render();
+    }
+  }
+
+  scheduleActionErrorExpiry() {
+    if (this.errorTimer) {
+      clearTimeout(this.errorTimer);
+      this.errorTimer = null;
+    }
+    if (!this.errors.actionError()) {
+      return;
+    }
+    this.errorTimer = setTimeout(() => {
+      this.errors.expireActionError();
+      this.errorTimer = null;
+      this.render();
+    }, ACTION_ERROR_TIMEOUT_MS);
+  }
+
+  async refreshExtraSnapshots() {
+    this.extraSnapshots = {};
+    if (!this.client || typeof this.client.listWorkspaces !== 'function') {
+      return;
+    }
+    try {
+      const listed = await this.client.listWorkspaces();
+      const workspaces = (listed && listed.workspaces) || [];
+      for (const workspace of workspaces) {
+        if (!workspace || workspace.focused || !workspace.id) {
+          continue;
+        }
+        try {
+          const snapshot = await this.client.stateFor(workspace.id);
+          if (workspace.path) {
+            this.extraSnapshots[workspace.path] = snapshot;
+          }
+          this.extraSnapshots[workspace.id] = snapshot;
+        } catch (error) {
+          // Keep focused snapshot data when another open folder cannot be read.
+        }
+      }
+    } catch (error) {
+      this.extraSnapshots = {};
+    }
+  }
+
+  async refreshGates() {
+    this.specReview = null;
+    this.interview = null;
+    if (!this.client || !this.snapshot || !this.snapshot.graph) {
+      return;
+    }
+    const phase = this.snapshot.graph.phase;
+    try {
+      if (phase === 'awaiting_spec_review' && typeof this.client.listSpecReviews === 'function') {
+        const listed = await this.client.listSpecReviews(this.snapshot.graph.id);
+        const reviews = (listed && listed.reviews) || [];
+        this.specReview = reviews.find((item) => item && (item.graph_id === this.snapshot.graph.id || item.review_id === this.snapshot.graph.id)) || reviews[0] || null;
+      }
+      if ((phase === 'awaiting_interview' || phase === 'interviewing') && typeof this.client.listInterviews === 'function') {
+        const listed = await this.client.listInterviews();
+        const interviews = (listed && listed.interviews) || [];
+        this.interview = interviews.find((item) => item && item.run_id === this.snapshot.graph.id) || interviews[0] || null;
+      }
+    } catch (error) {
+      this.errors.onActionError(error.message);
+      this.scheduleActionErrorExpiry();
+    }
+  }
+
+  surfaceRunnerFailure() {
+    const turn = this.snapshot && this.snapshot.turn;
+    if (!turn || turn.state !== 'failed') {
+      return;
+    }
+    if (this.lastFailedSince === turn.since_ms) {
+      return;
+    }
+    const transcript = (this.snapshot.session && this.snapshot.session.transcript) || [];
+    for (let i = transcript.length - 1; i >= 0; i -= 1) {
+      const content = transcript[i] && transcript[i].content ? String(transcript[i].content) : '';
+      if (/error:|failed:/i.test(content)) {
+        this.lastFailedSince = turn.since_ms;
+        this.errors.onActionError(content);
+        this.scheduleActionErrorExpiry();
+        return;
+      }
+    }
+  }
+
+  async refresh() {
+    if (!this.client) {
+      return;
+    }
+    try {
+      this.snapshot = await this.client.state();
+      this.errors.onPollSuccess();
+      await this.refreshGates();
+      this.surfaceRunnerFailure();
+      await this.refreshExtraSnapshots();
+      const selected = this.selectedAgent();
+      this.render();
+      if (selected) {
+        await this.maybeLoadModels(selected.id);
+      }
+    } catch (error) {
+      this.status = 'Connecting';
+      this.errors.onPollFailure(error.message);
+      this.render();
+    }
+  }
+
+  findGroup(workspacePath) {
+    const groups = worktreeGroups(this.snapshot);
+    return groups.find((group) => group.path === workspacePath) || null;
+  }
+
+  async applySwitchResult(result, options) {
+    const opts = options || {};
+    if (result && result.in_process && result.id) {
+      if (opts.conversationId) {
+        await this.client.commandFor(result.id, { command: 'load_conversation', id: opts.conversationId });
+      } else if (opts.newConversation) {
+        await this.client.commandFor(result.id, { command: 'new_conversation' });
+      }
+      return;
+    }
+    await this.connect();
+    if (!this.client) {
+      return;
+    }
+    if (opts.conversationId) {
+      await this.client.loadConversation(opts.conversationId);
+    } else if (opts.newConversation) {
+      await this.client.newConversation();
+    }
+  }
+
+  async switchWorktree(message) {
+    const group = this.findGroup(message.path) || {
+      path: message.path,
+      current: Boolean(message.current),
+      available: message.available !== false,
+    };
+    const plan = worktreeSwitchPlan(group);
+    if (!plan.ok) {
+      throw new Error(plan.error);
+    }
+    if (plan.kind === 'noop') {
+      return;
+    }
+    const result = await this.client.switchWorkspace(group.path);
+    await this.applySwitchResult(result, {});
+  }
+
+  async switchConversation(message) {
+    const group = this.findGroup(message.path) || {
+      path: message.path,
+      current: Boolean(message.current),
+      available: message.available !== false,
+    };
+    const plan = conversationSwitchPlan(group, { id: message.id });
+    if (!plan.ok) {
+      throw new Error(plan.error);
+    }
+    if (plan.kind === 'load_conversation') {
+      await this.client.loadConversation(message.id);
+      return;
+    }
+    await this.client.prepareOpenConversation(group.path, message.id);
+    const result = await this.client.switchWorkspace(group.path);
+    await this.applySwitchResult(result, { conversationId: message.id });
+  }
+
+  async newInWorktree(message) {
+    const group = this.findGroup(message.path) || {
+      path: message.path,
+      current: Boolean(message.current),
+      available: message.available !== false,
+    };
+    const plan = newConversationPlan(group);
+    if (!plan.ok) {
+      throw new Error(plan.error);
+    }
+    if (plan.kind === 'new_conversation') {
+      await this.client.newConversation();
+      return;
+    }
+    const result = await this.client.switchWorkspace(group.path);
+    await this.applySwitchResult(result, { newConversation: true });
+  }
+
+  startPoll() {
+    this.stopPoll();
+    this.timer = setInterval(() => this.refresh(), 1000);
+  }
+
+  stopPoll() {
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
+    if (this.errorTimer) {
+      clearTimeout(this.errorTimer);
+      this.errorTimer = null;
+    }
+  }
+
+  async onMessage(message) {
+    if (!message || !message.type) {
+      return;
+    }
+    if (message.type === 'ready') {
+      this.render();
+      return;
+    }
+    if (message.type === 'dismissError') {
+      this.errors.dismiss();
+      this.render();
+      return;
+    }
+    if (message.type === 'openDashboard') {
+      await vscode.commands.executeCommand('dmuxai.openDashboard');
+      return;
+    }
+    if (message.type === 'openFile') {
+      await this.openFile(message);
+      return;
+    }
+    if (!this.client) {
+      await this.connect();
+      if (!this.client) {
+        return;
+      }
+    }
+    this.errors.onUserAction();
+    try {
+      if (message.type === 'send') {
+        const text = String(message.text || '');
+        if (!text.trim()) {
+          return;
+        }
+        const phase = this.snapshot && this.snapshot.graph && this.snapshot.graph.phase;
+        if (phase === 'awaiting_interview' || phase === 'interviewing') {
+          await this.refreshGates();
+          if (!this.interview || !this.interview.interview_id) {
+            throw new Error('No interview is waiting.');
+          }
+          await this.client.interviewAction(this.interview.interview_id, 'answer', { text: text });
+          this.post({ type: 'clearInput' });
+        } else {
+          const session = this.snapshot && this.snapshot.session;
+          await this.client.prompt(text, session && session.selected_agent);
+          this.post({ type: 'clearInput' });
+        }
+      } else if (message.type === 'selectAgent') {
+        await this.client.selectAgent(message.agent);
+        this.modelLoads.reset();
+        if (message.agent) {
+          await this.maybeLoadModels(message.agent);
+        }
+      } else if (message.type === 'selectModel') {
+        await this.client.selectModel(message.agent, message.model);
+      } else if (message.type === 'cancel') {
+        await this.client.cancel();
+      } else if (message.type === 'newConversation') {
+        await this.client.newConversation();
+      } else if (message.type === 'switchWorktree') {
+        await this.switchWorktree(message);
+      } else if (message.type === 'switchConversation') {
+        await this.switchConversation(message);
+      } else if (message.type === 'newInWorktree') {
+        await this.newInWorktree(message);
+      } else if (message.type === 'planDecision') {
+        const gate = planGate(this.snapshot);
+        if (!gate) {
+          throw new Error('No plan is waiting for approval.');
+        }
+        await this.client.planDecision(gate.planId, gate.revision, message.decision, message.feedback);
+      } else if (message.type === 'specReviewDecision') {
+        await this.refreshGates();
+        const gate = this.specReview;
+        if (!gate || !gate.review_id) {
+          throw new Error('No spec review is waiting.');
+        }
+        const verdict = message.decision === 'edit' ? 'request_changes' : message.decision;
+        await this.client.decideSpecReview(gate.review_id, verdict, message.feedback, gate.spec_digest);
+      } else if (message.type === 'interviewAnswer') {
+        await this.refreshGates();
+        if (!this.interview || !this.interview.interview_id) {
+          throw new Error('No interview is waiting.');
+        }
+        await this.client.interviewAction(this.interview.interview_id, 'answer', {
+          text: message.text,
+          accept_recommended: Boolean(message.acceptRecommended),
+        });
+        this.post({ type: 'clearInput' });
+      } else if (message.type === 'interviewConfirm') {
+        await this.refreshGates();
+        if (!this.interview || !this.interview.interview_id) {
+          throw new Error('No interview is waiting.');
+        }
+        await this.client.interviewAction(this.interview.interview_id, 'confirm', {});
+      } else if (message.type === 'interviewCancel') {
+        await this.refreshGates();
+        if (!this.interview || !this.interview.interview_id) {
+          throw new Error('No interview is waiting.');
+        }
+        await this.client.interviewAction(this.interview.interview_id, 'cancel', {});
+      }
+      await this.refresh();
+    } catch (error) {
+      this.errors.onActionError(error.message);
+      this.scheduleActionErrorExpiry();
+      this.render();
+    }
+  }
+
+  async openFile(message) {
+    this.errors.onUserAction();
+    try {
+      const root = pickOpenRoot(this.snapshot, workspaceFolder(), fs);
+      const resolved = resolveOpenFile({
+        root: root,
+        requestPath: message && message.path,
+        line: message && message.line,
+        column: message && message.column,
+        fs: fs,
+        path: path,
+      });
+      if (!resolved.ok) {
+        throw new Error(resolved.error);
+      }
+      const uri = vscode.Uri.file(resolved.fsPath);
+      const document = await vscode.workspace.openTextDocument(uri);
+      const editor = await vscode.window.showTextDocument(document);
+      if (resolved.line) {
+        const line = resolved.line - 1;
+        const column = resolved.column ? resolved.column - 1 : 0;
+        const position = new vscode.Position(line, column);
+        editor.selection = new vscode.Selection(position, position);
+        editor.revealRange(new vscode.Range(position, position));
+      }
+      this.render();
+    } catch (error) {
+      this.errors.onActionError(error.message);
+      this.scheduleActionErrorExpiry();
+      this.render();
+    }
+  }
+}
+
+async function registerMcpForWorkspace(show) {
+  const folder = workspaceFolder();
+  if (!folder) {
+    if (show) {
+      vscode.window.showErrorMessage('Open a folder before registering DmuxAI MCP.');
+    }
+    return;
+  }
+  const runtime = currentRuntime();
+  if (!runtime.ok) {
+    if (show) {
+      vscode.window.showErrorMessage(runtime.error);
+    }
+    return;
+  }
+  const distro = config().get('wslDistro') || 'Ubuntu';
+  let binary;
+  try {
+    binary = await resolveBinaryForConfig(runtime, distro);
+  } catch (error) {
+    const message = error && error.message ? error.message : String(error);
+    if (show) {
+      vscode.window.showErrorMessage(message);
+    }
+    return;
+  }
+  const built = cursorMcpServer({
+    runtime: runtime.runtime,
+    workspacePath: folder,
+    binary,
+    distro,
+  });
+  if (!built.ok) {
+    if (show) {
+      vscode.window.showErrorMessage(built.error);
+    }
+    return;
+  }
+  const result = registerCursorMcp(folder, built.server);
+  if (!result.ok) {
+    vscode.window.showErrorMessage(result.error);
+    return;
+  }
+  if (show) {
+    vscode.window.showInformationMessage('Cursor MCP config updated: ' + result.path);
+  }
+}
+
+function activate(context) {
+  const provider = new ChatViewProvider(context);
+  context.subscriptions.push(
+    vscode.window.registerWebviewViewProvider('dmuxai.chat', {
+      resolveWebviewView: (webviewView) => provider.resolveChatView(webviewView),
+    }),
+    vscode.commands.registerCommand('dmuxai.openChat', () => {
+      return vscode.commands.executeCommand('dmuxai.chat.focus');
+    }),
+    vscode.commands.registerCommand('dmuxai.openPanel', () => provider.openPanel()),
+    vscode.commands.registerCommand('dmuxai.registerCursorMcp', () => registerMcpForWorkspace(true)),
+    vscode.commands.registerCommand('dmuxai.openDashboard', async () => {
+      if (provider.client && provider.client.baseUrl) {
+        await vscode.env.openExternal(vscode.Uri.parse(provider.client.baseUrl));
+        return;
+      }
+      vscode.window.showErrorMessage('No live DmuxAI dashboard is attached.');
+    }),
+    vscode.commands.registerCommand('dmuxai.openSettings', () => {
+      const model = settingsModel(process.platform, config().get('runtime') || 'auto');
+      vscode.window.showInformationMessage(
+        'DmuxAI runtime: ' + model.runtime + '. Native Windows is unsupported. Use the DmuxAI settings to change auto-start and MCP registration.'
+      );
+      vscode.commands.executeCommand('workbench.action.openSettings', 'dmuxai');
+    }),
+    vscode.commands.registerCommand('dmuxai.refresh', () => provider.connect())
+  );
+  if (config().get('autoRegisterMcp') !== false) {
+    registerMcpForWorkspace(false);
+  }
+}
+
+function deactivate() {}
+
+module.exports = { activate, deactivate };
