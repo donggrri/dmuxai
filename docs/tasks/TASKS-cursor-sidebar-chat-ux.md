@@ -12,6 +12,7 @@ Plan: [PLAN-cursor-sidebar-chat-ux.md](../plans/PLAN-cursor-sidebar-chat-ux.md)
 | [x] | Pause auto-scroll when scrolled up; show `↓ 최신으로`; resume at bottom | UX-5112, UX-5113 | `node --test editors/vscode/test/*.test.js` (`tc_5112_streaming_pause_and_jump_latest`) |
 | [x] | Composer send scrolls to bottom and resumes auto-scroll | UX-5114 | `node --test editors/vscode/test/*.test.js` (`tc_5113_send_resumes_stick_to_bottom`) |
 | [x] | Transcript rows never assign untrusted text through `innerHTML` | NFR-5115, UX-5110 | `node --test editors/vscode/test/*.test.js` (`tc_5114_transcript_avoids_untrusted_innerhtml`) |
+| [x] | Ignore synthetic scroll events during transcript redraw and programmatic `scrollTop` updates | UX-5112 | `node --test editors/vscode/test/*.test.js` (`tc_5115_programmatic_scroll_guard_keeps_stick`) |
 
 ## Part B (Docs)
 

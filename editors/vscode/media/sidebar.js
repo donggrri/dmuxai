@@ -35,6 +35,11 @@
     graphSummary: document.getElementById('graphSummary'),
     worktreesTitle: document.getElementById('worktreesTitle'),
     worktreesList: document.getElementById('worktreesList'),
+    attachTray: document.getElementById('attachTray'),
+    attach: document.getElementById('attach'),
+    attachInput: document.getElementById('attachInput'),
+    send: document.getElementById('send'),
+    composer: document.querySelector('.composer'),
     wslNotice: document.getElementById('wslNotice'),
     wslNoticeText: document.getElementById('wslNoticeText'),
     wslOnboarding: document.getElementById('wslOnboarding'),
@@ -51,6 +56,8 @@
   const chatScroll = window.DmuxChatScroll;
   const scrollController = chatScroll.createStickyScrollController();
   let lastConversationId = null;
+  const attachmentsApi = window.DmuxComposerAttachments;
+  const pending = attachmentsApi ? attachmentsApi.createPendingStore() : null;
 
   function post(message) {
     vscode.postMessage(message);
@@ -304,6 +311,22 @@
     }
   }
 
+  function withProgrammaticScroll(update) {
+    scrollController.beginProgrammaticScroll();
+    try {
+      update();
+    } finally {
+      const release = function () {
+        scrollController.endProgrammaticScroll();
+      };
+      if (typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(release);
+      } else {
+        release();
+      }
+    }
+  }
+
   function renderTranscript(messages, conversationId) {
     const conversationChanged = lastConversationId !== null && String(conversationId || '') !== String(lastConversationId || '');
     scrollController.onConversationChange(conversationId);
@@ -315,21 +338,25 @@
       return;
     }
     const previous = ui.transcript.scrollTop;
-    chatMessages.renderTranscriptMessages(document, ui.transcript, messages, function (body, message) {
-      renderLinkedText(body, message.content, message.segments);
+    withProgrammaticScroll(function () {
+      chatMessages.renderTranscriptMessages(document, ui.transcript, messages, function (body, message) {
+        renderLinkedText(body, message.content, message.segments);
+      });
+      const result = scrollController.afterRender(messages, transcriptMetrics(), plan);
+      if (result.stickToBottom) {
+        ui.transcript.scrollTop = ui.transcript.scrollHeight;
+      } else {
+        ui.transcript.scrollTop = previous;
+      }
     });
-    const result = scrollController.afterRender(messages, transcriptMetrics(), plan);
-    if (result.stickToBottom) {
-      ui.transcript.scrollTop = ui.transcript.scrollHeight;
-    } else {
-      ui.transcript.scrollTop = previous;
-    }
     syncJumpButton();
   }
 
   function jumpToLatest() {
     scrollController.onJumpToLatest();
-    ui.transcript.scrollTop = ui.transcript.scrollHeight;
+    withProgrammaticScroll(function () {
+      ui.transcript.scrollTop = ui.transcript.scrollHeight;
+    });
     syncJumpButton();
   }
 
@@ -403,9 +430,91 @@
     applyRail();
   });
 
+  function composerError(text) {
+    setBanner(text || '');
+    post({ type: 'composerError', text: text || '' });
+  }
+
+  function updateSendEnabled() {
+    if (!ui.send) {
+      return;
+    }
+    const canSend = pending ? pending.canSend(ui.input.value) : Boolean(ui.input.value.trim());
+    ui.send.disabled = !canSend;
+  }
+
+  function renderAttachTray() {
+    if (!ui.attachTray || !pending) {
+      return;
+    }
+    ui.attachTray.textContent = '';
+    const items = pending.items();
+    setHidden(ui.attachTray, !items.length);
+    items.forEach(function (item, index) {
+      const wrap = document.createElement('div');
+      wrap.className = 'attach-item';
+      const img = document.createElement('img');
+      img.className = 'attach-thumb';
+      img.alt = 'Attached image ' + (index + 1);
+      img.src = item.previewUrl;
+      const remove = document.createElement('button');
+      remove.type = 'button';
+      remove.className = 'attach-remove';
+      remove.setAttribute('aria-label', 'Remove image ' + (index + 1));
+      remove.textContent = '×';
+      remove.addEventListener('click', function () {
+        pending.remove(item.id);
+        renderAttachTray();
+        updateSendEnabled();
+      });
+      wrap.appendChild(img);
+      wrap.appendChild(remove);
+      ui.attachTray.appendChild(wrap);
+    });
+    updateSendEnabled();
+  }
+
+  function addImageBytes(bytes, mime, name) {
+    if (!pending || !attachmentsApi) {
+      composerError('Image attachments are unavailable.');
+      return;
+    }
+    const preview = attachmentsApi.previewDataUrl(mime || 'image/png', bytes);
+    const added = pending.addBytes({ bytes: bytes, mime: mime, name: name }, preview);
+    if (!added.ok) {
+      composerError(added.error);
+      return;
+    }
+    composerError('');
+    renderAttachTray();
+  }
+
+  function readFileBytes(file, callback) {
+    const reader = new FileReader();
+    reader.onload = function () {
+      callback(new Uint8Array(reader.result), file.type, file.name);
+    };
+    reader.onerror = function () {
+      composerError('Could not read the image file.');
+    };
+    reader.readAsArrayBuffer(file);
+  }
+
+  function addFiles(fileList) {
+    const files = Array.prototype.slice.call(fileList || []);
+    files.forEach(function (file) {
+      if (!file) {
+        return;
+      }
+      readFileBytes(file, addImageBytes);
+    });
+  }
+
   function resumeStickToBottom() {
     scrollController.onUserSend();
-    ui.transcript.scrollTop = ui.transcript.scrollHeight;
+    withProgrammaticScroll(function () {
+      ui.transcript.scrollTop = ui.transcript.scrollHeight;
+    });
     syncJumpButton();
   }
 
@@ -417,10 +526,12 @@
       post({ type: 'interviewAnswer', text: ui.input.value });
       return;
     }
-    if (String(ui.input.value || '').trim()) {
-      resumeStickToBottom();
+    const images = pending ? pending.payload() : [];
+    if (!ui.input.value.trim() && !images.length) {
+      return;
     }
-    post({ type: 'send', text: ui.input.value });
+    resumeStickToBottom();
+    post({ type: 'send', text: ui.input.value, attachments: images });
   }
   document.getElementById('send').addEventListener('click', sendComposer);
   ui.input.addEventListener('keydown', function (event) {
@@ -429,6 +540,45 @@
       sendComposer();
     }
   });
+  ui.input.addEventListener('input', updateSendEnabled);
+  ui.input.addEventListener('paste', function (event) {
+    if (!attachmentsApi || !pending) {
+      return;
+    }
+    const clipboard = event.clipboardData;
+    if (!attachmentsApi.clipboardHasImage(clipboard)) {
+      return;
+    }
+    event.preventDefault();
+    attachmentsApi.clipboardImageItems(clipboard).forEach(function (item) {
+      const file = item.getAsFile ? item.getAsFile() : null;
+      if (file) {
+        readFileBytes(file, addImageBytes);
+        return;
+      }
+      if (item.bytes) {
+        addImageBytes(item.bytes, item.type, item.name);
+      }
+    });
+  });
+  if (ui.attach && ui.attachInput) {
+    ui.attach.addEventListener('click', function () {
+      ui.attachInput.click();
+    });
+    ui.attachInput.addEventListener('change', function () {
+      addFiles(ui.attachInput.files);
+      ui.attachInput.value = '';
+    });
+  }
+  if (ui.composer) {
+    ui.composer.addEventListener('dragover', function (event) {
+      event.preventDefault();
+    });
+    ui.composer.addEventListener('drop', function (event) {
+      event.preventDefault();
+      addFiles(event.dataTransfer && event.dataTransfer.files);
+    });
+  }
   ui.agent.addEventListener('change', function () {
     post({ type: 'selectAgent', agent: ui.agent.value });
   });
@@ -493,6 +643,9 @@
     post({ type: 'dismissError' });
   });
   ui.transcript.addEventListener('scroll', function () {
+    if (scrollController.isProgrammaticScroll()) {
+      return;
+    }
     scrollController.onUserScroll(transcriptMetrics());
     syncJumpButton();
   });
@@ -517,9 +670,17 @@
     }
     if (message.type === 'clearInput') {
       ui.input.value = '';
+      if (pending) {
+        pending.clear();
+        renderAttachTray();
+      }
+    }
+    if (message.type === 'composerError') {
+      setBanner(message.text || '');
     }
   });
 
   applyRail();
+  updateSendEnabled();
   post({ type: 'ready' });
 })();

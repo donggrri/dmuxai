@@ -338,4 +338,42 @@ describe('sidebar chat ux and sticky scroll', () => {
     assert.doesNotMatch(script, /message-body[\s\S]{0,80}innerHTML/);
     assert.doesNotMatch(script, /ui\.transcript\.innerHTML/);
   });
+
+  it('tc_5115_programmatic_scroll_guard_keeps_stick', () => {
+    // TC-5115 / UX-5112
+    const messages = longMessages(10);
+    const viewport = fakeViewport();
+    const controller = createStickyScrollController();
+    viewport.onScroll = function () {
+      controller.onUserScroll(viewport);
+    };
+    applyTranscriptUpdate(viewport, controller, messages);
+    assert.equal(controller.stickToBottom(), true);
+    assert.ok(viewport.scrollHeight > viewport.clientHeight + 48);
+
+    const streamed = messages.concat([{
+      id: 'stream',
+      role: 'agent',
+      agent: 'codex',
+      content: 'partial reply chunk',
+    }]);
+    applyTranscriptUpdate(viewport, controller, streamed);
+    assert.equal(controller.stickToBottom(), true);
+    assert.equal(controller.jumpVisible(), false);
+    assert.equal(viewport.scrollTop, viewport.scrollHeight - viewport.clientHeight);
+
+    controller.beginProgrammaticScroll();
+    viewport.scrollTop = 0;
+    controller.onUserScroll(viewport);
+    assert.equal(controller.isProgrammaticScroll(), true);
+    assert.equal(controller.stickToBottom(), true);
+    controller.endProgrammaticScroll();
+    controller.onUserScroll(viewport);
+    assert.equal(controller.stickToBottom(), false);
+
+    const script = fs.readFileSync(path.join(root, 'media', 'sidebar.js'), 'utf8');
+    assert.match(script, /beginProgrammaticScroll/);
+    assert.match(script, /isProgrammaticScroll/);
+    assert.match(script, /withProgrammaticScroll/);
+  });
 });

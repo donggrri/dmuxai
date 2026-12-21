@@ -43,6 +43,7 @@
     let lastFingerprint = null;
     let lastConversationId = null;
     let rebuildCount = 0;
+    let programmaticScroll = 0;
 
     function snapshot() {
       return {
@@ -52,6 +53,7 @@
         thresholdPx: thresholdPx,
         rebuildCount: rebuildCount,
         lastFingerprint: lastFingerprint,
+        programmaticScroll: programmaticScroll > 0,
       };
     }
 
@@ -68,7 +70,21 @@
       rebuildCount: function () {
         return rebuildCount;
       },
+      beginProgrammaticScroll: function () {
+        programmaticScroll += 1;
+        return snapshot();
+      },
+      endProgrammaticScroll: function () {
+        programmaticScroll = Math.max(0, programmaticScroll - 1);
+        return snapshot();
+      },
+      isProgrammaticScroll: function () {
+        return programmaticScroll > 0;
+      },
       onUserScroll: function (viewport) {
+        if (programmaticScroll > 0) {
+          return snapshot();
+        }
         if (isNearBottom(viewport, thresholdPx)) {
           stickToBottom = true;
           showJump = false;
@@ -161,24 +177,37 @@
       };
     }
     const previous = viewport.scrollTop;
-    if (typeof viewport.rebuild === 'function') {
-      viewport.rebuild(messages);
+    controller.beginProgrammaticScroll();
+    try {
+      if (typeof viewport.rebuild === 'function') {
+        viewport.rebuild(messages);
+      }
+      if (typeof viewport.onScroll === 'function') {
+        viewport.onScroll();
+      }
+      if (viewport.scrollTop !== previous && !(plan.stickToBottom || plan.forceBottom)) {
+        viewport.scrollTop = previous;
+      }
+      const result = controller.afterRender(messages, viewport, plan);
+      if (result.stickToBottom) {
+        viewport.scrollTop = Math.max(0, (viewport.scrollHeight || 0) - (viewport.clientHeight || 0));
+      } else {
+        viewport.scrollTop = result.scrollTop;
+      }
+      if (typeof viewport.onScroll === 'function') {
+        viewport.onScroll();
+      }
+      controller.endProgrammaticScroll();
+      return {
+        rebuilt: true,
+        scrollTop: viewport.scrollTop,
+        showJump: result.showJump,
+        stickToBottom: result.stickToBottom,
+      };
+    } catch (error) {
+      controller.endProgrammaticScroll();
+      throw error;
     }
-    if (viewport.scrollTop !== previous && !(plan.stickToBottom || plan.forceBottom)) {
-      viewport.scrollTop = previous;
-    }
-    const result = controller.afterRender(messages, viewport, plan);
-    if (result.stickToBottom) {
-      viewport.scrollTop = Math.max(0, (viewport.scrollHeight || 0) - (viewport.clientHeight || 0));
-    } else {
-      viewport.scrollTop = result.scrollTop;
-    }
-    return {
-      rebuilt: true,
-      scrollTop: viewport.scrollTop,
-      showJump: result.showJump,
-      stickToBottom: result.stickToBottom,
-    };
   }
 
   return {
