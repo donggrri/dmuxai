@@ -395,6 +395,18 @@ struct PendingSpecConfirm {
     conversation_id: StoredConversationId,
 }
 
+fn spec_confirm_negated(compact: &str) -> bool {
+    compact.contains("하지 마")
+        || compact.contains("하지말")
+        || compact.contains("말고")
+        || compact.contains("안 해")
+        || compact.contains("안해")
+        || compact.contains("don't")
+        || compact.contains("do not")
+        || compact.contains("cancel")
+        || compact.contains("취소")
+}
+
 fn classify_spec_confirm_reply(text: &str) -> SpecConfirmReply {
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -402,12 +414,12 @@ fn classify_spec_confirm_reply(text: &str) -> SpecConfirmReply {
     }
     let lower = trimmed.to_ascii_lowercase();
     let compact = lower.trim_end_matches(['.', '!', '?']);
-    if compact.contains("spec 없이")
+    let without_spec = compact.contains("spec 없이")
         || compact.contains("스펙 없이")
         || compact.contains("without spec")
         || compact.contains("no spec")
-        || compact.contains("바로 구현")
-    {
+        || compact.contains("바로 구현");
+    if without_spec && !spec_confirm_negated(compact) {
         return SpecConfirmReply::WithoutSpec;
     }
     if compact.contains("설명만")
@@ -11803,9 +11815,7 @@ impl App {
         if self.spec_first_mode() == SpecFirstMode::Off {
             return inserted;
         }
-        if is_chat_intent_prompt(&plan.user_prompt)
-            || self.spec_first_skip_matches(&plan.user_prompt)
-        {
+        if self.spec_first_skip_matches(&plan.user_prompt) {
             return inserted;
         }
         inserted.extend(apply_spec_first(plan, &self.settings.workflow));
@@ -52164,6 +52174,25 @@ out3
                 .all(|node| { !matches!(node.role, NodeRole::Spec | NodeRole::Test) })
         );
         assert!(spec_md_names(&h.app.workspace_root).is_empty());
+
+        let mut negated = plan_gate_test_app();
+        enable_interactive_spec_confirm(&mut negated.app);
+        negated.app.input = "add a helper function named foo".to_owned();
+        negated.app.submit_prompt();
+        negated.app.input = "아니 바로 구현하지 마".to_owned();
+        negated.app.submit_prompt();
+        assert!(negated.app.pending_spec_confirm.is_none());
+        assert!(last_system(&negated.app).contains(SPEC_CONFIRM_CANCEL));
+        assert!(negated.app.graph_session.is_none());
+        assert!(
+            !negated
+                .sent
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, request)| request.prompt.contains("add a helper function named foo"))
+        );
+        assert!(spec_md_names(&negated.app.workspace_root).is_empty());
     }
 
     #[test]

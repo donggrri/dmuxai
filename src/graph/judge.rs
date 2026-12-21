@@ -108,59 +108,7 @@ pub fn is_chat_intent_prompt(text: &str) -> bool {
     if is_question_prompt(trimmed) {
         return true;
     }
-    if chat_intent_markers(trimmed) {
-        return true;
-    }
-    // FR-5110: a 4+ word prompt with no write verb and no work-intent signal
-    // is casual chat (thanks, farewell, small talk). `hi` stays false here.
-    !is_trivial_prompt(trimmed) && !has_work_intent_signal(trimmed)
-}
-
-fn has_work_intent_signal(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    const ENGLISH: &[&str] = &[
-        "code",
-        "feature",
-        "bug",
-        "file",
-        "implement",
-        "function",
-        "module",
-        "test",
-        "spec",
-        "patch",
-        "login",
-        "parser",
-        "verify",
-        "release",
-        "repo",
-        "commit",
-        "refactor",
-        "api",
-    ];
-    if ENGLISH.iter().any(|needle| {
-        lower
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .any(|word| word == *needle)
-    }) {
-        return true;
-    }
-    const KOREAN: &[&str] = &[
-        "코드",
-        "기능",
-        "버그",
-        "파일",
-        "구현",
-        "수정",
-        "함수",
-        "테스트",
-        "스펙",
-        "패치",
-        "로그인",
-        "저장소",
-        "리팩",
-    ];
-    KOREAN.iter().any(|needle| text.contains(needle))
+    chat_intent_markers(trimmed)
 }
 
 fn chat_intent_markers(trimmed: &str) -> bool {
@@ -202,7 +150,21 @@ fn chat_intent_markers(trimmed: &str) -> bool {
     {
         return true;
     }
-    const KOREAN_CONTAINS: &[&str] = &["궁금해", "궁금하", "파악하는구", "잘 되는구", "잘 되네"];
+    const KOREAN_CONTAINS: &[&str] = &[
+        "궁금해",
+        "궁금하",
+        "파악하는구",
+        "잘 되는구",
+        "잘 되네",
+        "고마워",
+        "감사",
+        "도움이 됐",
+        "수고했어",
+        "여기까지 하자",
+        "이해했어",
+        "다음에 또 보자",
+        "그렇구나",
+    ];
     if KOREAN_CONTAINS
         .iter()
         .any(|needle| stripped.contains(needle))
@@ -236,7 +198,15 @@ fn chat_intent_markers(trimmed: &str) -> bool {
     }) {
         return true;
     }
-    const ENGLISH_CONTAINS: &[&str] = &["makes sense", "got it", "i see", "thank you"];
+    const ENGLISH_CONTAINS: &[&str] = &[
+        "makes sense",
+        "got it",
+        "i see",
+        "thank you",
+        "thanks",
+        "weather",
+        "feel relaxed",
+    ];
     if ENGLISH_CONTAINS.iter().any(|needle| lower.contains(needle)) {
         return true;
     }
@@ -908,6 +878,8 @@ DATA-nonce1>>>>
             "fix the bug",
             "좋아 그러면 이 기능을 구현해줘",
             "please verify the release notes",
+            "board plan runs as approved",
+            "make the sidebar darker",
             "hi",
             "",
             "   ",
