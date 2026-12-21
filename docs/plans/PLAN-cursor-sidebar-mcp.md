@@ -43,7 +43,8 @@ extension that is only a client.
 - Windows needs WSL. This development VM enabled WSL but still needs a reboot
   before a Linux `dmuxai` can run here.
 - Cursor GUI is not installed on this VM. TC-5013 stays manual.
-- A Windows-drive workspace is a poor WSL cwd; refuse it.
+- A Windows-drive workspace maps to `/mnt/<drive>` on the WSL runtime, with a
+  non-blocking performance notice. Linux runtime still refuses `/mnt/<drive>`.
 
 ## Rollback
 

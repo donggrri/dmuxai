@@ -55,14 +55,43 @@ function toLinuxWorkspace(workspacePath) {
   return raw.replace(/\\/g, '/');
 }
 
+function windowsDriveLetter(workspacePath) {
+  const raw = String(workspacePath || '');
+  const drive = raw.match(/^([a-zA-Z]):[\\/]/);
+  if (drive) {
+    return drive[1].toLowerCase();
+  }
+  const mnt = raw.match(/^\/mnt\/([a-zA-Z])(\/|$)/);
+  if (mnt) {
+    return mnt[1].toLowerCase();
+  }
+  const linux = toLinuxWorkspace(raw);
+  const mapped = linux.match(/^\/mnt\/([a-zA-Z])(\/|$)/);
+  return mapped ? mapped[1].toLowerCase() : '';
+}
+
+function windowsDriveWslNotice(workspacePath) {
+  const letter = windowsDriveLetter(workspacePath);
+  if (!letter) {
+    return '';
+  }
+  return 'This folder is on Windows drive ' + letter.toUpperCase()
+    + ': and will run from /mnt/' + letter
+    + '. File I/O there is slower than the native WSL filesystem.';
+}
+
 function refuseWorkspace(runtime, workspacePath) {
   if (!workspacePath) {
     return 'Open a folder before starting DmuxAI.';
   }
-  if (windowsDrivePath(workspacePath)) {
-    if (runtime === 'wsl') {
-      return 'This folder is on a Windows drive. Open the project from the WSL filesystem, for example /home/<user>/project.';
+  const raw = String(workspacePath);
+  if (runtime === 'wsl') {
+    if (/^\\\\/.test(raw) && !/^\\\\wsl(?:\$|\.localhost)\\/i.test(raw)) {
+      return 'This folder is a network path. Open the project from the WSL filesystem or a Windows drive folder.';
     }
+    return null;
+  }
+  if (windowsDrivePath(workspacePath)) {
     if (runtime === 'linux') {
       return 'This folder is a Windows-mounted path. Open the project from a Linux filesystem path.';
     }
@@ -85,7 +114,7 @@ function wslCommand(binary, args, workspacePath, distro) {
     command: 'wsl.exe',
     args: ['-d', distro || 'Ubuntu', '--cd', linuxPath, '--', binary || 'dmuxai'].concat(args),
     cwd: undefined,
-    env: {},
+    env: { WSL_UTF8: '1' },
   };
 }
 
@@ -97,7 +126,11 @@ function runtimeCommand(options) {
   }
   const args = options.args || [];
   if (runtime === 'wsl') {
-    return { ok: true, spec: wslCommand(options.binary, args, options.workspacePath, options.distro) };
+    return {
+      ok: true,
+      spec: wslCommand(options.binary, args, options.workspacePath, options.distro),
+      notice: windowsDriveWslNotice(options.workspacePath),
+    };
   }
   return { ok: true, spec: linuxCommand(options.binary, args, toLinuxWorkspace(options.workspacePath)) };
 }
@@ -107,6 +140,8 @@ module.exports = {
   resolveRuntime,
   settingsModel,
   windowsDrivePath,
+  windowsDriveLetter,
+  windowsDriveWslNotice,
   toLinuxWorkspace,
   refuseWorkspace,
   runtimeCommand,
