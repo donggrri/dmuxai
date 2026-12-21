@@ -78,8 +78,8 @@ use dmuxai::{
         cap_plan_response_excerpt, cap_replan_step_summary, cap_revision_raw, changed_spec_paths,
         check_marker_gate, check_spec_gate_with_refs, diff_plan_steps, diff_plan_tasks,
         ensure_spec_dir, fallback_plan, graph_plan_from_revision_steps, heuristic_route,
-        is_question_prompt, is_read_intent_prompt, is_trivial_prompt, judge_line_text,
-        judging_line_text, lite_directive, next_plan_change_rev, node_turn_policy,
+        is_chat_intent_prompt, is_question_prompt, is_read_intent_prompt, is_trivial_prompt,
+        judge_line_text, judging_line_text, lite_directive, next_plan_change_rev, node_turn_policy,
         parse_add_nodes_marker, parse_plan, parse_replan, parse_replan_marker, parse_verdict,
         pin_graph_plan_runners, plan_json_for_edit, plan_spec_references, prompt_has_write_verb,
         reconcile_task_depends_on, replan_allowed, replan_revision_steps, revision_needs_approval,
@@ -192,7 +192,7 @@ struct SlashCommand {
     action: SlashAction,
 }
 
-const SLASH_COMMANDS: [SlashCommand; 20] = [
+const SLASH_COMMANDS: [SlashCommand; 21] = [
     SlashCommand {
         name: "/agent",
         description: "Switch the active agent",
@@ -206,6 +206,11 @@ const SLASH_COMMANDS: [SlashCommand; 20] = [
     SlashCommand {
         name: "/direct",
         description: "Run on the selected agent without planning",
+        action: SlashAction::Direct,
+    },
+    SlashCommand {
+        name: "/spec",
+        description: "Write a spec and implement without asking first",
         action: SlashAction::Direct,
     },
     SlashCommand {
@@ -359,6 +364,91 @@ fn grill_is_yes(text: &str) -> bool {
     )
 }
 
+/// FR-5112: interactive confirmation before spec-first writes a SPEC.
+const SPEC_CONFIRM_QUESTION: &str = "이 요청으로 SPEC을 작성하고 기능 구현을 진행할까요?";
+const SPEC_CONFIRM_PROCEED: &str = "SPEC 작성을 진행합니다.";
+const SPEC_CONFIRM_CANCEL: &str = "SPEC 작성을 취소했습니다.";
+const SPEC_CONFIRM_EXPLAIN: &str = "설명만 진행합니다.";
+const SPEC_CONFIRM_AGAIN: &str =
+    "SPEC 작성 여부를 다시 알려 주세요. 진행: 응 / yes. 취소: 아니 / no. 설명만: 그냥 설명만 해줘.";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpecConfirmReply {
+    Yes,
+    No,
+    ExplainOnly,
+    Unclear,
+}
+
+#[derive(Debug, Clone)]
+struct PendingSpecConfirm {
+    prompt: String,
+    direct: bool,
+}
+
+fn classify_spec_confirm_reply(text: &str) -> SpecConfirmReply {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return SpecConfirmReply::Unclear;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let compact = lower.trim_end_matches(['.', '!', '?']);
+    if compact.contains("설명만")
+        || compact.contains("explain only")
+        || compact == "그냥 설명만 해줘"
+    {
+        return SpecConfirmReply::ExplainOnly;
+    }
+    const NO: &[&str] = &[
+        "아니",
+        "아니요",
+        "아니야",
+        "취소",
+        "나중에",
+        "좀만 나중에",
+        "no",
+        "n",
+        "cancel",
+        "later",
+        "nope",
+    ];
+    if NO.iter().any(|needle| {
+        compact == *needle
+            || compact.starts_with(&format!("{needle} "))
+            || compact.starts_with(&format!("{needle},"))
+            || (*needle == "좀만 나중에" && compact.contains("나중에"))
+            || (*needle == "취소" && compact.contains("취소"))
+    }) {
+        return SpecConfirmReply::No;
+    }
+    const YES: &[&str] = &[
+        "응 만들어줘",
+        "만들어줘",
+        "진행해",
+        "진행",
+        "좋아",
+        "좋아요",
+        "ㅇㅇ",
+        "yes",
+        "y",
+        "go ahead",
+        "proceed",
+        "ok",
+        "okay",
+        "응",
+        "네",
+        "예",
+    ];
+    if YES.iter().any(|needle| {
+        compact == *needle
+            || compact.starts_with(&format!("{needle} "))
+            || compact.starts_with(&format!("{needle},"))
+    }) {
+        return SpecConfirmReply::Yes;
+    }
+    SpecConfirmReply::Unclear
+}
+
 fn grill_is_accept_all(text: &str) -> bool {
     matches!(
         text.trim().to_lowercase().as_str(),
@@ -461,7 +551,9 @@ fn dashboard_slash_starts_turn(text: &str) -> bool {
         InputKind::Escaped(_) => false,
         InputKind::Plain => true,
         InputKind::Slash { cmd, rest } => match cmd {
-            "/plan" | "/direct" | "/debug" | "/summarize" | "/compact" | "/interview" => true,
+            "/plan" | "/direct" | "/spec" | "/debug" | "/summarize" | "/compact" | "/interview" => {
+                true
+            }
             "/plugin" => matches!(rest.split_whitespace().next(), Some("new" | "edit")),
             "/skills" => rest.split_whitespace().next() == Some("done"),
             _ => false,
@@ -2196,6 +2288,14 @@ pub struct App {
     /// Run id whose `build_one_node_run` must skip spec-first (`/debug`).
     /// Set with the display text and cleared once that plan is built.
     debug_spec_first_exempt: Option<String>,
+    /// FR-5112: production interactive sessions ask before spec-first.
+    spec_first_confirm_enabled: bool,
+    /// Held write request waiting for the FR-5112 answer.
+    pending_spec_confirm: Option<PendingSpecConfirm>,
+    /// `/spec` or a positive confirmation: skip the question for this submit.
+    spec_first_opt_in: bool,
+    /// Explain-only reply: run the held prompt as a normal conversation turn.
+    spec_first_force_plain: bool,
     /// Turn ids that already emitted a notice on failure to save durable activity (FR-1920).
     activity_save_failed_turns: HashSet<String>,
     /// Total busy-retry budget for the conversation saves of one turn
@@ -3576,6 +3676,7 @@ impl App {
         for warning in mcp_warnings {
             app.push_startup_notice(warning);
         }
+        app.spec_first_confirm_enabled = true;
         Ok(app)
     }
 
@@ -3623,6 +3724,10 @@ impl App {
             pending_display_text: None,
             direct_display_text: None,
             debug_spec_first_exempt: None,
+            spec_first_confirm_enabled: false,
+            pending_spec_confirm: None,
+            spec_first_opt_in: false,
+            spec_first_force_plain: false,
             activity_save_failed_turns: HashSet::new(),
             conversation_save_budget: dmuxai::conversation::SAVE_RETRY_BUDGET,
             conversation_save_waited: HashMap::new(),
@@ -8328,7 +8433,7 @@ impl App {
                     self.plugin_command(rest);
                     return;
                 }
-                "/plan" | "/direct" | "/debug" if self.grill.is_some() => {
+                "/plan" | "/direct" | "/spec" | "/debug" if self.grill.is_some() => {
                     self.input = prompt;
                     self.note_headless_grill_busy();
                     self.push_system(GRILL_BUSY_MSG);
@@ -8360,6 +8465,20 @@ impl App {
                     } else {
                         let agent = self.adapters[self.selected].agent();
                         self.submit_direct_run(direct_prompt, agent, OverrideKind::Direct);
+                    }
+                    return;
+                }
+                "/spec" => {
+                    let spec_prompt = rest.to_owned();
+                    if spec_prompt.is_empty() {
+                        self.push_system("Usage: /spec <prompt>");
+                    } else if self.refuse_plan_gate_prompt(prompt) {
+                        return;
+                    } else {
+                        self.spec_first_opt_in = true;
+                        let agent = self.adapters[self.selected].agent();
+                        self.submit_direct_run(spec_prompt, agent, OverrideKind::Direct);
+                        self.spec_first_opt_in = false;
                     }
                     return;
                 }
@@ -8481,6 +8600,11 @@ impl App {
             InputKind::Plain => {}
         }
 
+        if self.pending_spec_confirm.is_some() {
+            self.answer_spec_confirm(prompt);
+            return;
+        }
+
         if let Err(error) = self.ensure_session_injection(&prompt) {
             self.input = prompt;
             self.push_system(error.to_string());
@@ -8508,6 +8632,9 @@ impl App {
             }
             self.allow_multi_runner_graph = false;
             self.set_turn_runner_pin_from_agent(agent);
+            if self.maybe_hold_spec_confirm(&prompt, false) {
+                return;
+            }
             if self
                 .settings
                 .graph_allowed_runners
@@ -10091,7 +10218,7 @@ impl App {
         }
         if text.starts_with('/') {
             let cmd = text.split_whitespace().next().unwrap_or(text);
-            matches!(cmd, "/plan" | "/direct" | "/debug")
+            matches!(cmd, "/plan" | "/direct" | "/spec" | "/debug")
         } else {
             true
         }
@@ -11302,6 +11429,9 @@ impl App {
         self.begin_user_prompt_turn();
         self.allow_multi_runner_graph = false;
         self.set_turn_runner_pin_from_agent(agent);
+        if self.maybe_hold_spec_confirm(&prompt, true) {
+            return;
+        }
         let run_id = Uuid::new_v4().to_string();
         if shown != prompt {
             self.arm_debug_display(&run_id, shown);
@@ -11448,7 +11578,10 @@ impl App {
         if self.in_fanout_run && !self.fanout_write_mode {
             return true;
         }
-        if is_read_intent_prompt(prompt) {
+        if self.spec_first_force_plain {
+            return true;
+        }
+        if is_read_intent_prompt(prompt) || is_chat_intent_prompt(prompt) {
             return true;
         }
         if is_trivial_prompt(prompt) && heuristic_route(prompt) == Route::Simple {
@@ -11458,6 +11591,77 @@ impl App {
             }
         }
         false
+    }
+
+    /// FR-5112: interactive write requests wait for confirmation.
+    fn spec_confirm_session(&self) -> bool {
+        if !self.spec_first_confirm_enabled || self.headless_run {
+            return false;
+        }
+        if self.submitting_dashboard_prompt && !self.dashboard_prompt_interactive {
+            return false;
+        }
+        true
+    }
+
+    fn maybe_hold_spec_confirm(&mut self, prompt: &str, direct: bool) -> bool {
+        if self.spec_first_opt_in || self.spec_first_force_plain || !self.spec_confirm_session() {
+            return false;
+        }
+        if self.spec_first_mode() == SpecFirstMode::Off {
+            return false;
+        }
+        let source = if direct {
+            TriageSource::Override
+        } else {
+            TriageSource::Heuristic
+        };
+        let reason = if direct { "override" } else { "confirm" };
+        if self.spec_first_exempt(prompt, source, reason) {
+            return false;
+        }
+        self.pending_spec_confirm = Some(PendingSpecConfirm {
+            prompt: prompt.to_owned(),
+            direct,
+        });
+        self.push_system(SPEC_CONFIRM_QUESTION);
+        true
+    }
+
+    fn answer_spec_confirm(&mut self, reply: String) {
+        let Some(pending) = self.pending_spec_confirm.clone() else {
+            return;
+        };
+        match classify_spec_confirm_reply(&reply) {
+            SpecConfirmReply::Yes => {
+                self.pending_spec_confirm = None;
+                self.push_system(SPEC_CONFIRM_PROCEED);
+                self.spec_first_opt_in = true;
+                let agent = self.adapters[self.selected].agent();
+                if pending.direct {
+                    self.submit_direct_run(pending.prompt, agent, OverrideKind::Direct);
+                } else {
+                    self.input = pending.prompt;
+                    self.submit_prompt();
+                }
+                self.spec_first_opt_in = false;
+            }
+            SpecConfirmReply::No => {
+                self.pending_spec_confirm = None;
+                self.push_system(SPEC_CONFIRM_CANCEL);
+            }
+            SpecConfirmReply::ExplainOnly => {
+                self.pending_spec_confirm = None;
+                self.push_system(SPEC_CONFIRM_EXPLAIN);
+                self.spec_first_force_plain = true;
+                self.input = pending.prompt;
+                self.submit_prompt();
+                self.spec_first_force_plain = false;
+            }
+            SpecConfirmReply::Unclear => {
+                self.push_system(SPEC_CONFIRM_AGAIN);
+            }
+        }
     }
 
     fn attach_workflow_snapshot(&self, plan: &mut GraphPlan, lite: bool) {
@@ -11491,6 +11695,9 @@ impl App {
             }
         }
         if self.spec_first_mode() == SpecFirstMode::Off {
+            return inserted;
+        }
+        if is_chat_intent_prompt(&plan.user_prompt) || self.spec_first_force_plain {
             return inserted;
         }
         inserted.extend(apply_spec_first(plan, &self.settings.workflow));
@@ -51315,6 +51522,258 @@ out3
             .expect("run");
         assert_eq!(run.plan.nodes.len(), 1);
         assert_eq!(run.plan.nodes[0].role, NodeRole::Implement);
+    }
+
+    fn spec_md_names(workspace: &std::path::Path) -> Vec<String> {
+        let dir = workspace.join("docs/specs");
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return Vec::new();
+        };
+        entries
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with("SPEC-") && name.ends_with(".md"))
+            .collect()
+    }
+
+    fn enable_interactive_spec_confirm(app: &mut App) {
+        app.settings.workflow.spec_first = SpecFirstMode::Full;
+        app.settings.workflow.spec_review = Some(false);
+        app.settings.workflow.test_command = "true".to_owned();
+        app.spec_first_confirm_enabled = true;
+        app.headless_run = false;
+    }
+
+    // TC-5111 / FR-5111: 4+ word casual chat never enters spec-first.
+    #[test]
+    fn tc_5111_casual_chat_does_not_trigger_spec_first() {
+        let chat = "좋아 그러면 다른 에이전트가 대화 나눈거를 잘 파악하는구나";
+        for prompt in [
+            chat,
+            "그렇구나 잘 되는구나 정말 신기하구나",
+            "nice, that makes sense to me",
+            "got it, thanks for checking that",
+        ] {
+            let mut h = plan_gate_test_app();
+            enable_interactive_spec_confirm(&mut h.app);
+            for source in [
+                TriageSource::Override,
+                TriageSource::Heuristic,
+                TriageSource::Judge,
+                TriageSource::Fallback,
+            ] {
+                assert!(
+                    h.app.spec_first_exempt(prompt, source, "override"),
+                    "{prompt} {source:?}"
+                );
+            }
+            h.app.input = prompt.to_owned();
+            h.app.submit_prompt();
+            assert!(
+                h.app.pending_spec_confirm.is_none(),
+                "{prompt} must not ask for SPEC confirmation"
+            );
+            if let Some(session) = h.app.graph_session.as_ref() {
+                assert!(
+                    session
+                        .run()
+                        .plan
+                        .nodes
+                        .iter()
+                        .all(|node| { !matches!(node.role, NodeRole::Spec | NodeRole::Test) }),
+                    "{prompt}"
+                );
+            }
+            assert!(
+                spec_md_names(&h.app.workspace_root).is_empty(),
+                "{prompt} wrote a SPEC"
+            );
+
+            let (mut headless, sent) = test_app();
+            headless.settings.workflow.spec_first = SpecFirstMode::Full;
+            headless.settings.workflow.spec_review = Some(false);
+            headless
+                .headless_submit_prompt(&headless_agent_request(prompt))
+                .expect("plain turn");
+            assert!(
+                headless.graph_session.is_none(),
+                "{prompt} must not start a spec-first graph"
+            );
+            let requests = sent.lock().unwrap();
+            assert_eq!(requests.len(), 1, "{prompt}");
+            assert!(
+                !requests[0].1.prompt.contains("Write or update the spec"),
+                "{prompt}"
+            );
+        }
+        assert!(!{
+            let (app, _) = test_app();
+            let mut app = app;
+            app.settings.workflow.spec_first = SpecFirstMode::Full;
+            app.spec_first_exempt("implement x", TriageSource::Override, "override")
+        });
+    }
+
+    // TC-5112 / FR-5112, UX-5115: interactive write asks before any SPEC write.
+    #[test]
+    fn tc_5112_interactive_write_asks_before_spec() {
+        let mut h = plan_gate_test_app();
+        enable_interactive_spec_confirm(&mut h.app);
+        h.app.input = "implement the login form".to_owned();
+        h.app.submit_prompt();
+        assert!(h.app.pending_spec_confirm.is_some());
+        assert!(
+            h.app
+                .messages
+                .iter()
+                .any(|message| message.content.contains(SPEC_CONFIRM_QUESTION)),
+            "confirmation question missing"
+        );
+        assert!(h.app.graph_session.is_none());
+        assert!(h.sent.lock().unwrap().is_empty());
+        assert!(spec_md_names(&h.app.workspace_root).is_empty());
+    }
+
+    // TC-5113 / FR-5113: positive replies continue the original spec-first run.
+    #[test]
+    fn tc_5113_positive_confirm_starts_spec_first() {
+        for reply in [
+            "응 만들어줘",
+            "진행해",
+            "좋아",
+            "ㅇㅇ",
+            "yes",
+            "y",
+            "go ahead",
+            "proceed",
+        ] {
+            let mut h = plan_gate_test_app();
+            enable_interactive_spec_confirm(&mut h.app);
+            h.app.skip_judge_for_tests = true;
+            h.app.input = "implement the login form".to_owned();
+            h.app.submit_prompt();
+            assert!(h.app.pending_spec_confirm.is_some(), "{reply}");
+            h.app.input = reply.to_owned();
+            h.app.submit_prompt();
+            assert!(h.app.pending_spec_confirm.is_none(), "{reply}");
+            let ids: Vec<_> = h
+                .app
+                .graph_session
+                .as_ref()
+                .unwrap_or_else(|| panic!("{reply} starts spec-first"))
+                .run()
+                .plan
+                .nodes
+                .iter()
+                .map(|node| node.id.as_str())
+                .collect();
+            assert_eq!(ids, vec!["spec-1", "step-1", "test-1"], "{reply}");
+        }
+    }
+
+    // TC-5114 / FR-5113: negative, defer, and explain-only write no SPEC file.
+    #[test]
+    fn tc_5114_negative_or_explain_skips_spec_file() {
+        for reply in ["아니", "좀만 나중에", "취소", "no", "n", "cancel", "later"] {
+            let mut h = plan_gate_test_app();
+            enable_interactive_spec_confirm(&mut h.app);
+            h.app.input = "implement the login form".to_owned();
+            h.app.submit_prompt();
+            h.app.input = reply.to_owned();
+            h.app.submit_prompt();
+            assert!(h.app.pending_spec_confirm.is_none(), "{reply}");
+            assert!(h.app.graph_session.is_none(), "{reply}");
+            assert!(h.sent.lock().unwrap().is_empty(), "{reply}");
+            assert!(spec_md_names(&h.app.workspace_root).is_empty(), "{reply}");
+        }
+
+        let mut h = plan_gate_test_app();
+        enable_interactive_spec_confirm(&mut h.app);
+        h.app.skip_judge_for_tests = true;
+        h.app.input = "add function foo".to_owned();
+        h.app.submit_prompt();
+        h.app.input = "그냥 설명만 해줘".to_owned();
+        h.app.submit_prompt();
+        assert!(h.app.pending_spec_confirm.is_none());
+        assert!(spec_md_names(&h.app.workspace_root).is_empty());
+        let requests = h.sent.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].1.prompt.contains("add function foo"));
+        assert!(!requests[0].1.prompt.contains("Write or update the spec"));
+        if let Some(session) = h.app.graph_session.as_ref() {
+            assert!(
+                session
+                    .run()
+                    .plan
+                    .nodes
+                    .iter()
+                    .all(|node| { !matches!(node.role, NodeRole::Spec | NodeRole::Test) })
+            );
+        }
+    }
+
+    // TC-5115 / FR-5114: `/spec` and headless skip the confirmation question.
+    #[test]
+    fn tc_5115_slash_spec_and_headless_skip_confirm() {
+        let mut h = plan_gate_test_app();
+        enable_interactive_spec_confirm(&mut h.app);
+        h.app.input = "/spec".to_owned();
+        h.app.submit_prompt();
+        assert!(last_system(&h.app).contains("Usage: /spec <prompt>"));
+
+        h.app.input = "/spec implement x".to_owned();
+        h.app.submit_prompt();
+        assert!(h.app.pending_spec_confirm.is_none());
+        assert!(
+            !h.app
+                .messages
+                .iter()
+                .any(|message| message.content.contains(SPEC_CONFIRM_QUESTION))
+        );
+        let ids: Vec<_> = h
+            .app
+            .graph_session
+            .as_ref()
+            .expect("/spec starts spec-first")
+            .run()
+            .plan
+            .nodes
+            .iter()
+            .map(|node| node.id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["spec-1", "step-1", "test-1"]);
+
+        let (mut app, _) = test_app();
+        app.settings.workflow.spec_first = SpecFirstMode::Full;
+        app.settings.workflow.spec_review = Some(false);
+        app.settings.workflow.test_command = "true".to_owned();
+        app.spec_first_confirm_enabled = true;
+        app.headless_run = true;
+        app.submit_direct_run("implement x".into(), Agent::Codex, OverrideKind::Agent);
+        assert!(app.pending_spec_confirm.is_none());
+        let ids: Vec<_> = app
+            .graph_session
+            .as_ref()
+            .expect("headless write stays spec-first")
+            .run()
+            .plan
+            .nodes
+            .iter()
+            .map(|node| node.id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["spec-1", "step-1", "test-1"]);
+    }
+
+    // TC-5116 / FR-5114, NFR-5116: `/spec` is listed; MCP tools stay unchanged.
+    #[test]
+    fn tc_5116_spec_slash_listed_mcp_unchanged() {
+        assert!(SLASH_COMMANDS.iter().any(|command| command.name == "/spec"));
+        assert_eq!(dmuxai::web::parity::control_for("/spec"), Some("route"));
+        let mcp = std::fs::read_to_string("src/mcp_server.rs").expect("mcp_server.rs");
+        assert!(
+            !mcp.contains("spec_confirm") && !mcp.contains("spec-first-confirm"),
+            "MCP server must not gain a confirm tool"
+        );
     }
 
     #[test]

@@ -96,6 +96,101 @@ pub fn is_trivial_prompt(text: &str) -> bool {
     trimmed.split_whitespace().count() <= 3 && trimmed.chars().count() <= 40
 }
 
+/// True when the user text is casual chat: an acknowledgement, exclamation,
+/// observation, or question with no write verb (FR-5110). A write verb wins,
+/// so `좋아 그러면 이 기능을 구현해줘` is not chat. `hi` stays false here;
+/// greetings use the trivial-prompt exemption.
+pub fn is_chat_intent_prompt(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || prompt_has_write_verb(trimmed) {
+        return false;
+    }
+    if is_question_prompt(trimmed) {
+        return true;
+    }
+    chat_intent_markers(trimmed)
+}
+
+fn chat_intent_markers(trimmed: &str) -> bool {
+    let stripped = trimmed.trim_end_matches(|c: char| {
+        matches!(
+            c,
+            '.' | '!' | '?' | '。' | '！' | '？' | '~' | '…' | ',' | ' '
+        )
+    });
+    if stripped.is_empty() {
+        return false;
+    }
+    const KOREAN_ENDINGS: &[&str] = &["구나", "군요", "구만", "네요", "는데", "는데요", "네", "군"];
+    if KOREAN_ENDINGS
+        .iter()
+        .any(|ending| stripped.ends_with(ending))
+    {
+        return true;
+    }
+    const KOREAN_OPENERS: &[&str] = &[
+        "좋아",
+        "그래",
+        "응 ",
+        "알겠어",
+        "알겠습니다",
+        "고마워",
+        "감사합니다",
+        "오케이",
+        "ㅇㅇ",
+        "ㅇㅋ",
+        "그렇구나",
+        "와 ",
+        "오 ",
+        "헐",
+    ];
+    if KOREAN_OPENERS
+        .iter()
+        .any(|opener| stripped.starts_with(opener) || stripped == opener.trim())
+    {
+        return true;
+    }
+    const KOREAN_CONTAINS: &[&str] = &["궁금해", "궁금하", "파악하는구", "잘 되는구", "잘 되네"];
+    if KOREAN_CONTAINS
+        .iter()
+        .any(|needle| stripped.contains(needle))
+    {
+        return true;
+    }
+    let lower = stripped.to_ascii_lowercase();
+    const ENGLISH_OPENERS: &[&str] = &[
+        "ok",
+        "okay",
+        "nice",
+        "cool",
+        "great",
+        "wow",
+        "oh",
+        "thanks",
+        "thank you",
+        "got it",
+        "i see",
+        "makes sense",
+        "awesome",
+        "perfect",
+        "yeah",
+        "yep",
+        "sure",
+    ];
+    if ENGLISH_OPENERS.iter().any(|opener| {
+        lower == *opener
+            || lower.starts_with(&format!("{opener} "))
+            || lower.starts_with(&format!("{opener},"))
+    }) {
+        return true;
+    }
+    const ENGLISH_CONTAINS: &[&str] = &["makes sense", "got it", "i see", "thank you"];
+    if ENGLISH_CONTAINS.iter().any(|needle| lower.contains(needle)) {
+        return true;
+    }
+    trimmed.ends_with('!') || trimmed.ends_with('！')
+}
+
 /// True when the user text is a question or a read-only request with no write
 /// verb (FR-4680, parent FR-3507). A question stays read intent even when it
 /// mentions a write verb (D-4681). This does not change turn policy.
@@ -734,6 +829,34 @@ DATA-nonce1>>>>
             "explained the module",
         ] {
             assert!(!is_read_intent_prompt(prompt), "{prompt}");
+        }
+    }
+
+    // TC-5110 / FR-5110: casual chat is detected; write requests are not.
+    #[test]
+    fn tc_5110_chat_intent_prompt() {
+        for prompt in [
+            "좋아 그러면 다른 에이전트가 대화 나눈거를 잘 파악하는구나",
+            "그렇구나 잘 되는구나",
+            "nice, that makes sense",
+            "got it, thanks",
+            "다른 에이전트 대화가 잘 공유되는지 궁금해",
+            "why is it broken?",
+            "이거 뭐야?",
+        ] {
+            assert!(is_chat_intent_prompt(prompt), "{prompt}");
+        }
+        for prompt in [
+            "implement x",
+            "add function foo",
+            "fix the bug",
+            "좋아 그러면 이 기능을 구현해줘",
+            "please verify the release notes",
+            "hi",
+            "",
+            "   ",
+        ] {
+            assert!(!is_chat_intent_prompt(prompt), "{prompt}");
         }
     }
 }

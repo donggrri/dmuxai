@@ -1,0 +1,102 @@
+# SPEC: Spec-first casual-chat exemption and pre-SPEC confirmation
+
+Status: approved
+Owner: dmuxai
+Created: 2026-12-21
+Baseline: `a276409`
+Related: #511, SPEC-spec-first-workflow FR-3505 FR-3506 FR-3507, SPEC-spec-first-read-intent FR-4680..FR-4683
+
+## 1. Decision summary
+
+A casual Korean acknowledgement (`좋아 그러면 다른 에이전트가 대화 나눈거를 잘 파악하는구나`) started the spec-first graph and wrote `docs/specs/SPEC-cross-agent-shared-context-recall.md` with no implementation request. Conversational acknowledgements, exclamations, observations, and questions without write intent stay a normal conversation turn. In an interactive TUI, web composer, or Cursor sidebar session, a write request that would enter spec-first asks the user first and writes no `docs/specs/SPEC-*.md` until they confirm. Headless `dmuxai run` and explicit `/spec` keep the current auto spec-first path.
+
+## 2. Scope
+
+### In scope
+
+- Chat-intent detection and `spec_first_exempt` for conversational prompts.
+- Pre-SPEC confirmation in interactive sessions, including natural-language yes/no/defer replies.
+- `/spec <prompt>` as explicit opt-in that skips the confirmation.
+- Headless and `--agent` auto spec-first unchanged.
+- README, CHANGELOG, and the tests named below.
+
+### Out of scope / non-goals
+
+- Changing the default of `[workflow] spec_first`.
+- New MCP tools, `.cursor/mcp.json`, or GitHub Actions workflow edits.
+- Changing spec-review, grill interview, or plan-approval gates after a confirmed run starts.
+- Judging spec quality.
+- Treating every prompt without a write verb as chat (`please verify the release notes` stays a write run).
+
+### Assumptions and open questions
+
+| ID | Assumption or question | Owner | Needed by |
+| --- | --- | --- | --- |
+| OQ-5110 | Confirmation question text is `이 요청으로 SPEC을 작성하고 기능 구현을 진행할까요?` | dmuxai | Spec approval |
+
+No open questions remain. OQ-5110 is the wording used by this spec.
+
+## 3. Terms and state model
+
+| Term | Meaning | Not to be confused with |
+| --- | --- | --- |
+| chat-intent prompt | Acknowledgement, exclamation, observation, or question with no write verb | A write request such as `implement x` |
+| interactive session | TUI composer, browser `POST /api/prompt` composer, or Cursor sidebar composer | Headless `dmuxai run`, MCP `run`, or a non-browser dashboard submit |
+| pending SPEC confirm | Interactive write request held until the user answers the confirmation | Plan approval (`awaiting_approval`) |
+| `/spec` opt-in | Explicit slash command that starts spec-first without asking | `/direct`, which still asks in an interactive session |
+
+Pending SPEC confirm states: `idle` → `awaiting` (question shown, no graph, no SPEC file) → `idle` after yes (original request continues), no/defer/cancel (no SPEC file), or explain-only (original request runs as a normal conversation turn).
+
+## 4. Requirements
+
+| ID | Priority | Preconditions / trigger | Required observable result | Failure or boundary behavior | Evidence |
+| --- | --- | --- | --- | --- | --- |
+| FR-5110 | Must | `spec_first` is `full` or `lite` | Then `is_chat_intent_prompt` is true for conversational acknowledgements, exclamations, observations, and questions with no write verb, including `좋아 그러면 다른 에이전트가 대화 나눈거를 잘 파악하는구나`, `그렇구나 잘 되는구나`, `nice, that makes sense`, `got it, thanks`, and `다른 에이전트 대화가 잘 공유되는지 궁금해`. It is false for `implement x`, `add function foo`, `fix the bug`, `좋아 그러면 이 기능을 구현해줘`, `please verify the release notes`, empty text, and `hi` (`hi` stays the existing trivial greeting exemption). | A write verb wins: chat openers plus `구현`/`implement` are not chat-intent. | TC-5110 |
+| FR-5111 | Must | `spec_first = "full"` and a chat-intent prompt of 4+ words | Then `spec_first_exempt` is true for every triage source, including `Override`. The run is one normal conversation turn: no `spec-1`, no `test-1`, and no `docs/specs/SPEC-*.md` write from this routing. Headless `--agent` uses the existing plain-turn branch. | Existing FR-3507 / FR-4681 exemptions stay. A write prompt such as `implement x` is still not exempt on `Override`. | TC-5111 |
+| FR-5112 | Must | Interactive session, `spec_first` not `off`, and a write request that is not exempt (`implement the login form`, `/direct implement x`) | Then dmuxai asks `이 요청으로 SPEC을 작성하고 기능 구현을 진행할까요?` before starting the judge, planner, or spec-first graph. No `docs/specs/SPEC-*.md` file is created while the answer is pending. No spec/implement/test node starts. | Chat-intent, questions, greetings, `spec_first = "off"`, `--no-spec-first`, and read-only turns do not ask. | TC-5112 |
+| FR-5113 | Must | Pending SPEC confirm | Then a positive reply (`응 만들어줘`, `진행해`, `좋아`, `ㅇㅇ`, `yes`, `y`, `go ahead`, `proceed`) continues the original request through the spec-first workflow. A negative or defer reply (`아니`, `좀만 나중에`, `취소`, `no`, `n`, `cancel`, `later`) clears the pending request, starts no spec-first graph, and writes no `docs/specs/SPEC-*.md`. `그냥 설명만 해줘` runs the original request as a normal conversation turn with no SPEC file. | An unclear reply keeps the pending confirm and asks again. The confirmation reply itself is not treated as a new write request. | TC-5113, TC-5114 |
+| FR-5114 | Must | Headless `dmuxai run` / MCP `run`, or interactive `/spec <prompt>` | Then spec-first auto-execution stays as FR-3505/FR-3506: a write prompt becomes `spec-1 → step-1 → test-1` (or lite) with no confirmation question. `/spec` with an empty rest prints `Usage: /spec <prompt>`. | `/spec` is listed with the other slash commands and has a dashboard parity mapping. Headless never enters pending SPEC confirm. | TC-5115, TC-5116 |
+| UX-5115 | Must | Interactive confirmation question is showing | Then the transcript contains the FR-5112 question. Positive, negative, and explain-only outcomes each leave a short system line (`SPEC 작성을 진행합니다.`, `SPEC 작성을 취소했습니다.`, or `설명만 진행합니다.`). | The original write prompt is not sent to a provider until a positive confirmation. | TC-5112, TC-5113 |
+| NFR-5116 | Must | This change | Then no new MCP tool is added, `.github/workflows/*` is unchanged, and deterministic tests need no live provider. | — | TC-5116 |
+
+## 5. Acceptance scenarios and test design
+
+| Test ID | Requirement IDs | Type | Setup / Given | Action / When | Oracle / Then | Automated location or command |
+| --- | --- | --- | --- | --- | --- | --- |
+| TC-5110 | FR-5110 | unit | Chat and write fixtures | Call `is_chat_intent_prompt` | Positives and negatives in FR-5110 | `src/graph/judge.rs` `tc_5110_chat_intent_prompt` |
+| TC-5111 | FR-5111 | unit (app) | `spec_first = full`, recording app | Submit the dogfooding sentence and other 4+ word chat; also `headless_submit_prompt --agent` | `spec_first_exempt` true; one plain turn or one implement node; no spec/test steps; no SPEC file | `src/app.rs` `tc_5111_casual_chat_does_not_trigger_spec_first` |
+| TC-5112 | FR-5112, UX-5115 | unit (app) | Interactive confirm enabled, temp workspace, `spec_first = full` | Submit `implement the login form` | Confirmation question shown; no graph; no provider write turn; `docs/specs` has no `SPEC-*.md` | `src/app.rs` `tc_5112_interactive_write_asks_before_spec` |
+| TC-5113 | FR-5113, UX-5115 | unit (app) | Pending confirm from TC-5112 | Reply `응 만들어줘` / `진행해` / `yes` | Spec-first graph starts for the original prompt | `src/app.rs` `tc_5113_positive_confirm_starts_spec_first` |
+| TC-5114 | FR-5113 | unit (app) | Pending confirm | Reply `아니`, `좀만 나중에`, `cancel`, then a fresh pending + `그냥 설명만 해줘` | No `SPEC-*.md`; negative replies start no graph; explain-only sends one plain turn of the original prompt | `src/app.rs` `tc_5114_negative_or_explain_skips_spec_file` |
+| TC-5115 | FR-5114 | unit (app) | Interactive confirm enabled | `/spec implement x`; separately `headless_run` + write prompt | No confirmation question; three-step graph (or headless graph) starts | `src/app.rs` `tc_5115_slash_spec_and_headless_skip_confirm` |
+| TC-5116 | FR-5114, NFR-5116 | unit | Slash list and MCP tool list | Read `/spec` registration and MCP names | `/spec` is listed; MCP tool names unchanged | `src/app.rs` `tc_5116_spec_slash_listed_mcp_unchanged` |
+
+Happy path: confirmed write request enters spec-first. Boundary: 4+ word Korean chat; `/spec` with empty rest. Failure: negative/defer writes no SPEC. Isolation: confirmation is per session; a cancelled confirm does not start a graph.
+
+## 6. Data, integration, and safety contracts
+
+| Area | Contract / change | Compatibility and rollback | Evidence |
+| --- | --- | --- | --- |
+| Persistence | No schema change. Pending confirm is in-memory for the live session. | Rollback is revert; leftover `SPEC-*.md` from older builds is untouched. | TC-5112, TC-5114 |
+| Provider protocol | No protocol change. Confirmation happens before any spec-step send. | Headless JSON `graph_id` behavior stays FR-3506. | TC-5115 |
+| Security / permissions | Confirmation does not weaken sandbox or approval policy. | Implement mode unchanged. | TC-5112 |
+| Platform | Linux TUI, `--web` composer, Cursor sidebar composer. | Headless Linux `run` stays auto. | TC-5115 |
+
+## 7. Implementation plan
+
+See `../plans/PLAN-spec-first-confirm.md` and `../tasks/TASKS-spec-first-confirm.md`.
+
+| Order | Change | Files / modules | Requirement IDs | Verification |
+| --- | --- | --- | --- | --- |
+| 1 | Chat-intent detector | `src/graph/judge.rs`, `src/graph/mod.rs` | FR-5110 | TC-5110 |
+| 2 | Exempt chat from spec-first | `src/app.rs` | FR-5111 | TC-5111 |
+| 3 | Interactive confirm, replies, `/spec` | `src/app.rs`, `src/web/parity.rs` | FR-5112..FR-5114, UX-5115 | TC-5112..TC-5116 |
+| 4 | README, CHANGELOG, review | `README.md`, `CHANGELOG.md`, `docs/reviews/REVIEW-spec-first-confirm.md` | FR-5111, FR-5114 | review |
+
+## 8. Review and test exit criteria
+
+- [x] All Must requirements map to passing evidence.
+- [x] The diff has been reviewed against scope and non-goals.
+- [x] Required Rust checks pass: format, targeted tests, and the commands in the task.
+- [x] External-provider smoke tests are marked run, skipped, or blocked with a reason.
+- [x] `../reviews/REVIEW-spec-first-confirm.md` records commands, result, residual risk, and rollback notes.

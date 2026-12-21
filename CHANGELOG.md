@@ -6,7 +6,14 @@ All notable changes to dmuxai are listed here. Versions follow
 
 ## Unreleased
 
+### Added
+
+- `/spec <prompt>` starts an interactive spec-first run without the pre-SPEC confirmation question (issue #511).
+
 ### Fixed
+
+- Spec-first no longer treats casual chat, acknowledgements, and observations such as `좋아 그러면 다른 에이전트가 대화 나눈거를 잘 파악하는구나` as a write run. Interactive TUI, web, and Cursor sidebar sessions ask `이 요청으로 SPEC을 작성하고 기능 구현을 진행할까요?` before writing `docs/specs/SPEC-*.md`; `아니` / `좀만 나중에` / `그냥 설명만 해줘` leave no SPEC file. Headless `dmuxai run` stays automatic (#511).
+
 
 - Cursor extension on Windows decodes `wsl.exe` UTF-16LE stdout/stderr (including Korean locale text) without NUL bytes or mojibake, auto-detects the WSL distro when `dmuxai.wslDistro` is empty, and maps a Windows-drive workspace to `/mnt/<drive>` with a non-blocking performance notice (issue #505).
 - Cursor sidebar **Install dmuxai in WSL** runs the verified download asynchronously so the extension host stays responsive, and the button stays hidden when an explicit `dmuxai.binary` path is missing.
