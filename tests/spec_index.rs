@@ -1307,12 +1307,24 @@ fn tc_4577_waiting_decision_docs() {
         .split("\n## ")
         .next()
         .unwrap();
-    assert!(unreleased.contains("waiting_decision"));
+    // After a release the Unreleased block is empty; accept the shipping
+    // version section the same way tc_4409 does for self-update (FR-4577).
+    let notes = if unreleased.contains("waiting_decision") {
+        unreleased.to_owned()
+    } else {
+        changelog
+            .split("\n## [")
+            .skip(1)
+            .map(|section| format!("## [{section}"))
+            .find(|section| section.contains("waiting_decision"))
+            .expect("CHANGELOG Unreleased or a version section must mention waiting_decision")
+    };
+    assert!(notes.contains("waiting_decision"));
     assert!(
-        unreleased.contains("pending spec review"),
+        notes.contains("pending spec review"),
         "CHANGELOG lacks pending spec review"
     );
-    assert!(!unreleased.contains("?token="));
+    assert!(!notes.contains("?token="));
 }
 
 // TC-4665 / FR-4666: README and docs/API.md list the `/debug` command.
