@@ -10,6 +10,10 @@ All notable changes to dmuxai are listed here. Versions follow
 
 - [docs/CORE.md](docs/CORE.md) classifies shipped and planned behavior (core, built-in dashboard plugin, plugin candidate, planned plugin, on hold, deprecated). README and [docs/API.md](docs/API.md) now describe `--requester` / `--request-note` and how run status `abandoned` appears in `runs`, `runs list`, and `runs show`.
 
+### Fixed
+
+- Plugin trust, install, and untrust refuse with exit 2 inside a dmuxai PTY or when `DMUXAI_RUN_ID` / `DMUXAI_PLUGIN_NAME` is set (#451). `term open --env` cannot clear `DMUXAI_AGENT_PTY`. `plugin doctor` detects a hand-edited `trusted-plugins.json` (sidecar plus in-file digest) and those records are not executed.
+
 ### Added
 
 - Cursor-first editor extension (`editors/vscode`, SPEC-cursor-sidebar-mcp): a sidebar chat that attaches to the live `dmuxai --web` session, plus Cursor MCP registration for the shipped `dmuxai mcp` server. Windows uses WSL. No new MCP tools.

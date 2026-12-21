@@ -1238,7 +1238,7 @@ fn validate_cli_name(name: &str) -> Result<(), PluginError> {
 }
 
 pub fn untrust_plugin(env: &PluginEnv, name: &str) -> Result<(), PluginError> {
-    if let Some(message) = env.agent.block_message() {
+    if let Some(message) = env.agent.blocked_because("plugin untrust") {
         return Err(PluginError::usage(message));
     }
     validate_cli_name(name)?;
