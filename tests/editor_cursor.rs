@@ -36,6 +36,7 @@ fn run_node_case(pattern: &str) {
     run_node_files(
         &[
             "editors/vscode/test/cursor-sidebar.test.js",
+            "editors/vscode/test/image-attachments.test.js",
             "editors/vscode/test/wsl-onboarding.test.js",
         ],
         pattern,
@@ -389,4 +390,40 @@ fn tc_5083_sidebar_markdown_copy_style_csp() {
         "editors/vscode/test/markdown.test.js",
         "tc_5083_sidebar_markdown_copy_style_csp",
     );
+}
+
+// TC-5090 / FR-5090: clipboard image paste shows a removable thumbnail.
+#[test]
+fn tc_5090_clipboard_image_paste_preview_and_remove() {
+    run_node_case("tc_5090_clipboard_image_paste_preview_and_remove");
+}
+
+// TC-5091 / UX-5091: attach button picks local images.
+#[test]
+fn tc_5091_attach_button_picks_local_images() {
+    run_node_case("tc_5091_attach_button_picks_local_images");
+}
+
+// TC-5092 / FR-5092, INT-5093: send text+image and image-only, including WSL paths.
+#[test]
+fn tc_5092_send_text_and_image_including_wsl_path() {
+    run_node_case("tc_5092_send_text_and_image_including_wsl_path");
+}
+
+// TC-5093 / NFR-5094: reject non-image and oversized files.
+#[test]
+fn tc_5093_rejects_non_image_and_oversized_files() {
+    run_node_case("tc_5093_rejects_non_image_and_oversized_files");
+}
+
+// TC-5094 / NFR-5095, BR-5096, NFR-5098: CSP, prune, MCP tools unchanged.
+#[test]
+fn tc_5094_csp_prune_and_mcp_tools_unchanged() {
+    run_node_case("tc_5094_csp_prune_and_mcp_tools_unchanged");
+}
+
+// TC-5095 / INT-5093, BR-5096, NFR-5070: resolved distro, async WSL I/O, prefix prune, UTF-16LE errors.
+#[test]
+fn tc_5095_wsl_attachment_distro_async_cleanup_and_decode() {
+    run_node_case("tc_5095_wsl_attachment_distro_async_cleanup_and_decode");
 }

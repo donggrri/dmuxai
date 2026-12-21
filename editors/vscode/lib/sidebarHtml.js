@@ -7,6 +7,7 @@ function renderSidebarHtml(template, options) {
     scriptUri: options.scriptUri,
     fileLinksUri: options.fileLinksUri || options.scriptUri,
     markdownUri: options.markdownUri || options.scriptUri,
+    composerAttachmentsUri: options.composerAttachmentsUri || options.scriptUri,
   };
   let html = String(template);
   for (const [key, value] of Object.entries(values)) {

@@ -163,7 +163,7 @@ describe('sidebar markdown', () => {
     assert.match(htmlTemplate, /\{\{markdownUri\}\}/);
     assert.match(
       htmlTemplate,
-      /default-src 'none'; style-src \{\{cspSource\}\} 'unsafe-inline'; script-src \{\{cspSource\}\};/
+      /default-src 'none'; img-src blob: data:; style-src \{\{cspSource\}\} 'unsafe-inline'; script-src \{\{cspSource\}\};/
     );
     assert.doesNotMatch(htmlTemplate, /script-src[^"]*unsafe-inline/);
     const renderedHtml = renderSidebarHtml(htmlTemplate, {
@@ -172,6 +172,7 @@ describe('sidebar markdown', () => {
       scriptUri: 'vscode-resource:/media/sidebar.js',
       fileLinksUri: 'vscode-resource:/lib/fileLinks.js',
       markdownUri: 'vscode-resource:/lib/markdown.js',
+      composerAttachmentsUri: 'vscode-resource:/media/composerAttachments.js',
     });
     assert.doesNotMatch(renderedHtml, /\{\{[^}]+\}\}/);
     assert.match(renderedHtml, /src="vscode-resource:\/lib\/markdown.js"/);

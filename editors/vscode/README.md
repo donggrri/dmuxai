@@ -68,6 +68,15 @@ If a runner reports an error such as `Free usage limit reached`, the turn
 fails immediately and the message appears in the transcript and the sidebar
 error banner.
 
+Paste a screenshot into the composer (`Ctrl+V` / `Cmd+V`), use **+** to pick
+local PNG/JPEG/WebP/GIF files, or drop images onto the composer. Each image
+shows a thumbnail with **×** to remove it. Send works with text and images,
+or with images alone. The extension writes validated files under
+`<workspace>/.dmuxai/attachments/` (on Windows, through WSL into the Linux
+workspace) and sends the dashboard attachment names so the agent reads a
+Linux path. Non-images and files over 10 MiB are refused. Attachment files
+older than 24 hours are pruned on connect and send.
+
 **DmuxAI: Register Cursor MCP** writes `.cursor/mcp.json` so Cursor chat can
 call `status`, `run`, `todo_list`, and the other shipped tools. Plan approval
 stays a human click in the sidebar or the web dashboard.
