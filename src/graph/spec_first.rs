@@ -1,4 +1,5 @@
-//! Spec-first plan insertion, gates, and prompts (SPEC-spec-first-workflow FR-3503..FR-3512).
+//! Spec-first plan insertion, gates, and prompts (SPEC-spec-first-workflow FR-3503..FR-3512,
+//! SPEC-test-gate-process-group FR-5040..FR-5044).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io;
@@ -29,6 +30,10 @@ pub const TEST_GATE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 
 const TEST_GATE_TAIL_BYTES: usize = 8 * 1024;
 const TEST_GATE_RAW_CAP_BYTES: usize = TEST_GATE_TAIL_BYTES * 2;
+/// SIGTERM grace before the test-gate process group is SIGKILLed (FR-5040).
+const TEST_GATE_KILL_GRACE: Duration = Duration::from_millis(200);
+/// Upper bound on waiting for stdout/stderr reader threads after the command ends (FR-5042).
+const TEST_GATE_JOIN_BOUND: Duration = Duration::from_secs(1);
 
 /// Recorded test gate outcome (FR-3509/FR-3510).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -942,22 +947,13 @@ fn drain_pipe(mut reader: impl io::Read, tail: Arc<Mutex<RollingTail>>) {
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            // FR-5044: any other read error ends this drain instead of spinning.
             Err(_) => break,
         }
     }
 }
 
-fn finish_output_tail(
-    out_handle: Option<std::thread::JoinHandle<()>>,
-    err_handle: Option<std::thread::JoinHandle<()>>,
-    tail: &Arc<Mutex<RollingTail>>,
-) -> String {
-    if let Some(handle) = out_handle {
-        let _ = handle.join();
-    }
-    if let Some(handle) = err_handle {
-        let _ = handle.join();
-    }
+fn collected_output_tail(tail: &Arc<Mutex<RollingTail>>) -> String {
     let raw = tail
         .lock()
         .map(|guard| guard.to_lossy_string())
@@ -966,25 +962,79 @@ fn finish_output_tail(
     truncate_tail_utf8(&masked, TEST_GATE_TAIL_BYTES).to_owned()
 }
 
+fn join_reader_bounded(handle: std::thread::JoinHandle<()>, deadline: Instant) {
+    while !handle.is_finished() {
+        if Instant::now() >= deadline {
+            // Detach: dropping JoinHandle does not wait for the thread.
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let _ = handle.join();
+}
+
+fn finish_output_tail(
+    out_handle: Option<std::thread::JoinHandle<()>>,
+    err_handle: Option<std::thread::JoinHandle<()>>,
+    tail: &Arc<Mutex<RollingTail>>,
+) -> String {
+    let deadline = deadline_after(Instant::now(), TEST_GATE_JOIN_BOUND);
+    if let Some(handle) = out_handle {
+        join_reader_bounded(handle, deadline);
+    }
+    if let Some(handle) = err_handle {
+        join_reader_bounded(handle, deadline);
+    }
+    collected_output_tail(tail)
+}
+
+fn deadline_after(start: Instant, timeout: Duration) -> Instant {
+    start.checked_add(timeout).unwrap_or_else(|| {
+        start
+            .checked_add(Duration::from_secs(u64::MAX / 4))
+            .unwrap_or(start)
+    })
+}
+
+fn recorded_wait_error_tail(collected: String, err: &io::Error) -> String {
+    if collected.is_empty() {
+        mask_sensitive_tokens(&err.to_string())
+    } else {
+        collected
+    }
+}
+
+#[cfg(unix)]
+fn process_group_alive(pgid: i32) -> bool {
+    pgid > 0 && unsafe { libc::killpg(pgid, 0) == 0 }
+}
+
+#[cfg(unix)]
+fn kill_process_group(pgid: i32) {
+    if pgid <= 0 {
+        return;
+    }
+    // SAFETY: the test command is spawned with process_group(0), so pgid is that group.
+    unsafe {
+        libc::killpg(pgid, libc::SIGTERM);
+    }
+    let grace = deadline_after(Instant::now(), TEST_GATE_KILL_GRACE);
+    while Instant::now() < grace {
+        if !process_group_alive(pgid) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // Always SIGKILL remaining members, even if the leader already exited (FR-5040).
+    unsafe {
+        libc::killpg(pgid, libc::SIGKILL);
+    }
+}
+
 #[cfg(unix)]
 fn kill_child_process_group(child: &mut std::process::Child) {
     let pgid = child.id() as i32;
-    if pgid > 0 {
-        // SAFETY: child spawned with process_group(0).
-        unsafe {
-            libc::killpg(pgid, libc::SIGTERM);
-        }
-        let grace = Instant::now() + Duration::from_millis(200);
-        while Instant::now() < grace {
-            if child.try_wait().ok().flatten().is_some() {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        unsafe {
-            libc::killpg(pgid, libc::SIGKILL);
-        }
-    }
+    kill_process_group(pgid);
     let _ = child.kill();
     let _ = child.wait();
 }
@@ -1033,6 +1083,8 @@ where
             return (gate, Err("test_command failed (exit 127)".to_owned()));
         }
     };
+    #[cfg(unix)]
+    let pgid = child.id() as i32;
 
     let tail_buf = Arc::new(Mutex::new(RollingTail::new(TEST_GATE_RAW_CAP_BYTES)));
     let out_handle = child.stdout.take().map(|out| {
@@ -1044,8 +1096,9 @@ where
         std::thread::spawn(move || drain_pipe(err, buf))
     });
 
-    let deadline = start + timeout;
-    let mut next_heartbeat = (!heartbeat_interval.is_zero()).then(|| start + heartbeat_interval);
+    let deadline = deadline_after(start, timeout);
+    let mut next_heartbeat =
+        (!heartbeat_interval.is_zero()).then(|| deadline_after(start, heartbeat_interval));
     let status = loop {
         match child.try_wait() {
             Ok(Some(s)) => break Some(s),
@@ -1074,7 +1127,7 @@ where
                     && now >= due
                 {
                     on_heartbeat(now.saturating_duration_since(start));
-                    next_heartbeat = Some(now + heartbeat_interval);
+                    next_heartbeat = Some(deadline_after(now, heartbeat_interval));
                 }
                 std::thread::sleep(Duration::from_millis(25));
             }
@@ -1086,13 +1139,13 @@ where
                     let _ = child.kill();
                     let _ = child.wait();
                 }
-                let _ = finish_output_tail(out_handle, err_handle, &tail_buf);
+                let tail = finish_output_tail(out_handle, err_handle, &tail_buf);
                 let gate = TestGate {
                     source: "command".to_owned(),
                     command: cmd.to_owned(),
                     exit: 1,
                     duration_ms: start.elapsed().as_millis() as u64,
-                    output_tail: mask_sensitive_tokens(&e.to_string()),
+                    output_tail: recorded_wait_error_tail(tail, &e),
                 };
                 return (gate, Err("test_command failed (exit 1)".to_owned()));
             }
@@ -1100,6 +1153,9 @@ where
     };
 
     let exit = status.map(|s| s.code().unwrap_or(1)).unwrap_or(124);
+    // Leader is reaped; leftover descendants can still hold the pipes (FR-5041).
+    #[cfg(unix)]
+    kill_process_group(pgid);
     let tail = finish_output_tail(out_handle, err_handle, &tail_buf);
     let gate = TestGate {
         source: "command".to_owned(),
@@ -1640,5 +1696,167 @@ mod tests {
             "expected at least 2 heartbeats, got {beats:?}"
         );
         assert!(beats.windows(2).all(|w| w[1] >= w[0]));
+    }
+
+    #[cfg(unix)]
+    fn unix_pid_alive(pid: i32) -> bool {
+        pid > 0 && Path::new(&format!("/proc/{pid}")).exists()
+    }
+
+    #[cfg(unix)]
+    fn wait_for_pid_file(path: &Path) -> i32 {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if let Ok(raw) = std::fs::read_to_string(path)
+                && let Ok(pid) = raw.trim().parse::<i32>()
+                && pid > 0
+            {
+                return pid;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("descendant pid file {} was not written", path.display());
+    }
+
+    #[cfg(unix)]
+    fn kill_pid_if_alive(pid: i32) {
+        if unix_pid_alive(pid) {
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+            }
+        }
+    }
+
+    // TC-5040 / FR-5040, FR-5042 (#465): timeout must SIGKILL a SIGTERM-ignoring
+    // descendant that still holds the pipes, and return near the timeout.
+    #[cfg(unix)]
+    #[test]
+    fn tc_5040_timeout_kills_sigterm_ignoring_descendant() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_path = dir.path().join("descendant.pid");
+        let cmd = format!(
+            "printf 'TIMEOUT_HOLD\\n'; \
+             (trap '' TERM; echo $$ > '{}'; exec sleep 60) & \
+             wait",
+            pid_path.display()
+        );
+        let started = Instant::now();
+        let (gate, res) = run_test_command(dir.path(), &cmd, Duration::from_secs(1));
+        let elapsed = started.elapsed();
+        let descendant = wait_for_pid_file(&pid_path);
+        let descendant_alive = unix_pid_alive(descendant);
+        kill_pid_if_alive(descendant);
+        assert!(
+            elapsed < Duration::from_secs(4),
+            "timeout path hung or ran too long: {elapsed:?}"
+        );
+        assert_eq!(gate.exit, 124);
+        assert!(
+            res.unwrap_err().contains("timed out"),
+            "expected timeout error"
+        );
+        assert!(gate.output_tail.contains("TIMEOUT_HOLD"));
+        assert!(
+            !descendant_alive,
+            "SIGTERM-ignoring descendant {descendant} survived timeout cleanup"
+        );
+    }
+
+    // TC-5041 / FR-5041, FR-5042 (#465): a normal leader exit must not stall
+    // while a background descendant still holds stdout/stderr.
+    #[cfg(unix)]
+    #[test]
+    fn tc_5041_normal_exit_cleans_pipe_holding_descendant() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_path = dir.path().join("descendant.pid");
+        let cmd = format!(
+            "printf 'EXIT_HOLD\\n'; \
+             (trap '' TERM; echo $$ > '{}'; exec sleep 60) & \
+             i=0; while [ ! -s '{}' ] && [ \"$i\" -lt 50 ]; do \
+               i=$((i + 1)); sleep 0.01; \
+             done; \
+             exit 0",
+            pid_path.display(),
+            pid_path.display()
+        );
+        let started = Instant::now();
+        let (gate, res) = run_test_command(dir.path(), &cmd, Duration::from_secs(5));
+        let elapsed = started.elapsed();
+        let descendant = wait_for_pid_file(&pid_path);
+        let descendant_alive = unix_pid_alive(descendant);
+        kill_pid_if_alive(descendant);
+        assert!(
+            res.is_ok(),
+            "normal-exit command failed: {res:?} tail={}",
+            gate.output_tail
+        );
+        assert_eq!(gate.exit, 0);
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "normal-exit path hung or ran too long: {elapsed:?}"
+        );
+        assert!(gate.output_tail.contains("EXIT_HOLD"));
+        assert!(
+            !descendant_alive,
+            "pipe-holding descendant {descendant} survived normal-exit cleanup"
+        );
+    }
+
+    // TC-5043 / FR-5043 (#465): a wait error keeps any collected output tail.
+    #[test]
+    fn tc_5043_wait_error_keeps_collected_tail() {
+        let err = io::Error::other("wait failed");
+        assert_eq!(
+            recorded_wait_error_tail("kept-tail".to_owned(), &err),
+            "kept-tail"
+        );
+        assert_eq!(recorded_wait_error_tail(String::new(), &err), "wait failed");
+    }
+
+    // TC-5044 / NFR-5040 (#465): a timeout that cannot be added to Instant
+    // must not panic.
+    #[test]
+    fn tc_5044_timeout_deadline_saturates() {
+        let start = Instant::now();
+        let deadline = deadline_after(start, Duration::MAX);
+        assert!(deadline >= start);
+        let ordinary = deadline_after(start, Duration::from_secs(1));
+        assert!(ordinary >= start);
+    }
+
+    // TC-5045 / FR-5044 (#465): drain retries Interrupted and stops on any
+    // other read error instead of spinning.
+    #[test]
+    fn tc_5045_drain_pipe_stops_on_read_error() {
+        struct ScriptedReader {
+            steps: VecDeque<io::Result<Vec<u8>>>,
+        }
+        impl io::Read for ScriptedReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                match self.steps.pop_front() {
+                    Some(Ok(data)) => {
+                        let n = data.len().min(buf.len());
+                        buf[..n].copy_from_slice(&data[..n]);
+                        Ok(n)
+                    }
+                    Some(Err(e)) => Err(e),
+                    None => Ok(0),
+                }
+            }
+        }
+
+        let tail = Arc::new(Mutex::new(RollingTail::new(TEST_GATE_RAW_CAP_BYTES)));
+        let reader = ScriptedReader {
+            steps: VecDeque::from([
+                Err(io::Error::from(io::ErrorKind::Interrupted)),
+                Ok(b"drain-data".to_vec()),
+                Err(io::Error::other("pipe failed")),
+                Ok(b"should-not-be-read".to_vec()),
+            ]),
+        };
+        drain_pipe(reader, Arc::clone(&tail));
+        let collected = tail.lock().unwrap().to_lossy_string();
+        assert!(collected.contains("drain-data"));
+        assert!(!collected.contains("should-not-be-read"));
     }
 }
