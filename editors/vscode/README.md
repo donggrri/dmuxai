@@ -43,7 +43,10 @@ to open the same unified UI in an editor tab; running it again reveals the
 existing panel.
 
 A one-line graph bar appears above the transcript when the active conversation
-has a graph; **상세 ↗** opens the same dashboard. Action errors such as
+has a graph; **상세 ↗** opens the same dashboard. **Dashboard ↗**, **상세 ↗**,
+and **DmuxAI: Open dashboard** rewrite the dashboard URL with the editor
+external-URI mapping before opening the browser, so a Windows Cursor WSL
+remote can reach the loopback dashboard. Action errors such as
 `Edit needs feedback.` stay on the banner across the one-second poll until the
 next action, dismiss, or timeout. Dismissing the banner hides the whole row.
 

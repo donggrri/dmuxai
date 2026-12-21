@@ -20,6 +20,7 @@ const { pickOpenRoot, resolveOpenFile } = require('./lib/fileLinks');
 const { cursorMcpServer, registerCursorMcp } = require('./lib/mcpConfig');
 const { renderSidebarHtml } = require('./lib/sidebarHtml');
 const { createBinaryResolver, resolveBinaryWslAsync, shouldShowWslInstallButton } = require('./lib/binaryInstall');
+const { openDashboardExternal } = require('./lib/openDashboard');
 const {
   decodeWslOutput,
   resolveWslDistro,
@@ -1007,11 +1008,18 @@ function activate(context) {
     vscode.commands.registerCommand('dmuxai.openPanel', () => provider.openPanel()),
     vscode.commands.registerCommand('dmuxai.registerCursorMcp', () => registerMcpForWorkspace(true)),
     vscode.commands.registerCommand('dmuxai.openDashboard', async () => {
-      if (provider.client && provider.client.baseUrl) {
-        await vscode.env.openExternal(vscode.Uri.parse(provider.client.baseUrl));
-        return;
+      try {
+        await openDashboardExternal({
+          url: provider.client && provider.client.baseUrl,
+          parseUri: (value) => vscode.Uri.parse(value),
+          asExternalUri: (uri) => vscode.env.asExternalUri(uri),
+          openExternal: (uri) => vscode.env.openExternal(uri),
+          showError: (message) => vscode.window.showErrorMessage(message),
+        });
+      } catch (error) {
+        const message = error && error.message ? error.message : String(error);
+        vscode.window.showErrorMessage(message);
       }
-      vscode.window.showErrorMessage('No live DmuxAI dashboard is attached.');
     }),
     vscode.commands.registerCommand('dmuxai.openSettings', () => {
       const model = settingsModel(process.platform, config().get('runtime') || 'auto');

@@ -38,6 +38,7 @@ fn run_node_case(pattern: &str) {
             "editors/vscode/test/cursor-sidebar.test.js",
             "editors/vscode/test/image-attachments.test.js",
             "editors/vscode/test/wsl-onboarding.test.js",
+            "editors/vscode/test/open-dashboard.test.js",
         ],
         pattern,
     );
@@ -426,4 +427,28 @@ fn tc_5094_csp_prune_and_mcp_tools_unchanged() {
 #[test]
 fn tc_5095_wsl_attachment_distro_async_cleanup_and_decode() {
     run_node_case("tc_5095_wsl_attachment_distro_async_cleanup_and_decode");
+}
+
+// TC-5100 / UX-5100: dashboard open maps the URI with asExternalUri first.
+#[test]
+fn tc_5100_open_dashboard_uses_as_external_uri() {
+    run_node_case("tc_5100_open_dashboard_uses_as_external_uri");
+}
+
+// TC-5101 / UX-5101: asExternalUri failure falls back or shows a readable error.
+#[test]
+fn tc_5101_open_dashboard_as_external_uri_fallback() {
+    run_node_case("tc_5101_open_dashboard_as_external_uri_fallback");
+}
+
+// TC-5102 / FR-5102: missing dashboard URL does not call asExternalUri.
+#[test]
+fn tc_5102_open_dashboard_requires_attached_url() {
+    run_node_case("tc_5102_open_dashboard_requires_attached_url");
+}
+
+// TC-5103 / UX-5100: Dashboard and graph details still open through the command.
+#[test]
+fn tc_5103_dashboard_open_paths_use_external_uri() {
+    run_node_case("tc_5103_dashboard_open_paths_use_external_uri");
 }
