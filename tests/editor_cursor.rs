@@ -42,6 +42,7 @@ fn run_node_case(pattern: &str) {
             "editors/vscode/test/sidebar-chat-ux.test.js",
             "editors/vscode/test/changed-files.test.js",
             "editors/vscode/test/full-view-stepper.test.js",
+            "editors/vscode/test/runners-panel.test.js",
         ],
         pattern,
     );
@@ -752,6 +753,72 @@ fn tc_5217_wsl_unc_path_resolution() {
 #[test]
 fn tc_5218_written_docs_open_across_wsl_windows_roots() {
     run_node_case("tc_5218_written_docs_open_across_wsl_windows_roots");
+}
+
+// TC-5240 / UX-5240: header Runners button is present.
+#[test]
+fn tc_5240_header_runners_button() {
+    run_node_case("tc_5240_header_runners_button");
+}
+
+// TC-5241 / UX-5241: close button and Esc hide the panel.
+#[test]
+fn tc_5241_close_button_and_escape() {
+    run_node_case("tc_5241_close_button_and_escape");
+}
+
+// TC-5242 / FR-5242: runner status rows render.
+#[test]
+fn tc_5242_status_rows_render() {
+    run_node_case("tc_5242_status_rows_render");
+}
+
+// TC-5243 / FR-5243: refresh uses refresh=1.
+#[test]
+fn tc_5243_refresh_uses_refresh_query() {
+    run_node_case("tc_5243_refresh_uses_refresh_query");
+}
+
+// TC-5244 / FR-5244: toggle success and rollback.
+#[test]
+fn tc_5244_toggle_success_and_rollback() {
+    run_node_case("tc_5244_toggle_success_and_rollback");
+}
+
+// TC-5245 / FR-5245: toggle refreshes agent and model dropdowns.
+#[test]
+fn tc_5245_toggle_refreshes_agent_model_dropdowns() {
+    run_node_case("tc_5245_toggle_refreshes_agent_model_dropdowns");
+}
+
+// TC-5246 / UX-5246: panel layout CSS.
+#[test]
+fn tc_5246_panel_layout_css() {
+    run_node_case("tc_5246_panel_layout_css");
+}
+
+// TC-5247 / INT-5247: host routes runner API.
+#[test]
+fn tc_5247_host_routes_runner_api() {
+    run_node_case("tc_5247_host_routes_runner_api");
+}
+
+// TC-5248 / NFR-5248: XSS-safe DOM rendering.
+#[test]
+fn tc_5248_xss_safe_dom_rendering() {
+    run_node_case("tc_5248_xss_safe_dom_rendering");
+}
+
+// TC-5249 / NFR-5249: omit secrets and paths.
+#[test]
+fn tc_5249_omits_secrets_and_paths() {
+    run_node_case("tc_5249_omits_secrets_and_paths");
+}
+
+// TC-5250 / NFR-5250: MCP and workflows unchanged.
+#[test]
+fn tc_5250_mcp_and_workflows_unchanged() {
+    run_node_case("tc_5250_mcp_and_workflows_unchanged");
 }
 
 // TC-5220 / UX-5220: sidebar header has Chat and Todos tabs.

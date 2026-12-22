@@ -12,6 +12,7 @@ function renderSidebarHtml(template, options) {
     chatScrollUri: options.chatScrollUri || options.scriptUri,
     markdownUri: options.markdownUri || options.scriptUri,
     composerAttachmentsUri: options.composerAttachmentsUri || options.scriptUri,
+    runnersPanelUri: options.runnersPanelUri || options.scriptUri,
     workItemsUri: options.workItemsUri || options.scriptUri,
   };
   let html = String(template);

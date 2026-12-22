@@ -992,6 +992,16 @@ async fn post_runner_enabled(Ws(ws): Ws, ApiJson(body): ApiJson<RunnerEnabledBod
             let settings = crate::settings::DmuxSettings::load(&workspace);
             let _ = crate::custom_agent::install_registry(settings.custom_agents.clone());
             let rows = crate::runner_status::collect_status(&settings, Some(&runner), false).await;
+            if let Some(sender) = ws.services.commands.clone() {
+                let (reply, rx) = oneshot::channel();
+                if sender
+                    .send(crate::web::commands::DashboardCommand::ReloadRunnerSettings { reply })
+                    .await
+                    .is_ok()
+                {
+                    let _ = tokio::time::timeout(Duration::from_secs(5), rx).await;
+                }
+            }
             match rows.into_iter().next() {
                 Some(row) => json_ok(
                     StatusCode::OK,

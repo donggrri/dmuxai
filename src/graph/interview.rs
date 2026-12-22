@@ -1421,7 +1421,13 @@ impl InterviewStore {
             let mut file = opts.open(&tmp)?;
             file.write_all(&bytes)?;
             file.sync_all()?;
-            fs::rename(&tmp, &dest)
+            fs::rename(&tmp, &dest)?;
+            // Observers poll by mtime (NFR-3900). Bump it so a same-tick
+            // rewrite is still visible after rename.
+            if let Ok(file) = fs::OpenOptions::new().write(true).open(&dest) {
+                let _ = file.set_modified(SystemTime::now());
+            }
+            Ok(())
         })();
         if result.is_err() {
             let _ = fs::remove_file(&tmp);

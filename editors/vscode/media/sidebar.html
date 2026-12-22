@@ -37,9 +37,20 @@
             <button type="button" class="view-tab" id="tabTodos" role="tab" aria-selected="false" aria-controls="workPane" tabindex="-1">할일</button>
           </div>
           <button type="button" id="openFullView">↗ 넓게 보기</button>
+          <button type="button" id="openRunners">Runners</button>
           <button type="button" id="openDashboard">Dashboard ↗</button>
         </div>
       </header>
+      <section class="runners-panel" id="runnersPanel" hidden>
+        <div class="runners-panel-head">
+          <h2 class="runners-panel-title">Runners</h2>
+          <button type="button" id="runnersRefresh">다시 확인</button>
+          <button type="button" id="runnersClose" aria-label="Close runners">닫기</button>
+        </div>
+        <div class="runners-loading" id="runnersLoading" hidden></div>
+        <div class="runners-error" id="runnersError" hidden></div>
+        <div class="runners-list" id="runnersList"></div>
+      </section>
       <div class="notice" id="notice" hidden>
         <span id="noticeText"></span>
         <button type="button" id="dismissError" class="notice-dismiss" aria-label="Dismiss error">×</button>
@@ -125,6 +136,7 @@
   <script src="{{chatScrollUri}}"></script>
   <script src="{{markdownUri}}"></script>
   <script src="{{composerAttachmentsUri}}"></script>
+  <script src="{{runnersPanelUri}}"></script>
   <script src="{{workItemsUri}}"></script>
   <script src="{{scriptUri}}"></script>
 </body>

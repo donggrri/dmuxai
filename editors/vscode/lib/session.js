@@ -89,6 +89,18 @@ function createSessionClient(options) {
     state() {
       return request('GET', '/api/state');
     },
+    runnersStatus(refresh) {
+      const query = refresh ? '?refresh=1' : '';
+      return request('GET', '/api/runners/status' + query);
+    },
+    setRunnerEnabled(runner, enabled) {
+      return request(
+        'POST',
+        '/api/runners/enabled',
+        { runner: String(runner || ''), enabled: !!enabled },
+        true
+      );
+    },
     changes() {
       return request('GET', '/api/docs/changes');
     },

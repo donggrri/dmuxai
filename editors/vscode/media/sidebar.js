@@ -59,6 +59,13 @@
     wslDistroSelect: document.getElementById('wslDistroSelect'),
     wslInstallStatus: document.getElementById('wslInstallStatus'),
     installWslBinary: document.getElementById('installWslBinary'),
+    openRunners: document.getElementById('openRunners'),
+    runnersPanel: document.getElementById('runnersPanel'),
+    runnersRefresh: document.getElementById('runnersRefresh'),
+    runnersClose: document.getElementById('runnersClose'),
+    runnersLoading: document.getElementById('runnersLoading'),
+    runnersError: document.getElementById('runnersError'),
+    runnersList: document.getElementById('runnersList'),
     tabChat: document.getElementById('tabChat'),
     tabTodos: document.getElementById('tabTodos'),
     viewTabs: document.getElementById('viewTabs'),
@@ -66,6 +73,16 @@
     workPane: document.getElementById('workPane'),
     graphBar: document.getElementById('graphBar'),
   };
+  const runnersApi = window.DmuxRunnersPanel;
+  const runnersPanel = runnersApi && typeof runnersApi.createRunnersPanel === 'function'
+    ? runnersApi.createRunnersPanel(document, {
+        panel: ui.runnersPanel,
+        loading: ui.runnersLoading,
+        error: ui.runnersError,
+        list: ui.runnersList,
+        refresh: ui.runnersRefresh,
+      })
+    : null;
   const storedState = typeof vscode.getState === 'function' ? (vscode.getState() || {}) : {};
   let workTab = workItemsApi ? workItemsApi.restoreTab(storedState) : 'chat';
   let workFilter = 'all';
@@ -221,6 +238,12 @@
       const option = document.createElement('option');
       option.value = item.id;
       option.textContent = item.label || item.id;
+      if (item.disabled) {
+        option.disabled = true;
+      }
+      if (item.title) {
+        option.title = item.title;
+      }
       select.appendChild(option);
     });
     if (value) {
@@ -802,7 +825,15 @@
     }
     ui.status.textContent = view.status || '';
     ui.currentWorktree.textContent = view.currentWorktree || '';
-    setBanner(view.error);
+    if (view.error) {
+      setBanner(view.error);
+    } else if (view.runnersNotice) {
+      ui.noticeText.textContent = view.runnersNotice;
+      ui.notice.className = 'notice notice-info';
+      setHidden(ui.notice, false);
+    } else {
+      setBanner('');
+    }
     renderWslOnboarding(view);
     const badges = view.badges || {};
     const gateUx = window.DmuxGateUx;
@@ -846,7 +877,12 @@
     }
     const agents = view.agents || [];
     fillSelect(ui.agent, agents.map(function (agent) {
-      return { id: agent.id, label: agent.label || agent.id };
+      return {
+        id: agent.id,
+        label: agent.label || agent.id,
+        disabled: agent.allowed === false,
+        title: agent.allowed === false ? '비활성 러너' : '',
+      };
     }), view.selectedAgent);
     const selected = agents.find(function (agent) { return agent.id === view.selectedAgent; }) || agents[0];
     const models = (selected && selected.models) || [];
@@ -885,6 +921,10 @@
     applyRail();
   });
   window.addEventListener('keydown', function (event) {
+    if (runnersPanel && runnersPanel.handleKey(event)) {
+      post({ type: 'runnersClose' });
+      return;
+    }
     if (event.key === 'Escape' && isNarrow() && railOpen) {
       railOpen = false;
       applyRail();
@@ -1129,6 +1169,37 @@
   document.getElementById('graphDetails').addEventListener('click', function () {
     post({ type: 'openDashboard' });
   });
+  if (ui.openRunners) {
+    ui.openRunners.addEventListener('click', function () {
+      if (runnersPanel) {
+        runnersPanel.open();
+      }
+      post({ type: 'runnersOpen' });
+    });
+  }
+  if (ui.runnersClose) {
+    ui.runnersClose.addEventListener('click', function () {
+      if (runnersPanel) {
+        runnersPanel.close();
+      }
+      post({ type: 'runnersClose' });
+    });
+  }
+  if (ui.runnersRefresh) {
+    ui.runnersRefresh.addEventListener('click', function () {
+      post({ type: 'runnersRefresh' });
+    });
+  }
+  if (runnersPanel) {
+    runnersPanel.setHandlers({
+      onToggle: function (runner, enabled) {
+        post({ type: 'runnersSetEnabled', runner: runner, enabled: enabled });
+      },
+      onClose: function () {
+        post({ type: 'runnersClose' });
+      },
+    });
+  }
   document.getElementById('dismissError').addEventListener('click', function () {
     setBanner('');
     post({ type: 'dismissError' });
@@ -1168,6 +1239,15 @@
     }
     if (message.type === 'composerError') {
       setBanner(message.text || '');
+    }
+    if (message.type === 'runners' && runnersPanel) {
+      const panel = message.panel || {};
+      if (panel.open) {
+        runnersPanel.open();
+      } else {
+        runnersPanel.close();
+      }
+      runnersPanel.render(panel);
     }
     if (message.type === 'selectWorkTab') {
       selectWorkTab(message.tab, false);
