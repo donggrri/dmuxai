@@ -151,6 +151,62 @@ function messageStepId(message) {
   return String(message.step_id || message.stepId || message.node_id || message.nodeId || '');
 }
 
+const GRAPH_NODE_MARKER = /^Graph node (\S+) via /;
+
+function parseGraphNodeMarker(content) {
+  const match = String(content || '').match(GRAPH_NODE_MARKER);
+  return match ? match[1] : '';
+}
+
+function isProgressSummary(message) {
+  const content = String((message && message.content) || '');
+  if (parseGraphNodeMarker(content)) {
+    return true;
+  }
+  if (content === 'Graph run completed.') {
+    return true;
+  }
+  if (content.indexOf('Graph failed:') === 0) {
+    return true;
+  }
+  if (content.indexOf('Graph run cancelled') === 0 || content.indexOf('Graph cancelled') === 0) {
+    return true;
+  }
+  return false;
+}
+
+// FR-5204: untagged rows after `Graph node <id> via ...` belong to that node
+// until the next marker or a completion summary. Explicit node_id wins.
+function inferredNodeIds(snapshot) {
+  const transcript = transcriptOf(snapshot);
+  const inferred = [];
+  let current = '';
+  transcript.forEach(function (message) {
+    const explicit = messageStepId(message);
+    if (explicit) {
+      inferred.push(explicit);
+      return;
+    }
+    const marker = parseGraphNodeMarker(message && message.content);
+    if (marker) {
+      inferred.push('');
+      current = marker;
+      return;
+    }
+    if (isProgressSummary(message)) {
+      inferred.push('');
+      current = '';
+      return;
+    }
+    inferred.push(current);
+  });
+  return inferred;
+}
+
+function resolvedStepId(message, inferredId) {
+  return messageStepId(message) || inferredId || '';
+}
+
 function transcriptOf(snapshot) {
   const session = snapshot && snapshot.session;
   return (session && session.transcript) || [];
@@ -189,8 +245,11 @@ function executionNoise(snapshot) {
   return { jobs: jobs, logs: logs, ids: ids };
 }
 
-function isExecutionNoise(message, noise) {
-  const step = messageStepId(message);
+function isExecutionNoise(message, noise, inferredId) {
+  if (isProgressSummary(message)) {
+    return false;
+  }
+  const step = resolvedStepId(message, inferredId);
   if (step && noise.ids[step]) {
     return true;
   }
@@ -204,13 +263,17 @@ function isExecutionNoise(message, noise) {
   if (message && (message.role === 'user' || message.role === 'system') && noise.jobs[content]) {
     return true;
   }
+  if (message && message.role === 'user' && content.indexOf('DMUXAI_REPLAN') !== -1) {
+    return true;
+  }
   return false;
 }
 
 function mainMessages(snapshot) {
   const noise = executionNoise(snapshot);
-  return transcriptOf(snapshot).filter(function (message) {
-    return !isExecutionNoise(message, noise);
+  const inferred = inferredNodeIds(snapshot);
+  return transcriptOf(snapshot).filter(function (message, index) {
+    return !isExecutionNoise(message, noise, inferred[index]);
   }).map(function (message) {
     return presentMessage(message);
   });
@@ -252,10 +315,14 @@ function stepMessages(snapshot, node) {
     seen[message.content] = true;
   });
   const runner = agentLabel(node.runner);
-  transcriptOf(snapshot).forEach(function (message) {
-    const tagged = messageStepId(message) === String(node.id);
-    const live = running && message && message.streaming && agentLabel(message.agent) === runner && !messageStepId(message);
+  const inferred = inferredNodeIds(snapshot);
+  transcriptOf(snapshot).forEach(function (message, index) {
+    const tagged = resolvedStepId(message, inferred[index]) === String(node.id);
+    const live = running && message && message.streaming && agentLabel(message.agent) === runner && !resolvedStepId(message, inferred[index]);
     if (!tagged && !live) {
+      return;
+    }
+    if (isProgressSummary(message) && messageStepId(message) !== String(node.id) && inferred[index] !== String(node.id)) {
       return;
     }
     const content = String((message && message.content) || '');

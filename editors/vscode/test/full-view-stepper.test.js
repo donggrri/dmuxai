@@ -368,4 +368,162 @@ describe('cursor full view, phase stepper, and conversation tree', () => {
     assert.equal(reconciled.stepId, '');
     assert.equal(conversationTree(moved, reconciled).hasSubtasks, false);
   });
+
+  function taggedGraphSnapshot(overrides) {
+    const extra = overrides || {};
+    const snapshot = graphSnapshot({
+      log: extra.log || [],
+      transcript: extra.transcript,
+    });
+    snapshot.graph.nodes.push({
+      id: 'step-2',
+      role: 'implement',
+      status: extra.step2Status || 'pending',
+      runner: 'agy',
+      job: 'Implement the second slice',
+      detail: { log_tail: extra.step2Log || [], changed_files: [] },
+    });
+    return snapshot;
+  }
+
+  it('tc_5202_step_view_shows_live_tool_and_agent_output', () => {
+    // TC-5202 / UX-5202
+    const first = taggedGraphSnapshot({
+      transcript: [
+        { id: 'm1', role: 'user', content: 'Add a full view panel' },
+        { id: 'm2', role: 'system', content: 'Graph node step-1 via opencode model default', node_id: 'step-1' },
+        { id: 'm3', role: 'user', content: 'DMUXAI_REPLAN implement the panel internals', node_id: 'step-1' },
+        { id: 'm4', role: 'activity', content: '▸ read_file editors/vscode/lib/conversationTree.js', node_id: 'step-1' },
+        { id: 'm5', role: 'agent', agent: 'opencode', content: 'Reading the tree helper', node_id: 'step-1', streaming: true },
+      ],
+    });
+    const step = scopedChat(first, { stepId: 'step-1' });
+    assert.equal(step.scope, 'step-1');
+    assert.equal(step.messages.some((message) => message.content.indexOf('read_file') !== -1), true);
+    assert.equal(step.messages.some((message) => message.content === 'Reading the tree helper'), true);
+    assert.equal(step.messages.some((message) => message.content.indexOf('DMUXAI_REPLAN') !== -1), true);
+    assert.equal(step.streaming, true);
+
+    const second = taggedGraphSnapshot({
+      transcript: first.session.transcript.concat([
+        { id: 'm6', role: 'activity', content: '▸ run rg scopedChat', node_id: 'step-1' },
+        { id: 'm7', role: 'agent', agent: 'opencode', content: 'Finished the tree helper', node_id: 'step-1' },
+      ]),
+    });
+    const live = scopedChat(second, { stepId: 'step-1' });
+    assert.equal(live.messages.some((message) => message.content.indexOf('run rg') !== -1), true);
+    assert.equal(live.messages.some((message) => message.content === 'Finished the tree helper'), true);
+    assert.equal(live.messages.some((message) => message.content === 'SPEC confirmed'), false);
+  });
+
+  it('tc_5203_main_chat_hides_step_execution_noise', () => {
+    // TC-5203 / UX-5203
+    const snapshot = taggedGraphSnapshot({
+      transcript: [
+        { id: 'm1', role: 'user', content: 'Add a full view panel' },
+        { id: 'm2', role: 'agent', agent: 'cursor-agent', content: 'SPEC confirmed' },
+        { id: 'm3', role: 'system', content: 'Graph node spec-1 via cursor-agent model default', node_id: 'spec-1' },
+        { id: 'm4', role: 'agent', agent: 'cursor-agent', content: 'Wrote the SPEC', node_id: 'spec-1' },
+        { id: 'm5', role: 'system', content: 'Graph node step-1 via opencode model default', node_id: 'step-1' },
+        { id: 'm6', role: 'user', content: 'DMUXAI_REPLAN implement the panel internals', node_id: 'step-1' },
+        { id: 'm7', role: 'activity', content: '▸ read_file editors/vscode/lib/conversationTree.js', node_id: 'step-1' },
+        { id: 'm8', role: 'activity', content: '▸ run rg scopedChat', node_id: 'step-1' },
+        { id: 'm9', role: 'agent', agent: 'opencode', content: 'Reading the tree helper', node_id: 'step-1' },
+        { id: 'm10', role: 'system', content: 'Graph run completed.' },
+      ],
+    });
+    const main = scopedChat(snapshot, { stepId: '' });
+    const contents = main.messages.map((message) => message.content);
+    assert.deepEqual(contents, [
+      'Add a full view panel',
+      'SPEC confirmed',
+      'Graph node spec-1 via cursor-agent model default',
+      'Wrote the SPEC',
+      'Graph node step-1 via opencode model default',
+      'Graph run completed.',
+    ]);
+    assert.equal(contents.some((content) => content.indexOf('DMUXAI_REPLAN') !== -1), false);
+    assert.equal(contents.some((content) => content.indexOf('read_file') !== -1), false);
+    assert.equal(contents.some((content) => content.indexOf('run rg') !== -1), false);
+  });
+
+  it('tc_5204_legacy_graph_node_marker_fallback', () => {
+    // TC-5204 / FR-5204
+    const snapshot = taggedGraphSnapshot({
+      transcript: [
+        { id: 'm1', role: 'user', content: 'Add a full view panel' },
+        { id: 'm2', role: 'system', content: 'Graph node spec-1 via cursor-agent model default' },
+        { id: 'm3', role: 'agent', agent: 'cursor-agent', content: 'Wrote the SPEC' },
+        { id: 'm4', role: 'system', content: 'Graph node step-1 via opencode model default' },
+        { id: 'm5', role: 'user', content: 'DMUXAI_REPLAN implement the panel internals' },
+        { id: 'm6', role: 'system', content: '▸ read_file editors/vscode/lib/conversationTree.js' },
+        { id: 'm7', role: 'agent', agent: 'opencode', content: 'Reading the tree helper' },
+        { id: 'm8', role: 'system', content: 'Graph run completed.' },
+      ],
+    });
+    const main = scopedChat(snapshot, {});
+    const mainContents = main.messages.map((message) => message.content);
+    assert.equal(mainContents.indexOf('Add a full view panel') !== -1, true);
+    assert.equal(mainContents.indexOf('Wrote the SPEC') !== -1, true);
+    assert.equal(mainContents.indexOf('Graph node step-1 via opencode model default') !== -1, true);
+    assert.equal(mainContents.indexOf('Graph run completed.') !== -1, true);
+    assert.equal(mainContents.indexOf('Reading the tree helper'), -1);
+    assert.equal(mainContents.some((content) => content.indexOf('read_file') !== -1), false);
+
+    const step = scopedChat(snapshot, { stepId: 'step-1' });
+    assert.equal(step.messages.some((message) => message.content.indexOf('read_file') !== -1), true);
+    assert.equal(step.messages.some((message) => message.content === 'Reading the tree helper'), true);
+    assert.equal(step.messages.some((message) => message.content === 'Wrote the SPEC'), false);
+  });
+
+  it('tc_5205_step_switching_and_main_restore', () => {
+    // TC-5205 / UX-5205
+    const snapshot = taggedGraphSnapshot({
+      step2Status: 'running',
+      transcript: [
+        { id: 'm1', role: 'user', content: 'Add a full view panel' },
+        { id: 'm2', role: 'agent', agent: 'opencode', content: 'step-1 output', node_id: 'step-1' },
+        { id: 'm3', role: 'activity', content: '▸ read_file step-1.js', node_id: 'step-1' },
+        { id: 'm4', role: 'agent', agent: 'agy', content: 'step-2 output', node_id: 'step-2' },
+        { id: 'm5', role: 'activity', content: '▸ run cargo test', node_id: 'test-1' },
+        { id: 'm6', role: 'agent', agent: 'agy', content: 'test-1 output', node_id: 'test-1' },
+      ],
+    });
+    const step1 = scopedChat(snapshot, { stepId: 'step-1' });
+    assert.equal(step1.messages.some((message) => message.content === 'step-1 output'), true);
+    assert.equal(step1.messages.some((message) => message.content === 'step-2 output'), false);
+    assert.equal(step1.messages.some((message) => message.content === 'test-1 output'), false);
+
+    const step2 = scopedChat(snapshot, { stepId: 'step-2' });
+    assert.equal(step2.scope, 'step-2');
+    assert.equal(step2.messages.some((message) => message.content === 'step-2 output'), true);
+    assert.equal(step2.messages.some((message) => message.content === 'step-1 output'), false);
+
+    const testStep = scopedChat(snapshot, { stepId: 'test-1' });
+    assert.equal(testStep.messages.some((message) => message.content === 'test-1 output'), true);
+    assert.equal(testStep.messages.some((message) => message.content.indexOf('cargo test') !== -1), true);
+    assert.equal(testStep.messages.some((message) => message.content === 'step-1 output'), false);
+
+    const main = scopedChat(snapshot, { stepId: '' });
+    assert.equal(main.scope, 'main');
+    assert.deepEqual(main.messages.map((message) => message.content), ['Add a full view panel']);
+
+    const missing = scopedChat(snapshot, { stepId: 'missing-step' });
+    assert.equal(missing.scope, 'main');
+    assert.deepEqual(missing.messages.map((message) => message.content), ['Add a full view panel']);
+  });
+
+  it('tc_5206_no_innerhtml_or_new_mcp_tool', () => {
+    // TC-5206 / NFR-5206
+    ['phaseStepper.js', 'conversationTree.js', 'fullViewPanel.js'].forEach((name) => {
+      const source = fs.readFileSync(path.join(root, 'lib', name), 'utf8');
+      assert.equal(source.includes('innerHTML'), false);
+      assert.doesNotMatch(source, /\/home\/|\/Users\//);
+    });
+    const mcp = fs.readFileSync(path.join(repo, 'src', 'mcp_server.rs'), 'utf8');
+    assert.match(mcp, /"name": "todo_add"/);
+    assert.doesNotMatch(mcp, /node_id_transcript|route_step_logs/);
+    const workflows = fs.readdirSync(path.join(repo, '.github', 'workflows'));
+    assert.ok(workflows.length > 0);
+  });
 });

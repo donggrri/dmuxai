@@ -276,6 +276,9 @@ pub struct SessionMessage {
     /// A follow-up waiting for the active run to end (not in agent context).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub queued: bool,
+    /// Graph node that produced this row (FR-5200). Omitted for main-conversation messages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -2113,6 +2116,60 @@ mod tests {
         assert_eq!(json, "\"app\"");
         let round: SnapshotSource = serde_json::from_str(&json).unwrap();
         assert_eq!(round, SnapshotSource::App);
+    }
+
+    fn tagged_message(id: &str, node_id: Option<&str>, content: &str) -> SessionMessage {
+        SessionMessage {
+            id: id.to_owned(),
+            role: "agent".to_owned(),
+            agent: Some("cursor-agent".to_owned()),
+            content: content.to_owned(),
+            streaming: false,
+            node_id: node_id.map(str::to_owned),
+            ..SessionMessage::default()
+        }
+    }
+
+    // TC-5207 / INT-5207, FR-5200: tagged rows serialize node_id; untagged rows omit it.
+    #[test]
+    fn tc_5207_session_message_node_id_json() {
+        let tagged = tagged_message("conv:1", Some("step-1"), "editing sidebar");
+        let json = serde_json::to_string(&tagged).unwrap();
+        assert!(json.contains("\"node_id\":\"step-1\""), "{json}");
+        let round: SessionMessage = serde_json::from_str(&json).unwrap();
+        assert_eq!(round.node_id.as_deref(), Some("step-1"));
+
+        let untagged = tagged_message("conv:0", None, "hello");
+        let plain = serde_json::to_string(&untagged).unwrap();
+        assert!(!plain.contains("node_id"), "{plain}");
+
+        let legacy =
+            r#"{"id":"conv:0","role":"user","agent":null,"content":"hello","streaming":false}"#;
+        let parsed: SessionMessage = serde_json::from_str(legacy).unwrap();
+        assert_eq!(parsed.node_id, None);
+        assert_eq!(parsed.content, "hello");
+    }
+
+    // TC-5201 / FR-5201: parallel node tags survive transcript capping.
+    #[test]
+    fn tc_5201_parallel_node_ids_survive_transcript_cap() {
+        let messages = vec![
+            tagged_message("conv:1", Some("step-1"), "step-1 tool"),
+            tagged_message("conv:2", Some("step-2"), "step-2 tool"),
+            tagged_message("conv:3", Some("step-1"), "step-1 done"),
+            tagged_message("conv:4", Some("step-2"), "step-2 done"),
+        ];
+        let (kept, omitted) = cap_session_transcript(messages);
+        assert_eq!(omitted, 0);
+        assert_eq!(
+            kept.iter()
+                .map(|message| message.node_id.clone().unwrap())
+                .collect::<Vec<_>>(),
+            vec!["step-1", "step-2", "step-1", "step-2"]
+        );
+        let json = serde_json::to_string(&kept).unwrap();
+        assert!(json.contains("\"node_id\":\"step-1\""), "{json}");
+        assert!(json.contains("\"node_id\":\"step-2\""), "{json}");
     }
 
     // TC-3212 / FR-3207

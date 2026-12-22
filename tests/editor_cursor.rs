@@ -590,3 +590,33 @@ fn tc_5155_changed_files_slot_and_safe_dom() {
 fn tc_5156_phase_click_selects_step_and_isolates_conversations() {
     run_node_case("tc_5156_phase_click_selects_step_and_isolates_conversations");
 }
+
+// TC-5202 / UX-5202: a selected step shows live tool logs and agent output.
+#[test]
+fn tc_5202_step_view_shows_live_tool_and_agent_output() {
+    run_node_case("tc_5202_step_view_shows_live_tool_and_agent_output");
+}
+
+// TC-5203 / UX-5203: main chat hides step internals and keeps progress summaries.
+#[test]
+fn tc_5203_main_chat_hides_step_execution_noise() {
+    run_node_case("tc_5203_main_chat_hides_step_execution_noise");
+}
+
+// TC-5204 / FR-5204: untagged transcripts group by Graph node markers.
+#[test]
+fn tc_5204_legacy_graph_node_marker_fallback() {
+    run_node_case("tc_5204_legacy_graph_node_marker_fallback");
+}
+
+// TC-5205 / UX-5205: step switching and main restore stay isolated.
+#[test]
+fn tc_5205_step_switching_and_main_restore() {
+    run_node_case("tc_5205_step_switching_and_main_restore");
+}
+
+// TC-5206 / NFR-5206: no innerHTML and no new MCP tool.
+#[test]
+fn tc_5206_no_innerhtml_or_new_mcp_tool() {
+    run_node_case("tc_5206_no_innerhtml_or_new_mcp_tool");
+}

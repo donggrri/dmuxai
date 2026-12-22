@@ -522,6 +522,11 @@ distro. A Windows-drive folder such as `C:\Users\me\proj` is mapped to
 `/mnt/c/Users/me/proj`; the native WSL filesystem is still faster. Native
 Windows is unsupported.
 
+During a graph run, the conversation tree lists executable steps such as
+`step-1 구현`. Selecting a step shows that node's live tool logs and agent
+output. The main conversation keeps the user request, interview/SPEC/plan
+text, and short step start/completion lines.
+
 ## Attach any agent CLI
 
 Built-in runners are Cursor (id `cursor-agent`; legacy `cursor` is still accepted on input), AGY and Codex. **Any other headless
