@@ -866,6 +866,7 @@ class ChatViewProvider {
           'confirm',
           revision ? { revision: revision } : {}
         );
+        this.post({ type: 'clearInput' });
       } else if (message.type === 'interviewCancel') {
         await this.refreshGates();
         if (!this.interview || !this.interview.interview_id) {

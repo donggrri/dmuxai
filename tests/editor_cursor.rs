@@ -471,6 +471,91 @@ fn tc_5147_answers_send_clears_confirm_revision() {
     );
 }
 
+// TC-5180 / UX-5180: sidebar HTML has a single `#input` textarea.
+#[test]
+fn tc_5180_single_composer_textarea() {
+    run_node_file_case(
+        "editors/vscode/test/gate-ux.test.js",
+        "tc_5180_single_composer_textarea",
+    );
+}
+
+// TC-5181 / UX-5181: `#input` placeholder follows the active gate.
+#[test]
+fn tc_5181_gate_composer_placeholder() {
+    run_node_file_case(
+        "editors/vscode/test/gate-ux.test.js",
+        "tc_5181_gate_composer_placeholder",
+    );
+}
+
+// TC-5182 / UX-5182: Send routes `#input` to the active gate.
+#[test]
+fn tc_5182_input_routes_to_active_gate() {
+    run_node_file_case(
+        "editors/vscode/test/gate-ux.test.js",
+        "tc_5182_input_routes_to_active_gate",
+    );
+}
+
+// TC-5183 / UX-5183: compact yes/Confirm/Approve/Cancel actions.
+#[test]
+fn tc_5183_compact_gate_actions() {
+    run_node_file_case(
+        "editors/vscode/test/gate-ux.test.js",
+        "tc_5183_compact_gate_actions",
+    );
+}
+
+// TC-5184 / UX-5184: clear `#input` on send and answers-to-confirm.
+#[test]
+fn tc_5184_clear_input_on_send_and_phase() {
+    run_node_file_case(
+        "editors/vscode/test/gate-ux.test.js",
+        "tc_5184_clear_input_on_send_and_phase",
+    );
+}
+
+// TC-5185 / UX-5185: answers card does not repeat Q1/Q2.
+#[test]
+fn tc_5185_answers_card_omits_question_body() {
+    run_node_file_case(
+        "editors/vscode/test/gate-ux.test.js",
+        "tc_5185_answers_card_omits_question_body",
+    );
+}
+
+// TC-5188 / NFR-5188: gate composer rendering avoids innerHTML.
+#[test]
+fn tc_5188_gate_composer_avoids_innerhtml() {
+    run_node_file_case(
+        "editors/vscode/test/gate-ux.test.js",
+        "tc_5188_gate_composer_avoids_innerhtml",
+    );
+}
+
+// TC-5189 / BR-5189: interview answer payloads stay on the existing endpoint.
+#[test]
+fn tc_5189_existing_gate_endpoints_unchanged() {
+    run_node_case("tc_5029_sidebar_interview_gate");
+}
+
+#[test]
+fn tc_5191_clear_input_after_gate_send() {
+    run_node_file_case(
+        "editors/vscode/test/gate-ux.test.js",
+        "tc_5191_clear_input_after_gate_send",
+    );
+}
+
+#[test]
+fn tc_5192_full_view_uses_shared_composer() {
+    run_node_file_case(
+        "editors/vscode/test/gate-ux.test.js",
+        "tc_5192_full_view_uses_shared_composer",
+    );
+}
+
 // TC-5110 / UX-5110: user, agent, and system rows have distinct markup.
 #[test]
 fn tc_5110_sidebar_message_role_styling() {
