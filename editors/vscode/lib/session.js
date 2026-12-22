@@ -230,6 +230,37 @@ function createSessionClient(options) {
       }
       return request('POST', '/api/command', body);
     },
+    listTodos() {
+      return request('GET', '/api/todos');
+    },
+    listBoard(workspace) {
+      const query = workspace ? '?workspace=' + encodeURIComponent(workspace) : '';
+      return request('GET', '/api/board' + query);
+    },
+    listBoardPending(workspace) {
+      const query = workspace ? '?workspace=' + encodeURIComponent(workspace) : '';
+      return request('GET', '/api/board/pending' + query);
+    },
+    boardSession(id) {
+      if (!id) {
+        return Promise.reject(new Error('Board item id is missing.'));
+      }
+      return request('GET', '/api/board/' + encodeURIComponent(id) + '/session');
+    },
+    runTodo(id, body) {
+      if (!id) {
+        return Promise.reject(new Error('To-do id is missing.'));
+      }
+      const payload = body && typeof body === 'object' ? body : { mode: 'graph' };
+      return request('POST', '/api/todos/' + encodeURIComponent(id) + '/run', payload, true);
+    },
+    runBoard(id, body) {
+      if (!id) {
+        return Promise.reject(new Error('Board item id is missing.'));
+      }
+      const payload = body && typeof body === 'object' ? body : {};
+      return request('POST', '/api/board/' + encodeURIComponent(id) + '/run', payload, true);
+    },
   };
 }
 

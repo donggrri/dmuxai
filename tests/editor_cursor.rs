@@ -820,3 +820,183 @@ fn tc_5249_omits_secrets_and_paths() {
 fn tc_5250_mcp_and_workflows_unchanged() {
     run_node_case("tc_5250_mcp_and_workflows_unchanged");
 }
+
+// TC-5220 / UX-5220: sidebar header has Chat and Todos tabs.
+#[test]
+fn tc_5220_header_tabs() {
+    run_node_file_case(
+        "editors/vscode/test/todos-board.test.js",
+        "tc_5220_header_tabs",
+    );
+}
+
+// TC-5221 / UX-5221: tab keyboard movement and webview-state restore.
+#[test]
+fn tc_5221_tab_keyboard_and_persist() {
+    run_node_file_case(
+        "editors/vscode/test/todos-board.test.js",
+        "tc_5221_tab_keyboard_and_persist",
+    );
+}
+
+// TC-5222 / FR-5222: switching tabs keeps the chat draft.
+#[test]
+fn tc_5222_tab_switch_keeps_draft() {
+    run_node_file_case(
+        "editors/vscode/test/todos-board.test.js",
+        "tc_5222_tab_switch_keeps_draft",
+    );
+}
+
+// TC-5223 / FR-5223: Todos and Board items are listed.
+#[test]
+fn tc_5223_lists_todos_and_board() {
+    run_node_file_case(
+        "editors/vscode/test/todos-board.test.js",
+        "tc_5223_lists_todos_and_board",
+    );
+}
+
+// TC-5224 / UX-5224: rows show title, status, and source.
+#[test]
+fn tc_5224_row_title_status_source() {
+    run_node_file_case(
+        "editors/vscode/test/todos-board.test.js",
+        "tc_5224_row_title_status_source",
+    );
+}
+
+// TC-5225 / FR-5225: status filters match the specified mapping.
+#[test]
+fn tc_5225_status_filters() {
+    run_node_file_case(
+        "editors/vscode/test/todos-board.test.js",
+        "tc_5225_status_filters",
+    );
+}
+
+// TC-5226 / UX-5226: clicking a row expands detail.
+#[test]
+fn tc_5226_click_expands_detail() {
+    run_node_file_case(
+        "editors/vscode/test/todos-board.test.js",
+        "tc_5226_click_expands_detail",
+    );
+}
+
+// TC-5227 / FR-5227: Todo and Board run posts use human headers.
+#[test]
+fn tc_5227_run_todo_and_board() {
+    run_node_file_case(
+        "editors/vscode/test/todos-board.test.js",
+        "tc_5227_run_todo_and_board",
+    );
+}
+
+// TC-5228 / UX-5228: a successful run returns to the Chat tab.
+#[test]
+fn tc_5228_run_returns_to_chat() {
+    run_node_file_case(
+        "editors/vscode/test/todos-board.test.js",
+        "tc_5228_run_returns_to_chat",
+    );
+}
+
+// TC-5229 / FR-5229: notice errors drop tokens and URLs.
+#[test]
+fn tc_5229_sanitized_notice_errors() {
+    run_node_file_case(
+        "editors/vscode/test/todos-board.test.js",
+        "tc_5229_sanitized_notice_errors",
+    );
+}
+
+// TC-5230 / FR-5230: work items refresh while the Todos tab is visible.
+#[test]
+fn tc_5230_refresh_while_todos_visible() {
+    run_node_file_case(
+        "editors/vscode/test/todos-board.test.js",
+        "tc_5230_refresh_while_todos_visible",
+    );
+}
+
+// TC-5231 / UX-5231: narrow and wide work-item layouts.
+#[test]
+fn tc_5231_responsive_work_layout() {
+    run_node_file_case(
+        "editors/vscode/test/todos-board.test.js",
+        "tc_5231_responsive_work_layout",
+    );
+}
+
+// TC-5232 / INT-5232: the webview never calls dashboard APIs directly.
+#[test]
+fn tc_5232_host_only_api_and_human_headers() {
+    run_node_file_case(
+        "editors/vscode/test/todos-board.test.js",
+        "tc_5232_host_only_api_and_human_headers",
+    );
+}
+
+// TC-5233 / NFR-5233: HTML in titles renders as plain text.
+#[test]
+fn tc_5233_plain_text_titles() {
+    run_node_file_case(
+        "editors/vscode/test/todos-board.test.js",
+        "tc_5233_plain_text_titles",
+    );
+}
+
+// TC-5234 / NFR-5234: view payloads do not include dashboard secrets.
+#[test]
+fn tc_5234_no_secrets_in_ui_payload() {
+    run_node_file_case(
+        "editors/vscode/test/todos-board.test.js",
+        "tc_5234_no_secrets_in_ui_payload",
+    );
+}
+
+// TC-5235 / NFR-5235: MCP tools and workflows stay unchanged.
+#[test]
+fn tc_5235_mcp_and_workflows_unchanged() {
+    run_node_file_case(
+        "editors/vscode/test/todos-board.test.js",
+        "tc_5235_mcp_and_workflows_unchanged",
+    );
+}
+
+// TC-5236 / BR-5236: pending Board items merge without duplicate ids.
+#[test]
+fn tc_5236_pending_merge_dedupes() {
+    run_node_file_case(
+        "editors/vscode/test/todos-board.test.js",
+        "tc_5236_pending_merge_dedupes",
+    );
+}
+
+// TC-5237 / FR-5237: opening a Board session follows the worktree rail.
+#[test]
+fn tc_5237_board_session_opens_rail() {
+    run_node_file_case(
+        "editors/vscode/test/todos-board.test.js",
+        "tc_5237_board_session_opens_rail",
+    );
+}
+
+// TC-5238 / UX-5238: empty lists and empty filters keep the chips visible.
+#[test]
+fn tc_5238_empty_list_and_filter() {
+    run_node_file_case(
+        "editors/vscode/test/todos-board.test.js",
+        "tc_5238_empty_list_and_filter",
+    );
+}
+
+// TC-5239 / NFR-5239: deterministic Node coverage for this feature.
+#[test]
+fn tc_5239_deterministic_node_coverage() {
+    run_node_file_case(
+        "editors/vscode/test/todos-board.test.js",
+        "tc_5239_deterministic_node_coverage",
+    );
+}

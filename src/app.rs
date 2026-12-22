@@ -4007,6 +4007,14 @@ impl App {
             .push(Message::new(Role::System, welcome_message(&runners)));
         app.restore_snapshot(snapshot);
         app.restore_graph_runs_on_startup();
+        // Existing unit tests were written before the per-conversation workflow
+        // opt-in defaulted to OFF. Keep those tests on the previous graph path;
+        // workflow_opt_in_tests turn the flag back off explicitly.
+        #[cfg(test)]
+        {
+            let conversation_id = app.conversation_id.clone();
+            let _ = app.engine.set_workflow_enabled(&conversation_id, true);
+        }
         Ok(app)
     }
 
@@ -56287,7 +56295,7 @@ mod workflow_opt_in_tests {
     use super::*;
     use crate::app::tests::plan_gate_test_app;
 
-    // FR-002, NFR-002: Workflow OFF routes greetings/questions directly to read-only chat
+    // workflow opt-in FR-002, NFR-002: Workflow OFF routes greetings/questions directly to read-only chat
     // with no confirmation gate and no graph (step-1) created.
     #[test]
     fn workflow_off_readonly_chat() {
@@ -56328,7 +56336,7 @@ mod workflow_opt_in_tests {
         }
     }
 
-    // FR-003: Workflow OFF asks confirmation on /plan or write intent; rejecting keeps OFF
+    // workflow opt-in FR-003: Workflow OFF asks confirmation on /plan or write intent; rejecting keeps OFF
     // and does not start a graph.
     #[test]
     fn workflow_opt_in_gate_reject() {
@@ -56367,7 +56375,7 @@ mod workflow_opt_in_tests {
         }
     }
 
-    // FR-003, FR-004: Approving the confirmation switches workflow_enabled to ON and
+    // workflow opt-in FR-003, FR-004: Approving the confirmation switches workflow_enabled to ON and
     // starts the graph pipeline.
     #[test]
     fn workflow_opt_in_gate_approve() {
@@ -56397,7 +56405,7 @@ mod workflow_opt_in_tests {
         }
     }
 
-    // FR-005: Workflow ON runs the existing graph pipeline; toggling OFF or starting a
+    // workflow opt-in FR-005: Workflow ON runs the existing graph pipeline; toggling OFF or starting a
     // new conversation restores OFF behavior.
     #[test]
     fn workflow_on_runs_graph() {
@@ -56436,7 +56444,7 @@ mod workflow_opt_in_tests {
         assert!(!h.app.workflow_enabled_for_active());
     }
 
-    // UX-002, INT-001: TUI /workflow on|off slash command toggles state and prints usage.
+    // workflow opt-in UX-002, INT-001: TUI /workflow on|off slash command toggles state and prints usage.
     #[test]
     fn tui_workflow_command() {
         assert_eq!(input_command::parse_workflow_arg("on"), Some(true));

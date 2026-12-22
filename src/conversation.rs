@@ -3728,7 +3728,7 @@ mod busy_save_tests {
         blocker.execute_batch("ROLLBACK").unwrap();
     }
 
-    // FR-001: new conversations and legacy JSON without workflow_enabled default to false.
+    // workflow opt-in FR-001: new conversations and legacy JSON without workflow_enabled default to false.
     #[test]
     fn workflow_default_off() {
         let legacy: TaskSettings =

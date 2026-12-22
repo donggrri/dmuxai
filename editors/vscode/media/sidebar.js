@@ -2,6 +2,8 @@
 
 (function () {
   const vscode = acquireVsCodeApi();
+  const workItemsApi = window.DmuxWorkItems || null;
+  const workUi = workItemsApi ? workItemsApi.createWorkItemsUi(document) : null;
   const changedUi = window.DmuxChangedFiles
     ? window.DmuxChangedFiles.createSidebarChangedFiles(document)
     : null;
@@ -34,7 +36,6 @@
     badgeRunning: document.getElementById('badgeRunning'),
     railBadgeAwaiting: document.getElementById('railBadgeAwaiting'),
     railBadgeRunning: document.getElementById('railBadgeRunning'),
-    graphBar: document.getElementById('graphBar'),
     graphPhase: document.getElementById('graphPhase'),
     graphSummary: document.getElementById('graphSummary'),
     graphStepper: document.getElementById('graphStepper'),
@@ -65,6 +66,12 @@
     runnersLoading: document.getElementById('runnersLoading'),
     runnersError: document.getElementById('runnersError'),
     runnersList: document.getElementById('runnersList'),
+    tabChat: document.getElementById('tabChat'),
+    tabTodos: document.getElementById('tabTodos'),
+    viewTabs: document.getElementById('viewTabs'),
+    chatPane: document.getElementById('chatPane'),
+    workPane: document.getElementById('workPane'),
+    graphBar: document.getElementById('graphBar'),
   };
   const runnersApi = window.DmuxRunnersPanel;
   const runnersPanel = runnersApi && typeof runnersApi.createRunnersPanel === 'function'
@@ -76,6 +83,10 @@
         refresh: ui.runnersRefresh,
       })
     : null;
+  const storedState = typeof vscode.getState === 'function' ? (vscode.getState() || {}) : {};
+  let workTab = workItemsApi ? workItemsApi.restoreTab(storedState) : 'chat';
+  let workFilter = 'all';
+  let selectedWorkId = '';
   const collapsed = {};
   const collapsedSubs = {};
   let railOpen = null;
@@ -98,6 +109,76 @@
 
   function post(message) {
     vscode.postMessage(message);
+  }
+
+  function persistWorkTab() {
+    if (typeof vscode.setState !== 'function') {
+      return;
+    }
+    const prev = typeof vscode.getState === 'function' ? (vscode.getState() || {}) : {};
+    const next = workItemsApi ? workItemsApi.persistState(prev, workTab) : Object.assign({}, prev, { workTab: workTab });
+    vscode.setState(next);
+  }
+
+  function applyWorkTab() {
+    const todos = workTab === 'todos';
+    if (ui.tabChat) {
+      ui.tabChat.setAttribute('aria-selected', todos ? 'false' : 'true');
+      ui.tabChat.tabIndex = todos ? -1 : 0;
+    }
+    if (ui.tabTodos) {
+      ui.tabTodos.setAttribute('aria-selected', todos ? 'true' : 'false');
+      ui.tabTodos.tabIndex = todos ? 0 : -1;
+    }
+    setHidden(ui.chatPane, todos);
+    setHidden(ui.workPane, !todos);
+    if (todos) {
+      setHidden(ui.graphBar, true);
+    }
+  }
+
+  function renderWorkItems(view) {
+    if (!workUi || !ui.workPane) {
+      return;
+    }
+    const payload = (view && view.workItems) || {};
+    workUi.render(ui.workPane, {
+      items: payload.items || [],
+      filter: workFilter,
+      selectedId: selectedWorkId,
+      width: window.innerWidth,
+    }, function (message) {
+      if (message && message.type === 'workFilter') {
+        workFilter = message.filter || 'all';
+        renderWorkItems(lastView);
+        return;
+      }
+      if (message && message.type === 'selectWorkItem') {
+        selectedWorkId = selectedWorkId === message.id ? '' : message.id;
+        renderWorkItems(lastView);
+        return;
+      }
+      if (message && message.type === 'runWorkItem') {
+        post(message);
+        selectWorkTab(workItemsApi.tabAfterSuccessfulRun());
+        return;
+      }
+      post(message);
+    });
+  }
+
+  function selectWorkTab(tab, notifyHost) {
+    workTab = workItemsApi ? workItemsApi.normalizeTab(tab) : (tab === 'todos' ? 'todos' : 'chat');
+    persistWorkTab();
+    applyWorkTab();
+    if (workTab === 'todos') {
+      renderWorkItems(lastView);
+    } else if (lastView) {
+      render(lastView);
+    }
+    if (notifyHost !== false) {
+      post({ type: 'selectWorkTab', tab: workTab });
+    }
   }
 
   function isNarrow() {
@@ -769,7 +850,7 @@
     setBadge(ui.railBadgeRunning, badges.showRunning, badges.runningLabel);
     renderWorktrees(view.worktrees);
     const graph = view.graphBar || { visible: false };
-    setHidden(ui.graphBar, !graph.visible);
+    setHidden(ui.graphBar, workTab === 'todos' || !graph.visible);
     const graphStatus = gateUx
       ? gateUx.graphStatus({
           phase: graph.phase || '',
@@ -825,6 +906,10 @@
     syncGateComposer(currentGate());
     applyRail();
     renderPhaseStepper(view.phaseStepper);
+    applyWorkTab();
+    if (workTab === 'todos') {
+      renderWorkItems(view);
+    }
   }
 
   ui.railToggle.addEventListener('click', function () {
@@ -1164,9 +1249,42 @@
       }
       runnersPanel.render(panel);
     }
+    if (message.type === 'selectWorkTab') {
+      selectWorkTab(message.tab, false);
+    }
   });
 
+  if (ui.tabChat) {
+    ui.tabChat.addEventListener('click', function () {
+      selectWorkTab('chat');
+    });
+  }
+  if (ui.tabTodos) {
+    ui.tabTodos.addEventListener('click', function () {
+      selectWorkTab('todos');
+    });
+  }
+  if (ui.viewTabs) {
+    ui.viewTabs.addEventListener('keydown', function (event) {
+      if (!workItemsApi) {
+        return;
+      }
+      const next = workItemsApi.nextTab(workTab, event.key);
+      if (next !== workTab || event.key === 'Home' || event.key === 'End' || event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+        event.preventDefault();
+        selectWorkTab(next);
+        if (next === 'todos' && ui.tabTodos) {
+          ui.tabTodos.focus();
+        } else if (ui.tabChat) {
+          ui.tabChat.focus();
+        }
+      }
+    });
+  }
+
   applyRail();
+  applyWorkTab();
   updateSendEnabled();
   post({ type: 'ready' });
+  post({ type: 'selectWorkTab', tab: workTab });
 })();
