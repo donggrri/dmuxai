@@ -8,6 +8,7 @@ All notable changes to dmuxai are listed here. Versions follow
 
 ### Added
 
+- Codex runner status now reports install, version, and login state on `dmuxai runners status`, `GET /api/runners/status`, and the Runners panels. The probe runs `codex --version` and `codex login status` only, and a not-logged-in Codex row hints `codex login` or headless `codex login --device-auth`. grok status probing is unchanged (issue #535).
 - Cursor sidebar and full view show a `/` slash-command palette from `session.commands`, including `/workflow`. Keyboard and click selection work in the narrow sidebar and the full view (issue #536).
 
 ### Fixed
