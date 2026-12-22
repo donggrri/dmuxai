@@ -2341,6 +2341,7 @@ pub struct App {
     spec_first_confirm_enabled: bool,
     /// Held write request waiting for the FR-5162 answer.
     pending_spec_confirm: Option<PendingSpecConfirm>,
+    pending_workflow_opt_in: Option<PendingWorkflowOptIn>,
     /// `/spec` or a positive confirmation: skip the question for this submit.
     spec_first_opt_in: bool,
     /// Explain-only / without-SPEC prompt whose skip must survive the async judge.
@@ -3798,6 +3799,7 @@ impl App {
             debug_spec_first_exempt: None,
             spec_first_confirm_enabled: false,
             pending_spec_confirm: None,
+            pending_workflow_opt_in: None,
             spec_first_opt_in: false,
             spec_first_skip_prompt: None,
             activity_save_failed_turns: HashSet::new(),
@@ -5166,6 +5168,7 @@ impl App {
             agent: Some(self.agent_runner_name(agent)),
             model: catalog.and_then(|catalog| catalog.selected.clone()),
             effort: catalog.and_then(|catalog| catalog.selected_effort.clone()),
+            workflow_enabled: self.engine.active_workflow_enabled().unwrap_or(false),
         };
         if let Err(error) = self.engine.set_task_settings(settings) {
             self.push_system(format!("Could not save task settings: {error}"));
@@ -5438,6 +5441,7 @@ impl App {
                     let mut rest = Vec::with_capacity(cards.len());
                     for card in cards {
                         let id = card.id.as_str().to_owned();
+                        let workflow_enabled = card.settings.workflow_enabled;
                         let entry = SessionConversation {
                             id: id.clone(),
                             title: card.title,
@@ -5448,6 +5452,7 @@ impl App {
                             turn_count: card.turn_count,
                             running: card.running || self.conversation_run_active(&id),
                             settings: session_task_settings(card.settings),
+                            workflow_enabled,
                             spoken_agents: card
                                 .spoken_agents
                                 .into_iter()
@@ -5685,6 +5690,7 @@ impl App {
                     .collect(),
             });
 
+        let workflow_enabled = self.engine.active_workflow_enabled().unwrap_or(false);
         SessionView {
             conversation_id,
             conversation_title: self.conversation_title.clone(),
@@ -5696,6 +5702,8 @@ impl App {
             prompt_seq: self.dashboard_prompt_seq,
             run_active: self.followup_run_active(),
             task,
+            workflow_enabled,
+            pending_workflow_confirm: self.pending_workflow_opt_in.is_some(),
             workspaces: {
                 let mut groups = Vec::with_capacity(self.session_workspaces.len() + 1);
                 let key = self.engine.workspace_key().to_owned();
@@ -5735,6 +5743,7 @@ impl App {
         let rows = rows
             .into_iter()
             .map(|(workspace, card)| {
+                let workflow_enabled = card.settings.workflow_enabled;
                 (
                     workspace,
                     SessionConversation {
@@ -5747,6 +5756,7 @@ impl App {
                         turn_count: card.turn_count,
                         running: card.running,
                         settings: session_task_settings(card.settings),
+                        workflow_enabled,
                         spoken_agents: card
                             .spoken_agents
                             .into_iter()
@@ -6000,6 +6010,40 @@ impl App {
                     )));
                 };
                 self.select_conversation(card.id);
+                self.session_conversations = None;
+            }
+            SessionCommand::SetWorkflowEnabled {
+                conversation_id,
+                enabled,
+            } => {
+                let target_id = match conversation_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                {
+                    Some(id) => dmuxai::conversation::ConversationId::new(id.to_owned()),
+                    None => self.conversation_id.clone(),
+                };
+                self.engine
+                    .set_workflow_enabled(&target_id, enabled)
+                    .map_err(|error| match error {
+                        ConversationError::ConversationNotFound(_) => {
+                            RunTodoError::Missing(format!("unknown conversation '{}'", target_id))
+                        }
+                        other => RunTodoError::Internal(other.to_string()),
+                    })?;
+                if enabled && target_id == self.conversation_id {
+                    self.pending_workflow_opt_in = None;
+                }
+                self.session_conversations = None;
+            }
+            SessionCommand::WorkflowOptInDecision { approve } => {
+                if self.pending_workflow_opt_in.is_none() {
+                    return Err(RunTodoError::Invalid(
+                        "no workflow confirmation is pending".to_owned(),
+                    ));
+                }
+                self.resolve_workflow_opt_in(approve);
                 self.session_conversations = None;
             }
             SessionCommand::Share { target } => {
@@ -8397,6 +8441,7 @@ impl App {
         // the next plain message is not treated as the answer.
         if is_slash_command(&prompt) {
             self.pending_spec_confirm = None;
+            self.pending_workflow_opt_in = None;
         }
         if local_slash(&prompt) {
             let body = prompt
@@ -8451,6 +8496,10 @@ impl App {
                 }
                 "/mode" => {
                     self.execute_slash_action(SlashAction::Mode);
+                    return;
+                }
+                "/workflow" => {
+                    self.workflow_command(rest);
                     return;
                 }
                 "/summarize" | "/compact" => {
@@ -8546,6 +8595,9 @@ impl App {
                         return;
                     } else {
                         let agent = self.adapters[self.selected].agent();
+                        if self.maybe_hold_workflow_opt_in(&plan_rest, WorkflowOptInResume::Plan) {
+                            return;
+                        }
                         if self.maybe_hold_spec_confirm(&plan_rest, SpecConfirmResume::Plan) {
                             return;
                         }
@@ -8702,6 +8754,18 @@ impl App {
             return;
         }
 
+        if self.pending_workflow_opt_in.is_some() && !is_slash_command(&prompt) {
+            if Self::is_affirmative_workflow_answer(&prompt) {
+                self.resolve_workflow_opt_in(true);
+                return;
+            }
+            if Self::is_negative_workflow_answer(&prompt) {
+                self.resolve_workflow_opt_in(false);
+                return;
+            }
+            self.pending_workflow_opt_in = None;
+        }
+
         if let Err(error) = self.ensure_session_injection(&prompt) {
             self.input = prompt;
             self.push_system(error.to_string());
@@ -8729,6 +8793,17 @@ impl App {
             }
             self.allow_multi_runner_graph = false;
             self.set_turn_runner_pin_from_agent(agent);
+            if !self.headless_run && !self.workflow_enabled_for_active() {
+                if dmuxai::graph::prompt_has_write_verb(&prompt) {
+                    self.hold_workflow_opt_in(prompt, WorkflowOptInResume::Prompt);
+                    return;
+                }
+                // FR-002 / NFR-002: Workflow OFF routes greetings and read/question
+                // prompts directly to read-only chat without creating a graph.
+                self.pending_turn_policy = Some(TurnPolicy::ReadOnly);
+                self.submit_to_agent(agent, prompt, true);
+                return;
+            }
             if self.maybe_hold_spec_confirm(&prompt, SpecConfirmResume::Plain) {
                 return;
             }
@@ -11676,6 +11751,115 @@ impl App {
             model,
             elapsed_ms: 0,
         })
+    }
+
+    fn workflow_enabled_for_active(&self) -> bool {
+        self.engine.active_workflow_enabled().unwrap_or(false)
+    }
+
+    fn workflow_command(&mut self, rest: &str) {
+        if let Some(enabled) = input_command::parse_workflow_arg(rest) {
+            if let Err(error) = self
+                .engine
+                .set_workflow_enabled(&self.conversation_id, enabled)
+            {
+                self.push_system(format!("Could not update workflow state: {error}"));
+                return;
+            }
+            if enabled {
+                self.pending_workflow_opt_in = None;
+            }
+            self.session_conversations = None;
+            let state = if enabled { "ON" } else { "OFF" };
+            self.push_system(format!("Workflow: {state}"));
+        } else {
+            let state = if self.workflow_enabled_for_active() {
+                "ON"
+            } else {
+                "OFF"
+            };
+            self.push_system(format!(
+                "Workflow is currently {state}. Usage: /workflow on|off"
+            ));
+        }
+    }
+
+    fn maybe_hold_workflow_opt_in(&mut self, prompt: &str, resume: WorkflowOptInResume) -> bool {
+        if self.headless_run || self.workflow_enabled_for_active() {
+            return false;
+        }
+        self.hold_workflow_opt_in(prompt.to_owned(), resume);
+        true
+    }
+
+    fn hold_workflow_opt_in(&mut self, prompt: String, resume: WorkflowOptInResume) {
+        self.pending_workflow_opt_in = Some(PendingWorkflowOptIn { prompt, resume });
+        self.push_system(WORKFLOW_OPT_IN_CONFIRM_PROMPT);
+    }
+
+    fn resolve_workflow_opt_in(&mut self, approve: bool) {
+        let Some(pending) = self.pending_workflow_opt_in.take() else {
+            return;
+        };
+        if !approve {
+            self.push_system("워크플로우 진입을 취소했습니다. read-only 대화 상태를 유지합니다.");
+            return;
+        }
+        let _ = self
+            .engine
+            .set_workflow_enabled(&self.conversation_id, true);
+        self.session_conversations = None;
+        let agent = self.adapters[self.selected].agent();
+        match pending.resume {
+            WorkflowOptInResume::Plan => {
+                self.submit_plan_run(pending.prompt, agent);
+            }
+            WorkflowOptInResume::Prompt => {
+                self.start_judge_turn(agent, pending.prompt);
+            }
+        }
+    }
+
+    fn is_affirmative_workflow_answer(text: &str) -> bool {
+        let norm = text
+            .trim()
+            .trim_end_matches(|c: char| matches!(c, '.' | '!' | '?' | '~' | '…'))
+            .to_ascii_lowercase();
+        matches!(
+            norm.as_str(),
+            "y" | "yes"
+                | "ok"
+                | "okay"
+                | "approve"
+                | "예"
+                | "네"
+                | "응"
+                | "응응"
+                | "그래"
+                | "좋아"
+                | "진행"
+                | "진행해"
+                | "시작"
+        )
+    }
+
+    fn is_negative_workflow_answer(text: &str) -> bool {
+        let norm = text
+            .trim()
+            .trim_end_matches(|c: char| matches!(c, '.' | '!' | '?' | '~' | '…'))
+            .to_ascii_lowercase();
+        matches!(
+            norm.as_str(),
+            "n" | "no"
+                | "nope"
+                | "cancel"
+                | "reject"
+                | "아니"
+                | "아니오"
+                | "아니요"
+                | "거절"
+                | "취소"
+        )
     }
 
     fn spec_first_mode(&self) -> SpecFirstMode {
@@ -26256,16 +26440,16 @@ mod tests {
         (app, sent, event_tx)
     }
 
-    struct PlanGateHarness {
-        app: App,
-        sent: SentRequests,
+    pub(super) struct PlanGateHarness {
+        pub(super) app: App,
+        pub(super) sent: SentRequests,
         cancelled: CancelRequests,
     }
 
     /// A recording-adapter app with the judge enabled (`skip_judge_for_tests`
     /// stays false) on a throwaway workspace so run records do not touch the
     /// repository's `.dmuxai/graphs`.
-    fn plan_gate_test_app() -> PlanGateHarness {
+    pub(super) fn plan_gate_test_app() -> PlanGateHarness {
         plan_gate_harness(&[])
     }
 
@@ -27977,6 +28161,7 @@ mod tests {
                 agent: Some("codex".to_owned()),
                 model: Some("composer-2.5".to_owned()),
                 effort: Some("high".to_owned()),
+                workflow_enabled: false,
             })
             .unwrap();
 
@@ -28001,6 +28186,7 @@ mod tests {
                 agent: Some("missing-runner".to_owned()),
                 model: Some("composer-2.5".to_owned()),
                 effort: Some("high".to_owned()),
+                workflow_enabled: false,
             })
             .unwrap();
         app.create_conversation(Some("After unknown".to_owned()));
@@ -28048,6 +28234,7 @@ mod tests {
                 agent: Some("codex".to_owned()),
                 model: Some("composer-2.5".to_owned()),
                 effort: Some("high".to_owned()),
+                workflow_enabled: false,
             })
             .unwrap();
 
@@ -55985,6 +56172,215 @@ mod graph_stop_notice_tests {
         assert_eq!(
             super::graph_stop_notice(&GraphStopReason::Failed("boom".to_owned())),
             "Graph failed: boom"
+        );
+    }
+}
+
+const WORKFLOW_OPT_IN_CONFIRM_PROMPT: &str =
+    "그래프 엔지니어링 워크플로우를 사용하여 작업을 원하시나요?";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WorkflowOptInResume {
+    Plan,
+    Prompt,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingWorkflowOptIn {
+    prompt: String,
+    resume: WorkflowOptInResume,
+}
+
+#[cfg(test)]
+mod workflow_opt_in_tests {
+    use super::*;
+    use crate::app::tests::plan_gate_test_app;
+
+    // TC-002 (FR-002, NFR-002): Workflow OFF routes greetings/questions directly to read-only chat
+    // with no confirmation gate and no graph (step-1) created.
+    #[test]
+    fn workflow_off_readonly_chat() {
+        for input in ["hi", "안녕하세요", "이 프로젝트 구조 설명해줘"] {
+            let mut h = plan_gate_test_app();
+            assert!(!h.app.workflow_enabled_for_active());
+            h.app.input = input.to_owned();
+            h.app.submit_prompt();
+
+            assert!(
+                h.app.pending_workflow_opt_in.is_none(),
+                "must not ask workflow confirmation for '{input}'"
+            );
+            assert!(
+                h.app.graph_session.is_none(),
+                "must not start a graph (step-1) for '{input}'"
+            );
+            assert!(
+                h.app.last_graph_run.is_none(),
+                "must not create a graph run record for '{input}'"
+            );
+            assert!(!h.app.workflow_enabled_for_active());
+            let sent = h.sent.lock().unwrap();
+            assert_eq!(
+                sent.len(),
+                1,
+                "expected 1 direct read-only turn for '{input}'"
+            );
+            assert_eq!(
+                sent[0].1.policy,
+                TurnPolicy::ReadOnly,
+                "expected ReadOnly policy for '{input}'"
+            );
+        }
+    }
+
+    // TC-003 (FR-003): Workflow OFF asks confirmation on /plan or write intent; rejecting keeps OFF
+    // and does not start a graph.
+    #[test]
+    fn workflow_opt_in_gate_reject() {
+        for input in ["/plan 새 기능 추가", "로그인 버그 수정해줘"] {
+            let mut h = plan_gate_test_app();
+            assert!(!h.app.workflow_enabled_for_active());
+            h.app.input = input.to_owned();
+            h.app.submit_prompt();
+
+            assert!(
+                h.app.pending_workflow_opt_in.is_some(),
+                "expected confirmation gate for '{input}'"
+            );
+            assert!(
+                h.app
+                    .messages
+                    .iter()
+                    .any(|m| m.content.contains(WORKFLOW_OPT_IN_CONFIRM_PROMPT)),
+                "confirmation prompt missing for '{input}'"
+            );
+            assert!(h.app.graph_session.is_none());
+            assert!(h.sent.lock().unwrap().is_empty());
+
+            // Reject the confirmation
+            h.app.input = "아니요".to_owned();
+            h.app.submit_prompt();
+
+            assert!(h.app.pending_workflow_opt_in.is_none());
+            assert!(!h.app.workflow_enabled_for_active());
+            assert!(h.app.graph_session.is_none());
+            assert!(h.sent.lock().unwrap().is_empty());
+        }
+    }
+
+    // TC-004 (FR-003, FR-004): Approving the confirmation switches workflow_enabled to ON and
+    // starts the graph pipeline.
+    #[test]
+    fn workflow_opt_in_gate_approve() {
+        for input in ["/plan 새 기능 추가", "로그인 버그 수정해줘"] {
+            let mut h = plan_gate_test_app();
+            assert!(!h.app.workflow_enabled_for_active());
+            h.app.input = input.to_owned();
+            h.app.submit_prompt();
+            assert!(h.app.pending_workflow_opt_in.is_some());
+
+            h.app.input = "예".to_owned();
+            h.app.submit_prompt();
+
+            assert!(h.app.pending_workflow_opt_in.is_none());
+            assert!(
+                h.app.workflow_enabled_for_active(),
+                "approval must switch workflow_enabled to true for '{input}'"
+            );
+            assert!(
+                h.app.graph_session.is_some() || !h.sent.lock().unwrap().is_empty(),
+                "approval must start the graph pipeline for '{input}'"
+            );
+        }
+    }
+
+    // TC-005 (FR-005): Workflow ON runs the existing graph pipeline; toggling OFF or starting a
+    // new conversation restores OFF behavior.
+    #[test]
+    fn workflow_on_runs_graph() {
+        let mut h = plan_gate_test_app();
+        h.app
+            .engine
+            .set_workflow_enabled(&h.app.conversation_id, true)
+            .unwrap();
+        assert!(h.app.workflow_enabled_for_active());
+
+        h.app.input = "로그인 버그 수정해줘".to_owned();
+        h.app.submit_prompt();
+        assert!(h.app.pending_workflow_opt_in.is_none());
+        assert!(
+            h.app.graph_session.is_some() || !h.sent.lock().unwrap().is_empty(),
+            "Workflow ON must run the graph pipeline without confirmation"
+        );
+
+        // Toggle OFF -> returns to false
+        h.app
+            .engine
+            .set_workflow_enabled(&h.app.conversation_id, false)
+            .unwrap();
+        assert!(!h.app.workflow_enabled_for_active());
+
+        // New conversation -> starts with false
+        h.app
+            .engine
+            .set_workflow_enabled(&h.app.conversation_id, true)
+            .unwrap();
+        h.app.create_conversation(Some("Next".to_owned()));
+        assert!(!h.app.workflow_enabled_for_active());
+    }
+
+    // TC-007 (UX-002, INT-001): TUI /workflow on|off slash command toggles state and prints usage.
+    #[test]
+    fn tui_workflow_command() {
+        assert_eq!(input_command::parse_workflow_arg("on"), Some(true));
+        assert_eq!(input_command::parse_workflow_arg("OFF"), Some(false));
+        assert_eq!(input_command::parse_workflow_arg(""), None);
+        assert_eq!(input_command::parse_workflow_arg("invalid"), None);
+
+        let mut h = plan_gate_test_app();
+        assert!(!h.app.workflow_enabled_for_active());
+
+        // `/workflow` with no arg prints current state + usage
+        h.app.input = "/workflow".to_owned();
+        h.app.submit_prompt();
+        assert!(!h.app.workflow_enabled_for_active());
+        assert!(
+            h.app.messages.last().is_some_and(
+                |m| m.content.contains("OFF") && m.content.contains("/workflow on|off")
+            )
+        );
+
+        // `/workflow on` enables workflow
+        h.app.input = "/workflow on".to_owned();
+        h.app.submit_prompt();
+        assert!(h.app.workflow_enabled_for_active());
+        assert!(
+            h.app
+                .messages
+                .last()
+                .is_some_and(|m| m.content.contains("Workflow: ON"))
+        );
+
+        // `/workflow off` disables workflow
+        h.app.input = "/workflow off".to_owned();
+        h.app.submit_prompt();
+        assert!(!h.app.workflow_enabled_for_active());
+        assert!(
+            h.app
+                .messages
+                .last()
+                .is_some_and(|m| m.content.contains("Workflow: OFF"))
+        );
+
+        // `/workflow bad` keeps state unchanged and prints usage
+        h.app.input = "/workflow bad".to_owned();
+        h.app.submit_prompt();
+        assert!(!h.app.workflow_enabled_for_active());
+        assert!(
+            h.app
+                .messages
+                .last()
+                .is_some_and(|m| m.content.contains("/workflow on|off"))
         );
     }
 }

@@ -132,6 +132,14 @@ pub struct SessionView {
     /// (FR-2331). Absent/empty when no agent has completed a turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task: Option<SessionTask>,
+    /// Per-conversation workflow opt-in toggle for the active conversation
+    /// (SPEC-workflow-opt-in-toggle FR-001, INT-001).
+    #[serde(default)]
+    pub workflow_enabled: bool,
+    /// True when the active conversation is waiting for the user to approve or
+    /// reject entering the graph engineering workflow (SPEC-workflow-opt-in-toggle FR-003).
+    #[serde(default)]
+    pub pending_workflow_confirm: bool,
 }
 
 /// Task header data for the active conversation (FR-2331).
@@ -297,6 +305,9 @@ pub struct SessionConversation {
     /// settings (FR-2322).
     #[serde(default)]
     pub settings: Option<TaskSettings>,
+    /// Per-conversation workflow opt-in toggle (SPEC-workflow-opt-in-toggle FR-001, NFR-001).
+    #[serde(default)]
+    pub workflow_enabled: bool,
     /// Labels of agents with completed turns in this task, for the row
     /// tooltip (FR-2341).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1376,7 +1387,9 @@ mod tests {
                 agent: Some("cursor".to_owned()),
                 model: Some("composer-2.5".to_owned()),
                 effort: None,
+                workflow_enabled: false,
             }),
+            workflow_enabled: false,
             spoken_agents: vec!["Cursor".to_owned(), "Codex".to_owned()],
         };
         let json = serde_json::to_string(&conv).unwrap();
@@ -1409,6 +1422,7 @@ mod tests {
                 turn_count: 0,
                 running: false,
                 settings: None,
+                workflow_enabled: false,
                 spoken_agents: Vec::new(),
             }
         );

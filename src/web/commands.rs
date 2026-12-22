@@ -141,6 +141,17 @@ pub enum SessionCommand {
     GraphContinue,
     /// Cancel a live graph run waiting at a sensitive-step gate.
     GraphCancel,
+    /// Toggle per-conversation workflow opt-in mode (SPEC-workflow-opt-in-toggle FR-005, INT-001).
+    SetWorkflowEnabled {
+        #[serde(default)]
+        conversation_id: Option<String>,
+        enabled: bool,
+    },
+    /// Approve or reject a pending workflow opt-in confirmation gate
+    /// (SPEC-workflow-opt-in-toggle FR-003, FR-004).
+    WorkflowOptInDecision {
+        approve: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]

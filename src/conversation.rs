@@ -21,7 +21,7 @@ use uuid::Uuid;
 
 use crate::activity::{ActivityItem, ToolStatus, collapsed_line, merge_activity};
 
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 pub const MAX_ACTIVITIES_PER_TURN: usize = 400;
 pub const MAX_ACTIVITY_TEXT_CHARS: usize = 16_000;
 const MAX_CONTEXT_CHARS: usize = 32_000;
@@ -405,6 +405,20 @@ fn migrate_to_v4(connection: &mut Connection) -> Result<(), ConversationError> {
     Ok(())
 }
 
+/// v5: per-conversation workflow opt-in flag (FR-001, FR-005, NFR-001).
+/// Defaults to 0 (disabled) for new and existing conversations.
+fn migrate_to_v5(connection: &mut Connection) -> Result<(), ConversationError> {
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if !table_has_column(&transaction, "conversations", "workflow_enabled")? {
+        transaction.execute_batch(
+            "ALTER TABLE conversations ADD COLUMN workflow_enabled INTEGER NOT NULL DEFAULT 0;",
+        )?;
+    }
+    transaction.execute_batch("PRAGMA user_version = 5;")?;
+    transaction.commit()?;
+    Ok(())
+}
+
 /// Trims a stored picker value. Blank text is NULL.
 fn normalize_setting(value: Option<String>) -> Option<String> {
     value.and_then(|value| {
@@ -421,11 +435,13 @@ fn task_settings_from_values(
     agent: Option<String>,
     model: Option<String>,
     effort: Option<String>,
+    workflow_enabled: bool,
 ) -> TaskSettings {
     TaskSettings {
         agent: normalize_setting(agent),
         model: normalize_setting(model),
         effort: normalize_setting(effort),
+        workflow_enabled,
     }
 }
 
@@ -764,6 +780,10 @@ pub struct TaskSettings {
     pub agent: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
+    /// Per-conversation workflow opt-in toggle (SPEC-workflow-opt-in-toggle FR-001).
+    /// Defaults to `false` (OFF) for new conversations and legacy serialized data.
+    #[serde(default)]
+    pub workflow_enabled: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1186,6 +1206,9 @@ fn open_once(
     if version < 4 {
         migrate_to_v4(&mut connection)?;
     }
+    if version < 5 {
+        migrate_to_v5(&mut connection)?;
+    }
     let session_id = Uuid::new_v4().to_string();
     let now = now_ms()?;
     connection.execute(
@@ -1378,7 +1401,7 @@ impl ConversationEngine {
                          WHERE active.conversation_id = c.id
                            AND active.status IN ('queued', 'running')
                     ),
-                    c.last_agent, c.last_model_id, c.last_reasoning_effort
+                    c.last_agent, c.last_model_id, c.last_reasoning_effort, c.workflow_enabled
                FROM conversations c
                LEFT JOIN turns t ON t.conversation_id = c.id
               WHERE c.workspace_root = ?1 AND c.archived_at_ms IS NULL
@@ -1387,6 +1410,7 @@ impl ConversationEngine {
         )?;
         let rows = statement.query_map([&self.workspace_root], |row| {
             let last_agent: Option<String> = row.get(4)?;
+            let workflow_enabled: i64 = row.get(9)?;
             Ok(ConversationCard {
                 id: ConversationId::new(row.get::<_, String>(0)?),
                 title: row.get(1)?,
@@ -1395,7 +1419,12 @@ impl ConversationEngine {
                     rusqlite::Error::FromSqlConversionFailure(3, Type::Integer, Box::new(error))
                 })?,
                 last_agent: last_agent.as_deref().map(AgentKey::from_db).transpose()?,
-                settings: task_settings_from_values(row.get(6)?, row.get(7)?, row.get(8)?),
+                settings: task_settings_from_values(
+                    row.get(6)?,
+                    row.get(7)?,
+                    row.get(8)?,
+                    workflow_enabled != 0,
+                ),
                 running: row.get(5)?,
                 spoken_agents: Vec::new(),
             })
@@ -1566,7 +1595,12 @@ impl ConversationEngine {
             .active_conversation
             .as_ref()
             .ok_or(ConversationError::NoActiveConversation)?;
-        let settings = task_settings_from_values(settings.agent, settings.model, settings.effort);
+        let settings = task_settings_from_values(
+            settings.agent,
+            settings.model,
+            settings.effort,
+            settings.workflow_enabled,
+        );
         let changed = self.connection.execute(
             "UPDATE conversations
                 SET last_agent = ?2, last_model_id = ?3, last_reasoning_effort = ?4
@@ -1585,6 +1619,61 @@ impl ConversationEngine {
             ));
         }
         Ok(())
+    }
+
+    /// Returns whether workflow mode is enabled for the given conversation
+    /// (SPEC-workflow-opt-in-toggle FR-001, INT-001, NFR-001).
+    pub fn workflow_enabled(
+        &self,
+        conversation_id: &ConversationId,
+    ) -> Result<bool, ConversationError> {
+        let value: Option<i64> = self
+            .connection
+            .query_row(
+                "SELECT workflow_enabled
+                   FROM conversations
+                  WHERE id = ?1 AND workspace_root = ?2 AND archived_at_ms IS NULL",
+                params![conversation_id.as_str(), self.workspace_root],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match value {
+            Some(flag) => Ok(flag != 0),
+            None => Err(ConversationError::ConversationNotFound(
+                conversation_id.clone(),
+            )),
+        }
+    }
+
+    /// Returns whether workflow mode is enabled for the currently active conversation.
+    pub fn active_workflow_enabled(&self) -> Result<bool, ConversationError> {
+        let conversation_id = self
+            .active_conversation
+            .as_ref()
+            .ok_or(ConversationError::NoActiveConversation)?;
+        self.workflow_enabled(conversation_id)
+    }
+
+    /// Sets `workflow_enabled` for a specific conversation without affecting other
+    /// conversations (SPEC-workflow-opt-in-toggle FR-005, INT-001, NFR-001).
+    pub fn set_workflow_enabled(
+        &mut self,
+        conversation_id: &ConversationId,
+        enabled: bool,
+    ) -> Result<bool, ConversationError> {
+        let flag: i64 = if enabled { 1 } else { 0 };
+        let changed = self.connection.execute(
+            "UPDATE conversations
+                SET workflow_enabled = ?2
+              WHERE id = ?1 AND workspace_root = ?3 AND archived_at_ms IS NULL",
+            params![conversation_id.as_str(), flag, self.workspace_root],
+        )?;
+        if changed == 0 {
+            return Err(ConversationError::ConversationNotFound(
+                conversation_id.clone(),
+            ));
+        }
+        Ok(enabled)
     }
 
     pub fn begin_turn(&mut self, input: BeginTurn) -> Result<BeginTurnOutcome, ConversationError> {
@@ -2248,13 +2337,19 @@ impl ConversationEngine {
         conversation_id: &ConversationId,
     ) -> Result<ConversationSnapshot, ConversationError> {
         let (title, settings) = self.connection.query_row(
-            "SELECT title, last_agent, last_model_id, last_reasoning_effort
+            "SELECT title, last_agent, last_model_id, last_reasoning_effort, workflow_enabled
                FROM conversations WHERE id = ?1 AND workspace_root = ?2",
             params![conversation_id.as_str(), self.workspace_root],
             |row| {
+                let workflow_enabled: i64 = row.get(4)?;
                 Ok((
                     row.get::<_, String>(0)?,
-                    task_settings_from_values(row.get(1)?, row.get(2)?, row.get(3)?),
+                    task_settings_from_values(
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        workflow_enabled != 0,
+                    ),
                 ))
             },
         )?;
@@ -2786,10 +2881,12 @@ fn read_conversation_cards(
         return Ok(Vec::new());
     }
     let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-    let settings_columns = if version >= 4 {
-        "c.last_agent, c.last_model_id, c.last_reasoning_effort"
+    let settings_columns = if version >= 5 {
+        "c.last_agent, c.last_model_id, c.last_reasoning_effort, c.workflow_enabled"
+    } else if version >= 4 {
+        "c.last_agent, c.last_model_id, c.last_reasoning_effort, 0"
     } else {
-        "NULL, NULL, NULL"
+        "NULL, NULL, NULL, 0"
     };
     let sql = format!(
         "SELECT c.id, c.title, c.updated_at_ms,
@@ -2827,7 +2924,12 @@ fn read_conversation_cards(
                     rusqlite::Error::FromSqlConversionFailure(3, Type::Integer, Box::new(error))
                 })?,
                 last_agent: last_agent.as_deref().map(AgentKey::from_db).transpose()?,
-                settings: task_settings_from_values(row.get(7)?, row.get(8)?, row.get(9)?),
+                settings: task_settings_from_values(
+                    row.get(7)?,
+                    row.get(8)?,
+                    row.get(9)?,
+                    row.get::<_, i64>(10)? != 0,
+                ),
                 running: row.get(5)?,
                 spoken_agents: Vec::new(),
             },
@@ -3090,10 +3192,12 @@ pub fn read_repo_conversation_snapshot(
     if !(1..=SCHEMA_VERSION).contains(&version) {
         return Ok(None);
     }
-    let settings_columns = if version >= 4 {
-        "last_agent, last_model_id, last_reasoning_effort"
+    let settings_columns = if version >= 5 {
+        "last_agent, last_model_id, last_reasoning_effort, workflow_enabled"
+    } else if version >= 4 {
+        "last_agent, last_model_id, last_reasoning_effort, 0"
     } else {
-        "NULL, NULL, NULL"
+        "NULL, NULL, NULL, 0"
     };
     let sql = format!(
         "SELECT workspace_root, title, {settings_columns}
@@ -3110,7 +3214,12 @@ pub fn read_repo_conversation_snapshot(
         return Ok(None);
     }
     let title: String = row.get(1)?;
-    let settings = task_settings_from_values(row.get(2)?, row.get(3)?, row.get(4)?);
+    let settings = task_settings_from_values(
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get::<_, i64>(5)? != 0,
+    );
     drop(rows);
     drop(stmt);
     let conv_id = ConversationId::new(conversation_id.to_owned());
@@ -3617,5 +3726,83 @@ mod busy_save_tests {
         );
 
         blocker.execute_batch("ROLLBACK").unwrap();
+    }
+
+    // TC-001 (FR-001): new conversations and legacy JSON without workflow_enabled default to false.
+    #[test]
+    fn workflow_default_off() {
+        let legacy: TaskSettings =
+            serde_json::from_str(r#"{"agent":"agy","model":"gpt-5","effort":"high"}"#)
+                .expect("legacy TaskSettings JSON without workflow_enabled must deserialize");
+        assert!(!legacy.workflow_enabled);
+        assert!(!TaskSettings::default().workflow_enabled);
+
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("ws");
+        std::fs::create_dir(&workspace).unwrap();
+        let db = temp.path().join("db.sqlite3");
+
+        let mut engine = ConversationEngine::open(&db, &workspace).unwrap();
+        let snap = engine
+            .select(ConversationSelection::New {
+                title: Some("Fresh".to_owned()),
+            })
+            .unwrap();
+        assert!(!snap.settings.workflow_enabled);
+        assert!(!engine.workflow_enabled(&snap.id).unwrap());
+        assert!(!engine.active_workflow_enabled().unwrap());
+    }
+
+    // TC-008 (INT-001, NFR-001): per-conversation workflow_enabled isolation and invalid ID error.
+    #[test]
+    fn workflow_conversation_isolation() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("ws");
+        std::fs::create_dir(&workspace).unwrap();
+        let db = temp.path().join("db.sqlite3");
+
+        let mut engine = ConversationEngine::open(&db, &workspace).unwrap();
+        let conv_a = engine
+            .select(ConversationSelection::New {
+                title: Some("Conv A".to_owned()),
+            })
+            .unwrap()
+            .id;
+        let conv_b = engine
+            .select(ConversationSelection::New {
+                title: Some("Conv B".to_owned()),
+            })
+            .unwrap()
+            .id;
+
+        assert!(!engine.workflow_enabled(&conv_a).unwrap());
+        assert!(!engine.workflow_enabled(&conv_b).unwrap());
+
+        assert!(engine.set_workflow_enabled(&conv_a, true).unwrap());
+        assert!(engine.workflow_enabled(&conv_a).unwrap());
+        assert!(!engine.workflow_enabled(&conv_b).unwrap());
+
+        // Switching conversations restores each conversation's independent state.
+        let snap_a = engine
+            .select(ConversationSelection::Existing(conv_a.clone()))
+            .unwrap();
+        assert!(snap_a.settings.workflow_enabled);
+        let snap_b = engine
+            .select(ConversationSelection::Existing(conv_b.clone()))
+            .unwrap();
+        assert!(!snap_b.settings.workflow_enabled);
+
+        // Non-existent conversation ID returns ConversationNotFound and does not pollute others.
+        let missing = ConversationId::new("does-not-exist".to_owned());
+        assert!(matches!(
+            engine.set_workflow_enabled(&missing, true),
+            Err(ConversationError::ConversationNotFound(_))
+        ));
+        assert!(matches!(
+            engine.workflow_enabled(&missing),
+            Err(ConversationError::ConversationNotFound(_))
+        ));
+        assert!(engine.workflow_enabled(&conv_a).unwrap());
+        assert!(!engine.workflow_enabled(&conv_b).unwrap());
     }
 }

@@ -533,6 +533,7 @@ pub struct StateTracker {
     graph_phase: Option<String>,
     nodes: HashMap<String, NodeState>,
     todos: HashMap<String, TodoState>,
+    workflow_states: HashMap<String, bool>,
 }
 
 impl StateTracker {
@@ -576,6 +577,7 @@ impl StateTracker {
                 )
             })
             .collect();
+        self.workflow_states = snapshot_workflow_states(snapshot);
     }
 
     pub fn observe(&mut self, snapshot: &DashboardSnapshot) -> Vec<EventDraft> {
@@ -688,8 +690,40 @@ impl StateTracker {
             }
         }
 
+        for (conv_id, enabled) in snapshot_workflow_states(snapshot) {
+            if let Some(&prev) = self.workflow_states.get(&conv_id)
+                && prev != enabled
+            {
+                drafts.push(EventDraft {
+                    kind: "workflow".to_string(),
+                    task: Some(conv_id.clone()),
+                    from_state: Some(workflow_state_str(prev).to_string()),
+                    to_state: workflow_state_str(enabled).to_string(),
+                    ..EventDraft::default()
+                });
+            }
+            self.workflow_states.insert(conv_id, enabled);
+        }
+
         drafts
     }
+}
+
+fn workflow_state_str(enabled: bool) -> &'static str {
+    if enabled { "enabled" } else { "disabled" }
+}
+
+fn snapshot_workflow_states(snapshot: &DashboardSnapshot) -> HashMap<String, bool> {
+    let mut states = HashMap::new();
+    if let Some(session) = &snapshot.session {
+        for conv in &session.conversations {
+            states.insert(conv.id.clone(), conv.workflow_enabled);
+        }
+        if !session.conversation_id.is_empty() {
+            states.insert(session.conversation_id.clone(), session.workflow_enabled);
+        }
+    }
+    states
 }
 
 #[derive(Debug, Clone)]

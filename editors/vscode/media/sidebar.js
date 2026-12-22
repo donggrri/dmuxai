@@ -44,6 +44,7 @@
     worktreesList: document.getElementById('worktreesList'),
     attachTray: document.getElementById('attachTray'),
     attach: document.getElementById('attach'),
+    workflowToggle: document.getElementById('workflowToggle'),
     attachInput: document.getElementById('attachInput'),
     send: document.getElementById('send'),
     composer: document.querySelector('.composer'),
@@ -712,6 +713,12 @@
 
   function render(view) {
     lastView = view || {};
+    if (ui.workflowToggle) {
+      const wfOn = !!lastView.workflowEnabled;
+      ui.workflowToggle.textContent = wfOn ? 'Workflow: ON' : 'Workflow: OFF';
+      ui.workflowToggle.setAttribute('aria-pressed', wfOn ? 'true' : 'false');
+      ui.workflowToggle.classList.toggle('is-on', wfOn);
+    }
     ui.status.textContent = view.status || '';
     ui.currentWorktree.textContent = view.currentWorktree || '';
     setBanner(view.error);
@@ -977,6 +984,11 @@
   ui.model.addEventListener('change', function () {
     post({ type: 'selectModel', agent: ui.agent.value, model: ui.model.value });
   });
+  if (ui.workflowToggle) {
+    ui.workflowToggle.addEventListener('click', function () {
+      post({ type: 'toggleWorkflow', enabled: !lastView.workflowEnabled });
+    });
+  }
   document.getElementById('cancel').addEventListener('click', function () {
     post({ type: 'cancel' });
   });

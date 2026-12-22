@@ -822,6 +822,16 @@
     // ChatGPT-style footer: paperclip and route on the left, Send on the right.
     var sendLeft = el('div', 'session-send-left');
     sendLeft.appendChild(ui.attachBtn);
+    ui.workflowToggle = button('Workflow: OFF', 'workflow-toggle', function () {
+      var next = !(session && session.workflow_enabled);
+      command({
+        command: 'set_workflow_enabled',
+        conversation_id: (session && session.conversation_id) || null,
+        enabled: next
+      });
+    }, 'btn-workflow-toggle');
+    ui.workflowToggle.setAttribute('aria-pressed', 'false');
+    sendLeft.appendChild(ui.workflowToggle);
     ui.route = picker('Route', 'route', function () { /* value read on send */ });
     setOptions(ui.route, PROMPT_ROUTES, 'auto');
     ui.route.parentNode.classList.add('session-mode-select');
@@ -2783,6 +2793,13 @@
     if (promptInFlight && ui.send) { ui.send.disabled = true; }
     if (ui.attachBtn) { ui.attachBtn.disabled = viewOnly; }
     if (ui.attachInput) { ui.attachInput.disabled = viewOnly; }
+    if (ui.workflowToggle) {
+      var wfOn = !!(session && session.workflow_enabled);
+      ui.workflowToggle.textContent = wfOn ? 'Workflow: ON' : 'Workflow: OFF';
+      ui.workflowToggle.setAttribute('aria-pressed', wfOn ? 'true' : 'false');
+      ui.workflowToggle.classList.toggle('btn-on', wfOn);
+      ui.workflowToggle.disabled = viewOnly;
+    }
     if (ui.route) { ui.route.disabled = viewOnly; }
     ui.input.disabled = viewOnly;
     renderGateBanner();

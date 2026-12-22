@@ -116,6 +116,13 @@ function createSessionClient(options) {
     selectModel(agent, model) {
       return request('POST', '/api/command', { command: 'select_model', agent, model });
     },
+    setWorkflowEnabled(conversationId, enabled) {
+      const body = { command: 'set_workflow_enabled', enabled: !!enabled };
+      if (conversationId) {
+        body.conversation_id = conversationId;
+      }
+      return request('POST', '/api/command', body);
+    },
     loadModels(agent) {
       if (!agent) {
         return Promise.resolve({ skipped: true });

@@ -2126,6 +2126,103 @@ async fn delete_attachment(Ws(ws): Ws, Path(name): Path<String>) -> Response {
     }
 }
 
+#[derive(Debug, serde::Deserialize)]
+struct WorkflowToggleBody {
+    enabled: bool,
+}
+
+/// `GET /api/conversations/{id}/workflow` (SPEC-workflow-opt-in-toggle INT-001).
+async fn get_conversation_workflow(
+    Ws(ws): Ws,
+    axum::extract::Path(conversation_id): axum::extract::Path<String>,
+) -> Response {
+    let target = conversation_id.trim();
+    if target.is_empty() {
+        return error_json(StatusCode::BAD_REQUEST, "conversation id is required");
+    }
+    let snapshot = ws.hub.snapshot();
+    if let Some(session) = &snapshot.session {
+        if session.conversation_id == target {
+            return json_ok(
+                StatusCode::OK,
+                &serde_json::json!({
+                    "conversation_id": target,
+                    "workflow_enabled": session.workflow_enabled,
+                }),
+            );
+        }
+        if let Some(conv) = session.conversations.iter().find(|c| c.id == target) {
+            return json_ok(
+                StatusCode::OK,
+                &serde_json::json!({
+                    "conversation_id": target,
+                    "workflow_enabled": conv.workflow_enabled,
+                }),
+            );
+        }
+    }
+    error_json(
+        StatusCode::NOT_FOUND,
+        &format!("unknown conversation '{target}'"),
+    )
+}
+
+/// `POST /api/conversations/{id}/workflow` (SPEC-workflow-opt-in-toggle FR-005, INT-001).
+async fn post_conversation_workflow(
+    Ws(ws): Ws,
+    axum::extract::Path(conversation_id): axum::extract::Path<String>,
+    ApiJson(body): ApiJson<WorkflowToggleBody>,
+) -> Response {
+    let target = conversation_id.trim().to_owned();
+    if target.is_empty() {
+        return error_json(StatusCode::BAD_REQUEST, "conversation id is required");
+    }
+    if !ws.services.web_attached {
+        return error_json(StatusCode::FORBIDDEN, "view-only: start dmuxai --web");
+    }
+    let Some(sender) = ws.services.commands.clone() else {
+        return error_json(StatusCode::CONFLICT, "requires dmuxai --web");
+    };
+    let command = SessionCommand::SetWorkflowEnabled {
+        conversation_id: Some(target.clone()),
+        enabled: body.enabled,
+    };
+    let (reply, rx) = oneshot::channel();
+    if sender
+        .send(DashboardCommand::Session { command, reply })
+        .await
+        .is_err()
+    {
+        return error_json(StatusCode::CONFLICT, "requires dmuxai --web");
+    }
+    match tokio::time::timeout(Duration::from_secs(10), rx).await {
+        Err(_) => error_json(StatusCode::GATEWAY_TIMEOUT, "command timed out"),
+        Ok(Err(_)) => error_json(StatusCode::INTERNAL_SERVER_ERROR, "internal"),
+        Ok(Ok(Err(error))) => run_error_response(error),
+        Ok(Ok(Ok(session))) => {
+            let workflow_enabled = if session.conversation_id == target {
+                session.workflow_enabled
+            } else {
+                session
+                    .conversations
+                    .iter()
+                    .find(|c| c.id == target)
+                    .map(|c| c.workflow_enabled)
+                    .unwrap_or(body.enabled)
+            };
+            json_ok(
+                StatusCode::OK,
+                &serde_json::json!({
+                    "ok": true,
+                    "conversation_id": target,
+                    "workflow_enabled": workflow_enabled,
+                    "session": session,
+                }),
+            )
+        }
+    }
+}
+
 /// `POST /api/command`: picker and lifecycle actions (SPEC-dashboard-parity
 /// FR-781). Answers with the updated session.
 async fn post_command(Ws(ws): Ws, ApiJson(command): ApiJson<SessionCommand>) -> Response {
@@ -3105,6 +3202,10 @@ pub fn build_router_with_directory_access(
         )
         .route("/api/prompt", post(post_prompt))
         .route("/api/command", post(post_command))
+        .route(
+            "/api/conversations/{id}/workflow",
+            get(get_conversation_workflow).post(post_conversation_workflow),
+        )
         .merge(crate::web::docs_api::router(state.workspaces.clone()))
         .merge(crate::web::board_api::router(
             crate::web::board_api::board_base_from_services(&state.workspaces.focused().services),

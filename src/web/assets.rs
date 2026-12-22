@@ -1498,6 +1498,16 @@ mod tests {
         assert!(SESSION_CSS.contains(".session-send-col"));
     }
 
+    // TC-006 (UX-001, INT-001): Workflow Enable/Disable toggle button beside composer synced with backend state.
+    #[test]
+    fn web_workflow_toggle() {
+        assert!(SESSION_JS.contains("workflow-toggle"));
+        assert!(SESSION_JS.contains("set_workflow_enabled"));
+        assert!(SESSION_JS.contains("Workflow: ON"));
+        assert!(SESSION_JS.contains("Workflow: OFF"));
+        assert!(SESSION_JS.contains("session.workflow_enabled"));
+    }
+
     // TC-957 (UX-930): `#graph-judge-line` from `graph.triage.line`, text nodes only.
     #[test]
     fn tc_957_judge_line_asset() {

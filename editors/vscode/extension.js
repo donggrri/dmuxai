@@ -817,6 +817,12 @@ class ChatViewProvider {
         }
       } else if (message.type === 'selectModel') {
         await this.client.selectModel(message.agent, message.model);
+      } else if (message.type === 'toggleWorkflow') {
+        const session = this.snapshot && this.snapshot.session;
+        await this.client.setWorkflowEnabled(
+          session && session.conversation_id,
+          !!message.enabled
+        );
       } else if (message.type === 'cancel') {
         await this.client.cancel();
       } else if (message.type === 'newConversation') {

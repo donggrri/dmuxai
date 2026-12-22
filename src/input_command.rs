@@ -49,6 +49,16 @@ pub(crate) fn is_slash_command(text: &str) -> bool {
     trimmed.starts_with('/') && !trimmed.starts_with("//") && !first_token_is_path(trimmed)
 }
 
+/// Parses the argument of `/workflow on|off` (SPEC-workflow-opt-in-toggle UX-002).
+/// Returns `Some(true)` for `"on"`, `Some(false)` for `"off"`, and `None` otherwise.
+pub(crate) fn parse_workflow_arg(rest: &str) -> Option<bool> {
+    match rest.trim().to_ascii_lowercase().as_str() {
+        "on" => Some(true),
+        "off" => Some(false),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
