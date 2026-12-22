@@ -71,6 +71,7 @@ pub enum CursorAuth {
 pub enum ProbeKind {
     Cursor,
     Agy,
+    Codex,
 }
 
 /// Extension point mapping canonical runner ids to their status probe (Section 1).
@@ -78,6 +79,7 @@ pub fn probe_kind(id: &str) -> Option<ProbeKind> {
     match crate::runner_id::canonical_runner_id(id).as_str() {
         crate::runner_id::CURSOR_RUNNER_ID => Some(ProbeKind::Cursor),
         "agy" => Some(ProbeKind::Agy),
+        "codex" => Some(ProbeKind::Codex),
         _ => None,
     }
 }
@@ -118,6 +120,41 @@ pub fn classify_agy_models(success: bool, output: &str) -> AuthState {
         AuthState::NotLoggedIn
     } else {
         AuthState::Error
+    }
+}
+
+/// Parsed `codex login status` (FR-5280). Combined stdout/stderr is classified;
+/// a masked API-key fragment is never retained.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CodexLogin {
+    LoggedIn { auth_method: &'static str },
+    NotLoggedIn,
+    Error(String),
+}
+
+/// Classifies `codex login status` from combined stdout/stderr (FR-5280, FR-5281).
+pub fn parse_codex_login_status(success: bool, output: &str) -> CodexLogin {
+    let lower = output.to_ascii_lowercase();
+    if lower.contains("not logged in") {
+        return CodexLogin::NotLoggedIn;
+    }
+    if lower.contains("api key configured") {
+        return CodexLogin::LoggedIn {
+            auth_method: "api_key_env",
+        };
+    }
+    if lower.contains("logged in using chatgpt")
+        || lower.contains("logged in using access token")
+        || (success && lower.contains("logged in"))
+    {
+        return CodexLogin::LoggedIn {
+            auth_method: "login",
+        };
+    }
+    if success {
+        CodexLogin::Error("unparseable codex login status output".to_owned())
+    } else {
+        CodexLogin::Error("codex login status failed".to_owned())
     }
 }
 
@@ -308,10 +345,32 @@ fn resolve_executable(program: PathBuf) -> Option<PathBuf> {
     }
 }
 
+fn env_value_nonempty(name: &str) -> bool {
+    std::env::var_os(name).is_some_and(|v| !v.to_string_lossy().trim().is_empty())
+}
+
 fn has_cursor_api_key_env() -> bool {
     ["CURSOR_API_KEY", "CURSOR_AUTH_TOKEN"]
         .iter()
-        .any(|var| std::env::var_os(var).is_some_and(|v| !v.to_string_lossy().trim().is_empty()))
+        .any(|var| env_value_nonempty(var))
+}
+
+fn has_codex_api_key_env() -> bool {
+    ["OPENAI_API_KEY", "CODEX_API_KEY"]
+        .iter()
+        .any(|var| env_value_nonempty(var))
+}
+
+fn combined_output(output: &std::process::Output) -> String {
+    format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+fn resolve_codex_program_path() -> PathBuf {
+    crate::process::resolve_program("DMUXAI_CODEX_BIN", "codex")
 }
 
 enum ProbeExecError {
@@ -671,6 +730,154 @@ fn not_installed_hint(kind: ProbeKind) -> &'static str {
     match kind {
         ProbeKind::Cursor => "cursor-agent not found on PATH; install the Cursor CLI",
         ProbeKind::Agy => "agy not found on PATH; install the Antigravity CLI",
+        ProbeKind::Codex => "codex not found on PATH; install the Codex CLI",
+    }
+}
+
+const CODEX_LOGIN_HINT: &str =
+    "Run `codex login` to sign in (headless: `codex login --device-auth`)";
+
+fn logged_in_row(
+    id: String,
+    label: String,
+    enabled: bool,
+    path: String,
+    version: Option<String>,
+    auth_method: &str,
+    started: Instant,
+) -> RunnerStatusRow {
+    RunnerStatusRow {
+        id,
+        label,
+        probe: true,
+        enabled,
+        installed: Some(true),
+        path: Some(path),
+        version,
+        auth: AuthState::Ok,
+        auth_method: Some(auth_method.to_owned()),
+        account: None,
+        hint: None,
+        error: None,
+        checked_at: format_utc_rfc3339(SystemTime::now()),
+        duration_ms: started.elapsed().as_millis() as u64,
+        cached: false,
+        sandbox: None,
+        sandbox_warning: None,
+    }
+}
+
+fn not_logged_in_row(
+    id: String,
+    label: String,
+    enabled: bool,
+    path: String,
+    version: Option<String>,
+    hint: &str,
+    started: Instant,
+) -> RunnerStatusRow {
+    RunnerStatusRow {
+        id,
+        label,
+        probe: true,
+        enabled,
+        installed: Some(true),
+        path: Some(path),
+        version,
+        auth: AuthState::NotLoggedIn,
+        auth_method: None,
+        account: None,
+        hint: Some(hint.to_owned()),
+        error: None,
+        checked_at: format_utc_rfc3339(SystemTime::now()),
+        duration_ms: started.elapsed().as_millis() as u64,
+        cached: false,
+        sandbox: None,
+        sandbox_warning: None,
+    }
+}
+
+async fn probe_codex(
+    id: String,
+    label: String,
+    enabled: bool,
+    program: PathBuf,
+    timeout: Duration,
+) -> RunnerStatusRow {
+    let started = Instant::now();
+    let path_str = program.to_string_lossy().into_owned();
+
+    let version = match probe_version(&program, timeout).await {
+        Ok(v) => v,
+        Err(ProbeExecError::TimedOut) => {
+            return error_row(
+                id,
+                label,
+                enabled,
+                path_str,
+                None,
+                "timed out".to_owned(),
+                started,
+            );
+        }
+        Err(ProbeExecError::SpawnFailed) => None,
+    };
+
+    let status_out = match run_probe_command(&program, &["login", "status"], timeout).await {
+        Ok(out) => out,
+        Err(ProbeExecError::TimedOut) => {
+            return error_row(
+                id,
+                label,
+                enabled,
+                path_str,
+                version,
+                "timed out".to_owned(),
+                started,
+            );
+        }
+        Err(ProbeExecError::SpawnFailed) => {
+            return error_row(
+                id,
+                label,
+                enabled,
+                path_str,
+                version,
+                "failed to run codex login status".to_owned(),
+                started,
+            );
+        }
+    };
+
+    let combined = combined_output(&status_out);
+    match parse_codex_login_status(status_out.status.success(), &combined) {
+        CodexLogin::LoggedIn { auth_method } => {
+            logged_in_row(id, label, enabled, path_str, version, auth_method, started)
+        }
+        CodexLogin::Error(msg) => error_row(id, label, enabled, path_str, version, msg, started),
+        CodexLogin::NotLoggedIn => {
+            if has_codex_api_key_env() {
+                logged_in_row(
+                    id,
+                    label,
+                    enabled,
+                    path_str,
+                    version,
+                    "api_key_env",
+                    started,
+                )
+            } else {
+                not_logged_in_row(
+                    id,
+                    label,
+                    enabled,
+                    path_str,
+                    version,
+                    CODEX_LOGIN_HINT,
+                    started,
+                )
+            }
+        }
     }
 }
 
@@ -709,6 +916,7 @@ async fn collect_one_runner(
     let raw_program = match kind {
         ProbeKind::Cursor => crate::agent_api::resolve_cursor_program_path(),
         ProbeKind::Agy => crate::agent_api::resolve_agy_program_path(),
+        ProbeKind::Codex => resolve_codex_program_path(),
     };
     let resolved = resolve_executable(raw_program);
     let path_key = resolved
@@ -744,6 +952,7 @@ async fn collect_one_runner(
         Some(program) => match kind {
             ProbeKind::Cursor => probe_cursor(id, label, enabled, program, timeout).await,
             ProbeKind::Agy => probe_agy(id, label, enabled, program, timeout).await,
+            ProbeKind::Codex => probe_codex(id, label, enabled, program, timeout).await,
         },
     };
 
@@ -969,8 +1178,11 @@ mod tests {
         let _restore = EnvVarRestore::capture(&[
             "DMUXAI_CURSOR_BIN",
             "DMUXAI_AGY_BIN",
+            "DMUXAI_CODEX_BIN",
             "CURSOR_API_KEY",
             "CURSOR_AUTH_TOKEN",
+            "OPENAI_API_KEY",
+            "CODEX_API_KEY",
         ]);
         clear_status_cache();
 
@@ -1030,8 +1242,11 @@ esac
         unsafe {
             std::env::set_var("DMUXAI_CURSOR_BIN", &fake_cursor_1);
             std::env::set_var("DMUXAI_AGY_BIN", &fake_agy_1);
+            std::env::set_var("DMUXAI_CODEX_BIN", dir.path().join("missing-codex"));
             std::env::remove_var("CURSOR_API_KEY");
             std::env::remove_var("CURSOR_AUTH_TOKEN");
+            std::env::remove_var("OPENAI_API_KEY");
+            std::env::remove_var("CODEX_API_KEY");
         }
 
         let rows = collect_status_with(&settings, None, false, Duration::from_secs(2), t0).await;
@@ -1059,11 +1274,12 @@ esac
         assert_eq!(rows[1].account, None);
 
         assert_eq!(rows[2].id, "codex");
-        assert!(!rows[2].probe);
+        assert!(rows[2].probe);
+        assert_eq!(rows[2].installed, Some(false));
         assert_eq!(rows[2].auth, AuthState::Unknown);
         assert_eq!(
             rows[2].hint.as_deref(),
-            Some("no status probe for this runner yet")
+            Some("codex not found on PATH; install the Codex CLI")
         );
 
         let c_argv = std::fs::read_to_string(&cursor_log_1).unwrap();
@@ -1386,5 +1602,301 @@ fi
         }
         crate::cursor_sandbox::reset_cache_for_tests();
         clear_status_cache();
+    }
+
+    // TC-5280 / FR-5280, NFR-5284
+    #[test]
+    fn tc_5280_codex_login_status_parse() {
+        assert_eq!(
+            parse_codex_login_status(true, "Logged in using ChatGPT\n"),
+            CodexLogin::LoggedIn {
+                auth_method: "login"
+            }
+        );
+        assert_eq!(
+            parse_codex_login_status(true, "Logged in using access token\n"),
+            CodexLogin::LoggedIn {
+                auth_method: "login"
+            }
+        );
+        let api_key_line = "API key configured - sk-proj-***ABCDE\nAuthentication is checked when you send a request.\n";
+        assert_eq!(
+            parse_codex_login_status(true, api_key_line),
+            CodexLogin::LoggedIn {
+                auth_method: "api_key_env"
+            }
+        );
+        assert_eq!(
+            parse_codex_login_status(false, "Not logged in\n"),
+            CodexLogin::NotLoggedIn
+        );
+        assert_eq!(
+            parse_codex_login_status(false, "\nNot logged in"),
+            CodexLogin::NotLoggedIn
+        );
+        assert!(matches!(
+            parse_codex_login_status(true, "totally unexpected"),
+            CodexLogin::Error(_)
+        ));
+        assert!(matches!(
+            parse_codex_login_status(false, "network exploded"),
+            CodexLogin::Error(_)
+        ));
+    }
+
+    fn find_row<'a>(rows: &'a [RunnerStatusRow], id: &str) -> &'a RunnerStatusRow {
+        rows.iter()
+            .find(|row| row.id == id)
+            .unwrap_or_else(|| panic!("missing runner row {id}"))
+    }
+
+    // TC-5281 / FR-5280, FR-5281, FR-5282, FR-5286, NFR-5285
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn tc_5281_codex_probe_with_fake_binary() {
+        let _guard = crate::state_path::test_env_lock();
+        let _restore =
+            EnvVarRestore::capture(&["DMUXAI_CODEX_BIN", "OPENAI_API_KEY", "CODEX_API_KEY"]);
+        clear_status_cache();
+        let dir = tempfile::tempdir().unwrap();
+        let settings = DmuxSettings::default();
+        let t0 = Instant::now();
+
+        let log = dir.path().join("codex.log");
+        let fake_ok = write_executable_script(
+            dir.path(),
+            "codex-ok",
+            &format!(
+                r#"#!/usr/bin/env bash
+printf '%s\n' "$*" >> "{log}"
+case "$1" in
+  --version) echo "codex-cli 0.149.1" ;;
+  login)
+    if [ "$2" = "status" ]; then
+      echo "Logged in using ChatGPT" >&2
+      exit 0
+    fi
+    echo "unexpected $*" >&2
+    exit 9
+    ;;
+  *) echo "unexpected args: $*" >&2; exit 9 ;;
+esac
+"#,
+                log = log.display()
+            ),
+        );
+        unsafe {
+            std::env::set_var("DMUXAI_CODEX_BIN", &fake_ok);
+            std::env::remove_var("OPENAI_API_KEY");
+            std::env::remove_var("CODEX_API_KEY");
+        }
+        let rows =
+            collect_status_with(&settings, Some("codex"), false, Duration::from_secs(2), t0).await;
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].probe);
+        assert_eq!(rows[0].installed, Some(true));
+        assert_eq!(rows[0].version.as_deref(), Some("codex-cli 0.149.1"));
+        assert_eq!(rows[0].auth, AuthState::Ok);
+        assert_eq!(rows[0].auth_method.as_deref(), Some("login"));
+        assert_eq!(rows[0].account, None);
+        let argv = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(
+            argv.lines().collect::<Vec<_>>(),
+            vec!["--version", "login status"]
+        );
+
+        let log_out = dir.path().join("codex-out.log");
+        let fake_out = write_executable_script(
+            dir.path(),
+            "codex-out",
+            &format!(
+                r#"#!/usr/bin/env bash
+printf '%s\n' "$*" >> "{log}"
+case "$1" in
+  --version) echo "codex-cli 0.149.1" ;;
+  login) echo "Not logged in" >&2; exit 1 ;;
+  *) echo "unexpected args: $*" >&2; exit 9 ;;
+esac
+"#,
+                log = log_out.display()
+            ),
+        );
+        unsafe {
+            std::env::set_var("DMUXAI_CODEX_BIN", &fake_out);
+        }
+        let rows_out =
+            collect_status_with(&settings, Some("codex"), false, Duration::from_secs(2), t0).await;
+        assert_eq!(rows_out[0].auth, AuthState::NotLoggedIn);
+        assert_eq!(rows_out[0].hint.as_deref(), Some(CODEX_LOGIN_HINT));
+        let argv_out = std::fs::read_to_string(&log_out).unwrap();
+        assert_eq!(
+            argv_out.lines().collect::<Vec<_>>(),
+            vec!["--version", "login status"]
+        );
+
+        let secret = "sk-secret-openai-do-not-leak-xyz";
+        unsafe {
+            std::env::set_var("OPENAI_API_KEY", secret);
+        }
+        clear_status_cache();
+        let rows_env =
+            collect_status_with(&settings, Some("codex"), false, Duration::from_secs(2), t0).await;
+        assert_eq!(rows_env[0].auth, AuthState::Ok);
+        assert_eq!(rows_env[0].auth_method.as_deref(), Some("api_key_env"));
+        assert_eq!(rows_env[0].account, None);
+        assert!(
+            !serde_json::to_string(&rows_env[0])
+                .unwrap()
+                .contains(secret)
+        );
+
+        unsafe {
+            std::env::remove_var("OPENAI_API_KEY");
+            std::env::set_var("DMUXAI_CODEX_BIN", dir.path().join("missing-codex"));
+        }
+        let rows_missing =
+            collect_status_with(&settings, Some("codex"), false, Duration::from_secs(2), t0).await;
+        assert_eq!(rows_missing[0].installed, Some(false));
+        assert_eq!(rows_missing[0].path, None);
+        assert_eq!(rows_missing[0].auth, AuthState::Unknown);
+        assert!(
+            rows_missing[0]
+                .hint
+                .as_deref()
+                .unwrap()
+                .contains("install the Codex CLI")
+        );
+
+        let fake_hang = write_executable_script(
+            dir.path(),
+            "codex-hang",
+            r#"#!/usr/bin/env bash
+sleep 5
+"#,
+        );
+        unsafe {
+            std::env::set_var("DMUXAI_CODEX_BIN", &fake_hang);
+        }
+        let rows_hang = collect_status_with(
+            &settings,
+            Some("codex"),
+            false,
+            Duration::from_millis(120),
+            t0,
+        )
+        .await;
+        assert_eq!(rows_hang[0].auth, AuthState::Error);
+        assert!(
+            rows_hang[0]
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("timed out")
+        );
+    }
+
+    // TC-5282 / FR-5282, NFR-5284
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn tc_5282_codex_probe_hides_secrets() {
+        let _guard = crate::state_path::test_env_lock();
+        let _restore =
+            EnvVarRestore::capture(&["DMUXAI_CODEX_BIN", "OPENAI_API_KEY", "CODEX_API_KEY"]);
+        clear_status_cache();
+        let dir = tempfile::tempdir().unwrap();
+        let settings = DmuxSettings::default();
+        let t0 = Instant::now();
+        let masked = "sk-proj-***LEAKME";
+        let openai = "openai-sentinel-secret-5282";
+
+        let fake_codex = write_executable_script(
+            dir.path(),
+            "codex-secret",
+            &format!(
+                r#"#!/usr/bin/env bash
+case "$1" in
+  --version) echo "codex-cli 0.149.1" ;;
+  login) echo "API key configured - {masked}" >&2; echo "Authentication is checked when you send a request." >&2; exit 0 ;;
+  *) exit 9 ;;
+esac
+"#
+            ),
+        );
+        unsafe {
+            std::env::set_var("DMUXAI_CODEX_BIN", &fake_codex);
+            std::env::set_var("OPENAI_API_KEY", openai);
+            std::env::remove_var("CODEX_API_KEY");
+        }
+        let rows =
+            collect_status_with(&settings, Some("codex"), false, Duration::from_secs(2), t0).await;
+        let json = serde_json::to_string(&rows).unwrap();
+        assert!(!json.contains(masked), "{json}");
+        assert!(!json.contains("LEAKME"), "{json}");
+        assert!(!json.contains(openai), "{json}");
+        let codex = find_row(&rows, "codex");
+        assert_eq!(codex.auth, AuthState::Ok);
+        assert_eq!(codex.auth_method.as_deref(), Some("api_key_env"));
+        assert_eq!(codex.account, None);
+    }
+
+    // TC-5283 / FR-5283
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn tc_5283_opencode_status_probe_unchanged() {
+        let _guard = crate::state_path::test_env_lock();
+        let _restore = EnvVarRestore::capture(&["DMUXAI_OPENCODE_BIN"]);
+        clear_status_cache();
+        assert_eq!(probe_kind("opencode"), None);
+        let dir = tempfile::tempdir().unwrap();
+        let fake = write_executable_script(
+            dir.path(),
+            "opencode",
+            r#"#!/usr/bin/env bash
+echo "opencode auth probe should not run for status" >&2
+exit 9
+"#,
+        );
+        unsafe {
+            std::env::set_var("DMUXAI_OPENCODE_BIN", &fake);
+        }
+        let mut settings = DmuxSettings::default();
+        if !settings
+            .custom_agents
+            .iter()
+            .any(|s| s.name.eq_ignore_ascii_case("opencode"))
+        {
+            settings
+                .custom_agents
+                .push(crate::custom_agent::opencode_preset(
+                    &fake.to_string_lossy(),
+                ));
+        }
+        let rows = collect_status_with(
+            &settings,
+            Some("opencode"),
+            false,
+            Duration::from_secs(2),
+            Instant::now(),
+        )
+        .await;
+        assert_eq!(rows.len(), 1);
+        assert!(!rows[0].probe);
+        assert_eq!(rows[0].auth, AuthState::Unknown);
+        assert_eq!(
+            rows[0].hint.as_deref(),
+            Some("no status probe for this runner yet")
+        );
+    }
+
+    // TC-5284 / NFR-5285
+    #[test]
+    fn tc_5284_no_workflow_or_mcp_surface_change() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        assert!(root.join(".github/workflows").is_dir());
+        let mcp = include_str!("mcp_server.rs");
+        assert!(mcp.contains("\"name\": \"runners_status\""));
+        assert!(!mcp.contains("codex_login_status"));
+        assert_eq!(probe_kind("codex"), Some(ProbeKind::Codex));
+        assert_eq!(probe_kind("opencode"), None);
     }
 }
