@@ -19,16 +19,12 @@
     jumpLatest: document.getElementById('jumpLatest'),
     plan: document.getElementById('plan'),
     planBody: document.getElementById('planBody'),
-    planFeedback: document.getElementById('planFeedback'),
     specReview: document.getElementById('specReview'),
     specReviewBody: document.getElementById('specReviewBody'),
-    specReviewFeedback: document.getElementById('specReviewFeedback'),
     interview: document.getElementById('interview'),
     interviewTitle: document.getElementById('interviewTitle'),
     interviewBody: document.getElementById('interviewBody'),
-    interviewAnswer: document.getElementById('interviewAnswer'),
     interviewYes: document.getElementById('interviewYes'),
-    interviewSend: document.getElementById('interviewSend'),
     interviewConfirm: document.getElementById('interviewConfirm'),
     interviewCancel: document.getElementById('interviewCancel'),
     agent: document.getElementById('agent'),
@@ -72,7 +68,10 @@
   let lastChangesKey = '';
   let lastView = null;
   let compactPhaseId = '';
-  let lastInterviewPhase = '';
+  let lastGatePhase = '';
+  const gateComposer = window.DmuxGateUx && typeof window.DmuxGateUx.createGateComposer === 'function'
+    ? window.DmuxGateUx.createGateComposer()
+    : null;
   const interviewComposer = window.DmuxGateUx && typeof window.DmuxGateUx.createInterviewComposer === 'function'
     ? window.DmuxGateUx.createInterviewComposer()
     : null;
@@ -406,10 +405,64 @@
     return interview.canConfirm === true || interview.next === 'confirm' ? 'confirm' : 'answers';
   }
 
-  function clearInterviewAnswer() {
-    if (ui.interviewAnswer) {
-      ui.interviewAnswer.value = '';
+  function currentGate() {
+    if (!lastView || !window.DmuxGateUx || typeof window.DmuxGateUx.activeGate !== 'function') {
+      if (lastView && lastView.interview) {
+        return { kind: interviewPhaseKey(lastView.interview), interview: lastView.interview };
+      }
+      if (lastView && lastView.plan) {
+        return { kind: 'plan', plan: lastView.plan };
+      }
+      if (lastView && lastView.specReview) {
+        return { kind: 'specReview', specReview: lastView.specReview };
+      }
+      return { kind: '' };
     }
+    const stepScope = lastView.selection && lastView.selection.scope === 'step';
+    if (stepScope) {
+      return { kind: '' };
+    }
+    return window.DmuxGateUx.activeGate(lastView);
+  }
+
+  function clearComposerInput() {
+    if (ui.input) {
+      ui.input.value = '';
+    }
+    if (gateComposer) {
+      gateComposer.setValue('');
+    }
+    if (interviewComposer) {
+      interviewComposer.setValue('');
+    }
+    updateSendEnabled();
+  }
+
+  function applyComposerPlaceholder(gate) {
+    if (!ui.input) {
+      return;
+    }
+    if (window.DmuxGateUx && typeof window.DmuxGateUx.composerPlaceholder === 'function') {
+      ui.input.placeholder = window.DmuxGateUx.composerPlaceholder(gate);
+      return;
+    }
+    ui.input.placeholder = 'Message the selected agent';
+  }
+
+  function syncGateComposer(gate) {
+    const nextPhase = gate && gate.kind ? String(gate.kind) : '';
+    if (gateComposer) {
+      const rendered = gateComposer.render(nextPhase);
+      if (rendered.cleared) {
+        clearComposerInput();
+      } else {
+        gateComposer.setValue(ui.input ? ui.input.value : '');
+      }
+    } else if (nextPhase !== lastGatePhase) {
+      clearComposerInput();
+    }
+    lastGatePhase = nextPhase;
+    applyComposerPlaceholder(gate);
   }
 
   function renderStepper(items) {
@@ -430,17 +483,6 @@
   }
 
   function renderInterview(interview) {
-    const nextPhase = interviewPhaseKey(interview);
-    if (interviewComposer) {
-      const previous = interviewComposer.phase();
-      interviewComposer.render(interview);
-      if (interviewComposer.phase() !== previous) {
-        clearInterviewAnswer();
-      }
-    } else if (nextPhase !== lastInterviewPhase) {
-      clearInterviewAnswer();
-    }
-    lastInterviewPhase = nextPhase;
     ui.interview.hidden = !interview;
     if (!interview) {
       ui.interviewBody.textContent = '';
@@ -450,20 +492,16 @@
       ? window.DmuxGateUx.interviewCard(interview)
       : null;
     if (ui.interviewTitle) {
-      ui.interviewTitle.textContent = card ? card.title : 'Grill interview waiting for your answer';
+      ui.interviewTitle.textContent = card ? card.title : 'Interview waiting for your answer';
     }
-    ui.interviewBody.textContent = (card && card.body) || interview.text || '';
+    ui.interviewBody.textContent = card ? (card.body || '') : '';
     if (!card) {
       return;
     }
     setHidden(ui.interviewYes, !card.showYes);
-    setHidden(ui.interviewSend, !card.showSend);
     setHidden(ui.interviewConfirm, !card.showConfirm);
     setHidden(ui.interviewCancel, !card.showCancel);
-    setHidden(ui.interviewAnswer, !(card.showAnswer || card.showRevision));
-    if (ui.interviewAnswer) {
-      ui.interviewAnswer.placeholder = card.placeholder || '';
-    }
+    setHidden(ui.interviewBody, !card.body);
   }
 
   function renderChangedFiles(card) {
@@ -741,6 +779,7 @@
       ui.specReviewBody.textContent = '';
     }
     renderInterview(stepScope ? null : view.interview);
+    syncGateComposer(currentGate());
     applyRail();
     renderPhaseStepper(view.phaseStepper);
   }
@@ -862,11 +901,21 @@
   }
 
   function sendComposer() {
-    if (!ui.interview.hidden) {
-      if (String(ui.input.value || '').trim()) {
-        resumeStickToBottom();
+    const gate = currentGate();
+    if (gate.kind) {
+      const routed = window.DmuxGateUx && typeof window.DmuxGateUx.routeComposerSend === 'function'
+        ? window.DmuxGateUx.routeComposerSend(gate, ui.input.value)
+        : null;
+      if (!routed) {
+        return;
       }
-      post({ type: 'interviewAnswer', text: ui.input.value });
+      resumeStickToBottom();
+      if (gateComposer) {
+        gateComposer.setValue(ui.input.value);
+        gateComposer.send(gate, ui.input.value);
+      }
+      post(routed);
+      clearComposerInput();
       return;
     }
     const images = pending ? pending.payload() : [];
@@ -946,14 +995,8 @@
   document.getElementById('reject').addEventListener('click', function () {
     post({ type: 'planDecision', decision: 'reject' });
   });
-  document.getElementById('edit').addEventListener('click', function () {
-    post({ type: 'planDecision', decision: 'edit', feedback: ui.planFeedback.value });
-  });
   document.getElementById('specApprove').addEventListener('click', function () {
     post({ type: 'specReviewDecision', decision: 'approve' });
-  });
-  document.getElementById('specEdit').addEventListener('click', function () {
-    post({ type: 'specReviewDecision', decision: 'edit', feedback: ui.specReviewFeedback.value });
   });
   document.getElementById('specReject').addEventListener('click', function () {
     post({ type: 'specReviewDecision', decision: 'reject' });
@@ -961,19 +1004,15 @@
   document.getElementById('interviewYes').addEventListener('click', function () {
     resumeStickToBottom();
     post({ type: 'interviewAnswer', text: 'yes', acceptRecommended: true });
-  });
-  document.getElementById('interviewSend').addEventListener('click', function () {
-    const answer = ui.interviewAnswer.value || ui.input.value;
-    if (String(answer || '').trim()) {
-      resumeStickToBottom();
-    }
-    post(interviewComposer ? interviewComposer.send(answer) : { type: 'interviewAnswer', text: answer });
-    clearInterviewAnswer();
+    clearComposerInput();
   });
   document.getElementById('interviewConfirm').addEventListener('click', function () {
-    const revision = ui.interviewAnswer ? ui.interviewAnswer.value : '';
-    post(interviewComposer ? interviewComposer.confirm(revision) : { type: 'interviewConfirm', revision: revision });
-    clearInterviewAnswer();
+    const revision = ui.input ? ui.input.value : '';
+    const payload = window.DmuxGateUx && typeof window.DmuxGateUx.confirmPayload === 'function'
+      ? window.DmuxGateUx.confirmPayload(revision)
+      : (interviewComposer ? interviewComposer.confirm(revision) : { type: 'interviewConfirm', revision: revision });
+    post(payload);
+    clearComposerInput();
   });
   document.getElementById('interviewCancel').addEventListener('click', function () {
     post({ type: 'interviewCancel' });
@@ -1024,7 +1063,7 @@
       render(message.view || {});
     }
     if (message.type === 'clearInput') {
-      ui.input.value = '';
+      clearComposerInput();
       if (pending) {
         pending.clear();
         renderAttachTray();
