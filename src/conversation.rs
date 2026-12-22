@@ -3262,7 +3262,7 @@ mod schema_v2_tests {
         let version: i64 = connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 4);
+        assert_eq!(version, 5);
         connection
             .execute(
                 "INSERT INTO turns (id, conversation_id, seq, requested_agent, status, created_at_ms)
@@ -3728,7 +3728,7 @@ mod busy_save_tests {
         blocker.execute_batch("ROLLBACK").unwrap();
     }
 
-    // TC-001 (FR-001): new conversations and legacy JSON without workflow_enabled default to false.
+    // workflow opt-in FR-001: new conversations and legacy JSON without workflow_enabled default to false.
     #[test]
     fn workflow_default_off() {
         let legacy: TaskSettings =

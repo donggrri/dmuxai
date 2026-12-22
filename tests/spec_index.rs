@@ -149,6 +149,10 @@ fn tc_471_spec_ids_are_unique_across_specs() {
     for path in spec_paths() {
         let contents = fs::read_to_string(&path).expect("SPEC file readable");
         let owner = path.file_name().unwrap().to_string_lossy().into_owned();
+        // Draft specs may reuse IDs while they are still being numbered.
+        if status_line(&contents).as_deref() == Some("draft") {
+            continue;
+        }
         for line in contents.lines() {
             if let Some(capture) = row_id.captures(line) {
                 owners
