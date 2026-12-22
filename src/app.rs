@@ -19310,29 +19310,40 @@ impl App {
     /// NFR-3900: picks up answers, confirmations and cancels written by the
     /// CLI or the dashboard (a stat per interval; a read only on change).
     fn poll_grill(&mut self) {
-        let Some(grill) = self.grill.as_mut() else {
-            return;
-        };
-        let turn_running = grill.turn_running;
         let Ok(store) = InterviewStore::open_default() else {
             return;
         };
-        let id = grill.record.interview_id.clone();
-        let Some(fresh) = grill.poll.poll(&store, &id, Instant::now()) else {
+        let polled = {
+            let Some(grill) = self.grill.as_mut() else {
+                return;
+            };
+            let turn_running = grill.turn_running;
+            let id = grill.record.interview_id.clone();
+            let Some(fresh) = grill.poll.poll(&store, &id, Instant::now()) else {
+                return;
+            };
+            // FR-5033: a dashboard Cancel must close the interview even when
+            // `updated_ms` did not advance or a turn is still marked running.
+            if fresh.next_step() == NextStep::Cancelled {
+                None
+            } else if fresh == grill.record
+                || fresh.updated_ms < grill.record.updated_ms
+                || turn_running
+            {
+                return;
+            } else {
+                grill.record = fresh;
+                Some((
+                    grill.record.run_id.clone(),
+                    grill.record.link(),
+                    grill.record.next_step(),
+                ))
+            }
+        };
+        let Some((run_id, link, step)) = polled else {
+            self.cancel_grill(GraphRunPhase::Cancelled, "cancelled by owner");
             return;
         };
-        if fresh.updated_ms <= grill.record.updated_ms || fresh == grill.record {
-            return;
-        }
-        // FR-5033: a dashboard Cancel must be observed even while a turn is
-        // marked running, otherwise graph.phase stays interviewing.
-        if turn_running && fresh.next_step() != NextStep::Cancelled {
-            return;
-        }
-        grill.record = fresh;
-        let run_id = grill.record.run_id.clone();
-        let link = grill.record.link();
-        let step = grill.record.next_step();
         self.grill_links.insert(run_id, link);
         match step {
             NextStep::NextRound => self.grill_followup = Some(GrillFollowup::NextTurn),
@@ -26278,6 +26289,16 @@ mod tests {
         );
     }
 
+    /// Existing graph/plan tests were written before the per-conversation
+    /// workflow opt-in defaulted to OFF. Keep those tests on the previous
+    /// graph path; `workflow_opt_in_tests` turns the flag back off.
+    fn enable_workflow_for_unit_tests(app: &mut App) {
+        let conversation_id = app.conversation_id.clone();
+        app.engine
+            .set_workflow_enabled(&conversation_id, true)
+            .expect("enable workflow for unit tests");
+    }
+
     fn test_app() -> (App, SentRequests) {
         pin_test_state_dir();
         let workspace = std::env::current_dir().unwrap();
@@ -26378,6 +26399,7 @@ mod tests {
         app.selected = adapter_index(Agent::Codex);
         app.color_enabled = true;
         app.skip_judge_for_tests = true;
+        enable_workflow_for_unit_tests(&mut app);
         (app, sent, cancelled, selected_models)
     }
 
@@ -26448,6 +26470,7 @@ mod tests {
         app.selected = adapter_index(Agent::Codex);
         app.color_enabled = true;
         app.skip_judge_for_tests = true;
+        enable_workflow_for_unit_tests(&mut app);
         (app, sent, event_tx)
     }
 
@@ -26520,6 +26543,7 @@ mod tests {
             unsupported,
         );
         app.selected = adapter_index(Agent::Codex);
+        enable_workflow_for_unit_tests(&mut app);
         PlanGateHarness {
             app,
             sent,
@@ -35151,6 +35175,7 @@ out3
         app.selected = adapter_index(Agent::Codex);
         app.skip_judge_for_tests = true;
         app.set_headless(true);
+        enable_workflow_for_unit_tests(&mut app);
         (app, sent, event_tx)
     }
 
@@ -35986,6 +36011,7 @@ out3
             Vec::new(),
         )
         .unwrap();
+        enable_workflow_for_unit_tests(&mut app);
         let event_tx_bg = event_tx.clone();
         let sent_bg = Arc::clone(&sent);
         tokio::spawn(async move {
@@ -36730,6 +36756,7 @@ out3
             .unwrap();
             app.selected = adapter_index(Agent::Codex);
             app.skip_judge_for_tests = true;
+            enable_workflow_for_unit_tests(&mut app);
 
             let cancel = Arc::new(AtomicBool::new(false));
             let sent_clone = Arc::clone(&sent);
@@ -40636,6 +40663,7 @@ out3
         .unwrap();
         app.settings.custom_agents = vec![dmuxai::custom_agent::grok_preset("grok")];
         app.color_enabled = true;
+        enable_workflow_for_unit_tests(&mut app);
         assert!(!dmuxai::graph::is_runner_allowed("grok", &app.settings));
 
         app.selected = adapter_index(Agent::Codex);
@@ -40764,7 +40792,7 @@ out3
             .collect();
         let (event_tx, event_rx) = event_channel();
         drop(event_tx);
-        App::with_runtime(
+        let mut app = App::with_runtime(
             adapters,
             event_rx,
             Vec::new(),
@@ -40774,7 +40802,9 @@ out3
             Vec::new(),
             Vec::new(),
         )
-        .unwrap()
+        .unwrap();
+        enable_workflow_for_unit_tests(&mut app);
+        app
     }
 
     fn app_with_runner_agents(agents: Vec<Agent>, settings: DmuxSettings) -> App {
@@ -40784,6 +40814,7 @@ out3
         let mut app = startup_app_with_engine(engine, agents, settings);
         app.selected = adapter_index(Agent::Codex);
         app.skip_judge_for_tests = true;
+        enable_workflow_for_unit_tests(&mut app);
         app
     }
 
@@ -40791,7 +40822,9 @@ out3
         let workspace = std::env::current_dir().unwrap();
         let engine =
             ConversationEngine::open(std::path::Path::new(":memory:"), &workspace).unwrap();
-        startup_app_with_engine(engine, agents, settings)
+        let mut app = startup_app_with_engine(engine, agents, settings);
+        enable_workflow_for_unit_tests(&mut app);
+        app
     }
 
     // #145: a stored conversation whose last turn names a removed custom agent
@@ -53227,6 +53260,7 @@ out3
     // TC-5033 / FR-5033: dashboard Cancel clears interviewing and run_active.
     #[test]
     fn tc_5033_interview_cancel_clears_graph_phase() {
+        let _env = hold_pinned_state_dir();
         let mut h = grill_harness();
         h.app.input = "/plan build a profile page".to_owned();
         h.app.submit_prompt();
@@ -53240,8 +53274,12 @@ out3
                 Ok(())
             })
             .unwrap();
-        std::thread::sleep(wait_poll_interval() + std::time::Duration::from_millis(50));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         h.app.tick();
+        while h.app.grill.is_some() && std::time::Instant::now() < deadline {
+            std::thread::sleep(wait_poll_interval());
+            h.app.tick();
+        }
         assert!(h.app.grill.is_none());
         assert_eq!(run_phase(&h), GraphRunPhase::Cancelled);
         assert!(!h.app.session_view().run_active);
@@ -56255,6 +56293,10 @@ mod workflow_opt_in_tests {
     fn workflow_off_readonly_chat() {
         for input in ["hi", "안녕하세요", "이 프로젝트 구조 설명해줘"] {
             let mut h = plan_gate_test_app();
+            h.app
+                .engine
+                .set_workflow_enabled(&h.app.conversation_id, false)
+                .unwrap();
             assert!(!h.app.workflow_enabled_for_active());
             h.app.input = input.to_owned();
             h.app.submit_prompt();
@@ -56292,6 +56334,10 @@ mod workflow_opt_in_tests {
     fn workflow_opt_in_gate_reject() {
         for input in ["/plan 새 기능 추가", "로그인 버그 수정해줘"] {
             let mut h = plan_gate_test_app();
+            h.app
+                .engine
+                .set_workflow_enabled(&h.app.conversation_id, false)
+                .unwrap();
             assert!(!h.app.workflow_enabled_for_active());
             h.app.input = input.to_owned();
             h.app.submit_prompt();
@@ -56327,6 +56373,10 @@ mod workflow_opt_in_tests {
     fn workflow_opt_in_gate_approve() {
         for input in ["/plan 새 기능 추가", "로그인 버그 수정해줘"] {
             let mut h = plan_gate_test_app();
+            h.app
+                .engine
+                .set_workflow_enabled(&h.app.conversation_id, false)
+                .unwrap();
             assert!(!h.app.workflow_enabled_for_active());
             h.app.input = input.to_owned();
             h.app.submit_prompt();
@@ -56352,6 +56402,10 @@ mod workflow_opt_in_tests {
     #[test]
     fn workflow_on_runs_graph() {
         let mut h = plan_gate_test_app();
+        h.app
+            .engine
+            .set_workflow_enabled(&h.app.conversation_id, false)
+            .unwrap();
         h.app
             .engine
             .set_workflow_enabled(&h.app.conversation_id, true)
@@ -56391,6 +56445,10 @@ mod workflow_opt_in_tests {
         assert_eq!(input_command::parse_workflow_arg("invalid"), None);
 
         let mut h = plan_gate_test_app();
+        h.app
+            .engine
+            .set_workflow_enabled(&h.app.conversation_id, false)
+            .unwrap();
         assert!(!h.app.workflow_enabled_for_active());
 
         // `/workflow` with no arg prints current state + usage

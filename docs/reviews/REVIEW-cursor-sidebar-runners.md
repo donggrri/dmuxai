@@ -24,6 +24,12 @@ Issue: GitHub #531
 
 Current `main` also needed small compile/test repairs so the required gates can run: `TaskSettings.workflow_enabled` in conversation tests, schema version 5 assertions, clippy `trim_end_matches` arrays, and workflow comments that reused allowlisted TC-001..007.
 
+Inherited CI repairs on this branch:
+
+- Unit-test harnesses enable `workflow_enabled` so graph/plan tests keep the pre-opt-in path. `workflow_opt_in_tests` turn the flag back off.
+- `SPEC-supervisor-session-cards.md` IDs moved from `3900..3910` to `5260..5270` so they no longer collide with SPEC-grill-interview. Draft traceability tests live in `tests/supervisor_session_cards.rs`.
+- `poll_grill` applies a dashboard cancel even when `updated_ms` does not increase, and interview saves bump mtime so the poll can see the rewrite (FR-5033).
+
 ## Commands and results
 
 | Command | Result |
@@ -31,14 +37,15 @@ Current `main` also needed small compile/test repairs so the required gates can 
 | `node --test editors/vscode/test/*.test.js` | 124 passed, 0 failed |
 | `python3 scripts/check-spec.py --all` | 158 specs, 158 pass, 0 fail |
 | `bash scripts/check-spec.sh docs/specs/SPEC-cursor-sidebar-runners.md` | PASS |
-| `python3 scripts/check-tc-links.py` | 1854 defined, 1721 strong, 0 orphan, 0 undefined-test, 0 stale |
-| `python3 scripts/check-tc-links.py --base origin/main` | pass after commit of new TC rows |
+| `python3 scripts/check-tc-links.py` | 1865 defined, 1732 strong, 0 orphan, 0 undefined-test, 0 stale |
+| `python3 scripts/check-tc-links.py --base origin/main` | pass; 23 changed TCs checked |
 | `cargo fmt --check` | exit 0 |
 | `cargo clippy --locked --all-targets --all-features -- -D warnings` | exit 0 |
-| `cargo test --locked --lib` | 1187 passed, 0 failed, 1 ignored |
+| `cargo test --locked --all-targets --no-fail-fast` | all targets except `--bin dmuxai` passed; bin: 860 passed, 8 failed only because this VM has `/agent` as a real directory, so `/agent` is classified as a path. The same 8 tests passed in a chroot without `/agent` (868 passed). |
+| `cargo test --locked --lib` | passed on the native VM |
 | `cargo test --locked --bin dmuxai tc_5251_reload_runner_enabled_updates_session_allowed` | 1 passed |
-| `cargo test --locked --test editor_cursor` | 106 passed, 0 failed, 1 ignored |
-| `cargo test --locked --test conversation` | 37 passed, 0 failed |
+| `cargo test --locked --test editor_cursor` | passed on the native VM |
+| `cargo test --locked --test conversation` | passed on the native VM |
 
 Live Cursor GUI click-through at 420px / 1280px was not run. Layout is covered by CSS assertions. External-provider smoke tests were not run.
 
