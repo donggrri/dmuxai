@@ -471,6 +471,91 @@ fn tc_5147_answers_send_clears_confirm_revision() {
     );
 }
 
+// TC-5180 / UX-5180: sidebar HTML has a single `#input` textarea.
+#[test]
+fn tc_5180_single_composer_textarea() {
+    run_node_file_case(
+        "editors/vscode/test/gate-ux.test.js",
+        "tc_5180_single_composer_textarea",
+    );
+}
+
+// TC-5181 / UX-5181: `#input` placeholder follows the active gate.
+#[test]
+fn tc_5181_gate_composer_placeholder() {
+    run_node_file_case(
+        "editors/vscode/test/gate-ux.test.js",
+        "tc_5181_gate_composer_placeholder",
+    );
+}
+
+// TC-5182 / UX-5182: Send routes `#input` to the active gate.
+#[test]
+fn tc_5182_input_routes_to_active_gate() {
+    run_node_file_case(
+        "editors/vscode/test/gate-ux.test.js",
+        "tc_5182_input_routes_to_active_gate",
+    );
+}
+
+// TC-5183 / UX-5183: compact yes/Confirm/Approve/Cancel actions.
+#[test]
+fn tc_5183_compact_gate_actions() {
+    run_node_file_case(
+        "editors/vscode/test/gate-ux.test.js",
+        "tc_5183_compact_gate_actions",
+    );
+}
+
+// TC-5184 / UX-5184: clear `#input` on send and answers-to-confirm.
+#[test]
+fn tc_5184_clear_input_on_send_and_phase() {
+    run_node_file_case(
+        "editors/vscode/test/gate-ux.test.js",
+        "tc_5184_clear_input_on_send_and_phase",
+    );
+}
+
+// TC-5185 / UX-5185: answers card does not repeat Q1/Q2.
+#[test]
+fn tc_5185_answers_card_omits_question_body() {
+    run_node_file_case(
+        "editors/vscode/test/gate-ux.test.js",
+        "tc_5185_answers_card_omits_question_body",
+    );
+}
+
+// TC-5188 / NFR-5188: gate composer rendering avoids innerHTML.
+#[test]
+fn tc_5188_gate_composer_avoids_innerhtml() {
+    run_node_file_case(
+        "editors/vscode/test/gate-ux.test.js",
+        "tc_5188_gate_composer_avoids_innerhtml",
+    );
+}
+
+// TC-5189 / BR-5189: interview answer payloads stay on the existing endpoint.
+#[test]
+fn tc_5189_existing_gate_endpoints_unchanged() {
+    run_node_case("tc_5029_sidebar_interview_gate");
+}
+
+#[test]
+fn tc_5191_clear_input_after_gate_send() {
+    run_node_file_case(
+        "editors/vscode/test/gate-ux.test.js",
+        "tc_5191_clear_input_after_gate_send",
+    );
+}
+
+#[test]
+fn tc_5192_full_view_uses_shared_composer() {
+    run_node_file_case(
+        "editors/vscode/test/gate-ux.test.js",
+        "tc_5192_full_view_uses_shared_composer",
+    );
+}
+
 // TC-5110 / UX-5110: user, agent, and system rows have distinct markup.
 #[test]
 fn tc_5110_sidebar_message_role_styling() {
@@ -619,4 +704,52 @@ fn tc_5205_step_switching_and_main_restore() {
 #[test]
 fn tc_5206_no_innerhtml_or_new_mcp_tool() {
     run_node_case("tc_5206_no_innerhtml_or_new_mcp_tool");
+}
+
+// TC-5211 / UX-5211: pre-confirm uncreated SPEC/PLAN paths are not clickable links.
+#[test]
+fn tc_5211_preconfirm_uncreated_paths_are_not_links() {
+    run_node_case("tc_5211_preconfirm_uncreated_paths_are_not_links");
+}
+
+// TC-5212 / UX-5212: written SPEC/PLAN/TASKS paths open as file links.
+#[test]
+fn tc_5212_written_spec_plan_paths_open() {
+    run_node_case("tc_5212_written_spec_plan_paths_open");
+}
+
+// TC-5213 / UX-5213: missing planned path shows a friendly notice.
+#[test]
+fn tc_5213_missing_planned_path_friendly_notice() {
+    run_node_case("tc_5213_missing_planned_path_friendly_notice");
+}
+
+// TC-5214 / UX-5214: existing workspace file links stay unchanged.
+#[test]
+fn tc_5214_existing_workspace_file_links_unchanged() {
+    run_node_case("tc_5214_existing_workspace_file_links_unchanged");
+}
+
+// TC-5215 / NFR-5215: sidebar DOM and MCP stay unchanged.
+#[test]
+fn tc_5215_sidebar_dom_and_mcp_unchanged() {
+    run_node_case("tc_5215_sidebar_dom_and_mcp_unchanged");
+}
+
+// TC-5216 / UX-5216: /mnt/<drive> and Windows drive roots resolve to the same files.
+#[test]
+fn tc_5216_mnt_drive_windows_path_resolution() {
+    run_node_case("tc_5216_mnt_drive_windows_path_resolution");
+}
+
+// TC-5217 / UX-5216: wsl.localhost and wsl$ UNC roots resolve to the same files.
+#[test]
+fn tc_5217_wsl_unc_path_resolution() {
+    run_node_case("tc_5217_wsl_unc_path_resolution");
+}
+
+// TC-5218 / UX-5216, UX-5212: written SPEC/PLAN files open across mixed WSL/Windows roots.
+#[test]
+fn tc_5218_written_docs_open_across_wsl_windows_roots() {
+    run_node_case("tc_5218_written_docs_open_across_wsl_windows_roots");
 }

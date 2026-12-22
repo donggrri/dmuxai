@@ -515,7 +515,9 @@ live `dmuxai --web` session, so the sidebar and the web Chat show the same
 conversation. Cursor's own chat talks to DmuxAI through the shipped
 `dmuxai mcp` server. **DmuxAI: Register Cursor MCP** writes `.cursor/mcp.json`.
 No new MCP tools are added. Plan approval stays a human click in the sidebar or
-the dashboard.
+the dashboard. Interview answers, confirm revisions, and plan or SPEC feedback
+are typed in the main chat composer. Gate cards only show compact actions such
+as `yes`, Confirm, Approve, and Cancel.
 
 On Windows the runtime is WSL. Leave `dmuxai.wslDistro` empty to auto-detect the
 distro. A Windows-drive folder such as `C:\Users\me\proj` is mapped to

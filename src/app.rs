@@ -9712,17 +9712,16 @@ impl App {
             self.pending_display_text = deferred.display_text.clone();
             self.submit_to_agent(deferred.agent, deferred.prompt, true);
         }
-        // FR-4707: reloading this conversation rebuilds messages from the
+        // FR-5187: reloading this conversation rebuilds messages from the
         // store, which still has the raw `**Qn**` reply. Resume is skipped
-        // when `grill` is already set, so hide that reply again and put the
-        // formatted Grill round back. Only while the round waits for answers.
-        let hide_waiting_round = self
+        // when `grill` is already set, so show the waiting state again
+        // without hiding the agent questions.
+        let waiting_round = self
             .grill
             .as_ref()
             .is_some_and(|grill| grill.record.next_step() == NextStep::AwaitAnswers);
         self.restore_graph_runs_on_startup();
-        if hide_waiting_round {
-            self.hide_resumed_grill_raw_round();
+        if waiting_round {
             self.show_grill_state();
         }
         self.flush_followup_queue();
@@ -18331,7 +18330,7 @@ impl App {
             poll: InterviewPoll::new(wait_poll_interval(), Instant::now()),
         });
         self.push_system(format!(
-            "Grill interview {interview_id} via {runner} (built-in grilling skill, MIT, {}): up to {max_rounds} rounds before planning. Answer by number (\"1 yes, 2 …\"); `yes` accepts every recommendation; /interview done wraps up; Ctrl+C cancels.",
+            "Grill interview {interview_id} via {runner} (built-in grilling skill, MIT, {}): up to {max_rounds} rounds before planning. Answer by number (\"1 yes, 2 …\"); `yes` accepts every recommendation; /interview done wraps up.",
             stage_skills::BUILTIN_GRILLING_COPYRIGHT
         ));
         self.send_grill_turn();
@@ -18647,6 +18646,25 @@ impl App {
         )
     }
 
+    /// FR-5186: the agent reply already contains `❓ **Qn**` for this round.
+    fn grill_agent_questions_visible(&self) -> bool {
+        let Some(grill) = self.grill.as_ref() else {
+            return false;
+        };
+        let questions = grill.record.open_questions();
+        if questions.is_empty() {
+            return false;
+        }
+        self.messages.iter().any(|message| {
+            matches!(message.role, Role::Agent(_))
+                && questions.iter().any(|question| {
+                    let numbered = format!("Q{}", question.n);
+                    message.content.contains(&format!("**{numbered}**"))
+                        || message.content.contains(&numbered)
+                })
+        })
+    }
+
     /// UX-3900: what the human does next, in the chat.
     fn show_grill_state(&mut self) {
         let Some(record) = self.grill.as_ref().map(|g| g.record.clone()) else {
@@ -18654,6 +18672,11 @@ impl App {
             return;
         };
         let id = &record.interview_id;
+        if record.next_step() == NextStep::AwaitAnswers && self.grill_agent_questions_visible() {
+            // FR-5186 / UX-5190: keep the agent questions; do not repeat them
+            // as a SYSTEM `Grill round` block or a TUI `Ctrl+C cancels.` hint.
+            return;
+        }
         let text = match record.next_step() {
             NextStep::AwaitConfirmation => {
                 let slug = self.grill_slug_preview(&record);
@@ -18663,10 +18686,8 @@ impl App {
                 )
             }
             NextStep::AwaitAnswers => format!(
-                "Grill round {}/{} ({id}):\n{}Answer by number (\"1 yes, 2 <answer>\"); `yes` accepts every recommendation; \"I don't know\" leaves one open; /interview done wraps up; Ctrl+C cancels.",
-                record.round,
-                record.max_rounds,
-                record.round_text()
+                "Grill interview {id}: round {}/{} is waiting for answers. Answer by number (\"1 yes, 2 <answer>\"); `yes` accepts every recommendation; \"I don't know\" leaves one open; /interview done wraps up.",
+                record.round, record.max_rounds
             ),
             NextStep::NextRound => {
                 format!(
@@ -19264,38 +19285,8 @@ impl App {
         let _ = save_run(&self.workspace_root, &run);
         self.last_graph_run = Some(run);
         self.push_system("Resumed the grill interview of this conversation.");
-        self.hide_resumed_grill_raw_round();
         self.show_grill_state();
         true
-    }
-
-    /// FR-4707: the restored transcript already has the agent's raw `❓ **Qn**`
-    /// round. Hide it only while the formatted `Grill round` block is shown
-    /// (`NextStep::AwaitAnswers`). An answered round (`NextRound`) keeps the
-    /// question text; `show_grill_state` does not repeat that block.
-    fn hide_resumed_grill_raw_round(&mut self) {
-        let awaiting = self
-            .grill
-            .as_ref()
-            .is_some_and(|grill| grill.record.next_step() == NextStep::AwaitAnswers);
-        if !awaiting {
-            return;
-        }
-        let Some(marker) = self.grill.as_ref().and_then(|grill| {
-            grill
-                .record
-                .open_questions()
-                .first()
-                .map(|question| format!("**Q{}**", question.n))
-        }) else {
-            return;
-        };
-        let Some(index) = self.messages.iter().rposition(|message| {
-            matches!(message.role, Role::Agent(_)) && message.content.contains(&marker)
-        }) else {
-            return;
-        };
-        self.messages.remove(index);
     }
 
     /// UX-1500: `/skills [list|approve <source>|sync|done]`.
@@ -53376,8 +53367,17 @@ out3
         let first = last_grill_request(&h);
         finish_plain(&mut h, &first, GRILL_ROUND);
         assert!(
-            last_system(&h.app).contains("Auth provider"),
-            "the round is shown"
+            h.app.messages.iter().any(|message| {
+                matches!(message.role, Role::Agent(_)) && message.content.contains("Auth provider")
+            }),
+            "the agent round is shown"
+        );
+        assert!(
+            !h.app
+                .messages
+                .iter()
+                .any(|message| message.content.contains("Grill round")),
+            "the agent questions are not repeated as a Grill round system block"
         );
 
         // Unrelated prompt: refused, input restored, nothing sent.
@@ -53716,8 +53716,8 @@ out3
         assert_eq!(run_phase(&h), GraphRunPhase::Failed);
     }
 
-    // TC-4707 / FR-4707: resume shows the formatted grill round once, not also
-    // the raw `❓ **Q1**` transcript line.
+    // TC-4707 / FR-5187: resume keeps the agent `❓ **Q1**` reply and does not
+    // add a duplicate `Grill round` system block.
     #[test]
     fn tc_4707_resume_prints_grill_round_once() {
         let _env = hold_pinned_state_dir();
@@ -53746,14 +53746,14 @@ out3
             .iter()
             .filter(|message| message.content.contains("Grill round"))
             .count();
-        assert_eq!(raw, 0, "raw round must not be shown again");
-        assert_eq!(formatted, 1, "formatted round is shown once");
+        assert_eq!(raw, 1, "agent questions stay visible after resume");
+        assert_eq!(formatted, 0, "resume does not add a Grill round block");
         assert_eq!(grill_record(&h).interview_id, id);
         assert_eq!(grill_record(&h).status, InterviewStatus::AwaitingInterview);
     }
 
-    // TC-4707 / FR-4707: an already answered round stays visible. The formatted
-    // Grill round block is only for AwaitAnswers.
+    // TC-4707 / FR-5187: an already answered round stays visible. The formatted
+    // Grill round block is not added.
     #[test]
     fn tc_4707_resume_keeps_answered_round_text() {
         let _env = hold_pinned_state_dir();
@@ -53796,8 +53796,8 @@ out3
         assert_eq!(grill_record(&h).status, InterviewStatus::AwaitingInterview);
     }
 
-    // TC-4707 / FR-4707: restoring the same conversation again reloads the raw
-    // reply from the store. Hide it and show the formatted round once.
+    // TC-4707 / FR-5187: restoring the same conversation again reloads the raw
+    // reply from the store and keeps it. No `Grill round` block is added.
     #[test]
     fn tc_4707_same_conversation_restore_hides_raw_round() {
         let _env = hold_pinned_state_dir();
@@ -53822,9 +53822,90 @@ out3
             .iter()
             .filter(|message| message.content.contains("Grill round"))
             .count();
-        assert_eq!(raw, 0, "reloaded raw round must be hidden");
-        assert_eq!(formatted, 1, "formatted round is shown once");
+        assert_eq!(raw, 1, "reloaded agent questions stay visible");
+        assert_eq!(formatted, 0, "reload does not add a Grill round block");
         assert_eq!(grill_record(&h).interview_id, id);
+        assert_eq!(grill_record(&h).status, InterviewStatus::AwaitingInterview);
+    }
+
+    // TC-5186 / FR-5186, UX-5190: a waiting round keeps the agent questions and
+    // does not emit a duplicate SYSTEM Grill round block or Ctrl+C hint.
+    #[test]
+    fn tc_5186_5190_no_duplicate_grill_round_system_message() {
+        let _env = hold_pinned_state_dir();
+        let mut h = grill_harness();
+        h.app.input = "/plan build a login page".to_owned();
+        h.app.submit_prompt();
+        let first = last_grill_request(&h);
+        finish_plain(&mut h, &first, GRILL_ROUND);
+        assert!(
+            h.app.messages.iter().any(|message| {
+                matches!(message.role, Role::Agent(_))
+                    && message.content.contains("**Q1**")
+                    && message.content.contains("Auth provider")
+            }),
+            "agent questions stay in the transcript"
+        );
+        assert_eq!(
+            h.app
+                .messages
+                .iter()
+                .filter(|message| message.content.contains("Grill round"))
+                .count(),
+            0,
+            "SYSTEM must not repeat Q1/Q2 as a Grill round block"
+        );
+        assert!(
+            !h.app.messages.iter().any(|message| {
+                matches!(message.role, Role::System) && message.content.contains("Ctrl+C cancels.")
+            }),
+            "GUI chat must not show the TUI Ctrl+C hint for a waiting round"
+        );
+        h.app.input = "/interview show".to_owned();
+        h.app.submit_prompt();
+        assert_eq!(
+            h.app
+                .messages
+                .iter()
+                .filter(|message| message.content.contains("Grill round"))
+                .count(),
+            0,
+            "/interview show does not reprint the agent questions"
+        );
+    }
+
+    // TC-5187 / FR-5187: resume keeps the agent questions once.
+    #[test]
+    fn tc_5187_resume_keeps_agent_questions() {
+        let _env = hold_pinned_state_dir();
+        let mut h = grill_harness();
+        h.app.input = "/plan build a login page".to_owned();
+        h.app.submit_prompt();
+        let first = last_grill_request(&h);
+        finish_plain(&mut h, &first, GRILL_ROUND);
+        h.app.messages.clear();
+        h.app
+            .messages
+            .push(Message::new(Role::Agent(Agent::Codex), GRILL_ROUND));
+        h.app.grill = None;
+        h.app.last_graph_run = None;
+        h.app.restore_graph_runs_on_startup();
+        let raw = h
+            .app
+            .messages
+            .iter()
+            .filter(|message| {
+                matches!(message.role, Role::Agent(_)) && message.content.contains("**Q1**")
+            })
+            .count();
+        let formatted = h
+            .app
+            .messages
+            .iter()
+            .filter(|message| message.content.contains("Grill round"))
+            .count();
+        assert_eq!(raw, 1, "resume keeps the agent question reply");
+        assert_eq!(formatted, 0, "resume does not add a Grill round block");
         assert_eq!(grill_record(&h).status, InterviewStatus::AwaitingInterview);
     }
 
