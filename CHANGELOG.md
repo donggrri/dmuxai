@@ -6,6 +6,8 @@ All notable changes to dmuxai are listed here. Versions follow
 
 ## Unreleased
 
+## [0.5.301] - 2026-12-22
+
 ### Changed
 
 - Cursor sidebar and full view use the main chat composer for interview answers, interview confirm, plan approval, and SPEC review. Gate cards no longer open a second textarea. A waiting interview round keeps the agent Q1/Q2 message and does not repeat those questions as a `SYSTEM` `Grill round` block (issue #524).
@@ -1075,6 +1077,7 @@ Changes since v0.1.1 (2026-08-24), PRs #1-#38.
   - the non-Windows `dmuxai-launcher` stub (#17)
   - bash-only spec-index tests are gated on Windows (#24)
 
+[0.5.301]: https://github.com/donggrri/dmuxai/compare/v0.5.3...v0.5.301
 [0.5.3]: https://github.com/donggrri/dmuxai/compare/v0.5.2...v0.5.3
 [0.5.2]: https://github.com/donggrri/dmuxai/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/donggrri/dmuxai/compare/v0.5.0...v0.5.1
