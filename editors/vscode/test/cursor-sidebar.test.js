@@ -55,6 +55,8 @@ const {
   resolveOpenFile,
   activeWorktreeRoot,
   pickOpenRoot,
+  linkOptionsForSnapshot,
+  toComparableLinuxPath,
 } = require('../lib/fileLinks');
 
 function tempDir() {
@@ -1624,5 +1626,288 @@ describe('cursor sidebar and mcp', () => {
     const runner = fs.readFileSync(path.join(root, '..', '..', 'src', 'agent', 'custom.rs'), 'utf8');
     assert.match(runner, /tc_5030_runner_error_fails_immediately/);
     assert.match(runner, /Free usage limit reached|fatal_stderr_reason/);
+  });
+
+  it('tc_5211_preconfirm_uncreated_paths_are_not_links', () => {
+    // TC-5211 / UX-5211
+    const workspace = tempDir();
+    const card = [
+      'Grill interview confirmation — dmuxai writes the SPEC and PLAN from these decisions.',
+      '- GitHub OAuth',
+      'SPEC: docs/specs/SPEC-login-page.md (created after Confirm) · PLAN: docs/plans/PLAN-login-page.md (created after Confirm)',
+      'Confirm with `y` (or /interview confirm) to write the SPEC and PLAN; /interview cancel stops. Nothing is written before you confirm.',
+    ].join('\n');
+    const options = linkOptionsForSnapshot({ workspace: workspace }, workspace);
+    function links(text) {
+      return tokenizeFileLinks(text, options).filter((part) => part.type === 'link');
+    }
+    assert.equal(links(card).length, 0);
+    assert.equal(links('see `docs/specs/SPEC-login-page.md` before confirm. Nothing is written before you confirm.').length, 0);
+
+    const snapshot = sampleSnapshot();
+    snapshot.workspace = workspace;
+    snapshot.session.transcript = [{
+      id: 'sys-confirm',
+      role: 'system',
+      content: card,
+    }];
+    const views = sharedViews({ snapshot });
+    const segments = views.unified.transcript[0].segments || [];
+    assert.equal(segments.some((part) => part.path === 'docs/specs/SPEC-login-page.md'), false);
+    assert.equal(segments.some((part) => part.path === 'docs/plans/PLAN-login-page.md'), false);
+  });
+
+  it('tc_5212_written_spec_plan_paths_open', () => {
+    // TC-5212 / UX-5212
+    const workspace = tempDir();
+    fs.mkdirSync(path.join(workspace, 'docs', 'specs'), { recursive: true });
+    fs.mkdirSync(path.join(workspace, 'docs', 'plans'), { recursive: true });
+    fs.mkdirSync(path.join(workspace, 'docs', 'tasks'), { recursive: true });
+    fs.writeFileSync(path.join(workspace, 'docs', 'specs', 'SPEC-login-page.md'), '# SPEC\n');
+    fs.writeFileSync(path.join(workspace, 'docs', 'plans', 'PLAN-login-page.md'), '# PLAN\n');
+    fs.writeFileSync(path.join(workspace, 'docs', 'tasks', 'TASKS-login-page.md'), '# TASKS\n');
+    const options = linkOptionsForSnapshot({ workspace: workspace }, workspace);
+    const card = 'SPEC: docs/specs/SPEC-login-page.md (created after Confirm) · PLAN: docs/plans/PLAN-login-page.md (created after Confirm)';
+    const wrote = 'Wrote docs/specs/SPEC-login-page.md (sha256 abc) and docs/plans/PLAN-login-page.md (sha256 def), docs/tasks/TASKS-login-page.md (sha256 ghi).';
+    const cardLinks = tokenizeFileLinks(card, options).filter((part) => part.type === 'link').map((part) => part.path);
+    const wroteLinks = tokenizeFileLinks(wrote, options).filter((part) => part.type === 'link').map((part) => part.path);
+    assert.deepEqual(cardLinks, ['docs/specs/SPEC-login-page.md', 'docs/plans/PLAN-login-page.md']);
+    assert.equal(wroteLinks.includes('docs/specs/SPEC-login-page.md'), true);
+    assert.equal(wroteLinks.includes('docs/plans/PLAN-login-page.md'), true);
+    assert.equal(wroteLinks.includes('docs/tasks/TASKS-login-page.md'), true);
+
+    const opened = resolveOpenFile({
+      root: workspace,
+      requestPath: 'docs/plans/PLAN-login-page.md',
+      fs: fs,
+      path: path,
+    });
+    assert.equal(opened.ok, true);
+    assert.equal(opened.fsPath, fs.realpathSync(path.join(workspace, 'docs', 'plans', 'PLAN-login-page.md')));
+
+    const snapshot = sampleSnapshot();
+    snapshot.workspace = workspace;
+    snapshot.session.transcript = [{ id: 'wrote', role: 'system', content: wrote }];
+    const views = sharedViews({ snapshot });
+    assert.equal(views.unified.transcript[0].segments.some((part) => part.path === 'docs/specs/SPEC-login-page.md'), true);
+  });
+
+  it('tc_5213_missing_planned_path_friendly_notice', () => {
+    // TC-5213 / UX-5213
+    const workspace = tempDir();
+    const missingPlan = resolveOpenFile({
+      root: workspace,
+      requestPath: 'docs/plans/PLAN-login-page.md',
+      fs: fs,
+      path: path,
+    });
+    assert.equal(missingPlan.ok, false);
+    assert.equal(
+      missingPlan.error,
+      'This file is created after you confirm the interview: docs/plans/PLAN-login-page.md'
+    );
+    assert.equal(/File not found/.test(missingPlan.error), false);
+
+    const missing = resolveOpenFile({
+      root: workspace,
+      requestPath: 'missing.md',
+      fs: fs,
+      path: path,
+    });
+    assert.equal(missing.ok, false);
+    assert.match(missing.error, /File not found: missing\.md/);
+  });
+
+  it('tc_5214_existing_workspace_file_links_unchanged', () => {
+    // TC-5214 / UX-5214
+    const workspace = tempDir();
+    fs.mkdirSync(path.join(workspace, 'docs'));
+    fs.mkdirSync(path.join(workspace, 'src'));
+    fs.writeFileSync(path.join(workspace, 'docs', 'plan.md'), 'plan\n');
+    fs.writeFileSync(path.join(workspace, 'src', 'main.rs'), 'fn main() {}\n');
+    const options = linkOptionsForSnapshot({ workspace: workspace }, workspace);
+    function links(text) {
+      return tokenizeFileLinks(text, options).filter((part) => part.type === 'link');
+    }
+    assert.deepEqual(links('open docs/plan.md now').map((part) => part.path), ['docs/plan.md']);
+    assert.deepEqual(links('at src/main.rs:42').map((part) => part.path), ['src/main.rs']);
+    assert.equal(links('visit https://example.com/docs/plan.md today').length, 0);
+    assert.equal(links('version v0.5.2 and 1.2.3').length, 0);
+    const opened = resolveOpenFile({
+      root: workspace,
+      requestPath: 'docs/plan.md',
+      fs: fs,
+      path: path,
+    });
+    assert.equal(opened.ok, true);
+  });
+
+  it('tc_5215_sidebar_dom_and_mcp_unchanged', () => {
+    // TC-5215 / NFR-5215
+    const script = fs.readFileSync(path.join(root, 'media', 'sidebar.js'), 'utf8');
+    const fileLinks = fs.readFileSync(path.join(root, 'lib', 'fileLinks.js'), 'utf8');
+    const session = fs.readFileSync(path.join(root, 'lib', 'sidebarSession.js'), 'utf8');
+    assert.doesNotMatch(script, /innerHTML/);
+    assert.doesNotMatch(fileLinks, /innerHTML/);
+    assert.match(script, /createTextNode/);
+    assert.match(script, /type: 'openFile'/);
+    assert.match(session, /linkOptionsForSnapshot/);
+    const mcp = fs.readFileSync(path.join(root, 'lib', 'mcpConfig.js'), 'utf8');
+    assert.doesNotMatch(mcp, /plannedDocMissingNotice|linkOptionsForSnapshot/);
+  });
+
+  function mappedHostFs(realRoot, aliases, hostKind) {
+    function mapToReal(value) {
+      const raw = String(value || '');
+      if (raw === realRoot || raw.indexOf(realRoot + path.sep) === 0) {
+        return raw;
+      }
+      const linux = toComparableLinuxPath(raw);
+      for (let i = 0; i < aliases.length; i += 1) {
+        const aliasLinux = toComparableLinuxPath(aliases[i]);
+        if (linux === aliasLinux) {
+          return realRoot;
+        }
+        if (aliasLinux && linux.indexOf(aliasLinux + '/') === 0) {
+          return path.join(realRoot, linux.slice(aliasLinux.length + 1));
+        }
+      }
+      return raw;
+    }
+    function hostVisible(value) {
+      const raw = String(value || '');
+      if (hostKind === 'windows-drive') {
+        return /^[a-zA-Z]:[\\/]/.test(raw);
+      }
+      if (hostKind === 'windows-unc') {
+        return /^[/\\]{2}wsl(?:\$|\.localhost)[/\\]/i.test(raw);
+      }
+      return raw.charAt(0) === '/';
+    }
+    return {
+      existsSync(value) {
+        return hostVisible(value) && fs.existsSync(mapToReal(value));
+      },
+      statSync(value) {
+        return fs.statSync(mapToReal(value));
+      },
+      realpathSync(value) {
+        fs.realpathSync(mapToReal(value));
+        return value;
+      },
+    };
+  }
+
+  it('tc_5216_mnt_drive_windows_path_resolution', () => {
+    // TC-5216 / UX-5216
+    const realRoot = tempDir();
+    fs.mkdirSync(path.join(realRoot, 'docs', 'plans'), { recursive: true });
+    fs.writeFileSync(path.join(realRoot, 'docs', 'plans', 'PLAN-login-page.md'), '# PLAN\n');
+    const linuxRoot = '/mnt/c/work/proj';
+    const windowsRoot = 'C:\\work\\proj';
+    const hostFs = mappedHostFs(realRoot, [linuxRoot, windowsRoot, 'C:/work/proj'], 'windows-drive');
+
+    assert.equal(toComparableLinuxPath(windowsRoot), linuxRoot);
+    assert.equal(
+      pickOpenRoot({ workspace: linuxRoot }, windowsRoot, hostFs),
+      windowsRoot
+    );
+    assert.equal(
+      pickOpenRoot({ workspace: windowsRoot }, linuxRoot, hostFs),
+      windowsRoot
+    );
+
+    const fromLinuxRoot = resolveOpenFile({
+      root: linuxRoot,
+      requestPath: 'docs/plans/PLAN-login-page.md',
+      fs: hostFs,
+      path: path,
+    });
+    assert.equal(fromLinuxRoot.ok, true, fromLinuxRoot.error);
+    assert.equal(/File not found/.test(fromLinuxRoot.error || ''), false);
+
+    const fromWindowsFile = resolveOpenFile({
+      root: windowsRoot,
+      requestPath: '/mnt/c/work/proj/docs/plans/PLAN-login-page.md',
+      fs: hostFs,
+      path: path,
+    });
+    assert.equal(fromWindowsFile.ok, true, fromWindowsFile.error);
+  });
+
+  it('tc_5217_wsl_unc_path_resolution', () => {
+    // TC-5217 / UX-5216
+    const realRoot = tempDir();
+    fs.mkdirSync(path.join(realRoot, 'docs', 'specs'), { recursive: true });
+    fs.writeFileSync(path.join(realRoot, 'docs', 'specs', 'SPEC-login-page.md'), '# SPEC\n');
+    const linuxRoot = '/home/me/proj';
+    const localhostRoot = '\\\\wsl.localhost\\Ubuntu\\home\\me\\proj';
+    const dollarRoot = '\\\\wsl$\\Ubuntu\\home\\me\\proj';
+    const hostFs = mappedHostFs(realRoot, [linuxRoot, localhostRoot, dollarRoot], 'windows-unc');
+
+    assert.equal(toComparableLinuxPath(localhostRoot), linuxRoot);
+    assert.equal(toComparableLinuxPath(dollarRoot), linuxRoot);
+    assert.equal(
+      pickOpenRoot({ workspace: linuxRoot }, localhostRoot, hostFs),
+      localhostRoot
+    );
+    assert.equal(
+      pickOpenRoot({ workspace: linuxRoot }, dollarRoot, hostFs),
+      dollarRoot
+    );
+
+    const localhostOpen = resolveOpenFile({
+      root: localhostRoot,
+      requestPath: '/home/me/proj/docs/specs/SPEC-login-page.md',
+      fs: hostFs,
+      path: path,
+    });
+    assert.equal(localhostOpen.ok, true, localhostOpen.error);
+
+    const dollarOpen = resolveOpenFile({
+      root: pickOpenRoot({ workspace: linuxRoot }, dollarRoot, hostFs),
+      requestPath: 'docs/specs/SPEC-login-page.md',
+      fs: hostFs,
+      path: path,
+    });
+    assert.equal(dollarOpen.ok, true, dollarOpen.error);
+  });
+
+  it('tc_5218_written_docs_open_across_wsl_windows_roots', () => {
+    // TC-5218 / UX-5216, UX-5212
+    const realRoot = tempDir();
+    fs.mkdirSync(path.join(realRoot, 'docs', 'specs'), { recursive: true });
+    fs.mkdirSync(path.join(realRoot, 'docs', 'plans'), { recursive: true });
+    fs.writeFileSync(path.join(realRoot, 'docs', 'specs', 'SPEC-login-page.md'), '# SPEC\n');
+    fs.writeFileSync(path.join(realRoot, 'docs', 'plans', 'PLAN-login-page.md'), '# PLAN\n');
+
+    const driveFs = mappedHostFs(realRoot, ['/mnt/c/work/proj', 'C:\\work\\proj'], 'windows-drive');
+    const driveRoot = pickOpenRoot({
+      workspace: '/mnt/c/work/proj',
+      session: { workspaces: [{ path: '/mnt/c/work/proj', current: true }] },
+    }, 'C:\\work\\proj', driveFs);
+    const plan = resolveOpenFile({
+      root: driveRoot,
+      requestPath: 'docs/plans/PLAN-login-page.md',
+      fs: driveFs,
+      path: path,
+    });
+    assert.equal(plan.ok, true, plan.error);
+    assert.equal(/File not found/.test(plan.error || ''), false);
+
+    const uncFs = mappedHostFs(
+      realRoot,
+      ['/home/me/proj', '\\\\wsl.localhost\\Ubuntu\\home\\me\\proj'],
+      'windows-unc'
+    );
+    const uncRoot = pickOpenRoot({ workspace: '/home/me/proj' }, '\\\\wsl.localhost\\Ubuntu\\home\\me\\proj', uncFs);
+    const spec = resolveOpenFile({
+      root: uncRoot,
+      requestPath: 'docs/specs/SPEC-login-page.md',
+      fs: uncFs,
+      path: path,
+    });
+    assert.equal(spec.ok, true, spec.error);
+    assert.equal(/File not found/.test(spec.error || ''), false);
   });
 });
