@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "dmuxai": {
+      "command": "/home/dongjin/.local/bin/dmuxai",
+      "args": [
+        "mcp"
+      ],
+      "cwd": "/home/dongjin/dmuxai/dmuxai"
+    }
+  }
+}
