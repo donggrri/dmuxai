@@ -304,6 +304,12 @@ pub struct InterviewRecord {
     pub confirmed_by: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confirmed_ms: Option<u64>,
+    /// FR-5141: this confirmation keeps the separate plan and SPEC review gates.
+    #[serde(default)]
+    pub strict_review: bool,
+    /// FR-5141: revision text supplied with the confirmation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision_note: Option<String>,
     pub created_ms: u64,
     pub updated_ms: u64,
 }
@@ -346,6 +352,8 @@ impl InterviewRecord {
             wrap_up: false,
             confirmed_by: None,
             confirmed_ms: None,
+            strict_review: false,
+            revision_note: None,
             created_ms: ms,
             updated_ms: ms,
         }
@@ -685,7 +693,52 @@ impl InterviewRecord {
         out.push_str(&format!(
             "SPEC: {dir}/SPEC-{slug}.md · PLAN: {PLANS_DIR}/PLAN-{slug}.md\n"
         ));
+        if let Some(summary) = self
+            .summary
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+        {
+            out.push_str(if korean {
+                "SPEC 요약:\n"
+            } else {
+                "SPEC summary:\n"
+            });
+            out.push_str(&mask_sensitive_tokens(summary));
+            out.push('\n');
+        }
+        out.push_str(if korean {
+            "실행 계획:\n"
+        } else {
+            "Execution plan:\n"
+        });
+        for line in self.execution_preview_lines() {
+            out.push_str(&format!("- {}\n", mask_sensitive_tokens(&line)));
+        }
         out
+    }
+
+    /// FR-5140: steps the confirmation asks the human to accept, each assigned
+    /// to this interview's runner. The files are not written until confirm.
+    pub fn execution_preview_lines(&self) -> Vec<String> {
+        let agent = if self.runner.trim().is_empty() {
+            "agent".to_owned()
+        } else {
+            self.runner.clone()
+        };
+        let mut lines = Vec::new();
+        for (index, line) in self.decision_lines().into_iter().enumerate() {
+            lines.push(format!("{}. {line} — {agent}", index + 1));
+        }
+        let start = lines.len() + 1;
+        for (n, title) in (start..).zip(&self.ungrillable) {
+            lines.push(format!("{n}. Spike: {title} — {agent}"));
+        }
+        if lines.is_empty() {
+            let goal = clip(self.prompt.trim(), 240);
+            lines.push(format!("1. {goal} — {agent}"));
+        }
+        lines
     }
 
     /// The command a human runs next (FR-3911, INT-3900).
@@ -756,6 +809,13 @@ impl InterviewRecord {
             "ungrillable": self.ungrillable,
             "confirmation_due": self.confirmation_due,
             "summary": self.summary.as_deref().map(mask_sensitive_tokens),
+            "runner": self.runner,
+            "strict_review": self.strict_review,
+            "plan_preview": self
+                .execution_preview_lines()
+                .into_iter()
+                .map(|line| mask_sensitive_tokens(&line))
+                .collect::<Vec<_>>(),
             "docs": self.docs,
             "plan_hash": self.plan_hash,
             "error": self.error,
@@ -1211,6 +1271,18 @@ pub fn build_doc_write_prompt(
     if !summary.trim().is_empty() {
         out.push_str("Interview summary:\n");
         push_block(&mut out, nonce, &summary);
+    }
+    if let Some(note) = record
+        .revision_note
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+    {
+        reject_data(nonce, note)?;
+        out.push_str(
+            "The user requested this revision with the confirmation. Reflect it in the SPEC and PLAN. Plan review and spec review stay open after this write:\n",
+        );
+        push_block(&mut out, nonce, note);
     }
     out.push('\n');
     Ok(out)
@@ -1840,5 +1912,27 @@ mod tests {
         assert_eq!(rec.rounds[0].answers, r1_answers_before);
         assert_eq!(rec.rounds[1].answers[0].question, 6);
         assert_eq!(rec.rounds[1].answers[1].question, 7);
+    }
+
+    // TC-5140 / FR-5140: the confirmation card lists the SPEC summary and one
+    // step per decision, assigned to the interview runner. Priority runners
+    // are cursor-agent, agy, and opencode.
+    #[test]
+    fn tc_5140_confirmation_card_shows_spec_plan_and_priority_agents() {
+        let dir = tempfile::tempdir().unwrap();
+        for runner in ["cursor-agent", "agy", "opencode"] {
+            let mut rec = record(dir.path(), "build a login page");
+            rec.runner = runner.to_owned();
+            rec.apply_turn_reply(
+                "Decisions:\n- GitHub OAuth\nDMUXAI_SLUG: login-page\nDMUXAI_INTERVIEW_DONE",
+            );
+            let card = rec.confirmation_card("login-page", "docs/specs");
+            assert!(card.contains("SPEC summary:"), "{runner}: {card}");
+            assert!(card.contains("GitHub OAuth"), "{runner}: {card}");
+            assert!(card.contains("Execution plan:"), "{runner}: {card}");
+            assert!(card.contains(&format!("— {runner}")), "{runner}: {card}");
+            let preview = rec.execution_preview_lines();
+            assert!(preview.iter().any(|line| line.contains(runner)));
+        }
     }
 }

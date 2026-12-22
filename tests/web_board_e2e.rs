@@ -5039,7 +5039,7 @@ with sync_playwright() as p:
         .filter_map(|v| v.as_str())
         .collect();
     assert!(
-        conf_buttons.contains(&"Confirm and write SPEC + PLAN"),
+        conf_buttons.contains(&"Confirm"),
         "expected Confirm button: {result}"
     );
 }
@@ -5664,7 +5664,7 @@ with sync_playwright() as p:
     inp.press("Enter")
 
     page.wait_for_function(
-        "() => {{ const t = document.querySelector('li.chat-aux-interview .chat-aux-text'); return t && t.textContent.includes('Confirm the interview decisions'); }}",
+        "() => {{ const t = document.querySelector('li.chat-aux-interview .chat-aux-text'); return t && t.textContent.includes('Confirm interview'); }}",
         timeout=60000,
     )
     after_answer_input = inp.input_value()

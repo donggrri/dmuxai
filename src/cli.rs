@@ -349,6 +349,8 @@ pub struct RunOptions {
     pub plan_only: bool,
     /// SPEC-grill-interview FR-3915: turn the grill interview off for this run.
     pub no_grill: bool,
+    /// FR-5141: keep plan approval and SPEC review after interview confirmation.
+    pub strict_review: bool,
     /// FR-3911: continue the stored grill interview with this id.
     pub interview_id: Option<String>,
     /// SPEC-board-ask-resume FR-3830: continue this stored conversation.
@@ -568,6 +570,7 @@ Options:
   --graph                  Use the graph planner
   --plan-only              Always plan and stop at the approval gate (exit 7; requires --graph)
   --no-grill               Skip the grill interview for this run only (recorded on the run)
+  --strict-review          Keep plan approval and SPEC review after interview confirmation
   --interview ID           Continue grill interview ID (exit 8 while it waits; requires --graph)
   --progress               Stream one JSON line per agent activity to stderr
   --requester NAME         Tag the run with who asked for it (a-z, 0-9, _ or -, max 32;
@@ -598,6 +601,7 @@ Options for `todo run`:
   --approve-plan-id HASH   Run a plan saved by a previous exit 7 (requires --graph)
   --allow-sensitive        Confirm every sensitive gate
   --graph                  Use the graph planner
+  --strict-review          Keep plan approval and SPEC review after interview confirmation
   --progress               Stream activity progress events to stderr
   --requester NAME         Tag the run with who asked for it (env DMUXAI_REQUESTER)
   --request-note TEXT      One line on why the run was started (max 280 chars, needs a
@@ -910,7 +914,7 @@ pub const INTERVIEW_USAGE: &str = "\
 Usage: dmuxai interview show <id> [--json]
        dmuxai interview answer <id> (--text <answers> | --text - | --accept-recommended) [--json]
        dmuxai interview answer <id> --relayed --source-ref <ref> --round N (--text <answers> | --text -) [--json]
-       dmuxai interview confirm <id> [--wrap-up] [--json]
+       dmuxai interview confirm <id> [--wrap-up] [--revision TEXT] [--strict-review] [--json]
        dmuxai interview continue <id> [--json]
 
 Read and answer the grill interview that runs before planning (exit 8 of
@@ -921,9 +925,13 @@ human's verbatim answer with --relayed --source-ref; confirming stays human-only
 Subcommands:
   show <id>                The round's questions, recommended answers and hint
   answer <id>              Record the answers of the current round
-  confirm <id>             Confirm shared understanding; writes the SPEC and PLAN
-  continue <id>            Ask the next round (or write the docs) and stop at
-                           the next human step (exit 8) or plan review (exit 7)
+  confirm <id>             Confirm the SPEC summary and execution plan. The default
+                           continues into execution. --revision or --strict-review
+                           keeps plan approval and SPEC review
+  continue <id>            Ask the next round, or continue a confirmed interview.
+                           Answers still stop at exit 8. A confirmed interview
+                           starts execution unless strict review or a revision
+                           note keeps plan review (exit 7)
 
 Options:
   --text TEXT              Answers by number: \"1 yes, 2 the second option, 3 no, because ...\"
@@ -935,6 +943,9 @@ Options:
   --round N                answer --relayed: the round the human was shown (required;
                            from interview_requested); exit 4 unless round N is waiting
   --wrap-up                confirm: end the interview early with the answers so far
+  --revision TEXT          confirm: keep plan approval and SPEC review, and put
+                           this note in the SPEC and PLAN
+  --strict-review          confirm: keep plan approval and SPEC review
   --json                   Print machine-readable JSON on stdout
   -h, --help               Print help information
 ";
@@ -994,6 +1005,16 @@ pub const INTERVIEW_CONFIRM_FLAGS: &[FlagSpec] = &[
         takes_value: false,
         hidden: false,
     },
+    FlagSpec {
+        names: &["--revision"],
+        takes_value: true,
+        hidden: false,
+    },
+    FlagSpec {
+        names: &["--strict-review"],
+        takes_value: false,
+        hidden: false,
+    },
 ];
 
 /// `dmuxai interview ...` (SPEC-grill-interview FR-3911, FR-3913).
@@ -1016,6 +1037,10 @@ pub enum InterviewCommand {
         wrap_up: bool,
         /// FR-3917: a relay asking to confirm, which is refused.
         relayed: bool,
+        /// FR-5141: revision text that keeps the separate review gates.
+        revision: Option<String>,
+        /// FR-5141: keep plan approval and SPEC review after this confirmation.
+        strict_review: bool,
         json: bool,
     },
     Continue {
@@ -1137,6 +1162,8 @@ fn parse_interview(rest: &[String]) -> Result<InterviewCommand, String> {
                 id: single_id(&parsed, "confirm")?,
                 wrap_up: parsed.flags.contains_key("--wrap-up"),
                 relayed: parsed.flags.contains_key("--relayed"),
+                revision: parsed.flags.get("--revision").cloned().flatten(),
+                strict_review: parsed.flags.contains_key("--strict-review"),
                 json: parsed.flags.contains_key("--json"),
             })
         }
@@ -1219,11 +1246,11 @@ fn print_interview(
     );
     let body = match record.next_step() {
         dmuxai::graph::interview::NextStep::AwaitConfirmation => {
-            let mut text = String::from("Decisions:\n");
-            for line in record.decision_lines() {
-                text.push_str(&format!("  - {line}\n"));
-            }
-            text
+            let slug = record
+                .proposed_slug
+                .clone()
+                .unwrap_or_else(|| "feature".to_owned());
+            record.confirmation_card(&slug, "docs/specs")
         }
         _ => record.round_text(),
     };
@@ -1364,9 +1391,26 @@ fn execute_interview_offline(command: &InterviewCommand) -> Option<i32> {
                 Err(error) => fail(interview_store_error(&id, error), *json),
             })
         }
-        InterviewCommand::Confirm { wrap_up, json, .. } => {
+        InterviewCommand::Confirm {
+            wrap_up,
+            revision,
+            strict_review,
+            json,
+            ..
+        } => {
             let confirm = |record: &mut dmuxai::graph::interview::InterviewRecord| {
                 use dmuxai::graph::interview::NextStep;
+                if let Some(text) = revision
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                {
+                    record.revision_note = Some(text.to_owned());
+                    record.strict_review = true;
+                }
+                if *strict_review {
+                    record.strict_review = true;
+                }
                 match record.next_step() {
                     // Already confirmed: retry the doc write (FR-3906).
                     NextStep::WriteDocs | NextStep::Done => Ok(()),
@@ -1399,10 +1443,24 @@ async fn execute_interview_continue(workspace_root: &Path, command: InterviewCom
     if let Some(item_id) = record.board_item_id.as_deref() {
         return interview_continue_on_board(item_id, &record, json_out);
     }
+    let keep_gates = record.strict_review
+        || record
+            .revision_note
+            .as_ref()
+            .is_some_and(|note| !note.trim().is_empty());
     let options = RunOptions {
         prompt: record.prompt.clone(),
         graph: true,
-        plan_only: true,
+        // FR-5140: a confirmed interview executes. FR-5141 / FR-3866: a
+        // revision, strict review, or an interview that is not confirmed yet
+        // still stops at the next human gate (exit 8 or exit 7).
+        plan_only: keep_gates
+            || !matches!(
+                record.next_step(),
+                dmuxai::graph::interview::NextStep::WriteDocs
+                    | dmuxai::graph::interview::NextStep::Done
+            ),
+        strict_review: keep_gates,
         interview_id: Some(id),
         json: json_out,
         ..RunOptions::default()
@@ -2093,6 +2151,11 @@ pub const RUN_FLAGS: &[FlagSpec] = &[
         hidden: false,
     },
     FlagSpec {
+        names: &["--strict-review"],
+        takes_value: false,
+        hidden: false,
+    },
+    FlagSpec {
         names: &["--interview"],
         takes_value: true,
         hidden: false,
@@ -2148,6 +2211,11 @@ pub const TODO_RUN_FLAGS: &[FlagSpec] = &[
     },
     FlagSpec {
         names: &["--graph"],
+        takes_value: false,
+        hidden: false,
+    },
+    FlagSpec {
+        names: &["--strict-review"],
         takes_value: false,
         hidden: false,
     },
@@ -2484,6 +2552,7 @@ fn parse_run_options_with_flags(
         no_spec_review: parsed.flags.contains_key("--no-spec-review"),
         plan_only: parsed.flags.contains_key("--plan-only"),
         no_grill: parsed.flags.contains_key("--no-grill"),
+        strict_review: parsed.flags.contains_key("--strict-review"),
         interview_id: parsed.flags.get("--interview").cloned().flatten(),
         conversation: parsed.flags.get("--conversation").cloned().flatten(),
         board_item: parsed.flags.get("--board-item").cloned().flatten(),
@@ -8149,6 +8218,7 @@ async fn run_headless(
 
     let mut app = App::new(engine, workspace_root.to_path_buf(), settings)
         .map_err(|error| conversation_open_error(&error))?;
+    app.set_strict_review(options.strict_review);
     app.set_session_injection(session_injection);
     app.attach_dashboard(hub);
     if let Some(continuation) = continuation {
@@ -9573,6 +9643,44 @@ mod tests {
             conversation_id: None,
         });
         assert!(argv.contains(&"--no-spec-review".to_owned()), "{argv:?}");
+    }
+
+    // TC-5145 / NFR-5145: `--strict-review` is an explicit opt-in on run and
+    // todo run. It is not a new MCP tool.
+    #[test]
+    fn tc_5145_strict_review_flag_parsed() {
+        match parse(&args(&["run", "--graph", "--strict-review", "ship"])) {
+            Ok(AgentCommand::Run(run)) => {
+                assert!(run.strict_review);
+                assert!(run.graph);
+                assert!(!run.approve_plan);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match parse(&args(&["todo", "run", "t1", "--strict-review"])) {
+            Ok(AgentCommand::TodoRun { run, .. }) => assert!(run.strict_review),
+            other => panic!("unexpected {other:?}"),
+        }
+        match parse(&args(&[
+            "interview",
+            "confirm",
+            "0123456789abcdef",
+            "--strict-review",
+            "--revision",
+            "use postgres",
+        ])) {
+            Ok(AgentCommand::Interview(InterviewCommand::Confirm {
+                strict_review,
+                revision,
+                ..
+            })) => {
+                assert!(strict_review);
+                assert_eq!(revision.as_deref(), Some("use postgres"));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(RUN_USAGE.contains("--strict-review"));
+        assert!(TODO_USAGE.contains("--strict-review"));
     }
 
     // TC-3708 / FR-3708: deciding from a non-TTY process is forbidden (exit 5);
@@ -11935,6 +12043,8 @@ mod tests {
             id: id.to_owned(),
             wrap_up,
             relayed,
+            revision: None,
+            strict_review: false,
             json: true,
         };
         let relay = |accept: bool| InterviewCommand::Answer {

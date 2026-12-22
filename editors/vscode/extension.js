@@ -291,6 +291,7 @@ class ChatViewProvider {
     const styleUri = webview.asWebviewUri(vscode.Uri.joinPath(this.context.extensionUri, 'media', 'sidebar.css'));
     const scriptUri = webview.asWebviewUri(vscode.Uri.joinPath(this.context.extensionUri, 'media', 'sidebar.js'));
     const fileLinksUri = webview.asWebviewUri(vscode.Uri.joinPath(this.context.extensionUri, 'lib', 'fileLinks.js'));
+    const gateUxUri = webview.asWebviewUri(vscode.Uri.joinPath(this.context.extensionUri, 'lib', 'gateUx.js'));
     const changedFilesUri = webview.asWebviewUri(vscode.Uri.joinPath(this.context.extensionUri, 'lib', 'changedFiles.js'));
     const chatMessagesUri = webview.asWebviewUri(vscode.Uri.joinPath(this.context.extensionUri, 'lib', 'chatMessages.js'));
     const chatScrollUri = webview.asWebviewUri(vscode.Uri.joinPath(this.context.extensionUri, 'lib', 'chatScroll.js'));
@@ -304,6 +305,7 @@ class ChatViewProvider {
       styleUri: styleUri.toString(),
       scriptUri: scriptUri.toString(),
       fileLinksUri: fileLinksUri.toString(),
+      gateUxUri: gateUxUri.toString(),
       changedFilesUri: changedFilesUri.toString(),
       chatMessagesUri: chatMessagesUri.toString(),
       chatScrollUri: chatScrollUri.toString(),
@@ -858,7 +860,12 @@ class ChatViewProvider {
         if (!this.interview || !this.interview.interview_id) {
           throw new Error('No interview is waiting.');
         }
-        await this.client.interviewAction(this.interview.interview_id, 'confirm', {});
+        const revision = String(message.revision || '').trim();
+        await this.client.interviewAction(
+          this.interview.interview_id,
+          'confirm',
+          revision ? { revision: revision } : {}
+        );
       } else if (message.type === 'interviewCancel') {
         await this.refreshGates();
         if (!this.interview || !this.interview.interview_id) {

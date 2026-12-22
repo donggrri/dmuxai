@@ -24,8 +24,13 @@
     specReviewBody: document.getElementById('specReviewBody'),
     specReviewFeedback: document.getElementById('specReviewFeedback'),
     interview: document.getElementById('interview'),
+    interviewTitle: document.getElementById('interviewTitle'),
     interviewBody: document.getElementById('interviewBody'),
     interviewAnswer: document.getElementById('interviewAnswer'),
+    interviewYes: document.getElementById('interviewYes'),
+    interviewSend: document.getElementById('interviewSend'),
+    interviewConfirm: document.getElementById('interviewConfirm'),
+    interviewCancel: document.getElementById('interviewCancel'),
     agent: document.getElementById('agent'),
     model: document.getElementById('model'),
     input: document.getElementById('input'),
@@ -36,6 +41,7 @@
     graphBar: document.getElementById('graphBar'),
     graphPhase: document.getElementById('graphPhase'),
     graphSummary: document.getElementById('graphSummary'),
+    graphStepper: document.getElementById('graphStepper'),
     phaseStepper: document.getElementById('phaseStepper'),
     phaseBadge: document.getElementById('phaseBadge'),
     worktreesTitle: document.getElementById('worktreesTitle'),
@@ -66,6 +72,10 @@
   let lastChangesKey = '';
   let lastView = null;
   let compactPhaseId = '';
+  let lastInterviewPhase = '';
+  const interviewComposer = window.DmuxGateUx && typeof window.DmuxGateUx.createInterviewComposer === 'function'
+    ? window.DmuxGateUx.createInterviewComposer()
+    : null;
   const attachmentsApi = window.DmuxComposerAttachments;
   const pending = attachmentsApi ? attachmentsApi.createPendingStore() : null;
 
@@ -386,6 +396,76 @@
     });
   }
 
+  function interviewPhaseKey(interview) {
+    if (window.DmuxGateUx && typeof window.DmuxGateUx.interviewPhaseKey === 'function') {
+      return window.DmuxGateUx.interviewPhaseKey(interview);
+    }
+    if (!interview) {
+      return '';
+    }
+    return interview.canConfirm === true || interview.next === 'confirm' ? 'confirm' : 'answers';
+  }
+
+  function clearInterviewAnswer() {
+    if (ui.interviewAnswer) {
+      ui.interviewAnswer.value = '';
+    }
+  }
+
+  function renderStepper(items) {
+    if (!ui.graphStepper) {
+      return;
+    }
+    ui.graphStepper.textContent = '';
+    const steps = items || [];
+    setHidden(ui.graphStepper, !steps.length);
+    steps.forEach(function (step) {
+      const item = document.createElement('li');
+      item.textContent = step.label || '';
+      if (step.current) {
+        item.className = 'current';
+      }
+      ui.graphStepper.appendChild(item);
+    });
+  }
+
+  function renderInterview(interview) {
+    const nextPhase = interviewPhaseKey(interview);
+    if (interviewComposer) {
+      const previous = interviewComposer.phase();
+      interviewComposer.render(interview);
+      if (interviewComposer.phase() !== previous) {
+        clearInterviewAnswer();
+      }
+    } else if (nextPhase !== lastInterviewPhase) {
+      clearInterviewAnswer();
+    }
+    lastInterviewPhase = nextPhase;
+    ui.interview.hidden = !interview;
+    if (!interview) {
+      ui.interviewBody.textContent = '';
+      return;
+    }
+    const card = window.DmuxGateUx
+      ? window.DmuxGateUx.interviewCard(interview)
+      : null;
+    if (ui.interviewTitle) {
+      ui.interviewTitle.textContent = card ? card.title : 'Grill interview waiting for your answer';
+    }
+    ui.interviewBody.textContent = (card && card.body) || interview.text || '';
+    if (!card) {
+      return;
+    }
+    setHidden(ui.interviewYes, !card.showYes);
+    setHidden(ui.interviewSend, !card.showSend);
+    setHidden(ui.interviewConfirm, !card.showConfirm);
+    setHidden(ui.interviewCancel, !card.showCancel);
+    setHidden(ui.interviewAnswer, !(card.showAnswer || card.showRevision));
+    if (ui.interviewAnswer) {
+      ui.interviewAnswer.placeholder = card.placeholder || '';
+    }
+  }
+
   function renderChangedFiles(card) {
     if (!card || !Array.isArray(card.files) || !card.files.length) {
       return;
@@ -599,15 +679,32 @@
     setBanner(view.error);
     renderWslOnboarding(view);
     const badges = view.badges || {};
-    setBadge(ui.badgeAwaiting, badges.showAwaiting, 'awaiting ' + badges.awaitingLabel);
+    const gateUx = window.DmuxGateUx;
+    const waitingText = gateUx
+      ? gateUx.waitingBadgeText({
+          phase: badges.phase || '',
+          interviewNext: view.interview && view.interview.next,
+          count: badges.awaitingApproval,
+        })
+      : ('awaiting ' + (badges.awaitingLabel || ''));
+    setBadge(ui.badgeAwaiting, badges.showAwaiting, waitingText);
     setBadge(ui.badgeRunning, badges.showRunning, 'running ' + badges.runningLabel);
-    setBadge(ui.railBadgeAwaiting, badges.showAwaiting, badges.awaitingLabel);
+    setBadge(ui.railBadgeAwaiting, badges.showAwaiting, waitingText);
     setBadge(ui.railBadgeRunning, badges.showRunning, badges.runningLabel);
     renderWorktrees(view.worktrees);
     const graph = view.graphBar || { visible: false };
     setHidden(ui.graphBar, !graph.visible);
-    ui.graphPhase.textContent = graph.phase || '';
-    ui.graphSummary.textContent = graph.progress || graph.summary || '';
+    const graphStatus = gateUx
+      ? gateUx.graphStatus({
+          phase: graph.phase || '',
+          progress: graph.progress || '',
+          summary: graph.summary || '',
+          interviewNext: view.interview && view.interview.next,
+        })
+      : { phase: graph.phase || '', detail: graph.progress || '', stepper: [] };
+    ui.graphPhase.textContent = graphStatus.phase || '';
+    ui.graphSummary.textContent = graphStatus.detail || '';
+    renderStepper(graphStatus.stepper);
     const lines = Array.isArray(view.scopedTranscript) ? view.scopedTranscript : (view.transcript || []);
     const scopeKey = String(view.conversationId || '') + ':' + ((view.selection && view.selection.stepId) || 'main');
     renderTranscript(lines, scopeKey);
@@ -643,12 +740,7 @@
     } else {
       ui.specReviewBody.textContent = '';
     }
-    ui.interview.hidden = stepScope || !view.interview;
-    if (view.interview) {
-      ui.interviewBody.textContent = view.interview.text || '';
-    } else {
-      ui.interviewBody.textContent = '';
-    }
+    renderInterview(stepScope ? null : view.interview);
     applyRail();
     renderPhaseStepper(view.phaseStepper);
   }
@@ -875,10 +967,13 @@
     if (String(answer || '').trim()) {
       resumeStickToBottom();
     }
-    post({ type: 'interviewAnswer', text: answer });
+    post(interviewComposer ? interviewComposer.send(answer) : { type: 'interviewAnswer', text: answer });
+    clearInterviewAnswer();
   });
   document.getElementById('interviewConfirm').addEventListener('click', function () {
-    post({ type: 'interviewConfirm' });
+    const revision = ui.interviewAnswer ? ui.interviewAnswer.value : '';
+    post(interviewComposer ? interviewComposer.confirm(revision) : { type: 'interviewConfirm', revision: revision });
+    clearInterviewAnswer();
   });
   document.getElementById('interviewCancel').addEventListener('click', function () {
     post({ type: 'interviewCancel' });

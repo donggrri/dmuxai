@@ -56,6 +56,7 @@
         <span class="graph-label">Graph</span>
         <span class="graph-phase" id="graphPhase"></span>
         <span class="graph-summary" id="graphSummary"></span>
+        <ol class="gate-stepper" id="graphStepper" hidden></ol>
         <button type="button" id="graphDetails">상세 ↗</button>
       </div>
       <div class="chat-viewport" id="chatViewport">
@@ -83,13 +84,13 @@
         </div>
       </section>
       <section class="plan" id="interview" hidden>
-        <div class="plan-title">Grill interview waiting for your answer</div>
+        <div class="plan-title" id="interviewTitle">Grill interview waiting for your answer</div>
         <div class="plan-body" id="interviewBody"></div>
         <textarea id="interviewAnswer" rows="2" placeholder="Answer the current round"></textarea>
         <div class="plan-actions">
           <button type="button" id="interviewYes">yes</button>
           <button type="button" id="interviewSend">Send</button>
-          <button type="button" id="interviewConfirm">Confirm</button>
+          <button type="button" id="interviewConfirm" hidden>Confirm</button>
           <button type="button" id="interviewCancel">Cancel</button>
         </div>
       </section>
@@ -116,7 +117,8 @@
     </section>
   </div>
   <script src="{{fileLinksUri}}"></script>
-<script src="{{changedFilesUri}}"></script>
+  <script src="{{gateUxUri}}"></script>
+  <script src="{{changedFilesUri}}"></script>
   <script src="{{chatMessagesUri}}"></script>
   <script src="{{chatScrollUri}}"></script>
   <script src="{{markdownUri}}"></script>

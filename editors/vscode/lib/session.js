@@ -1,5 +1,7 @@
 'use strict';
 
+const gateUx = require('./gateUx');
+
 // NFR-5011: the extension host talks to the dashboard. The webview does not.
 
 function requestHeaders(discovery) {
@@ -226,28 +228,7 @@ function transcriptLines(snapshot) {
 }
 
 function planBannerText(snapshot) {
-  const graph = snapshot && snapshot.graph;
-  if (!graph) {
-    return '';
-  }
-  const parts = [];
-  if (graph.user_prompt) {
-    parts.push(String(graph.user_prompt));
-  }
-  const approval = graph.approval;
-  if (approval) {
-    (approval.notes || []).forEach(function (note) {
-      if (note) {
-        parts.push(String(note));
-      }
-    });
-    (approval.steps || []).forEach(function (step) {
-      if (step && step.job) {
-        parts.push(String(step.job));
-      }
-    });
-  }
-  return parts.join('\n');
+  return gateUx.humanPlanText(snapshot);
 }
 
 function specReviewGate(snapshot, record) {
@@ -285,13 +266,14 @@ function interviewGate(snapshot, record) {
     return null;
   }
   const next = record && record.next;
+  const canConfirm = next === 'confirm' || Boolean(record && record.confirmation_due);
   return {
     interviewId: (record && record.interview_id) || '',
     round: (record && record.round) || 1,
     next: next || '',
-    text: interviewQuestionSummary(record),
-    canAnswer: !record || next === 'answers' || record.status === 'awaiting_interview',
-    canConfirm: next === 'confirm' || Boolean(record && record.confirmation_due),
+    text: canConfirm ? gateUx.confirmBody(record) : interviewQuestionSummary(record),
+    canAnswer: !canConfirm && (!record || next === 'answers' || next === '' || record.status === 'awaiting_interview'),
+    canConfirm: canConfirm,
   };
 }
 

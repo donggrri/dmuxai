@@ -4,8 +4,8 @@ Status: approved
 Owner: dmuxai
 Created: 2026-12-20
 Baseline: `a7f94be`
-Related: SPEC-agent-api, SPEC-dashboard-parity, SPEC-web-default-mode, SPEC-web-local-access, SPEC-chat-turn-diff, SPEC-docs-preview, SPEC-spec-first-confirm, VISION MCP hold, GitHub #505, GitHub #507, GitHub #508, GitHub #512, GitHub #513, GitHub #516, GitHub #517, GitHub #518, GitHub #485
-IDs: FR/UX/INT/NFR/BR/TC-5000..5039, FR/UX/NFR/TC-5070..5079, FR/UX/NFR/TC-5080..5089, FR/UX/INT/NFR/BR/TC-5090..5099, UX/FR/NFR/TC-5100..5109, UX/NFR/TC-5110..5119, FR/UX/NFR/TC-5130..5139, and UX/FR/NFR/TC-5150..5156
+Related: SPEC-agent-api, SPEC-dashboard-parity, SPEC-web-default-mode, SPEC-web-local-access, SPEC-chat-turn-diff, SPEC-docs-preview, SPEC-spec-first-confirm, SPEC-consolidate-human-gates, VISION MCP hold, GitHub #505, GitHub #507, GitHub #508, GitHub #512, GitHub #513, GitHub #516, GitHub #517, GitHub #518, GitHub #519, GitHub #485
+IDs: FR/UX/INT/NFR/BR/TC-5000..5039, FR/UX/NFR/TC-5070..5079, FR/UX/NFR/TC-5080..5089, FR/UX/INT/NFR/BR/TC-5090..5099, UX/FR/NFR/TC-5100..5109, UX/NFR/TC-5110..5119, FR/UX/NFR/TC-5130..5139, FR/UX/NFR/TC-5140..5149, and UX/FR/NFR/TC-5150..5156
 
 ## 1. Decision summary
 

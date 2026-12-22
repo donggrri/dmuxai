@@ -6,12 +6,13 @@ All notable changes to dmuxai are listed here. Versions follow
 
 ## Unreleased
 
-### Added
+### Changed
 
-- `/spec <prompt>` starts an interactive spec-first run without the pre-SPEC confirmation question (issue #511).
+- Default graph runs confirm the SPEC summary and the execution plan together at the interview confirm step. After that confirmation, execution starts without a separate plan-approval stop or SPEC-review stop. `--strict-review`, `interview confirm --revision`, or a revision note keeps both gates. `--plan-only` and plans that did not come from an interview confirmation are unchanged (issue #519).
 
 ### Fixed
 
+- Cursor sidebar interview confirm shows **Confirm interview & plan** with Confirm, Cancel, and an optional revision field. The answers stage no longer shows Confirm while `canConfirm` is false. The waiting badge names the phase (Interview, Confirm Plan, Plan Approval, SPEC Review) and the graph status line no longer repeats the raw phase. Plan and confirm cards omit the internal `Approved interview SPEC` instruction. Sending an interview answer clears the input, and moving from answers to confirm does not reuse that answer as a revision note (issue #519).
 - Spec-first no longer treats casual chat, acknowledgements, and observations such as `좋아 그러면 다른 에이전트가 대화 나눈거를 잘 파악하는구나` as a write run. Interactive TUI, web, and Cursor sidebar sessions ask `이 요청으로 SPEC을 작성하고 기능 구현을 진행할까요?` before writing `docs/specs/SPEC-*.md`; `아니` / `좀만 나중에` / `그냥 설명만 해줘` / `SPEC 없이 바로 구현해줘` leave no SPEC file. A slash command, New, conversation switch, or Cancel clears a pending confirmation, and `/plan` asks the same question. Headless `dmuxai run` stays automatic (#511).
 - Cursor sidebar chat keeps the transcript scroll position across idle polls and streaming updates while the user is reading earlier messages, and only follows the bottom when the viewport is already near it. Programmatic redraws no longer treat synthetic scroll events as the user leaving the bottom (issue #513).
 - Cursor sidebar **Dashboard ↗**, graph **상세 ↗**, and **DmuxAI: Open dashboard** map the dashboard URL with `vscode.env.asExternalUri` before opening it, so a Windows Cursor WSL remote can forward the loopback port to the host browser (issue #512). If mapping fails, the extension falls back to the original URL or shows a readable error.
@@ -20,6 +21,7 @@ All notable changes to dmuxai are listed here. Versions follow
 
 ### Added
 
+- `/spec <prompt>` starts an interactive spec-first run without the pre-SPEC confirmation question (issue #511).
 - Cursor extension full view (issue #518): **↗ 넓게 보기** and **DmuxAI: Open full view** open the sidebar session in an editor tab. The sidebar and the tab stay in sync. A top-right phase stepper shows interview, plan, implement, test, and review with the active agent. The narrow sidebar uses a compact badge and a collapsible sub-task tree. Main shows the planning conversation; a sub-task shows that step's directive, log, and changed-files card.
 - Cursor sidebar shows the files each agent changed (issue #517). Under an agent reply, a collapsible `변경된 파일 (N) +X -Y` card lists only that turn or graph step, with `M` / `A` / `D` and `+N -M`. A summary bar above the composer stays visible while the transcript scrolls (`N files changed +X -Y`), with an agent badge per editor and `전체` / agent filters when two or more agents edited files. `cursor-agent`, `agent`, and `cursor` share the `cursor-agent` badge. Clicking a row opens the file; `Diff` opens the editor diff of `HEAD` against the working tree. The data is the existing `GET /api/docs/changes` payload. No new MCP tool.
 - Cursor sidebar chat distinguishes user cards, agent badge/body rows, and compact system logs, and shows a `↓ 최신으로` button when auto-scroll is paused (issue #513).
