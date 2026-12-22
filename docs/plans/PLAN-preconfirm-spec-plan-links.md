@@ -3,7 +3,7 @@
 Status: complete
 Spec: [SPEC-preconfirm-spec-plan-links.md](../specs/SPEC-preconfirm-spec-plan-links.md)
 Issue: #525
-IDs: UX/NFR/TC-5190..5198
+IDs: UX/NFR/TC-5210..5218
 
 ## Smallest change
 
@@ -23,13 +23,13 @@ change.
 
 ## Order
 
-1. Spec rows UX-5190..NFR-5195, plan, and tasks.
-2. Confirmation-card pending markers and `tc_5190`.
+1. Spec rows UX-5210..NFR-5215, plan, and tasks.
+2. Confirmation-card pending markers and `tc_5210`.
 3. `fileLinks.js` planned-path detection, existence-aware tokenize, friendly
    missing notice.
 4. `sidebarSession.js` passes worktree existence into tokenization.
-5. Node tests TC-5191..TC-5195 and `editor_cursor` wrappers.
-6. Windows ↔ WSL path conversion and TC-5196..TC-5198.
+5. Node tests TC-5211..TC-5215 and `editor_cursor` wrappers.
+6. Windows ↔ WSL path conversion and TC-5216..TC-5218.
 7. CHANGELOG, review, and gates.
 
 ## Risks
@@ -48,5 +48,5 @@ change.
 ## Rollback
 
 Revert the confirmation-card suffix, `fileLinks.js` planned-path helpers,
-`sidebarSession.js` existence wiring, and the 5190 tests. Interview confirm
+`sidebarSession.js` existence wiring, and the 5210 tests. Interview confirm
 and UX-5026 / UX-5027 stay as they were.

@@ -661,7 +661,7 @@ impl InterviewRecord {
         out
     }
 
-    /// Confirmation card (FR-3903, UX-3900, UX-5190): decisions and the
+    /// Confirmation card (FR-3903, UX-3900, UX-5210): decisions and the
     /// proposed slug, headed in the prompt's language. Planned SPEC/PLAN
     /// paths are marked pending until the human confirms.
     pub fn confirmation_card(&self, slug: &str, spec_dir: &str) -> String {
@@ -1942,10 +1942,10 @@ mod tests {
         }
     }
 
-    // TC-5190 / UX-5190: planned SPEC/PLAN paths on the confirmation card are
+    // TC-5210 / UX-5210: planned SPEC/PLAN paths on the confirmation card are
     // marked pending until Confirm, in the prompt language.
     #[test]
-    fn tc_5190_confirmation_card_marks_planned_paths_pending() {
+    fn tc_5210_confirmation_card_marks_planned_paths_pending() {
         let dir = tempfile::tempdir().unwrap();
         let mut english = record(dir.path(), "build a login page");
         english.apply_turn_reply(

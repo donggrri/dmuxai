@@ -1628,8 +1628,8 @@ describe('cursor sidebar and mcp', () => {
     assert.match(runner, /Free usage limit reached|fatal_stderr_reason/);
   });
 
-  it('tc_5191_preconfirm_uncreated_paths_are_not_links', () => {
-    // TC-5191 / UX-5191
+  it('tc_5211_preconfirm_uncreated_paths_are_not_links', () => {
+    // TC-5211 / UX-5211
     const workspace = tempDir();
     const card = [
       'Grill interview confirmation — dmuxai writes the SPEC and PLAN from these decisions.',
@@ -1657,8 +1657,8 @@ describe('cursor sidebar and mcp', () => {
     assert.equal(segments.some((part) => part.path === 'docs/plans/PLAN-login-page.md'), false);
   });
 
-  it('tc_5192_written_spec_plan_paths_open', () => {
-    // TC-5192 / UX-5192
+  it('tc_5212_written_spec_plan_paths_open', () => {
+    // TC-5212 / UX-5212
     const workspace = tempDir();
     fs.mkdirSync(path.join(workspace, 'docs', 'specs'), { recursive: true });
     fs.mkdirSync(path.join(workspace, 'docs', 'plans'), { recursive: true });
@@ -1692,8 +1692,8 @@ describe('cursor sidebar and mcp', () => {
     assert.equal(views.unified.transcript[0].segments.some((part) => part.path === 'docs/specs/SPEC-login-page.md'), true);
   });
 
-  it('tc_5193_missing_planned_path_friendly_notice', () => {
-    // TC-5193 / UX-5193
+  it('tc_5213_missing_planned_path_friendly_notice', () => {
+    // TC-5213 / UX-5213
     const workspace = tempDir();
     const missingPlan = resolveOpenFile({
       root: workspace,
@@ -1718,8 +1718,8 @@ describe('cursor sidebar and mcp', () => {
     assert.match(missing.error, /File not found: missing\.md/);
   });
 
-  it('tc_5194_existing_workspace_file_links_unchanged', () => {
-    // TC-5194 / UX-5194
+  it('tc_5214_existing_workspace_file_links_unchanged', () => {
+    // TC-5214 / UX-5214
     const workspace = tempDir();
     fs.mkdirSync(path.join(workspace, 'docs'));
     fs.mkdirSync(path.join(workspace, 'src'));
@@ -1742,8 +1742,8 @@ describe('cursor sidebar and mcp', () => {
     assert.equal(opened.ok, true);
   });
 
-  it('tc_5195_sidebar_dom_and_mcp_unchanged', () => {
-    // TC-5195 / NFR-5195
+  it('tc_5215_sidebar_dom_and_mcp_unchanged', () => {
+    // TC-5215 / NFR-5215
     const script = fs.readFileSync(path.join(root, 'media', 'sidebar.js'), 'utf8');
     const fileLinks = fs.readFileSync(path.join(root, 'lib', 'fileLinks.js'), 'utf8');
     const session = fs.readFileSync(path.join(root, 'lib', 'sidebarSession.js'), 'utf8');
@@ -1798,8 +1798,8 @@ describe('cursor sidebar and mcp', () => {
     };
   }
 
-  it('tc_5196_mnt_drive_windows_path_resolution', () => {
-    // TC-5196 / UX-5196
+  it('tc_5216_mnt_drive_windows_path_resolution', () => {
+    // TC-5216 / UX-5216
     const realRoot = tempDir();
     fs.mkdirSync(path.join(realRoot, 'docs', 'plans'), { recursive: true });
     fs.writeFileSync(path.join(realRoot, 'docs', 'plans', 'PLAN-login-page.md'), '# PLAN\n');
@@ -1835,8 +1835,8 @@ describe('cursor sidebar and mcp', () => {
     assert.equal(fromWindowsFile.ok, true, fromWindowsFile.error);
   });
 
-  it('tc_5197_wsl_unc_path_resolution', () => {
-    // TC-5197 / UX-5196
+  it('tc_5217_wsl_unc_path_resolution', () => {
+    // TC-5217 / UX-5216
     const realRoot = tempDir();
     fs.mkdirSync(path.join(realRoot, 'docs', 'specs'), { recursive: true });
     fs.writeFileSync(path.join(realRoot, 'docs', 'specs', 'SPEC-login-page.md'), '# SPEC\n');
@@ -1873,8 +1873,8 @@ describe('cursor sidebar and mcp', () => {
     assert.equal(dollarOpen.ok, true, dollarOpen.error);
   });
 
-  it('tc_5198_written_docs_open_across_wsl_windows_roots', () => {
-    // TC-5198 / UX-5196, UX-5192
+  it('tc_5218_written_docs_open_across_wsl_windows_roots', () => {
+    // TC-5218 / UX-5216, UX-5212
     const realRoot = tempDir();
     fs.mkdirSync(path.join(realRoot, 'docs', 'specs'), { recursive: true });
     fs.mkdirSync(path.join(realRoot, 'docs', 'plans'), { recursive: true });

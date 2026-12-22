@@ -1,6 +1,6 @@
 'use strict';
 
-// UX-5026 / UX-5027 / UX-5191..UX-5196: tokenize chat file paths and resolve openFile requests.
+// UX-5026 / UX-5027 / UX-5211..UX-5216: tokenize chat file paths and resolve openFile requests.
 
 (function (root, factory) {
   if (typeof module === 'object' && module.exports) {
