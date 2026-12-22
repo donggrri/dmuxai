@@ -2,7 +2,7 @@
   "name": "dmuxai",
   "displayName": "DmuxAI",
   "description": "Cursor and VS Code chat sidebar for a live DmuxAI dashboard session.",
-  "version": "0.5.3",
+  "version": "0.5.301",
   "publisher": "dmuxai",
   "engines": {
     "vscode": "^1.85.0"
