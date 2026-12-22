@@ -8,6 +8,8 @@ All notable changes to dmuxai are listed here. Versions follow
 
 ### Changed
 
+- Cursor sidebar and full view use the main chat composer for interview answers, interview confirm, plan approval, and SPEC review. Gate cards no longer open a second textarea. A waiting interview round keeps the agent Q1/Q2 message and does not repeat those questions as a `SYSTEM` `Grill round` block (issue #524).
+
 - Default graph runs confirm the SPEC summary and the execution plan together at the interview confirm step. After that confirmation, execution starts without a separate plan-approval stop or SPEC-review stop. `--strict-review`, `interview confirm --revision`, or a revision note keeps both gates. `--plan-only` and plans that did not come from an interview confirmation are unchanged (issue #519).
 
 ### Fixed

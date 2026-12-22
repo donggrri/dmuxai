@@ -1529,8 +1529,9 @@ describe('cursor sidebar and mcp', () => {
     const html = fs.readFileSync(path.join(root, 'media', 'sidebar.html'), 'utf8');
     assert.match(html, /id="specReview"/);
     assert.match(html, /id="specApprove"/);
-    assert.match(html, /id="specEdit"/);
     assert.match(html, /id="specReject"/);
+    assert.doesNotMatch(html, /id="specEdit"/);
+    assert.doesNotMatch(html, /id="specReviewFeedback"/);
     const script = fs.readFileSync(path.join(root, 'media', 'sidebar.js'), 'utf8');
     assert.match(script, /specReviewDecision/);
     assert.match(script, /renderLinkedText\(ui\.specReviewBody/);
@@ -1582,10 +1583,13 @@ describe('cursor sidebar and mcp', () => {
     assert.match(html, /id="interviewYes"/);
     assert.match(html, /id="interviewConfirm"/);
     assert.match(html, /id="interviewCancel"/);
+    assert.doesNotMatch(html, /id="interviewAnswer"/);
+    assert.equal((html.match(/<textarea\b/g) || []).length, 1);
     const script = fs.readFileSync(path.join(root, 'media', 'sidebar.js'), 'utf8');
     assert.match(script, /interviewAnswer/);
     assert.match(script, /interviewConfirm/);
     assert.match(script, /interviewCancel/);
+    assert.match(script, /routeComposerSend/);
 
     const mock = await startMockDashboard({ snapshot });
     mock.state.interviews = [record];
