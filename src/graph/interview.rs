@@ -661,8 +661,9 @@ impl InterviewRecord {
         out
     }
 
-    /// Confirmation card (FR-3903, UX-3900): decisions and the proposed slug,
-    /// headed in the prompt's language.
+    /// Confirmation card (FR-3903, UX-3900, UX-5190): decisions and the
+    /// proposed slug, headed in the prompt's language. Planned SPEC/PLAN
+    /// paths are marked pending until the human confirms.
     pub fn confirmation_card(&self, slug: &str, spec_dir: &str) -> String {
         let korean = self.language == "ko";
         let mut out = String::new();
@@ -690,8 +691,13 @@ impl InterviewRecord {
             });
         }
         let dir = spec_dir.trim_end_matches('/');
+        let pending = if korean {
+            "확정 후 생성"
+        } else {
+            "created after Confirm"
+        };
         out.push_str(&format!(
-            "SPEC: {dir}/SPEC-{slug}.md · PLAN: {PLANS_DIR}/PLAN-{slug}.md\n"
+            "SPEC: {dir}/SPEC-{slug}.md ({pending}) · PLAN: {PLANS_DIR}/PLAN-{slug}.md ({pending})\n"
         ));
         if let Some(summary) = self
             .summary
@@ -1934,5 +1940,45 @@ mod tests {
             let preview = rec.execution_preview_lines();
             assert!(preview.iter().any(|line| line.contains(runner)));
         }
+    }
+
+    // TC-5190 / UX-5190: planned SPEC/PLAN paths on the confirmation card are
+    // marked pending until Confirm, in the prompt language.
+    #[test]
+    fn tc_5190_confirmation_card_marks_planned_paths_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut english = record(dir.path(), "build a login page");
+        english.apply_turn_reply(
+            "Decisions:\n- GitHub OAuth\nSPEC summary: OAuth login.\nDMUXAI_SLUG: login-page\nDMUXAI_INTERVIEW_DONE",
+        );
+        let english_card = english.confirmation_card("login-page", "docs/specs");
+        assert!(
+            english_card.contains("SPEC: docs/specs/SPEC-login-page.md (created after Confirm)"),
+            "{english_card}"
+        );
+        assert!(
+            english_card.contains("PLAN: docs/plans/PLAN-login-page.md (created after Confirm)"),
+            "{english_card}"
+        );
+        assert!(english_card.contains("SPEC summary:"), "{english_card}");
+
+        let mut korean = record(dir.path(), "로그인 페이지를 만들어 주세요");
+        korean.apply_turn_reply(
+            "Decisions:\n- GitHub OAuth\nDMUXAI_SLUG: login-page\nDMUXAI_INTERVIEW_DONE",
+        );
+        let korean_card = korean.confirmation_card("login-page", "docs/specs");
+        assert!(
+            korean_card.contains("SPEC: docs/specs/SPEC-login-page.md (확정 후 생성)"),
+            "{korean_card}"
+        );
+        assert!(
+            korean_card.contains("PLAN: docs/plans/PLAN-login-page.md (확정 후 생성)"),
+            "{korean_card}"
+        );
+        let custom = english.confirmation_card("login-page", "specs");
+        assert!(
+            custom.contains("SPEC: specs/SPEC-login-page.md (created after Confirm)"),
+            "{custom}"
+        );
     }
 }

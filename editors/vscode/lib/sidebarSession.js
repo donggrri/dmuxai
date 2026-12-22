@@ -3,7 +3,7 @@
 // UX-5019: shared Worktrees/Chat view models from one dashboard snapshot.
 
 const { transcriptLines, planGate, specReviewGate, interviewGate } = require('./session');
-const { tokenizeFileLinks } = require('./fileLinks');
+const { tokenizeFileLinks, linkOptionsForSnapshot } = require('./fileLinks');
 const { phaseStepper } = require('./phaseStepper');
 const { conversationTree, scopedChat } = require('./conversationTree');
 const { reconcileScope } = require('./fullViewPanel');
@@ -18,28 +18,28 @@ const {
   worktreeGroups,
 } = require('./sidebarView');
 
-function withFileLinks(messages) {
+function withFileLinks(messages, linkOptions) {
   return (messages || []).map(function (message) {
     return Object.assign({}, message, {
-      segments: tokenizeFileLinks(message.content || ''),
+      segments: tokenizeFileLinks(message.content || '', linkOptions),
     });
   });
 }
 
-function withPlanLinks(plan) {
+function withPlanLinks(plan, linkOptions) {
   if (!plan) {
     return null;
   }
   return Object.assign({}, plan, {
-    segments: tokenizeFileLinks(plan.text || ''),
+    segments: tokenizeFileLinks(plan.text || '', linkOptions),
   });
 }
 
-function graphChrome(snapshot, selection, changes) {
+function graphChrome(snapshot, selection, changes, linkOptions) {
   const scope = reconcileScope(selection, snapshot);
   const scoped = scopedChat(snapshot, scope);
   const linked = buildChangedFilesView({
-    messages: withFileLinks(scoped.messages),
+    messages: withFileLinks(scoped.messages, linkOptions),
     changes: changes,
     conversationId: scope.conversationId,
   });
@@ -65,16 +65,17 @@ function sharedViews(options) {
   const banner = errorBannerModel(error);
   const chatBits = chatViewModel(snapshot, extras);
   const worktreeBits = worktreesViewModel(snapshot, extras);
+  const linkOptions = linkOptionsForSnapshot(snapshot, snapshot && snapshot.workspace);
   const linked = buildChangedFilesView({
-    messages: withFileLinks(transcriptLines(snapshot)),
+    messages: withFileLinks(transcriptLines(snapshot), linkOptions),
     changes: options && options.changes,
     conversationId: (session && session.conversation_id) || '',
   });
   const transcript = linked.transcript;
   const changedFiles = linked.summary;
-  const chrome = graphChrome(snapshot, options && options.selection, options && options.changes);
-  const plan = withPlanLinks(planGate(snapshot));
-  const specReview = withPlanLinks(specReviewGate(snapshot, options && options.specReview));
+  const chrome = graphChrome(snapshot, options && options.selection, options && options.changes, linkOptions);
+  const plan = withPlanLinks(planGate(snapshot), linkOptions);
+  const specReview = withPlanLinks(specReviewGate(snapshot, options && options.specReview), linkOptions);
   const interview = interviewGate(snapshot, options && options.interview);
   return {
     chat: {

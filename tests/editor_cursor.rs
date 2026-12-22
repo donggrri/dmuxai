@@ -590,3 +590,51 @@ fn tc_5155_changed_files_slot_and_safe_dom() {
 fn tc_5156_phase_click_selects_step_and_isolates_conversations() {
     run_node_case("tc_5156_phase_click_selects_step_and_isolates_conversations");
 }
+
+// TC-5191 / UX-5191: pre-confirm uncreated SPEC/PLAN paths are not clickable links.
+#[test]
+fn tc_5191_preconfirm_uncreated_paths_are_not_links() {
+    run_node_case("tc_5191_preconfirm_uncreated_paths_are_not_links");
+}
+
+// TC-5192 / UX-5192: written SPEC/PLAN/TASKS paths open as file links.
+#[test]
+fn tc_5192_written_spec_plan_paths_open() {
+    run_node_case("tc_5192_written_spec_plan_paths_open");
+}
+
+// TC-5193 / UX-5193: missing planned path shows a friendly notice.
+#[test]
+fn tc_5193_missing_planned_path_friendly_notice() {
+    run_node_case("tc_5193_missing_planned_path_friendly_notice");
+}
+
+// TC-5194 / UX-5194: existing workspace file links stay unchanged.
+#[test]
+fn tc_5194_existing_workspace_file_links_unchanged() {
+    run_node_case("tc_5194_existing_workspace_file_links_unchanged");
+}
+
+// TC-5195 / NFR-5195: sidebar DOM and MCP stay unchanged.
+#[test]
+fn tc_5195_sidebar_dom_and_mcp_unchanged() {
+    run_node_case("tc_5195_sidebar_dom_and_mcp_unchanged");
+}
+
+// TC-5196 / UX-5196: /mnt/<drive> and Windows drive roots resolve to the same files.
+#[test]
+fn tc_5196_mnt_drive_windows_path_resolution() {
+    run_node_case("tc_5196_mnt_drive_windows_path_resolution");
+}
+
+// TC-5197 / UX-5196: wsl.localhost and wsl$ UNC roots resolve to the same files.
+#[test]
+fn tc_5197_wsl_unc_path_resolution() {
+    run_node_case("tc_5197_wsl_unc_path_resolution");
+}
+
+// TC-5198 / UX-5196, UX-5192: written SPEC/PLAN files open across mixed WSL/Windows roots.
+#[test]
+fn tc_5198_written_docs_open_across_wsl_windows_roots() {
+    run_node_case("tc_5198_written_docs_open_across_wsl_windows_roots");
+}

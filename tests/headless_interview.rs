@@ -379,6 +379,10 @@ fn tc_3912_exit_8_then_exit_7() {
         "confirm card: {card}"
     );
     assert!(
+        card.contains("created after Confirm") || card.contains("확정 후 생성"),
+        "confirm card marks planned paths pending: {card}"
+    );
+    assert!(
         !sandbox.workspace.join("docs").exists(),
         "no docs before confirm"
     );
