@@ -6,6 +6,14 @@ All notable changes to dmuxai are listed here. Versions follow
 
 ## Unreleased
 
+### Added
+
+- Cursor sidebar and full view show a `/` slash-command palette from `session.commands`, including `/workflow`. Keyboard and click selection work in the narrow sidebar and the full view (issue #536).
+
+### Fixed
+
+- Cursor extension `POST /api/prompt` sends human composer headers so `/plugin` is accepted. Slash commands during interview, plan, and SPEC-review gates are forwarded instead of being treated as answers. Dashboard `/agent`, `/conversations`, and `/details` leave usage lines, leading spaces and mixed-case command names still run, workflow opt-in shows Yes/No in the extension, and `/quit` in web or extension chat does not stop `dmuxai --web` (issue #536).
+
 ## [0.5.301] - 2026-12-22
 
 ### Changed

@@ -1000,3 +1000,75 @@ fn tc_5239_deterministic_node_coverage() {
         "tc_5239_deterministic_node_coverage",
     );
 }
+
+// TC-5300 / UX-5300, FR-5303: `/` lists session commands including `/workflow`.
+#[test]
+fn tc_5300_palette_lists_session_commands() {
+    run_node_file_case(
+        "editors/vscode/test/slash-palette.test.js",
+        "tc_5300_palette_lists_session_commands",
+    );
+}
+
+// TC-5301 / UX-5301: palette keyboard and click selection.
+#[test]
+fn tc_5301_palette_keyboard_and_click() {
+    run_node_file_case(
+        "editors/vscode/test/slash-palette.test.js",
+        "tc_5301_palette_keyboard_and_click",
+    );
+}
+
+// TC-5302 / UX-5302: palette layout CSS for sidebar and full view.
+#[test]
+fn tc_5302_palette_layout_css() {
+    run_node_file_case(
+        "editors/vscode/test/slash-palette.test.js",
+        "tc_5302_palette_layout_css",
+    );
+}
+
+// TC-5304 / INT-5304, NFR-5011: prompt POST sends human and Origin headers.
+#[test]
+fn tc_5304_prompt_sends_human_origin_headers() {
+    run_node_file_case(
+        "editors/vscode/test/slash-palette.test.js",
+        "tc_5304_prompt_sends_human_origin_headers",
+    );
+}
+
+// TC-5305 / FR-5305: slash commands bypass gate routing.
+#[test]
+fn tc_5305_slash_bypasses_gate_routing() {
+    run_node_file_case(
+        "editors/vscode/test/gate-ux.test.js",
+        "tc_5305_slash_bypasses_gate_routing",
+    );
+}
+
+// TC-5309 / UX-5309: workflow confirm Yes/No actions.
+#[test]
+fn tc_5309_workflow_confirm_actions() {
+    run_node_file_case(
+        "editors/vscode/test/slash-palette.test.js",
+        "tc_5309_workflow_confirm_actions",
+    );
+}
+
+// TC-5311 / NFR-5311: DOM text rendering and repo guards.
+#[test]
+fn tc_5311_palette_dom_and_repo_guards() {
+    run_node_file_case(
+        "editors/vscode/test/slash-palette.test.js",
+        "tc_5311_palette_dom_and_repo_guards",
+    );
+}
+
+// TC-5312 / FR-5305: host forwards slash commands during interview.
+#[test]
+fn tc_5312_host_forwards_slash_during_interview() {
+    run_node_file_case(
+        "editors/vscode/test/slash-palette.test.js",
+        "tc_5312_host_forwards_slash_during_interview",
+    );
+}

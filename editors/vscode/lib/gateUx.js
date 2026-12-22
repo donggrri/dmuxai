@@ -304,10 +304,21 @@
     return DEFAULT_COMPOSER_PLACEHOLDER;
   }
 
+  function isSlashCommand(text) {
+    const trimmed = String(text == null ? '' : text).trimStart();
+    return trimmed.startsWith('/') && !trimmed.startsWith('//');
+  }
+
   function routeComposerSend(gate, text) {
     const kind = gate && gate.kind ? String(gate.kind) : '';
     const value = String(text == null ? '' : text);
     const trimmed = value.trim();
+    if (isSlashCommand(value)) {
+      if (!trimmed) {
+        return null;
+      }
+      return { type: 'send', text: trimmed };
+    }
     if (kind === 'answers') {
       if (!trimmed) {
         return null;
@@ -394,6 +405,7 @@
     specReviewCard: specReviewCard,
     activeGate: activeGate,
     composerPlaceholder: composerPlaceholder,
+    isSlashCommand: isSlashCommand,
     routeComposerSend: routeComposerSend,
     confirmPayload: confirmPayload,
     createGateComposer: createGateComposer,

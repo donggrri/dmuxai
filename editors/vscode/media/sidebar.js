@@ -49,6 +49,8 @@
     attachInput: document.getElementById('attachInput'),
     send: document.getElementById('send'),
     composer: document.querySelector('.composer'),
+    slashPaletteHost: document.getElementById('slashPaletteHost'),
+    workflowConfirm: document.getElementById('workflowConfirm'),
     changedSummary: document.getElementById('changedSummary'),
     wslNotice: document.getElementById('wslNotice'),
     wslNoticeText: document.getElementById('wslNoticeText'),
@@ -73,6 +75,16 @@
     workPane: document.getElementById('workPane'),
     graphBar: document.getElementById('graphBar'),
   };
+  const slashPaletteApi = window.DmuxSlashPalette || null;
+  const slashPalette = slashPaletteApi && ui.input
+    ? slashPaletteApi.createSlashPalette(document, {
+        input: ui.input,
+        host: ui.slashPaletteHost || ui.composer,
+        onChoose: function () {
+          updateSendEnabled();
+        },
+      })
+    : null;
   const runnersApi = window.DmuxRunnersPanel;
   const runnersPanel = runnersApi && typeof runnersApi.createRunnersPanel === 'function'
     ? runnersApi.createRunnersPanel(document, {
@@ -823,6 +835,20 @@
       ui.workflowToggle.setAttribute('aria-pressed', wfOn ? 'true' : 'false');
       ui.workflowToggle.classList.toggle('is-on', wfOn);
     }
+    if (slashPalette) {
+      slashPalette.setCommands(lastView.commands || []);
+    }
+    if (slashPaletteApi && ui.workflowConfirm) {
+      slashPaletteApi.renderWorkflowConfirm(
+        document,
+        ui.workflowConfirm,
+        !!lastView.pendingWorkflowConfirm,
+        function (answer) {
+          resumeStickToBottom();
+          post({ type: 'send', text: answer, attachments: [] });
+        }
+      );
+    }
     ui.status.textContent = view.status || '';
     ui.currentWorktree.textContent = view.currentWorktree || '';
     if (view.error) {
@@ -1032,39 +1058,61 @@
     syncJumpButton();
   }
 
+  function composerText() {
+    const raw = ui.input.value;
+    if (slashPaletteApi && slashPaletteApi.isSlashCommand(raw)) {
+      return raw.trim();
+    }
+    return raw;
+  }
+
   function sendComposer() {
+    if (slashPalette && slashPalette.isOpen()) {
+      slashPalette.close();
+    }
+    const text = composerText();
     const gate = currentGate();
     if (gate.kind) {
       const routed = window.DmuxGateUx && typeof window.DmuxGateUx.routeComposerSend === 'function'
-        ? window.DmuxGateUx.routeComposerSend(gate, ui.input.value)
+        ? window.DmuxGateUx.routeComposerSend(gate, text)
         : null;
       if (!routed) {
         return;
       }
       resumeStickToBottom();
       if (gateComposer) {
-        gateComposer.setValue(ui.input.value);
-        gateComposer.send(gate, ui.input.value);
+        gateComposer.setValue(text);
+        gateComposer.send(gate, text);
       }
       post(routed);
       clearComposerInput();
       return;
     }
     const images = pending ? pending.payload() : [];
-    if (!ui.input.value.trim() && !images.length) {
+    if (!text.trim() && !images.length) {
       return;
     }
     resumeStickToBottom();
-    post({ type: 'send', text: ui.input.value, attachments: images });
+    post({ type: 'send', text: text, attachments: images });
   }
   document.getElementById('send').addEventListener('click', sendComposer);
   ui.input.addEventListener('keydown', function (event) {
+    if (slashPalette && slashPalette.handleKey(event)) {
+      event.preventDefault();
+      updateSendEnabled();
+      return;
+    }
     if (event.key === 'Enter' && !event.shiftKey) {
       event.preventDefault();
       sendComposer();
     }
   });
-  ui.input.addEventListener('input', updateSendEnabled);
+  ui.input.addEventListener('input', function () {
+    updateSendEnabled();
+    if (slashPalette) {
+      slashPalette.refresh();
+    }
+  });
   ui.input.addEventListener('paste', function (event) {
     if (!attachmentsApi || !pending) {
       return;

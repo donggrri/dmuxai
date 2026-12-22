@@ -831,6 +831,7 @@
       });
     }, 'btn-workflow-toggle');
     ui.workflowToggle.setAttribute('aria-pressed', 'false');
+    ui.workflowToggle.setAttribute('data-parity', 'workflow');
     sendLeft.appendChild(ui.workflowToggle);
     ui.route = picker('Route', 'route', function () { /* value read on send */ });
     setOptions(ui.route, PROMPT_ROUTES, 'auto');
@@ -3710,6 +3711,9 @@
         askText('Proposal id', function (id) { if (id) { sendPrompt('/memory ' + v + ' ' + id); } }, true);
       });
     },
+    '/workflow': function () {
+      ask('Workflow', [choice('on'), choice('off')], function (v) { sendPrompt('/workflow ' + v); });
+    },
     '/graph': function () {
       ask('Graph', [choice('status'), choice('continue'), { value: 'override', label: 'override…' }], function (v) {
         if (v === 'override') {
@@ -3725,7 +3729,8 @@
     '/agent': 'agent', '/mode': 'mode', '/effort': 'effort', '/status': 'status', '/quit': 'quit',
     '/new': 'new', '/conversations': 'conversations', '/resume': 'resume', '/summarize': 'summarize',
     '/compact': 'compact', '/plan': 'route', '/direct': 'route', '/debug': 'debug', '/share': 'share', '/image': 'image', '/details': 'details', '/graph': 'graph',
-    '/remember': 'remember', '/memory': 'memory', '/skills': 'skills'
+    '/remember': 'remember', '/memory': 'memory', '/skills': 'skills',
+    '/workflow': 'workflow'
   };
 
   function choice(v) { return { value: v, label: v }; }

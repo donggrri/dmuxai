@@ -26,6 +26,7 @@ const { pickOpenRoot, resolveOpenFile } = require('./lib/fileLinks');
 const { planWorkingTreeDiff, gitShowHead } = require('./lib/changedFiles');
 const { cursorMcpServer, registerCursorMcp } = require('./lib/mcpConfig');
 const { renderSidebarHtml } = require('./lib/sidebarHtml');
+const gateUx = require('./lib/gateUx');
 const { createBinaryResolver, resolveBinaryWslAsync, shouldShowWslInstallButton } = require('./lib/binaryInstall');
 const { openDashboardExternal } = require('./lib/openDashboard');
 const {
@@ -325,6 +326,9 @@ class ChatViewProvider {
     const workItemsUri = webview.asWebviewUri(
       vscode.Uri.joinPath(this.context.extensionUri, 'lib', 'workItems.js')
     );
+    const slashPaletteUri = webview.asWebviewUri(
+      vscode.Uri.joinPath(this.context.extensionUri, 'lib', 'slashPalette.js')
+    );
     const raw = fs.readFileSync(path.join(this.context.extensionPath, 'media', 'sidebar.html'), 'utf8');
     return renderSidebarHtml(raw, {
       cspSource: webview.cspSource,
@@ -339,6 +343,7 @@ class ChatViewProvider {
       composerAttachmentsUri: composerAttachmentsUri.toString(),
       runnersPanelUri: runnersPanelUri.toString(),
       workItemsUri: workItemsUri.toString(),
+      slashPaletteUri: slashPaletteUri.toString(),
     });
   }
 
@@ -909,7 +914,10 @@ class ChatViewProvider {
           return;
         }
         const phase = this.snapshot && this.snapshot.graph && this.snapshot.graph.phase;
-        if (phase === 'awaiting_interview' || phase === 'interviewing') {
+        const slash = gateUx.isSlashCommand
+          ? gateUx.isSlashCommand(text)
+          : (/^\s*\//.test(text) && !/^\s*\/\//.test(text));
+        if (!slash && (phase === 'awaiting_interview' || phase === 'interviewing')) {
           await this.refreshGates();
           if (!this.interview || !this.interview.interview_id) {
             throw new Error('No interview is waiting.');

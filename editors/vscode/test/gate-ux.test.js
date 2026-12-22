@@ -253,6 +253,28 @@ describe('sidebar gate ux', () => {
     assert.match(sidebar, /event\.key === 'Enter'/);
   });
 
+  it('tc_5305_slash_bypasses_gate_routing', () => {
+    // TC-5305 / FR-5305
+    for (const kind of ['answers', 'confirm', 'plan', 'specReview']) {
+      assert.deepEqual(
+        gateUx.routeComposerSend({ kind: kind }, '/interview cancel'),
+        { type: 'send', text: '/interview cancel' },
+      );
+      assert.deepEqual(
+        gateUx.routeComposerSend({ kind: kind }, ' /Workflow on'),
+        { type: 'send', text: '/Workflow on' },
+      );
+    }
+    assert.deepEqual(
+      gateUx.routeComposerSend({ kind: 'answers' }, '//interview cancel'),
+      { type: 'interviewAnswer', text: '//interview cancel' },
+    );
+    assert.deepEqual(
+      gateUx.routeComposerSend({ kind: 'answers' }, '1 hello.txt'),
+      { type: 'interviewAnswer', text: '1 hello.txt' },
+    );
+  });
+
   it('tc_5183_compact_gate_actions', () => {
     // TC-5183 / UX-5183
     const answers = gateUx.interviewCard({ next: 'answers', canConfirm: false });

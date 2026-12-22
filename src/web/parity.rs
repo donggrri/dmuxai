@@ -169,6 +169,11 @@ pub const PARITY: &[ParityEntry] = &[
         action: "client",
     },
     ParityEntry {
+        tui: "/workflow",
+        control: "workflow",
+        action: "prompt",
+    },
+    ParityEntry {
         tui: "Ctrl+C",
         control: "cancel",
         action: "cancel",

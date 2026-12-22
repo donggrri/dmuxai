@@ -167,6 +167,7 @@ enum SlashAction {
     Direct,
     Plan,
     Debug,
+    Workflow,
 }
 
 /// FR-942: refusal when a plan waits for approval before new sends.
@@ -192,10 +193,10 @@ struct SlashCommand {
     action: SlashAction,
 }
 
-const SLASH_COMMANDS: [SlashCommand; 21] = [
+const SLASH_COMMANDS: [SlashCommand; 22] = [
     SlashCommand {
         name: "/agent",
-        description: "Switch the active agent",
+        description: "Switch the active agent; /agent <name> on web and the extension",
         action: SlashAction::Agent,
     },
     SlashCommand {
@@ -230,7 +231,7 @@ const SLASH_COMMANDS: [SlashCommand; 21] = [
     },
     SlashCommand {
         name: "/quit",
-        description: "Exit DmuxAI",
+        description: "Exit the TUI",
         action: SlashAction::Quit,
     },
     SlashCommand {
@@ -240,7 +241,7 @@ const SLASH_COMMANDS: [SlashCommand; 21] = [
     },
     SlashCommand {
         name: "/conversations",
-        description: "Open saved conversations",
+        description: "List saved conversations; /resume <id> opens one",
         action: SlashAction::Conversations,
     },
     SlashCommand {
@@ -297,6 +298,11 @@ const SLASH_COMMANDS: [SlashCommand; 21] = [
         name: "/plugin",
         description: "Create and manage plugins",
         action: SlashAction::Plugin,
+    },
+    SlashCommand {
+        name: "/workflow",
+        description: "Turn the graph workflow on or off",
+        action: SlashAction::Workflow,
     },
 ];
 
@@ -556,13 +562,14 @@ fn graph_stop_notice(reason: &GraphStopReason) -> String {
 }
 
 fn local_slash(text: &str) -> bool {
+    let text = text.trim_start();
     text.starts_with('/') && !text.starts_with("//")
 }
 
 /// `/plugin` after the same classifier as `submit_text` (`//plugin` stays literal).
 fn is_plugin_slash(text: &str) -> bool {
     matches!(
-        input_command::classify(text.trim()),
+        input_command::classify(&input_command::canonicalize_slash_prompt(text)),
         InputKind::Slash { cmd: "/plugin", .. }
     )
 }
@@ -576,7 +583,8 @@ fn is_plugin_slash(text: &str) -> bool {
 /// Unknown names (`/help`, `/model`) and other non-agent commands stay false
 /// so they still run at the session cap and while the agent is busy (FR-783).
 fn dashboard_slash_starts_turn(text: &str) -> bool {
-    match input_command::classify(text.trim()) {
+    let canonical = input_command::canonicalize_slash_prompt(text);
+    match input_command::classify(canonical.trim()) {
         InputKind::Escaped(_) => false,
         InputKind::Plain => true,
         InputKind::Slash { cmd, rest } => match cmd {
@@ -4590,13 +4598,15 @@ impl App {
             ));
         }
         // SPEC-grill-interview FR-3910, FR-4003: answers need the human interview card.
-        if self.grill.is_some() {
+        // FR-5306: slash commands, including `/interview cancel`, still run.
+        let text = input_command::canonicalize_slash_prompt(&text);
+        if self.grill.is_some() && !is_slash_command(&text) {
             return Err(RunTodoError::Busy(
                 "a grill interview is open; answer or cancel it in the Grill interview card above the chat composer (`POST /api/interviews/{id}/cancel`), use the TUI, or inspect it with `dmuxai interview show <id>`".to_owned(),
             ));
         }
         let display_text = text.clone();
-        let display_is_slash = display_text.starts_with('/') && !display_text.starts_with("//");
+        let display_is_slash = is_slash_command(&display_text);
         let raw_route = route.clone();
         // FR-4487: resolve references before the route prefix is added.
         if !display_is_slash && let Err(error) = self.ensure_session_injection(text.trim()) {
@@ -7885,6 +7895,7 @@ impl App {
                 self.push_system("Usage: /debug <bug description>");
             }
             SlashAction::Plan => self.push_system("Usage: /plan <prompt>"),
+            SlashAction::Workflow => self.workflow_command(""),
         }
     }
 
@@ -8448,6 +8459,7 @@ impl App {
         if prompt.ends_with('\n') || prompt.ends_with('\r') {
             prompt.truncate(prompt.trim_end_matches(['\r', '\n']).len());
         }
+        prompt = input_command::canonicalize_slash_prompt(&prompt);
         self.slash_preview = None;
         self.session_picker = None;
         // FR-5167: an explicit slash command drops a stale SPEC confirmation so
@@ -8491,7 +8503,11 @@ impl App {
             InputKind::Slash { cmd, rest } => match cmd {
                 "/agent" => {
                     if rest.is_empty() {
-                        self.execute_slash_action(SlashAction::Agent);
+                        if self.submitting_dashboard_prompt {
+                            self.push_system(self.dashboard_agent_usage());
+                        } else {
+                            self.execute_slash_action(SlashAction::Agent);
+                        }
                     } else if let Some(agent) = runner_from_str(rest) {
                         self.selected = adapter_index(agent);
                         let _ = self.adapters[self.selected].prewarm();
@@ -8529,7 +8545,13 @@ impl App {
                     return;
                 }
                 "/quit" => {
-                    self.execute_slash_action(SlashAction::Quit);
+                    if self.submitting_dashboard_prompt {
+                        self.push_system(
+                            "/quit exits the TUI. Stop `dmuxai --web` from the terminal that started it.",
+                        );
+                    } else {
+                        self.execute_slash_action(SlashAction::Quit);
+                    }
                     return;
                 }
                 "/new" => {
@@ -8538,7 +8560,11 @@ impl App {
                     return;
                 }
                 "/conversations" => {
-                    self.open_conversation_picker();
+                    if self.submitting_dashboard_prompt {
+                        self.push_system(self.dashboard_conversations_usage());
+                    } else {
+                        self.open_conversation_picker();
+                    }
                     return;
                 }
                 "/resume" => {
@@ -8567,6 +8593,14 @@ impl App {
                 }
                 "/details" => {
                     self.execute_slash_action(SlashAction::Details);
+                    if self.submitting_dashboard_prompt {
+                        let state = if self.all_details_expanded {
+                            "expanded"
+                        } else {
+                            "collapsed"
+                        };
+                        self.push_system(format!("Activity details: {state}."));
+                    }
                     return;
                 }
                 "/remember" => {
@@ -10430,8 +10464,12 @@ impl App {
             return true;
         }
         if text.starts_with('/') {
-            let cmd = text.split_whitespace().next().unwrap_or(text);
-            matches!(cmd, "/plan" | "/direct" | "/spec" | "/debug")
+            let cmd = text
+                .split_whitespace()
+                .next()
+                .unwrap_or(text)
+                .to_ascii_lowercase();
+            matches!(cmd.as_str(), "/plan" | "/direct" | "/spec" | "/debug")
         } else {
             true
         }
@@ -10723,7 +10761,7 @@ impl App {
         text: &str,
         route: Option<&str>,
     ) -> Result<String, RunTodoError> {
-        let slash_command = text.starts_with('/') && !text.starts_with("//");
+        let slash_command = is_slash_command(text);
         if slash_command {
             return Ok(text.to_owned());
         }
@@ -11768,6 +11806,37 @@ impl App {
 
     fn workflow_enabled_for_active(&self) -> bool {
         self.engine.active_workflow_enabled().unwrap_or(false)
+    }
+
+    fn dashboard_agent_usage(&self) -> String {
+        let names: Vec<&str> = self
+            .adapters
+            .iter()
+            .map(|adapter| runner_name(adapter.agent()))
+            .collect();
+        format!("Usage: /agent <name> (available: {})", names.join(", "))
+    }
+
+    fn dashboard_conversations_usage(&self) -> String {
+        match self.engine.list() {
+            Ok(conversations) if conversations.is_empty() => {
+                "Usage: /resume <conversation-id> (no saved conversations)".to_owned()
+            }
+            Ok(conversations) => {
+                let listed = conversations
+                    .iter()
+                    .take(8)
+                    .map(|card| {
+                        let id = card.id.as_str();
+                        let short = if id.len() > 8 { &id[..8] } else { id };
+                        format!("{} ({short})", card.title)
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("Usage: /resume <conversation-id> (available: {listed})")
+            }
+            Err(error) => format!("Could not list conversations: {error}"),
+        }
     }
 
     fn workflow_command(&mut self, rest: &str) {
@@ -56185,6 +56254,157 @@ out3
         let session = h.app.session_view();
         let gate = snapshot_row(&session, "test gate: running true");
         assert_eq!(gate.node_id.as_deref(), Some("test-1"));
+    }
+
+    // TC-5303 / FR-5303: `/workflow` is listed; `/quit` is described as TUI exit.
+    #[test]
+    fn tc_5303_slash_commands_include_workflow() {
+        let workflow = SLASH_COMMANDS
+            .iter()
+            .find(|command| command.name == "/workflow")
+            .expect("/workflow in slash list");
+        assert!(
+            workflow
+                .description
+                .to_ascii_lowercase()
+                .contains("workflow")
+        );
+        let quit = SLASH_COMMANDS
+            .iter()
+            .find(|command| command.name == "/quit")
+            .expect("/quit in slash list");
+        assert!(quit.description.contains("TUI"));
+        let (mut app, _) = test_app();
+        let view = app.session_view();
+        let names: Vec<&str> = view
+            .commands
+            .iter()
+            .map(|command| command.name.as_str())
+            .collect();
+        assert!(names.contains(&"/workflow"));
+        assert_eq!(
+            dmuxai::web::parity::control_for("/workflow"),
+            Some("workflow")
+        );
+    }
+
+    // TC-5306 / FR-5306: `/interview cancel` runs while a grill interview is open.
+    #[test]
+    fn tc_5306_dashboard_interview_cancel_during_grill() {
+        let mut h = grill_harness();
+        h.app.input = "/plan add oauth login".to_owned();
+        h.app.submit_prompt();
+        let first = last_grill_request(&h);
+        finish_plain(&mut h, &first, GRILL_ROUND);
+        assert!(h.app.grill.is_some());
+        h.app
+            .handle_dashboard_submit_prompt(
+                "/interview cancel".to_owned(),
+                None,
+                None,
+                None,
+                Vec::new(),
+            )
+            .expect("slash cancel is accepted");
+        assert!(h.app.grill.is_none());
+    }
+
+    // TC-5313 / FR-5306: plain dashboard text stays blocked during a grill interview.
+    #[test]
+    fn tc_5313_dashboard_plain_text_blocked_during_grill() {
+        let mut h = grill_harness();
+        h.app.input = "/plan add oauth login".to_owned();
+        h.app.submit_prompt();
+        let first = last_grill_request(&h);
+        finish_plain(&mut h, &first, GRILL_ROUND);
+        assert!(h.app.grill.is_some());
+        let result =
+            h.app
+                .handle_dashboard_submit_prompt("1 yes".to_owned(), None, None, None, Vec::new());
+        assert!(matches!(result, Err(RunTodoError::Busy(_))), "{result:?}");
+        assert!(h.app.grill.is_some());
+    }
+
+    // TC-5307 / FR-5307: dashboard bare `/agent`, `/conversations`, `/details` leave usage lines.
+    #[test]
+    fn tc_5307_dashboard_tui_only_slash_feedback() {
+        let (mut app, _) = test_app();
+        app.handle_dashboard_submit_prompt("/agent".to_owned(), None, None, None, Vec::new())
+            .unwrap();
+        assert!(app.agent_picker.is_none());
+        let agent_usage = last_system(&app);
+        assert!(
+            agent_usage.contains("Usage: /agent <name>"),
+            "{agent_usage}"
+        );
+        assert!(agent_usage.contains("available:"), "{agent_usage}");
+
+        app.handle_dashboard_submit_prompt(
+            "/conversations".to_owned(),
+            None,
+            None,
+            None,
+            Vec::new(),
+        )
+        .unwrap();
+        assert!(app.conversation_picker.is_none());
+        let conversations = last_system(&app);
+        assert!(
+            conversations.contains("Usage: /resume <conversation-id>"),
+            "{conversations}"
+        );
+
+        let before = app.all_details_expanded;
+        app.handle_dashboard_submit_prompt("/details".to_owned(), None, None, None, Vec::new())
+            .unwrap();
+        assert_eq!(app.all_details_expanded, !before);
+        let details = last_system(&app);
+        assert!(details.contains("Activity details:"), "{details}");
+
+        let (mut tui, _) = test_app();
+        tui.input = "/agent".to_owned();
+        tui.submit_prompt();
+        assert!(tui.agent_picker.is_some());
+    }
+
+    // TC-5308 / FR-5308: leading space and command case still toggle workflow.
+    #[test]
+    fn tc_5308_slash_trim_and_case() {
+        let mut h = plan_gate_test_app();
+        h.app
+            .engine
+            .set_workflow_enabled(&h.app.conversation_id, false)
+            .unwrap();
+        h.app.input = " /Workflow on".to_owned();
+        h.app.submit_prompt();
+        assert!(h.app.workflow_enabled_for_active());
+
+        h.app
+            .engine
+            .set_workflow_enabled(&h.app.conversation_id, false)
+            .unwrap();
+        h.app
+            .handle_dashboard_submit_prompt("/WORKFLOW on".to_owned(), None, None, None, Vec::new())
+            .unwrap();
+        assert!(h.app.workflow_enabled_for_active());
+    }
+
+    // TC-5310 / FR-5310: dashboard `/quit` does not stop `--web`.
+    #[test]
+    fn tc_5310_dashboard_quit_does_not_exit() {
+        let (mut app, sent) = test_app();
+        app.handle_dashboard_submit_prompt("/quit".to_owned(), None, None, None, Vec::new())
+            .unwrap();
+        assert!(!app.exit);
+        assert!(sent.lock().unwrap().is_empty());
+        let notice = last_system(&app);
+        assert!(notice.contains("/quit exits the TUI"), "{notice}");
+        assert!(notice.contains("dmuxai --web"), "{notice}");
+
+        let (mut tui, _) = test_app();
+        tui.input = "/quit".to_owned();
+        tui.submit_prompt();
+        assert!(tui.exit);
     }
 }
 
