@@ -21,7 +21,7 @@ Related: [SPEC-vscode-todos-board](../specs/SPEC-vscode-todos-board.md), GitHub 
 | UX-5231 | yes | 420px is single column with wrapping chips; 1280px can split list/detail. TC-5231 |
 | INT-5232 | yes | Webview has no `fetch(` or `/api/`; run POSTs send human headers. TC-5232 |
 | NFR-5233 | yes | HTML titles render as `textContent`; no new `innerHTML`. TC-5233 |
-| NFR-5234 | yes | View payload and sanitized errors omit tokens and dashboard URLs. TC-5234 |
+| NFR-5234 | yes | View payload and sanitized errors omit tokens and dashboard URLs. Chat or Todo text that mentions `Authorization`, `Bearer`, or `base_url` does not clear `workItems`. TC-5234 |
 | NFR-5235 | yes | No new MCP tool; workflows unchanged. TC-5235 |
 | BR-5236 | yes | Pending Board ids merge without duplicates. TC-5236 |
 | FR-5237 | yes | Board session open switches workspace/conversation through the rail path. TC-5237 |
@@ -63,7 +63,9 @@ cargo test --locked --test editor_cursor
   115 passed, 1 ignored (tc_5013 needs Cursor GUI)
 ```
 
-Live Cursor click-through at 420px and 1280px was not run in this environment. Node tests cover markup, layout CSS, filters, XSS text rendering, run routing, and tab switching.
+Live Cursor click-through at 420px and 1280px was not run in this environment. Node tests cover markup, layout CSS, filters, XSS text rendering, run routing, tab switching, and the TC-5234 regression that user text must not wipe `workItems`.
+
+SQA follow-up: `payloadHasSecrets` no longer string-scans free-form chat or Todo/Board text. The host strips forbidden object keys and redacts the live dashboard token, and it does not empty the Todos list.
 
 ## Residual risk
 

@@ -39,7 +39,7 @@ const {
   boardRunBody,
   planBoardSessionOpen,
   shouldRefreshWorkItems,
-  payloadHasSecrets,
+  stripPayloadSecrets,
 } = require('./lib/workItems');
 
 function workspaceFolder() {
@@ -219,6 +219,7 @@ class ChatViewProvider {
     this.scope = createScopeState();
     this.workTab = 'chat';
     this.workItems = { items: [], launchAllowed: true };
+    this.dashboardToken = '';
   }
 
   get error() {
@@ -354,9 +355,7 @@ class ChatViewProvider {
       selection: this.scope,
       workItems: this.workItems,
     });
-    if (payloadHasSecrets(views.unified)) {
-      views.unified.workItems = { items: [], launchAllowed: true };
-    }
+    views.unified = stripPayloadSecrets(views.unified, this.dashboardToken);
     return views;
   }
 
@@ -475,6 +474,7 @@ class ChatViewProvider {
       return;
     }
     this.client = result.client;
+    this.dashboardToken = (result.discovery && result.discovery.token) || '';
     this.status = result.started ? 'Started dashboard' : 'Attached';
     this.wslOnboarding = { visible: false };
     await pruneAttachments({

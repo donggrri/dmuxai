@@ -418,16 +418,64 @@ describe('sidebar todos and board', () => {
 
   it('tc_5234_no_secrets_in_ui_payload', () => {
     // TC-5234 / NFR-5234
+    const chatPhrases = [
+      'How do I send the Authorization header in curl?',
+      'please add base_url to the config example',
+      'what does Bearer mean in HTTP auth?',
+      'the response field "token": is missing in docs',
+    ];
+    const workItemRows = [
+      { id: 't-auth', title: 'Authorization 헤더 누락 버그 수정', body: 'Bearer base_url "token":' },
+      { id: 't-bearer', title: 'Bearer', body: 'base_url' },
+      { id: 'b-token', title: 'board "token": field', body: 'Authorization' },
+    ];
     const view = sharedViews({
-      snapshot: { session: { conversation_id: 'c1' }, workspace: '/tmp/ws' },
-      workItems: { items: [{ id: 't-open', title: 'Open todo' }], launchAllowed: true },
+      snapshot: {
+        session: {
+          conversation_id: 'c1',
+          transcript: chatPhrases.map(function (content, index) {
+            return { id: 'm' + index, role: 'user', content: content };
+          }),
+        },
+        workspace: '/tmp/ws',
+      },
+      workItems: { items: workItemRows, launchAllowed: true },
     });
     assert.equal(workItems.payloadHasSecrets(view.unified), false);
+    const guarded = workItems.stripPayloadSecrets(view.unified, 'live-dashboard-token');
+    assert.equal(guarded.workItems.items.length, 3);
+    assert.equal(guarded.workItems.items[0].title, 'Authorization 헤더 누락 버그 수정');
+    const guardedText = (guarded.transcript || []).map(function (message) {
+      return message && message.content ? String(message.content) : '';
+    }).join('\n');
+    chatPhrases.forEach(function (phrase) {
+      assert.ok(guardedText.includes(phrase), phrase);
+    });
+
+    const leaked = workItems.stripPayloadSecrets({
+      transcript: [{ content: 'token live-dashboard-token leaked' }],
+      workItems: { items: workItemRows, launchAllowed: true },
+      token: 'live-dashboard-token',
+      authorization: 'Bearer live-dashboard-token',
+      nested: { base_url: 'http://127.0.0.1:7420', title: 'keep me' },
+    }, 'live-dashboard-token');
+    assert.equal(Object.prototype.hasOwnProperty.call(leaked, 'token'), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(leaked, 'authorization'), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(leaked.nested, 'base_url'), false);
+    assert.equal(leaked.nested.title, 'keep me');
+    assert.equal(leaked.workItems.items.length, 3);
+    assert.doesNotMatch(JSON.stringify(leaked), /live-dashboard-token/);
+    assert.equal(workItems.payloadHasSecrets({ token: 'live-dashboard-token' }, 'live-dashboard-token'), true);
+    assert.equal(workItems.payloadHasSecrets({ nested: { authorization: 'Bearer x' } }), true);
+    assert.equal(workItems.payloadHasSecrets({ title: 'Authorization 헤더 누락 버그 수정' }), false);
+
     const clean = workItems.sanitizeWorkError('Dashboard URL is missing. Bearer tok123 http://localhost:9');
     assert.doesNotMatch(clean, /tok123/);
     assert.doesNotMatch(clean, /localhost/);
     const extension = fs.readFileSync(path.join(root, 'extension.js'), 'utf8');
-    assert.doesNotMatch(extension, /workItems[\s\S]{0,80}token/);
+    assert.match(extension, /stripPayloadSecrets\(views\.unified, this\.dashboardToken\)/);
+    assert.doesNotMatch(extension, /views\.unified\.workItems = \{ items: \[\]/);
+    assert.doesNotMatch(extension, /payloadHasSecrets\(views\.unified\)/);
   });
 
   it('tc_5235_mcp_and_workflows_unchanged', () => {

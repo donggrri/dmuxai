@@ -243,12 +243,76 @@
     return value;
   }
 
-  function payloadHasSecrets(payload) {
-    const raw = JSON.stringify(payload || {});
-    return /Bearer\s+\S+/i.test(raw)
-      || /"token"\s*:/.test(raw)
-      || /base_url/.test(raw)
-      || /Authorization/i.test(raw);
+  const FORBIDDEN_SECRET_KEYS = {
+    token: true,
+    authorization: true,
+    base_url: true,
+    baseurl: true,
+  };
+
+  function normalizeSecretKey(key) {
+    return String(key || '').toLowerCase().replace(/-/g, '_');
+  }
+
+  function isForbiddenSecretKey(key) {
+    return Boolean(FORBIDDEN_SECRET_KEYS[normalizeSecretKey(key)]);
+  }
+
+  function liveTokenValue(liveToken) {
+    const value = text(liveToken);
+    return value.length >= 8 ? value : '';
+  }
+
+  function payloadHasSecrets(payload, liveToken) {
+    const secret = liveTokenValue(liveToken);
+    function walk(value) {
+      if (value == null) {
+        return false;
+      }
+      if (typeof value === 'string') {
+        return Boolean(secret) && value.indexOf(secret) !== -1;
+      }
+      if (Array.isArray(value)) {
+        return value.some(walk);
+      }
+      if (typeof value === 'object') {
+        return Object.keys(value).some(function (key) {
+          return isForbiddenSecretKey(key) || walk(value[key]);
+        });
+      }
+      return false;
+    }
+    return walk(payload);
+  }
+
+  function stripPayloadSecrets(payload, liveToken) {
+    const secret = liveTokenValue(liveToken);
+    function walk(value) {
+      if (value == null) {
+        return value;
+      }
+      if (typeof value === 'string') {
+        if (secret && value.indexOf(secret) !== -1) {
+          return value.split(secret).join('[redacted]');
+        }
+        return value;
+      }
+      if (Array.isArray(value)) {
+        return value.map(walk);
+      }
+      if (typeof value === 'object') {
+        const next = {};
+        Object.keys(value).forEach(function (key) {
+          if (isForbiddenSecretKey(key)) {
+            return;
+          }
+          next[key] = walk(value[key]);
+        });
+        return next;
+      }
+      return value;
+    }
+    return walk(payload);
   }
 
   function todoRunBody(message) {
@@ -485,6 +549,7 @@
     filterWorkItems: filterWorkItems,
     sanitizeWorkError: sanitizeWorkError,
     payloadHasSecrets: payloadHasSecrets,
+    stripPayloadSecrets: stripPayloadSecrets,
     todoRunBody: todoRunBody,
     boardRunBody: boardRunBody,
     planBoardSessionOpen: planBoardSessionOpen,
