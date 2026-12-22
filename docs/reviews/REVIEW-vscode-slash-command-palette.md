@@ -30,7 +30,7 @@ Issue: GitHub #536
 | `python3 scripts/check-spec.py --all` | 160 specs, 160 pass, 0 fail |
 | `bash scripts/check-spec.sh docs/specs/SPEC-vscode-slash-command-palette.md` | PASS |
 | `python3 scripts/check-tc-links.py` | 1899 defined, 1766 strong, 0 orphan, 0 undefined-test, 0 stale |
-| `python3 scripts/check-tc-links.py --base origin/main` | pass before commit (ratchet reports 0 changed TCs until commit) |
+| `python3 scripts/check-tc-links.py --base origin/main` | pass; 14 changed TCs checked |
 | `cargo fmt --check` | exit 0 |
 | `cargo clippy --locked --all-targets --all-features -- -D warnings` | exit 0 |
 | `cargo test --locked --lib` | 1187 passed, 0 failed, 1 ignored |
