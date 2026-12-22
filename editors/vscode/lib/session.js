@@ -72,6 +72,13 @@ function createSessionClient(options) {
       throw new Error('Dashboard token is required.');
     }
     const headers = human ? humanRequestHeaders(discovery) : requestHeaders(discovery);
+    if (human && baseUrl) {
+      try {
+        headers.Origin = new URL(baseUrl).origin;
+      } catch (error) {
+        headers.Origin = baseUrl;
+      }
+    }
     const init = { method, headers, cache: 'no-store' };
     if (body !== undefined) {
       headers['Content-Type'] = 'application/json';
@@ -117,7 +124,7 @@ function createSessionClient(options) {
       if (names.length) {
         body.attachments = names;
       }
-      return request('POST', '/api/prompt', body);
+      return request('POST', '/api/prompt', body, true);
     },
     command(body) {
       return request('POST', '/api/command', body);

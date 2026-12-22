@@ -14,6 +14,7 @@ function renderSidebarHtml(template, options) {
     composerAttachmentsUri: options.composerAttachmentsUri || options.scriptUri,
     runnersPanelUri: options.runnersPanelUri || options.scriptUri,
     workItemsUri: options.workItemsUri || options.scriptUri,
+    slashPaletteUri: options.slashPaletteUri || options.scriptUri,
   };
   let html = String(template);
   for (const [key, value] of Object.entries(values)) {

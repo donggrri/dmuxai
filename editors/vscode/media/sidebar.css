@@ -531,7 +531,63 @@ body {
   gap: 6px;
   margin-top: 6px;
 }
-.composer { border-top: 1px solid var(--border); }
+.composer { border-top: 1px solid var(--border); position: relative; }
+.slash-palette-host { position: relative; max-width: 100%; min-width: 0; }
+.slash-palette {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 100%;
+  z-index: 5;
+  max-width: 100%;
+  max-height: 220px;
+  overflow-x: hidden;
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--input);
+  box-sizing: border-box;
+}
+.slash-palette-item {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  width: 100%;
+  max-width: 100%;
+  margin: 0;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+  box-sizing: border-box;
+}
+.slash-palette-item.is-active { background: var(--border); }
+.slash-palette-name { font-weight: 600; overflow-wrap: anywhere; }
+.slash-palette-desc, .slash-palette-empty {
+  color: var(--muted);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+.slash-palette-empty { padding: 6px 8px; }
+.workflow-confirm {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  max-width: 100%;
+  margin: 6px 0 0;
+}
+.workflow-confirm-label { overflow-wrap: anywhere; min-width: 0; }
+@media (max-width: 420px) {
+  .slash-palette { max-height: 160px; }
+}
+@media (min-width: 1280px) {
+  .slash-palette { max-height: 280px; }
+}
 .attach-tray {
   display: flex;
   flex-wrap: wrap;

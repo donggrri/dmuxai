@@ -115,7 +115,9 @@
           </label>
         </div>
         <div class="attach-tray" id="attachTray" hidden></div>
-        <textarea id="input" rows="3" placeholder="Message the selected agent"></textarea>
+        <div class="workflow-confirm" id="workflowConfirm" hidden></div>
+        <div class="slash-palette-host" id="slashPaletteHost"></div>
+        <textarea id="input" rows="3" placeholder="Message the selected agent. Type / for commands."></textarea>
         <input type="file" id="attachInput" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden />
         <div class="actions">
           <button type="button" id="attach" aria-label="Attach image">+</button>
@@ -138,6 +140,7 @@
   <script src="{{composerAttachmentsUri}}"></script>
   <script src="{{runnersPanelUri}}"></script>
   <script src="{{workItemsUri}}"></script>
+  <script src="{{slashPaletteUri}}"></script>
   <script src="{{scriptUri}}"></script>
 </body>
 </html>

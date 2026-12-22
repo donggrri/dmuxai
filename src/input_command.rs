@@ -13,12 +13,51 @@ pub(crate) enum InputKind<'a> {
     Plain,
 }
 
+/// Slash command names that stay commands even when a same-named path exists
+/// (FR-5308). `/agent` must not become a filesystem path on hosts that have
+/// an `/agent` directory.
+const KNOWN_SLASH_COMMANDS: &[&str] = &[
+    "/agent",
+    "/plan",
+    "/direct",
+    "/spec",
+    "/debug",
+    "/effort",
+    "/status",
+    "/quit",
+    "/new",
+    "/conversations",
+    "/resume",
+    "/summarize",
+    "/compact",
+    "/share",
+    "/image",
+    "/details",
+    "/remember",
+    "/memory",
+    "/skills",
+    "/interview",
+    "/plugin",
+    "/workflow",
+    "/graph",
+    "/mode",
+];
+
+fn is_known_slash_command(token: &str) -> bool {
+    KNOWN_SLASH_COMMANDS
+        .iter()
+        .any(|name| token.eq_ignore_ascii_case(name))
+}
+
 /// Disambiguates whether the first token is a file path rather than a slash command.
 ///
 /// `/home/u/shot.png describe this` is a path, not a slash command: the
 /// first token has a second `/` or names an existing file.
 pub(crate) fn first_token_is_path(prompt: &str) -> bool {
     let token = prompt.split_whitespace().next().unwrap_or("");
+    if is_known_slash_command(token) {
+        return false;
+    }
     token.get(1..).is_some_and(|s| s.contains('/')) || Path::new(token).exists()
 }
 
@@ -30,6 +69,7 @@ pub(crate) fn first_token_is_path(prompt: &str) -> bool {
 ///   are classified as [`InputKind::Slash`] with the command token and trimmed remaining text.
 /// - All other inputs are classified as [`InputKind::Plain`].
 pub(crate) fn classify(prompt: &str) -> InputKind<'_> {
+    let prompt = prompt.trim_start();
     if prompt.starts_with("//") {
         InputKind::Escaped(&prompt[1..])
     } else if prompt.starts_with('/') && !first_token_is_path(prompt) {
@@ -38,6 +78,23 @@ pub(crate) fn classify(prompt: &str) -> InputKind<'_> {
         InputKind::Slash { cmd, rest }
     } else {
         InputKind::Plain
+    }
+}
+
+/// FR-5308: trim leading whitespace and lowercase the slash command token.
+/// Non-slash text is returned unchanged.
+pub(crate) fn canonicalize_slash_prompt(text: &str) -> String {
+    if !is_slash_command(text) {
+        return text.to_owned();
+    }
+    let trimmed = text.trim_start();
+    let cmd = trimmed.split_whitespace().next().unwrap_or(trimmed);
+    let rest = trimmed[cmd.len()..].trim();
+    let cmd = cmd.to_ascii_lowercase();
+    if rest.is_empty() {
+        cmd
+    } else {
+        format!("{cmd} {rest}")
     }
 }
 
@@ -113,5 +170,25 @@ mod tests {
         assert!(!is_slash_command("hello world"));
         assert!(!is_slash_command(""));
         assert!(!is_slash_command("   "));
+    }
+
+    #[test]
+    fn tc_5308_canonicalize_slash_prompt() {
+        // TC-5308 / FR-5308
+        assert_eq!(canonicalize_slash_prompt(" /Workflow on"), "/workflow on");
+        assert_eq!(canonicalize_slash_prompt("/Workflow on"), "/workflow on");
+        assert_eq!(canonicalize_slash_prompt("  /AGENT"), "/agent");
+        assert_eq!(
+            canonicalize_slash_prompt(" //workflow on"),
+            " //workflow on"
+        );
+        assert_eq!(canonicalize_slash_prompt("hello"), "hello");
+        assert_eq!(
+            classify(" /agent codex"),
+            InputKind::Slash {
+                cmd: "/agent",
+                rest: "codex",
+            }
+        );
     }
 }
