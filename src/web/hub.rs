@@ -248,6 +248,7 @@ impl DashboardHub {
                 images: Vec::new(),
                 prompt_id: None,
                 queued: false,
+                node_id: None,
             });
         state.snapshot.revision += 1;
         state.snapshot.generated_at_ms = std::time::SystemTime::now()

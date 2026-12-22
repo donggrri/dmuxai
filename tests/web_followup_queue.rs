@@ -152,6 +152,7 @@ fn msg(index: usize, role: &str, content: &str, streaming: bool) -> SessionMessa
         images: Vec::new(),
         prompt_id: None,
         queued: false,
+        node_id: None,
     }
 }
 

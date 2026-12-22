@@ -644,6 +644,8 @@ struct Message {
     local_only: bool,
     /// File names of images attached to a user turn (web dashboard attachments).
     images: Vec<String>,
+    /// Graph node that produced this row (FR-5200). `None` for main-conversation messages.
+    node_id: Option<String>,
 }
 
 impl Message {
@@ -653,6 +655,7 @@ impl Message {
             content: content.into(),
             local_only: false,
             images: Vec::new(),
+            node_id: None,
         }
     }
 
@@ -662,6 +665,7 @@ impl Message {
             content: content.into(),
             local_only: true,
             images: Vec::new(),
+            node_id: None,
         }
     }
 }
@@ -2208,6 +2212,10 @@ pub struct App {
     graph_assignment_line: String,
     /// Graph node id currently driven by each agent turn (parallel-safe, FR-702).
     graph_agent_nodes: HashMap<Agent, String>,
+    /// Node id applied to messages recorded during the current graph-node window (FR-5200).
+    /// Set from the per-agent mapping for the event being handled, never from a
+    /// single process-wide current node, so parallel nodes keep distinct tags.
+    recording_node_id: Option<String>,
     /// Ready nodes waiting for a runner whose adapter is still busy (FR-976).
     graph_defer: GraphDeferQueue,
     graph_node_details: HashMap<String, NodeDetailTracker>,
@@ -3904,6 +3912,7 @@ impl App {
             graph_session: None,
             graph_assignment_line: String::new(),
             graph_agent_nodes: HashMap::new(),
+            recording_node_id: None,
             graph_defer: GraphDeferQueue::new(),
             graph_node_details: HashMap::new(),
             single_graph_plan: None,
@@ -5491,6 +5500,7 @@ impl App {
             images: prompt.images,
             prompt_id: Some(prompt.id),
             queued: false,
+            node_id: None,
         };
         let streaming: HashSet<usize> = self.streaming_messages.values().copied().collect();
         let start = self
@@ -5549,6 +5559,7 @@ impl App {
                 images,
                 prompt_id: None,
                 queued: false,
+                node_id: message.node_id.clone(),
             });
         }
         messages.extend(shown_prompts.into_iter().map(prompt_message));
@@ -5572,6 +5583,7 @@ impl App {
                     .collect(),
                 prompt_id: Some(item.id),
                 queued: true,
+                node_id: None,
             });
         }
         if self.chat_markdown_cache.len() > 256 {
@@ -6778,9 +6790,13 @@ impl App {
             self.push_system(notice);
             return;
         }
+        let node_id = self
+            .active_turn_for(agent)
+            .and_then(|turn| turn.graph_node_id.clone());
         if let Some(turn) = self.active_turn_for_mut(agent) {
-            turn.offscreen_activity
-                .push(Message::new(Role::System, notice));
+            let mut row = Message::new(Role::System, notice);
+            row.node_id = node_id;
+            turn.offscreen_activity.push(row);
         }
     }
 
@@ -6820,9 +6836,11 @@ impl App {
             agent: agent_key(agent),
             event: TurnEvent::Notice(summary.clone()),
         }]);
+        let node_id = active.graph_node_id.clone();
         if let Some(turn) = self.active_turn_for_mut(agent) {
-            turn.offscreen_activity
-                .push(Message::new(Role::System, summary));
+            let mut row = Message::new(Role::System, summary);
+            row.node_id = node_id;
+            turn.offscreen_activity.push(row);
         }
     }
 
@@ -8014,7 +8032,7 @@ impl App {
                 let _ = self.adapters[self.selected].prewarm();
                 let agent = Agent::all()[self.selected];
                 self.request_builtin_grok_models(agent);
-                self.messages.push(Message::new(
+                self.push_message(Message::new(
                     Role::System,
                     format!("Active agent: {agent}."),
                 ));
@@ -8027,7 +8045,7 @@ impl App {
     fn open_model_picker(&mut self) {
         let agent = self.adapters[self.selected].agent();
         if self.turn_busy_here(agent) {
-            self.messages.push(Message::new(
+            self.push_message(Message::new(
                 Role::System,
                 format!("Finish or cancel the {agent} turn before changing models."),
             ));
@@ -8061,10 +8079,8 @@ impl App {
 
         if should_load && let Err(error) = self.adapters[self.selected].request_models() {
             catalog.loading = false;
-            self.messages.push(Message::new(
-                Role::System,
-                format!("Could not load {agent} models: {error}"),
-            ));
+            let message = format!("Could not load {agent} models: {error}");
+            self.push_message(Message::new(Role::System, message));
         }
     }
 
@@ -8159,7 +8175,7 @@ impl App {
                         self.persist_task_settings();
                     }
                     Err(error) => {
-                        self.messages.push(Message::new(
+                        self.push_message(Message::new(
                             Role::System,
                             format!("Could not select {} for {agent}: {error}", model.label),
                         ));
@@ -8421,7 +8437,7 @@ impl App {
                     } else if let Some(agent) = runner_from_str(rest) {
                         self.selected = adapter_index(agent);
                         let _ = self.adapters[self.selected].prewarm();
-                        self.messages.push(Message::new(
+                        self.push_message(Message::new(
                             Role::System,
                             format!("Active agent: {agent}."),
                         ));
@@ -9203,7 +9219,7 @@ impl App {
                 index
             }
             None => {
-                self.messages.push(user_message);
+                self.push_message(user_message);
                 self.messages.len() - 1
             }
         };
@@ -9380,7 +9396,7 @@ impl App {
             && let Err(error) = self.cancel_agent_session(agent)
             && was_tracking
         {
-            self.messages.push(Message::new(
+            self.push_message(Message::new(
                 Role::System,
                 format!("Could not cancel {agent}: {error}"),
             ));
@@ -9631,25 +9647,25 @@ impl App {
                 match message.role {
                     MessageRole::User => {
                         let index = self.messages.len();
-                        self.messages.push(message_from_transcript(message));
+                        self.push_message(message_from_transcript(message));
                         offscreen_anchors
                             .after_user
                             .insert(stored_turn_id.clone(), index);
                         if !has_assistant {
                             for item in turn_activities.drain(..) {
-                                self.messages.push(Message::new(Role::Activity(item), ""));
+                                self.push_message(Message::new(Role::Activity(item), ""));
                             }
                         }
                     }
                     MessageRole::Assistant => {
                         for item in turn_activities.drain(..) {
-                            self.messages.push(Message::new(Role::Activity(item), ""));
+                            self.push_message(Message::new(Role::Activity(item), ""));
                         }
                         let index = self.messages.len();
                         offscreen_anchors
                             .before_assistant
                             .insert(stored_turn_id.clone(), index);
-                        self.messages.push(message_from_transcript(message));
+                        self.push_message(message_from_transcript(message));
                         if message.state == MessageState::Streaming {
                             let agent = agent_from_key(message.agent);
                             if adapter_slot(agent).is_some() {
@@ -9660,15 +9676,15 @@ impl App {
                 }
             }
             for item in turn_activities.drain(..) {
-                self.messages.push(Message::new(Role::Activity(item), ""));
+                self.push_message(Message::new(Role::Activity(item), ""));
             }
             if let Some(notice) = terminal_snapshot_notice(turn) {
-                self.messages.push(Message::new(Role::System, notice));
+                self.push_message(Message::new(Role::System, notice));
             }
         }
         if self.messages.is_empty() {
             let runners = self.registered_runner_names();
-            self.messages.push(Message::new(
+            self.push_message(Message::new(
                 Role::System,
                 restored_welcome_message(&runners),
             ));
@@ -15042,6 +15058,28 @@ impl App {
         &mut self,
         agent: Agent,
         node_id: String,
+        success: bool,
+        output_text: &str,
+        error: Option<&str>,
+        error_kind: Option<&str>,
+    ) {
+        let recorded = node_id.clone();
+        self.with_recording_node(Some(recorded), |this| {
+            this.intercept_graph_node_finished_recorded(
+                agent,
+                node_id,
+                success,
+                output_text,
+                error,
+                error_kind,
+            );
+        });
+    }
+
+    fn intercept_graph_node_finished_recorded(
+        &mut self,
+        agent: Agent,
+        node_id: String,
         mut success: bool,
         output_text: &str,
         error: Option<&str>,
@@ -15682,6 +15720,13 @@ impl App {
     }
 
     fn apply_agent_event(&mut self, agent: Agent, event: AgentEvent) {
+        let node_id = self.active_graph_node_for_agent(agent);
+        self.with_recording_node(node_id, |this| {
+            this.apply_agent_event_recorded(agent, event)
+        });
+    }
+
+    fn apply_agent_event_recorded(&mut self, agent: Agent, event: AgentEvent) {
         if let Some(node_id) = self.active_graph_node_for_agent(agent) {
             let tracker = self.graph_node_details.entry(node_id).or_default();
             match &event {
@@ -15853,9 +15898,9 @@ impl App {
                     .models
                     .iter()
                     .find(|candidate| candidate.id == model)
-                    .map(|candidate| candidate.label.as_str())
-                    .unwrap_or(&model);
-                self.messages.push(Message::new(
+                    .map(|candidate| candidate.label.clone())
+                    .unwrap_or_else(|| model.clone());
+                self.push_message(Message::new(
                     Role::System,
                     format!("{agent} model selected: {label}"),
                 ));
@@ -15882,7 +15927,7 @@ impl App {
                     false,
                     Some(AgentError::cancelled("cancelled")),
                 );
-                self.messages.push(Message::new(
+                self.push_message(Message::new(
                     Role::System,
                     format!("{agent} turn cancelled."),
                 ));
@@ -15909,7 +15954,7 @@ impl App {
                     }
                     // The step is retried automatically; keep this out of the
                     // dashboard and the agent context (TUI-only notice).
-                    self.messages.push(Message::local_only(
+                    self.push_message(Message::local_only(
                         Role::System,
                         format!("{agent} is still finishing its previous turn; retrying the step."),
                     ));
@@ -15919,7 +15964,8 @@ impl App {
     }
 
     fn apply_activity(&mut self, _agent: Agent, item: dmuxai::activity::ActivityItem) {
-        Self::merge_activity_item(&mut self.messages, item);
+        let index = Self::merge_activity_item(&mut self.messages, item);
+        self.tag_message_at(index);
     }
 
     fn merge_activity_item(
@@ -15938,12 +15984,22 @@ impl App {
     }
 
     fn buffer_offscreen_live_event(&mut self, agent: Agent, event: AgentEvent) {
+        let node_id = self
+            .active_turn_for(agent)
+            .and_then(|turn| turn.graph_node_id.clone())
+            .or_else(|| self.active_graph_node_for_agent(agent));
         let Some(turn) = self.active_turn_for_mut(agent) else {
             return;
         };
         match event {
             AgentEvent::Activity(item) => {
-                Self::merge_activity_item(&mut turn.offscreen_activity, item);
+                let index = Self::merge_activity_item(&mut turn.offscreen_activity, item);
+                if let Some(node_id) = node_id
+                    && let Some(message) = turn.offscreen_activity.get_mut(index)
+                    && message.node_id.is_none()
+                {
+                    message.node_id = Some(node_id);
+                }
             }
             AgentEvent::ToolProgress {
                 item_id: _,
@@ -15957,13 +16013,15 @@ impl App {
                 }) {
                     existing.content = message;
                 } else {
-                    turn.offscreen_activity
-                        .push(Message::new(Role::System, message));
+                    let mut row = Message::new(Role::System, message);
+                    row.node_id = node_id;
+                    turn.offscreen_activity.push(row);
                 }
             }
             AgentEvent::Status(status) => {
-                turn.offscreen_activity
-                    .push(Message::new(Role::System, status));
+                let mut row = Message::new(Role::System, status);
+                row.node_id = node_id;
+                turn.offscreen_activity.push(row);
             }
             _ => {}
         }
@@ -16145,7 +16203,7 @@ impl App {
         }
 
         let index = self.messages.len();
-        self.messages.push(Message::new(Role::Agent(agent), delta));
+        self.push_message(Message::new(Role::Agent(agent), delta));
         self.streaming_messages.insert(agent, index);
     }
 
@@ -17197,6 +17255,16 @@ impl App {
         &mut self,
         assignment: NodeAssignment,
     ) -> Result<GraphNodeDispatch, String> {
+        let node_id = assignment.node_id.clone();
+        self.with_recording_node(Some(node_id), |this| {
+            this.start_graph_node_recorded(assignment)
+        })
+    }
+
+    fn start_graph_node_recorded(
+        &mut self,
+        assignment: NodeAssignment,
+    ) -> Result<GraphNodeDispatch, String> {
         if self.graph_session.is_none() {
             self.direct_display_text = None;
             return Err("no active graph session".to_owned());
@@ -17605,7 +17673,7 @@ impl App {
             return;
         }
         let index = self.messages.len();
-        self.messages.push(Message::new(Role::System, message));
+        self.push_message(Message::new(Role::System, message));
         self.tool_messages
             .entry(agent)
             .or_default()
@@ -19628,7 +19696,41 @@ impl App {
     }
 
     fn push_system(&mut self, content: impl Into<String>) {
-        self.messages.push(Message::new(Role::System, content));
+        self.push_message(Message::new(Role::System, content));
+    }
+
+    /// Append a transcript row, tagging it with the graph node currently being recorded (FR-5200).
+    fn push_message(&mut self, mut message: Message) -> usize {
+        if message.node_id.is_none() {
+            message.node_id = self.recording_node_id.clone();
+        }
+        self.messages.push(message);
+        self.messages.len() - 1
+    }
+
+    fn tag_message_at(&mut self, index: usize) {
+        let Some(node_id) = self.recording_node_id.clone() else {
+            return;
+        };
+        if let Some(message) = self.messages.get_mut(index)
+            && message.node_id.is_none()
+        {
+            message.node_id = Some(node_id);
+        }
+    }
+
+    fn with_recording_node<R>(
+        &mut self,
+        node_id: Option<String>,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let previous = self.recording_node_id.clone();
+        if node_id.is_some() {
+            self.recording_node_id = node_id;
+        }
+        let result = f(self);
+        self.recording_node_id = previous;
+        result
     }
 
     /// FR-1470: run without a terminal (dashboard-only); input comes from the
@@ -55521,6 +55623,282 @@ out3
             std::env::remove_var(dmuxai::cursor_sandbox::SANDBOX_OVERRIDE_ENV);
         }
         dmuxai::cursor_sandbox::reset_cache_for_tests();
+    }
+
+    fn node_id_graph_node(id: &str, role: NodeRole, runner: &str) -> dmuxai::graph::GraphNode {
+        dmuxai::graph::GraphNode {
+            id: id.to_owned(),
+            role,
+            job: format!("job {id}"),
+            runner: runner.to_owned(),
+            model_id: "composer-2.5".to_owned(),
+            skill: None,
+            requires_gate: false,
+            status: dmuxai::graph::GraphNodeStatus::Ready,
+            attempt: 0,
+            task: None,
+            started_at_ms: None,
+            finished_at_ms: None,
+            test_gate: None,
+            spec_gate: None,
+        }
+    }
+
+    fn plant_node_id_graph(
+        app: &mut App,
+        nodes: Vec<dmuxai::graph::GraphNode>,
+        max_parallel: usize,
+    ) {
+        app.quiet_graph_run = false;
+        app.settings.graph_max_parallel = max_parallel;
+        app.graph_session = Some(GraphRunSession::new(GraphRun {
+            plan: dmuxai::graph::GraphPlan {
+                schema: "dmuxai.graph/v1".to_owned(),
+                id: "node-id-run".to_owned(),
+                orchestrator_model: "composer-2.5".to_owned(),
+                user_prompt: "route step logs".to_owned(),
+                nodes,
+                edges: Vec::new(),
+                limits: dmuxai::graph::GraphLimits {
+                    max_parallel,
+                    max_retries: 1,
+                    ..dmuxai::graph::GraphLimits::default()
+                },
+                tasks: Vec::new(),
+                dynamic_cap: None,
+                workflow: None,
+            },
+            conversation_id: app.conversation_id.as_str().to_owned(),
+            phase: GraphRunPhase::Active,
+            waiting_gate_node: None,
+            ..Default::default()
+        }));
+    }
+
+    fn snapshot_row<'a>(
+        session: &'a dmuxai::web::SessionView,
+        needle: &str,
+    ) -> &'a dmuxai::web::SessionMessage {
+        session
+            .transcript
+            .iter()
+            .find(|message| message.content.contains(needle))
+            .unwrap_or_else(|| panic!("missing transcript row containing {needle:?}"))
+    }
+
+    // TC-5200 / FR-5200, FR-5209: graph step prompt, tool log, and agent text carry node_id.
+    #[test]
+    fn tc_5200_graph_step_messages_carry_node_id() {
+        let (mut app, sent) = test_app();
+        app.selected = adapter_index(Agent::Cursor);
+        app.push_message(Message::new(Role::User, "please implement the panel"));
+        plant_node_id_graph(
+            &mut app,
+            vec![node_id_graph_node(
+                "step-1",
+                NodeRole::Implement,
+                dmuxai::runner_id::CURSOR_RUNNER_ID,
+            )],
+            1,
+        );
+        assert_eq!(
+            app.start_graph_node(NodeAssignment {
+                node_id: "step-1".to_owned(),
+                role: NodeRole::Implement,
+                prompt: "DMUXAI_REPLAN implement the panel internals".to_owned(),
+                runner: dmuxai::runner_id::CURSOR_RUNNER_ID.to_owned(),
+                model_id: "composer-2.5".to_owned(),
+            })
+            .unwrap(),
+            GraphNodeDispatch::Started
+        );
+        app.apply_agent_event(
+            Agent::Cursor,
+            AgentEvent::Activity(dmuxai::activity::ActivityItem::Tool {
+                name: "read_file".to_owned(),
+                target: "editors/vscode/lib/conversationTree.js".to_owned(),
+                status: dmuxai::activity::ToolStatus::Running,
+                duration_ms: None,
+                detail: String::new(),
+            }),
+        );
+        app.apply_agent_event(
+            Agent::Cursor,
+            AgentEvent::TextDelta("Reading the tree helper".to_owned()),
+        );
+        let session = app.session_view();
+        assert_eq!(
+            snapshot_row(&session, "please implement the panel").node_id,
+            None
+        );
+        assert_eq!(
+            snapshot_row(&session, "Graph node step-1 via")
+                .node_id
+                .as_deref(),
+            Some("step-1")
+        );
+        assert_eq!(
+            snapshot_row(&session, "DMUXAI_REPLAN implement the panel internals")
+                .node_id
+                .as_deref(),
+            Some("step-1")
+        );
+        assert_eq!(
+            snapshot_row(&session, "read_file").node_id.as_deref(),
+            Some("step-1")
+        );
+        assert_eq!(
+            snapshot_row(&session, "Reading the tree helper")
+                .node_id
+                .as_deref(),
+            Some("step-1")
+        );
+        assert_eq!(sent.lock().unwrap().len(), 1);
+        let json = serde_json::to_string(&session).unwrap();
+        assert!(json.contains("\"node_id\":\"step-1\""), "{json}");
+    }
+
+    // TC-5209 / FR-5209: session_view copies tagged and untagged node_id values.
+    #[test]
+    fn tc_5209_session_view_copies_message_node_id() {
+        let (mut app, _) = test_app();
+        app.push_message(Message::new(Role::User, "plain request"));
+        let mut tagged = Message::new(Role::System, "▸ read_file src/app.rs");
+        tagged.node_id = Some("step-1".to_owned());
+        app.messages.push(tagged);
+        let session = app.session_view();
+        assert_eq!(snapshot_row(&session, "plain request").node_id, None);
+        assert_eq!(
+            snapshot_row(&session, "read_file").node_id.as_deref(),
+            Some("step-1")
+        );
+        let json = serde_json::to_value(&session).unwrap();
+        let rows = json["transcript"].as_array().unwrap();
+        let plain = rows
+            .iter()
+            .find(|row| row["content"] == "plain request")
+            .unwrap();
+        assert!(plain.get("node_id").is_none(), "{plain}");
+    }
+
+    // TC-5201 / FR-5201: parallel nodes keep distinct node_id tags.
+    #[test]
+    fn tc_5201_parallel_nodes_keep_distinct_node_ids() {
+        let (mut app, _) = test_app();
+        plant_node_id_graph(
+            &mut app,
+            vec![
+                node_id_graph_node(
+                    "step-1",
+                    NodeRole::Implement,
+                    dmuxai::runner_id::CURSOR_RUNNER_ID,
+                ),
+                node_id_graph_node("step-2", NodeRole::Test, "codex"),
+            ],
+            2,
+        );
+        assert_eq!(
+            app.start_graph_node(NodeAssignment {
+                node_id: "step-1".to_owned(),
+                role: NodeRole::Implement,
+                prompt: "implement slice one".to_owned(),
+                runner: dmuxai::runner_id::CURSOR_RUNNER_ID.to_owned(),
+                model_id: "composer-2.5".to_owned(),
+            })
+            .unwrap(),
+            GraphNodeDispatch::Started
+        );
+        assert_eq!(
+            app.start_graph_node(NodeAssignment {
+                node_id: "step-2".to_owned(),
+                role: NodeRole::Test,
+                prompt: "run the tests".to_owned(),
+                runner: "codex".to_owned(),
+                model_id: "gpt-5.5".to_owned(),
+            })
+            .unwrap(),
+            GraphNodeDispatch::Started
+        );
+        app.apply_agent_event(
+            Agent::Cursor,
+            AgentEvent::Activity(dmuxai::activity::ActivityItem::Tool {
+                name: "read_file".to_owned(),
+                target: "step-1.js".to_owned(),
+                status: dmuxai::activity::ToolStatus::Running,
+                duration_ms: None,
+                detail: String::new(),
+            }),
+        );
+        app.apply_agent_event(
+            Agent::Codex,
+            AgentEvent::Activity(dmuxai::activity::ActivityItem::Tool {
+                name: "run".to_owned(),
+                target: "cargo test".to_owned(),
+                status: dmuxai::activity::ToolStatus::Running,
+                duration_ms: None,
+                detail: String::new(),
+            }),
+        );
+        app.apply_agent_event(
+            Agent::Cursor,
+            AgentEvent::TextDelta("cursor still writing".to_owned()),
+        );
+        app.apply_agent_event(
+            Agent::Codex,
+            AgentEvent::TextDelta("codex still testing".to_owned()),
+        );
+        let session = app.session_view();
+        assert_eq!(
+            snapshot_row(&session, "implement slice one")
+                .node_id
+                .as_deref(),
+            Some("step-1")
+        );
+        assert_eq!(
+            snapshot_row(&session, "run the tests").node_id.as_deref(),
+            Some("step-2")
+        );
+        assert_eq!(
+            snapshot_row(&session, "step-1.js").node_id.as_deref(),
+            Some("step-1")
+        );
+        assert_eq!(
+            snapshot_row(&session, "cargo test").node_id.as_deref(),
+            Some("step-2")
+        );
+        assert_eq!(
+            snapshot_row(&session, "cursor still writing")
+                .node_id
+                .as_deref(),
+            Some("step-1")
+        );
+        assert_eq!(
+            snapshot_row(&session, "codex still testing")
+                .node_id
+                .as_deref(),
+            Some("step-2")
+        );
+    }
+
+    // TC-5208 / BR-5208: test-gate lines keep the finished node's id.
+    #[test]
+    fn tc_5208_test_gate_logs_carry_node_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = plan_gate_harness_in_workspace(dir.path().to_path_buf(), &[]);
+        h.app.settings.workflow.spec_first = SpecFirstMode::Full;
+        h.app.settings.workflow.spec_review = Some(false);
+        h.app.settings.workflow.test_command = "true".to_owned();
+        h.app
+            .submit_direct_run("fix".into(), Agent::Codex, OverrideKind::Direct);
+        let spec = dir.path().join("docs/specs/x.md");
+        std::fs::create_dir_all(spec.parent().unwrap()).unwrap();
+        std::fs::write(&spec, "spec").unwrap();
+        complete_sent_graph_turn(&mut h.app, &h.sent, 0);
+        complete_sent_graph_turn(&mut h.app, &h.sent, 1);
+        complete_sent_graph_turn_with_text(&mut h.app, &h.sent, 2, "tests done");
+        let session = h.app.session_view();
+        let gate = snapshot_row(&session, "test gate: running true");
+        assert_eq!(gate.node_id.as_deref(), Some("test-1"));
     }
 }
 

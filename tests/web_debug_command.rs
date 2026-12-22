@@ -63,6 +63,7 @@ fn fixture_session() -> SessionView {
             images: Vec::new(),
             prompt_id: None,
             queued: false,
+            node_id: None,
         }],
         commands: vec![SessionCommandInfo {
             name: "/debug".to_owned(),

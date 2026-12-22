@@ -78,6 +78,7 @@ fn message(index: usize, role: &str, content: &str, streaming: bool) -> SessionM
         images: Vec::new(),
         prompt_id: None,
         queued: false,
+        node_id: None,
     }
 }
 
