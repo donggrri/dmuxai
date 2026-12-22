@@ -707,3 +707,119 @@ button.primary {
 }
 .changed-stats { font-variant-numeric: tabular-nums; }
 .changed-diff { padding: 2px 6px; }
+.chat-pane {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+}
+.view-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  min-width: 0;
+}
+.view-tab {
+  margin-top: 0;
+  padding: 2px 8px;
+}
+.view-tab[aria-selected="true"] {
+  background: var(--button);
+  color: var(--button-fg);
+}
+.work-pane {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  padding: 8px 10px;
+}
+.work-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  margin-bottom: 8px;
+}
+.work-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.work-filter, .work-refresh, .work-run, .work-open-session {
+  margin-top: 0;
+  padding: 2px 8px;
+}
+.work-filter[aria-pressed="true"] {
+  background: var(--button);
+  color: var(--button-fg);
+}
+.work-layout {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  min-height: 0;
+  flex: 1;
+  overflow: auto;
+  overflow-x: hidden;
+}
+.work-layout.work-split {
+  flex-direction: row;
+}
+.work-list, .work-detail {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.work-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--border);
+}
+.work-row-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 auto;
+  text-align: left;
+  background: transparent;
+  color: inherit;
+  border: 0;
+  padding: 0;
+}
+.work-title {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  flex: 1 1 8em;
+}
+.work-badge, .work-source, .work-external {
+  color: var(--muted);
+  font-size: 11px;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.work-empty, .work-detail-empty, .work-detail-body, .work-detail-pending, .work-detail-error {
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+.work-detail-title {
+  margin: 0 0 6px;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.work-detail-error { color: var(--amber); }
+@media (max-width: 879px) {
+  .work-layout.work-split { flex-direction: column; }
+}

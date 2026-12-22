@@ -32,6 +32,10 @@
           <button type="button" class="phase-badge" id="phaseBadge" hidden></button>
           <span class="badge badge-awaiting" id="badgeAwaiting" hidden></span>
           <span class="badge badge-running" id="badgeRunning" hidden></span>
+          <div class="view-tabs" id="viewTabs" role="tablist" aria-label="보기 전환">
+            <button type="button" class="view-tab" id="tabChat" role="tab" aria-selected="true" aria-controls="chatPane" tabindex="0">채팅</button>
+            <button type="button" class="view-tab" id="tabTodos" role="tab" aria-selected="false" aria-controls="workPane" tabindex="-1">할일</button>
+          </div>
           <button type="button" id="openFullView">↗ 넓게 보기</button>
           <button type="button" id="openDashboard">Dashboard ↗</button>
         </div>
@@ -59,6 +63,7 @@
         <ol class="gate-stepper" id="graphStepper" hidden></ol>
         <button type="button" id="graphDetails">상세 ↗</button>
       </div>
+      <div class="chat-pane" id="chatPane" role="tabpanel" aria-labelledby="tabChat">
       <div class="chat-viewport" id="chatViewport">
         <ol class="transcript" id="transcript"></ol>
         <button type="button" id="jumpLatest" class="jump-latest" hidden>↓ 최신으로</button>
@@ -109,6 +114,8 @@
           <button type="button" id="send" class="primary">Send</button>
         </div>
       </footer>
+      </div>
+      <section class="work-pane" id="workPane" role="tabpanel" aria-labelledby="tabTodos" hidden></section>
     </section>
   </div>
   <script src="{{fileLinksUri}}"></script>
@@ -118,6 +125,7 @@
   <script src="{{chatScrollUri}}"></script>
   <script src="{{markdownUri}}"></script>
   <script src="{{composerAttachmentsUri}}"></script>
+  <script src="{{workItemsUri}}"></script>
   <script src="{{scriptUri}}"></script>
 </body>
 </html>

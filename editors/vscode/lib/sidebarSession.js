@@ -139,6 +139,7 @@ function sharedViews(options) {
       pendingWorkflowConfirm: !!(session && session.pending_workflow_confirm),
       worktrees: worktreeBits.worktrees,
       conversationId: session && session.conversation_id,
+      workItems: (options && options.workItems) || { items: [], launchAllowed: true },
     },
   };
 }

@@ -31,6 +31,16 @@ const {
   runWsl,
 } = require('./lib/wsl');
 const { deliverAttachments, pruneAttachments } = require('./lib/imageAttachments');
+const {
+  mergeWorkItems,
+  todosFromSnapshot,
+  sanitizeWorkError,
+  todoRunBody,
+  boardRunBody,
+  planBoardSessionOpen,
+  shouldRefreshWorkItems,
+  stripPayloadSecrets,
+} = require('./lib/workItems');
 
 function workspaceFolder() {
   const folders = vscode.workspace.workspaceFolders;
@@ -207,6 +217,9 @@ class ChatViewProvider {
     this.wslNotice = '';
     this.installingWsl = false;
     this.scope = createScopeState();
+    this.workTab = 'chat';
+    this.workItems = { items: [], launchAllowed: true };
+    this.dashboardToken = '';
   }
 
   get error() {
@@ -299,6 +312,9 @@ class ChatViewProvider {
     const composerAttachmentsUri = webview.asWebviewUri(
       vscode.Uri.joinPath(this.context.extensionUri, 'media', 'composerAttachments.js')
     );
+    const workItemsUri = webview.asWebviewUri(
+      vscode.Uri.joinPath(this.context.extensionUri, 'lib', 'workItems.js')
+    );
     const raw = fs.readFileSync(path.join(this.context.extensionPath, 'media', 'sidebar.html'), 'utf8');
     return renderSidebarHtml(raw, {
       cspSource: webview.cspSource,
@@ -311,6 +327,7 @@ class ChatViewProvider {
       chatScrollUri: chatScrollUri.toString(),
       markdownUri: markdownUri.toString(),
       composerAttachmentsUri: composerAttachmentsUri.toString(),
+      workItemsUri: workItemsUri.toString(),
     });
   }
 
@@ -325,7 +342,7 @@ class ChatViewProvider {
 
   viewModels() {
     this.scope = reconcileScope(this.scope, this.snapshot);
-    return sharedViews({
+    const views = sharedViews({
       snapshot: this.snapshot,
       changes: this.changes,
       extraSnapshots: this.extraSnapshots,
@@ -336,7 +353,10 @@ class ChatViewProvider {
       wslOnboarding: this.wslOnboarding,
       notice: this.wslNotice,
       selection: this.scope,
+      workItems: this.workItems,
     });
+    views.unified = stripPayloadSecrets(views.unified, this.dashboardToken);
+    return views;
   }
 
   render() {
@@ -454,6 +474,7 @@ class ChatViewProvider {
       return;
     }
     this.client = result.client;
+    this.dashboardToken = (result.discovery && result.discovery.token) || '';
     this.status = result.started ? 'Started dashboard' : 'Attached';
     this.wslOnboarding = { visible: false };
     await pruneAttachments({
@@ -600,6 +621,14 @@ class ChatViewProvider {
       await this.refreshGates();
       this.surfaceRunnerFailure();
       await this.refreshExtraSnapshots();
+      if (shouldRefreshWorkItems(this.workTab)) {
+        try {
+          await this.refreshWorkItems();
+        } catch (workError) {
+          this.errors.onActionError(sanitizeWorkError(workError.message));
+          this.scheduleActionErrorExpiry();
+        }
+      }
       const selected = this.selectedAgent();
       this.render();
       if (selected) {
@@ -762,6 +791,35 @@ class ChatViewProvider {
       await vscode.env.clipboard.writeText(String(message.text || ''));
       return;
     }
+    if (message.type === 'selectWorkTab') {
+      this.workTab = message.tab === 'todos' ? 'todos' : 'chat';
+      if (this.workTab === 'todos') {
+        if (!this.client) {
+          await this.connect();
+        }
+        try {
+          await this.refreshWorkItems();
+        } catch (error) {
+          this.errors.onActionError(sanitizeWorkError(error.message));
+          this.scheduleActionErrorExpiry();
+        }
+        this.render();
+      }
+      return;
+    }
+    if (message.type === 'refreshWorkItems') {
+      if (!this.client) {
+        await this.connect();
+      }
+      try {
+        await this.refreshWorkItems();
+      } catch (error) {
+        this.errors.onActionError(sanitizeWorkError(error.message));
+        this.scheduleActionErrorExpiry();
+      }
+      this.render();
+      return;
+    }
     if (!this.client) {
       await this.connect();
       if (!this.client) {
@@ -879,13 +937,89 @@ class ChatViewProvider {
           throw new Error('No interview is waiting.');
         }
         await this.client.interviewAction(this.interview.interview_id, 'cancel', {});
+      } else if (message.type === 'runWorkItem') {
+        await this.runWorkItem(message);
+        this.workTab = 'chat';
+        this.post({ type: 'selectWorkTab', tab: 'chat' });
+      } else if (message.type === 'openBoardSession') {
+        await this.openBoardSession(message);
+        this.workTab = 'chat';
+        this.post({ type: 'selectWorkTab', tab: 'chat' });
       }
       await this.refresh();
     } catch (error) {
-      this.errors.onActionError(error.message);
+      this.errors.onActionError(sanitizeWorkError(error.message));
       this.scheduleActionErrorExpiry();
       this.render();
     }
+  }
+
+  async refreshWorkItems() {
+    if (!this.client) {
+      return;
+    }
+    const workspace = (this.snapshot && this.snapshot.workspace) || workspaceFolder() || '';
+    let todos = [];
+    try {
+      const listed = await this.client.listTodos();
+      todos = Array.isArray(listed) ? listed : todosFromSnapshot(this.snapshot);
+    } catch (error) {
+      todos = todosFromSnapshot(this.snapshot);
+      if (!todos.length) {
+        throw error;
+      }
+    }
+    const board = await this.client.listBoard(workspace);
+    const pending = await this.client.listBoardPending(workspace);
+    const merged = mergeWorkItems(todos, board, pending);
+    this.workItems = {
+      items: merged.items,
+      launchAllowed: merged.launchAllowed,
+    };
+  }
+
+  async runWorkItem(message) {
+    const id = message && message.id ? String(message.id) : '';
+    if (!id) {
+      throw new Error('Work item id is missing.');
+    }
+    if (message.kind === 'board') {
+      if (this.workItems && this.workItems.launchAllowed === false) {
+        throw new Error('view-only dashboard cannot start board runs');
+      }
+      await this.client.runBoard(id, boardRunBody({ planHash: message.planHash }));
+    } else {
+      await this.client.runTodo(id, todoRunBody(message));
+    }
+    await this.refreshWorkItems();
+  }
+
+  async openBoardSession(message) {
+    const id = message && message.id ? String(message.id) : '';
+    if (!id) {
+      throw new Error('Board item id is missing.');
+    }
+    const sessionView = await this.client.boardSession(id);
+    const current = (this.snapshot && this.snapshot.workspace) || '';
+    const plan = planBoardSessionOpen(sessionView, current);
+    if (!plan.ok) {
+      throw new Error(plan.error || 'No linked session.');
+    }
+    if (plan.switchWorkspace) {
+      await this.switchConversation({
+        path: plan.path,
+        id: plan.conversationId,
+        current: false,
+        available: true,
+      });
+      return;
+    }
+    await this.switchConversation({
+      path: plan.path || current,
+      id: plan.conversationId,
+      current: true,
+      available: true,
+    });
   }
 
   async selectWslDistro(distro) {

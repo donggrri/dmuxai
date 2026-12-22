@@ -1181,8 +1181,8 @@ fn tc_056_runtime_session_schema_extension_preserves_existing_data() {
         )
         .unwrap();
     assert_eq!(
-        version, 4,
-        "the current schema includes display_text, activities, and task settings"
+        version, 5,
+        "the current schema includes display_text, activities, task settings, and workflow_enabled"
     );
     assert_eq!(session_table, 1);
     assert_eq!(owner_column, 1);
@@ -1384,7 +1384,7 @@ fn tc_1900_v2_to_v3_migration_adds_display_text_and_activities() {
     let version: i64 = conn
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 4);
+    assert_eq!(version, 5);
 
     // messages.display_text column exists and is NULL for old rows
     let display_text: Option<String> = conn
@@ -2130,6 +2130,7 @@ fn tc_2321_task_settings_migration_is_idempotent() {
                 agent: Some("cursor".to_owned()),
                 model: Some("cursor-model".to_owned()),
                 effort: Some("high".to_owned()),
+                workflow_enabled: false,
             })
             .unwrap();
     }
@@ -2198,7 +2199,7 @@ fn tc_2321_task_settings_migration_is_idempotent() {
         let version: i64 = connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 4);
+        assert_eq!(version, 5);
         let old_row: (Option<String>, Option<String>, Option<String>) = connection
             .query_row(
                 "SELECT last_agent, last_model_id, last_reasoning_effort
@@ -2271,6 +2272,7 @@ fn tc_2322_task_settings_round_trip_and_defaults() {
         agent: Some("cursor".to_owned()),
         model: Some("cursor-model".to_owned()),
         effort: Some("high".to_owned()),
+        workflow_enabled: false,
     };
     engine.set_task_settings(settings.clone()).unwrap();
 
@@ -2310,6 +2312,7 @@ fn tc_2322_task_settings_round_trip_and_defaults() {
             agent: Some("agy".to_owned()),
             model: Some("agy-model".to_owned()),
             effort: Some("high".to_owned()),
+            workflow_enabled: false,
         }
     );
 
@@ -2319,6 +2322,7 @@ fn tc_2322_task_settings_round_trip_and_defaults() {
             agent: Some("   ".to_owned()),
             model: Some(String::new()),
             effort: None,
+            workflow_enabled: false,
         })
         .unwrap();
     let cleared = engine
@@ -2376,6 +2380,7 @@ fn tc_2322_task_settings_round_trip_and_defaults() {
             agent: Some("custom-unknown".to_owned()),
             model: Some("unknown-model".to_owned()),
             effort: Some("ultra".to_owned()),
+            workflow_enabled: false,
         })
         .unwrap();
     let unknown_snapshot = engine
@@ -2387,6 +2392,7 @@ fn tc_2322_task_settings_round_trip_and_defaults() {
             agent: Some("custom-unknown".to_owned()),
             model: Some("unknown-model".to_owned()),
             effort: Some("ultra".to_owned()),
+            workflow_enabled: false,
         }
     );
     let unknown_card = engine

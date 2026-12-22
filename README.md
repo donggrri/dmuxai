@@ -529,6 +529,13 @@ During a graph run, the conversation tree lists executable steps such as
 output. The main conversation keeps the user request, interview/SPEC/plan
 text, and short step start/completion lines.
 
+The header `채팅 | 할일` tabs switch the same sidebar and full view between
+chat and the current workspace Todos plus Decision Board items. `할일` lists
+title, status or lane, and source, with `전체 / 진행 중 / 대기 / 완료`
+filters. Click a row for detail, open a Board item's linked session, or press
+`실행` to start an open Todo or a runnable Board item. The extension host
+calls the dashboard; the webview never receives the dashboard token.
+
 ## Attach any agent CLI
 
 Built-in runners are Cursor (id `cursor-agent`; legacy `cursor` is still accepted on input), AGY and Codex. **Any other headless

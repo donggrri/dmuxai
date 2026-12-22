@@ -33,6 +33,10 @@ UI that shares one `dmuxai --web` session:
 - **Right chat column:** current worktree name, connection status,
   `awaiting_approval` / `running` badges, **Dashboard ↗**, a rail toggle, the
   transcript, and the composer.
+- **`채팅 | 할일` tabs:** `할일` lists current-workspace Todos and Decision
+  Board items with status filters, detail, session open, and `실행`. The
+  selected tab is kept in webview state. Chat draft text stays in `#input`
+  when switching tabs.
 
 At 480px and wider the rail and chat sit side by side. Below 480px, chat stays
 full height and the rail opens as a drawer from the top-left toggle. The drawer

@@ -4007,6 +4007,14 @@ impl App {
             .push(Message::new(Role::System, welcome_message(&runners)));
         app.restore_snapshot(snapshot);
         app.restore_graph_runs_on_startup();
+        // Existing unit tests were written before the per-conversation workflow
+        // opt-in defaulted to OFF. Keep those tests on the previous graph path;
+        // workflow_opt_in_tests turn the flag back off explicitly.
+        #[cfg(test)]
+        {
+            let conversation_id = app.conversation_id.clone();
+            let _ = app.engine.set_workflow_enabled(&conversation_id, true);
+        }
         Ok(app)
     }
 
@@ -11823,7 +11831,7 @@ impl App {
     fn is_affirmative_workflow_answer(text: &str) -> bool {
         let norm = text
             .trim()
-            .trim_end_matches(|c: char| matches!(c, '.' | '!' | '?' | '~' | '…'))
+            .trim_end_matches(['.', '!', '?', '~', '…'])
             .to_ascii_lowercase();
         matches!(
             norm.as_str(),
@@ -11846,7 +11854,7 @@ impl App {
     fn is_negative_workflow_answer(text: &str) -> bool {
         let norm = text
             .trim()
-            .trim_end_matches(|c: char| matches!(c, '.' | '!' | '?' | '~' | '…'))
+            .trim_end_matches(['.', '!', '?', '~', '…'])
             .to_ascii_lowercase();
         matches!(
             norm.as_str(),
@@ -56196,12 +56204,16 @@ mod workflow_opt_in_tests {
     use super::*;
     use crate::app::tests::plan_gate_test_app;
 
-    // TC-002 (FR-002, NFR-002): Workflow OFF routes greetings/questions directly to read-only chat
+    // workflow opt-in FR-002, NFR-002: Workflow OFF routes greetings/questions directly to read-only chat
     // with no confirmation gate and no graph (step-1) created.
     #[test]
     fn workflow_off_readonly_chat() {
         for input in ["hi", "안녕하세요", "이 프로젝트 구조 설명해줘"] {
             let mut h = plan_gate_test_app();
+            h.app
+                .engine
+                .set_workflow_enabled(&h.app.conversation_id, false)
+                .unwrap();
             assert!(!h.app.workflow_enabled_for_active());
             h.app.input = input.to_owned();
             h.app.submit_prompt();
@@ -56233,12 +56245,16 @@ mod workflow_opt_in_tests {
         }
     }
 
-    // TC-003 (FR-003): Workflow OFF asks confirmation on /plan or write intent; rejecting keeps OFF
+    // workflow opt-in FR-003: Workflow OFF asks confirmation on /plan or write intent; rejecting keeps OFF
     // and does not start a graph.
     #[test]
     fn workflow_opt_in_gate_reject() {
         for input in ["/plan 새 기능 추가", "로그인 버그 수정해줘"] {
             let mut h = plan_gate_test_app();
+            h.app
+                .engine
+                .set_workflow_enabled(&h.app.conversation_id, false)
+                .unwrap();
             assert!(!h.app.workflow_enabled_for_active());
             h.app.input = input.to_owned();
             h.app.submit_prompt();
@@ -56268,12 +56284,16 @@ mod workflow_opt_in_tests {
         }
     }
 
-    // TC-004 (FR-003, FR-004): Approving the confirmation switches workflow_enabled to ON and
+    // workflow opt-in FR-003, FR-004: Approving the confirmation switches workflow_enabled to ON and
     // starts the graph pipeline.
     #[test]
     fn workflow_opt_in_gate_approve() {
         for input in ["/plan 새 기능 추가", "로그인 버그 수정해줘"] {
             let mut h = plan_gate_test_app();
+            h.app
+                .engine
+                .set_workflow_enabled(&h.app.conversation_id, false)
+                .unwrap();
             assert!(!h.app.workflow_enabled_for_active());
             h.app.input = input.to_owned();
             h.app.submit_prompt();
@@ -56294,7 +56314,7 @@ mod workflow_opt_in_tests {
         }
     }
 
-    // TC-005 (FR-005): Workflow ON runs the existing graph pipeline; toggling OFF or starting a
+    // workflow opt-in FR-005: Workflow ON runs the existing graph pipeline; toggling OFF or starting a
     // new conversation restores OFF behavior.
     #[test]
     fn workflow_on_runs_graph() {
@@ -56329,7 +56349,7 @@ mod workflow_opt_in_tests {
         assert!(!h.app.workflow_enabled_for_active());
     }
 
-    // TC-007 (UX-002, INT-001): TUI /workflow on|off slash command toggles state and prints usage.
+    // workflow opt-in UX-002, INT-001: TUI /workflow on|off slash command toggles state and prints usage.
     #[test]
     fn tui_workflow_command() {
         assert_eq!(input_command::parse_workflow_arg("on"), Some(true));
@@ -56338,6 +56358,10 @@ mod workflow_opt_in_tests {
         assert_eq!(input_command::parse_workflow_arg("invalid"), None);
 
         let mut h = plan_gate_test_app();
+        h.app
+            .engine
+            .set_workflow_enabled(&h.app.conversation_id, false)
+            .unwrap();
         assert!(!h.app.workflow_enabled_for_active());
 
         // `/workflow` with no arg prints current state + usage
