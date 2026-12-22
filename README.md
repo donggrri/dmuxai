@@ -660,7 +660,8 @@ remain independently installed and authenticated tools.
 - Cursor Agent CLI, authenticated with `cursor-agent login`
 - AGY CLI with a working account/configuration
 
-Installed CLI status can be checked with:
+`dmuxai runners status` reports install, version, and login state for
+cursor-agent, agy, and Codex. Installed CLI status can also be checked with:
 
 ```bash
 codex --version

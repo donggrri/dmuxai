@@ -6,6 +6,10 @@ All notable changes to dmuxai are listed here. Versions follow
 
 ## Unreleased
 
+### Added
+
+- Codex runner status now reports install, version, and login state on `dmuxai runners status`, `GET /api/runners/status`, and the Runners panels. The probe runs `codex --version` and `codex login status` only, and a not-logged-in Codex row hints `codex login` or headless `codex login --device-auth`. grok status probing is unchanged (issue #535).
+
 ## [0.5.301] - 2026-12-22
 
 ### Changed
