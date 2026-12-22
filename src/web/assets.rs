@@ -1498,7 +1498,7 @@ mod tests {
         assert!(SESSION_CSS.contains(".session-send-col"));
     }
 
-    // TC-006 (UX-001, INT-001): Workflow Enable/Disable toggle button beside composer synced with backend state.
+    // UX-001, INT-001: Workflow Enable/Disable toggle button beside composer synced with backend state.
     #[test]
     fn web_workflow_toggle() {
         assert!(SESSION_JS.contains("workflow-toggle"));

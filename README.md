@@ -512,7 +512,8 @@ Full reference: [docs/API.md](docs/API.md) — CLI, HTTP, MCP, events and `[noti
 The editor extension in [`editors/vscode`](editors/vscode) opens a DmuxAI chat
 view in Cursor first, and the same package loads in VS Code. It attaches to the
 live `dmuxai --web` session, so the sidebar and the web Chat show the same
-conversation. Cursor's own chat talks to DmuxAI through the shipped
+conversation. The header **Runners** button opens an in-extension panel for
+install/login status and enable switches without leaving Cursor. Cursor's own chat talks to DmuxAI through the shipped
 `dmuxai mcp` server. **DmuxAI: Register Cursor MCP** writes `.cursor/mcp.json`.
 No new MCP tools are added. Plan approval stays a human click in the sidebar or
 the dashboard. Interview answers, confirm revisions, and plan or SPEC feedback

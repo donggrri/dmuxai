@@ -197,6 +197,10 @@ pub enum DashboardCommand {
     CommitSwitchWorkspace {
         path: std::path::PathBuf,
     },
+    /// FR-5251: reload `[runners.<id>] enabled` after `POST /api/runners/enabled`.
+    ReloadRunnerSettings {
+        reply: oneshot::Sender<()>,
+    },
 }
 
 #[cfg(test)]

@@ -4500,6 +4500,11 @@ impl App {
                         self.exit = true;
                         changed = true;
                     }
+                    DashboardCommand::ReloadRunnerSettings { reply } => {
+                        self.reload_runner_enabled();
+                        let _ = reply.send(());
+                        changed = true;
+                    }
                 }
             }
             self.dashboard_commands = Some(rx);
@@ -11823,7 +11828,7 @@ impl App {
     fn is_affirmative_workflow_answer(text: &str) -> bool {
         let norm = text
             .trim()
-            .trim_end_matches(|c: char| matches!(c, '.' | '!' | '?' | '~' | '…'))
+            .trim_end_matches(['.', '!', '?', '~', '…'])
             .to_ascii_lowercase();
         matches!(
             norm.as_str(),
@@ -11846,7 +11851,7 @@ impl App {
     fn is_negative_workflow_answer(text: &str) -> bool {
         let norm = text
             .trim()
-            .trim_end_matches(|c: char| matches!(c, '.' | '!' | '?' | '~' | '…'))
+            .trim_end_matches(['.', '!', '?', '~', '…'])
             .to_ascii_lowercase();
         matches!(
             norm.as_str(),
@@ -17981,6 +17986,12 @@ impl App {
     fn refresh_stage_skills(&mut self) {
         let fresh = DmuxSettings::load(&self.workspace_root);
         self.settings.stage_skills = fresh.stage_skills;
+    }
+
+    /// FR-5251: pick up `[runners.<id>] enabled` written by the dashboard.
+    fn reload_runner_enabled(&mut self) {
+        let fresh = DmuxSettings::load(&self.workspace_root);
+        self.settings.runner_enabled = fresh.runner_enabled;
     }
 
     /// FR-1507: preflight of every configured stage before the judge.
@@ -39067,6 +39078,48 @@ out3
         );
     }
 
+    // TC-5251 / FR-5251: reloading runner enabled flags updates session allowed.
+    #[test]
+    fn tc_5251_reload_runner_enabled_updates_session_allowed() {
+        pin_test_state_dir();
+        let _guard = dmuxai::state_path::test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("dmuxai.toml");
+        std::fs::write(&config, "[runners.agy]\nenabled = false\n").unwrap();
+        let previous = std::env::var_os("DMUXAI_CONFIG");
+        unsafe {
+            std::env::set_var("DMUXAI_CONFIG", &config);
+        }
+        let (mut app, _sent) = test_app();
+        let before = app.session_view();
+        let agy_before = before
+            .agents
+            .iter()
+            .find(|agent| agent.id == "agy")
+            .expect("agy");
+        assert!(agy_before.allowed);
+        let (tx, rx) = mpsc::channel(2);
+        app.dashboard_commands = Some(rx);
+        let (reply, mut reply_rx) = tokio::sync::oneshot::channel();
+        tx.try_send(DashboardCommand::ReloadRunnerSettings { reply })
+            .unwrap();
+        app.drain_dashboard_commands();
+        reply_rx.try_recv().expect("reload reply");
+        let after = app.session_view();
+        let agy_after = after
+            .agents
+            .iter()
+            .find(|agent| agent.id == "agy")
+            .expect("agy");
+        assert!(!agy_after.allowed);
+        unsafe {
+            match previous {
+                Some(value) => std::env::set_var("DMUXAI_CONFIG", value),
+                None => std::env::remove_var("DMUXAI_CONFIG"),
+            }
+        }
+    }
+
     // TC-783 (FR-781, UX-780): picker and lifecycle commands do what the TUI
     // command does, with the documented refusals.
     #[test]
@@ -56196,7 +56249,7 @@ mod workflow_opt_in_tests {
     use super::*;
     use crate::app::tests::plan_gate_test_app;
 
-    // TC-002 (FR-002, NFR-002): Workflow OFF routes greetings/questions directly to read-only chat
+    // FR-002, NFR-002: Workflow OFF routes greetings/questions directly to read-only chat
     // with no confirmation gate and no graph (step-1) created.
     #[test]
     fn workflow_off_readonly_chat() {
@@ -56233,7 +56286,7 @@ mod workflow_opt_in_tests {
         }
     }
 
-    // TC-003 (FR-003): Workflow OFF asks confirmation on /plan or write intent; rejecting keeps OFF
+    // FR-003: Workflow OFF asks confirmation on /plan or write intent; rejecting keeps OFF
     // and does not start a graph.
     #[test]
     fn workflow_opt_in_gate_reject() {
@@ -56268,7 +56321,7 @@ mod workflow_opt_in_tests {
         }
     }
 
-    // TC-004 (FR-003, FR-004): Approving the confirmation switches workflow_enabled to ON and
+    // FR-003, FR-004: Approving the confirmation switches workflow_enabled to ON and
     // starts the graph pipeline.
     #[test]
     fn workflow_opt_in_gate_approve() {
@@ -56294,7 +56347,7 @@ mod workflow_opt_in_tests {
         }
     }
 
-    // TC-005 (FR-005): Workflow ON runs the existing graph pipeline; toggling OFF or starting a
+    // FR-005: Workflow ON runs the existing graph pipeline; toggling OFF or starting a
     // new conversation restores OFF behavior.
     #[test]
     fn workflow_on_runs_graph() {
@@ -56329,7 +56382,7 @@ mod workflow_opt_in_tests {
         assert!(!h.app.workflow_enabled_for_active());
     }
 
-    // TC-007 (UX-002, INT-001): TUI /workflow on|off slash command toggles state and prints usage.
+    // UX-002, INT-001: TUI /workflow on|off slash command toggles state and prints usage.
     #[test]
     fn tui_workflow_command() {
         assert_eq!(input_command::parse_workflow_arg("on"), Some(true));

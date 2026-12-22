@@ -8,6 +8,11 @@ const { resolveRuntime, runtimeCommand, toLinuxWorkspace, settingsModel, windows
 const { attachSession } = require('./lib/attach');
 const { planGate, createModelLoadTracker } = require('./lib/session');
 const {
+  createRunnersController,
+  overlayAgents,
+  disabledSelectedNotice,
+} = require('./lib/runnersPanel');
+const {
   createSidebarErrorState,
   conversationSwitchPlan,
   worktreeSwitchPlan,
@@ -207,6 +212,8 @@ class ChatViewProvider {
     this.wslNotice = '';
     this.installingWsl = false;
     this.scope = createScopeState();
+    this.runners = null;
+    this.runnersNotice = '';
   }
 
   get error() {
@@ -299,6 +306,9 @@ class ChatViewProvider {
     const composerAttachmentsUri = webview.asWebviewUri(
       vscode.Uri.joinPath(this.context.extensionUri, 'media', 'composerAttachments.js')
     );
+    const runnersPanelUri = webview.asWebviewUri(
+      vscode.Uri.joinPath(this.context.extensionUri, 'lib', 'runnersPanel.js')
+    );
     const raw = fs.readFileSync(path.join(this.context.extensionPath, 'media', 'sidebar.html'), 'utf8');
     return renderSidebarHtml(raw, {
       cspSource: webview.cspSource,
@@ -311,6 +321,7 @@ class ChatViewProvider {
       chatScrollUri: chatScrollUri.toString(),
       markdownUri: markdownUri.toString(),
       composerAttachmentsUri: composerAttachmentsUri.toString(),
+      runnersPanelUri: runnersPanelUri.toString(),
     });
   }
 
@@ -339,8 +350,29 @@ class ChatViewProvider {
     });
   }
 
+  runnersController() {
+    if (!this.client) {
+      return null;
+    }
+    if (!this.runners || this.runnersClient !== this.client) {
+      this.runners = createRunnersController({ client: this.client });
+      this.runnersClient = this.client;
+    }
+    return this.runners;
+  }
+
+  postRunners() {
+    const panel = this.runners ? this.runners.snapshot() : { open: false, rows: [] };
+    this.post({ type: 'runners', panel: panel });
+  }
+
   render() {
     const views = this.viewModels();
+    const rows = this.runners ? this.runners.snapshot().rows : [];
+    views.unified = Object.assign({}, views.unified, {
+      runnersNotice: this.runnersNotice || '',
+      agents: overlayAgents(views.unified.agents, rows),
+    });
     const payload = { type: 'view', view: views.unified };
     if (this.chatView) {
       this.chatView.webview.postMessage(payload);
@@ -348,6 +380,7 @@ class ChatViewProvider {
     if (this.panel) {
       this.panel.webview.postMessage(payload);
     }
+    this.postRunners();
   }
 
   binaryResolver(runtime, distro) {
@@ -741,6 +774,13 @@ class ChatViewProvider {
       await vscode.commands.executeCommand('dmuxai.openDashboard');
       return;
     }
+    if (message.type === 'runnersClose') {
+      if (this.runners) {
+        this.runners.close();
+      }
+      this.postRunners();
+      return;
+    }
     if (message.type === 'openFullView') {
       this.openPanel();
       return;
@@ -770,6 +810,40 @@ class ChatViewProvider {
     }
     this.errors.onUserAction();
     try {
+      if (message.type === 'runnersOpen') {
+        const runners = this.runnersController();
+        this.runnersNotice = '';
+        const pending = runners.open();
+        this.postRunners();
+        await pending;
+        this.render();
+        return;
+      } else if (message.type === 'runnersRefresh') {
+        const runners = this.runnersController();
+        const pending = runners.refresh();
+        this.postRunners();
+        await pending;
+        this.postRunners();
+        return;
+      } else if (message.type === 'runnersSetEnabled') {
+        const runners = this.runnersController();
+        const selected = this.snapshot && this.snapshot.session && this.snapshot.session.selected_agent;
+        const pending = runners.setEnabled(message.runner, !!message.enabled);
+        this.postRunners();
+        const result = await pending;
+        if (result.failed) {
+          this.postRunners();
+          return;
+        }
+        this.runnersNotice = disabledSelectedNotice(
+          selected,
+          message.runner,
+          !!message.enabled,
+          (result.session && result.session.session && result.session.session.agents) || []
+        );
+        await this.refresh();
+        return;
+      }
       if (message.type === 'send') {
         const text = String(message.text || '');
         const incoming = Array.isArray(message.attachments) ? message.attachments : [];

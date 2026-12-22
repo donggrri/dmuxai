@@ -31,8 +31,10 @@ UI that shares one `dmuxai --web` session:
   badges. Inactive worktrees whose folders are gone (`available: false`) are
   hidden.
 - **Right chat column:** current worktree name, connection status,
-  `awaiting_approval` / `running` badges, **Dashboard ↗**, a rail toggle, the
-  transcript, and the composer.
+  `awaiting_approval` / `running` badges, **Runners**, **Dashboard ↗**, a rail
+  toggle, the transcript, and the composer. **Runners** opens a compact panel
+  with each runner's install/login status, version, and enable switch. **다시
+  확인** re-probes with `refresh=1`. Closing uses **닫기** or `Esc`.
 
 At 480px and wider the rail and chat sit side by side. Below 480px, chat stays
 full height and the rail opens as a drawer from the top-left toggle. The drawer
