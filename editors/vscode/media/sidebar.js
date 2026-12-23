@@ -388,16 +388,29 @@
           if (conversation.active && !selectedStep) {
             row.classList.add('scope-active');
           }
+          if (conversation.waiting) {
+            row.classList.add('conversation-waiting');
+          }
           const marker = document.createElement('span');
           marker.textContent = conversation.marker || (conversation.active ? '●' : '○');
           const title = document.createElement('span');
           title.className = 'conversation-title';
           title.textContent = conversation.title || conversation.id;
+          if (conversation.waiting) {
+            const waitIcon = document.createElement('span');
+            waitIcon.className = 'conversation-waiting-icon';
+            waitIcon.textContent = conversation.waitingIcon || '⚠';
+            waitIcon.setAttribute('aria-label', 'Waiting');
+            row.appendChild(marker);
+            row.appendChild(waitIcon);
+            row.appendChild(title);
+          } else {
+            row.appendChild(marker);
+            row.appendChild(title);
+          }
           const status = document.createElement('span');
           status.className = 'conversation-status';
           status.textContent = conversation.status || 'idle';
-          row.appendChild(marker);
-          row.appendChild(title);
           row.appendChild(status);
           row.addEventListener('click', function () {
             if (!conversation.active) {
@@ -540,6 +553,49 @@
       return { kind: '' };
     }
     return window.DmuxGateUx.activeGate(lastView);
+  }
+
+  function insertComposerText(text) {
+    if (!ui.input) {
+      return;
+    }
+    const snippet = String(text == null ? '' : text);
+    if (!snippet) {
+      ui.input.focus();
+      return;
+    }
+    const value = String(ui.input.value || '');
+    let start = ui.input.selectionStart;
+    let end = ui.input.selectionEnd;
+    if (typeof start !== 'number' || start < 0) {
+      start = value.length;
+    }
+    if (typeof end !== 'number' || end < 0) {
+      end = start;
+    }
+    const before = value.slice(0, start);
+    const after = value.slice(end);
+    const padBefore = before && !/\s$/.test(before) ? ' ' : '';
+    const padAfter = after && !/^\s/.test(after) ? ' ' : '';
+    ui.input.value = before + padBefore + snippet + padAfter + after;
+    const caret = before.length + padBefore.length + snippet.length + padAfter.length;
+    if (typeof ui.input.setSelectionRange === 'function') {
+      ui.input.setSelectionRange(caret, caret);
+    }
+    if (gateComposer) {
+      gateComposer.setValue(ui.input.value);
+    }
+    if (interviewComposer) {
+      interviewComposer.setValue(ui.input.value);
+    }
+    updateSendEnabled();
+    ui.input.focus();
+  }
+
+  function focusComposer() {
+    if (ui.input) {
+      ui.input.focus();
+    }
   }
 
   function clearComposerInput() {
@@ -1299,6 +1355,12 @@
     }
     if (message.type === 'selectWorkTab') {
       selectWorkTab(message.tab, false);
+    }
+    if (message.type === 'insertComposerText') {
+      insertComposerText(message.text);
+    }
+    if (message.type === 'focusComposer') {
+      focusComposer();
     }
   });
 

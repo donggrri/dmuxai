@@ -253,6 +253,9 @@ body {
 .subtask-row.scope-active { outline: 1px solid var(--blue); }
 .conversation-title { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .conversation-status { font-size: 11px; flex: 0 0 auto; }
+.conversation-row.conversation-waiting { color: var(--amber); }
+.conversation-waiting-icon { color: var(--amber); flex: 0 0 auto; }
+.conversation-row.conversation-waiting .conversation-status { color: var(--amber); font-weight: 600; }
 .subtask-toggle { width: 18px; flex: 0 0 auto; margin: 0; padding: 0 2px; }
 .subtask-list { list-style: none; margin: 2px 0 2px 16px; padding: 0; }
 .subtask-list.collapsed { display: none; }

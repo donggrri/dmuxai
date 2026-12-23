@@ -1072,3 +1072,129 @@ fn tc_5312_host_forwards_slash_during_interview() {
         "tc_5312_host_forwards_slash_during_interview",
     );
 }
+
+// TC-5330 / UX-5330, FR-5331: status bar activates on startup and polls without the sidebar.
+#[test]
+fn tc_5330_status_bar_activation_and_poll() {
+    run_node_file_case(
+        "editors/vscode/test/herdr-ux.test.js",
+        "tc_5330_status_bar_activation_and_poll",
+    );
+}
+
+// TC-5331 / FR-5332, FR-5333: badge counts include extra snapshots and workflow confirm.
+#[test]
+fn tc_5331_badge_counts_include_workflow_confirm() {
+    run_node_file_case(
+        "editors/vscode/test/herdr-ux.test.js",
+        "tc_5331_badge_counts_include_workflow_confirm",
+    );
+}
+
+// TC-5332 / UX-5334: status-bar text, warning background, and idle setting.
+#[test]
+fn tc_5332_status_bar_model() {
+    run_node_file_case(
+        "editors/vscode/test/herdr-ux.test.js",
+        "tc_5332_status_bar_model",
+    );
+}
+
+// TC-5333 / UX-5335: tooltip category counts without secrets.
+#[test]
+fn tc_5333_status_bar_tooltip_hides_secrets() {
+    run_node_file_case(
+        "editors/vscode/test/herdr-ux.test.js",
+        "tc_5333_status_bar_tooltip_hides_secrets",
+    );
+}
+
+// TC-5334 / UX-5336, UX-5341: status-bar click and single waiting jump.
+#[test]
+fn tc_5334_waiting_jump_plan() {
+    run_node_file_case(
+        "editors/vscode/test/herdr-ux.test.js",
+        "tc_5334_waiting_jump_plan",
+    );
+}
+
+// TC-5335 / UX-5337, UX-5338: waiting-first conversation and worktree order.
+#[test]
+fn tc_5335_waiting_priority_sort() {
+    run_node_file_case(
+        "editors/vscode/test/herdr-ux.test.js",
+        "tc_5335_waiting_priority_sort",
+    );
+}
+
+// TC-5336 / UX-5339: waiting conversation row class/icon via DOM APIs.
+#[test]
+fn tc_5336_waiting_row_dom() {
+    run_node_file_case(
+        "editors/vscode/test/herdr-ux.test.js",
+        "tc_5336_waiting_row_dom",
+    );
+}
+
+// TC-5337 / FR-5340: go-to-waiting QuickPick order and switch.
+#[test]
+fn tc_5337_quick_pick_order() {
+    run_node_file_case(
+        "editors/vscode/test/herdr-ux.test.js",
+        "tc_5337_quick_pick_order",
+    );
+}
+
+// TC-5338 / FR-5342: send selection palette and editor context menu.
+#[test]
+fn tc_5338_send_selection_contributions() {
+    run_node_file_case(
+        "editors/vscode/test/herdr-ux.test.js",
+        "tc_5338_send_selection_contributions",
+    );
+}
+
+// TC-5339 / FR-5343: @path#L reference formatting.
+#[test]
+fn tc_5339_selection_reference_format() {
+    run_node_file_case(
+        "editors/vscode/test/herdr-ux.test.js",
+        "tc_5339_selection_reference_format",
+    );
+}
+
+// TC-5340 / UX-5344, INT-5345: untitled/outside warning and WSL/Windows relative paths.
+#[test]
+fn tc_5340_selection_paths_and_wsl() {
+    run_node_file_case(
+        "editors/vscode/test/herdr-ux.test.js",
+        "tc_5340_selection_paths_and_wsl",
+    );
+}
+
+// TC-5341 / UX-5346, INT-5347: insert composer text, keep draft, queue until ready.
+#[test]
+fn tc_5341_insert_composer_text() {
+    run_node_file_case(
+        "editors/vscode/test/herdr-ux.test.js",
+        "tc_5341_insert_composer_text",
+    );
+}
+
+// TC-5342 / FR-5348: parseFileRef accepts @path#L.
+#[test]
+fn tc_5342_parse_at_path_line_ref() {
+    run_node_file_case(
+        "editors/vscode/test/herdr-ux.test.js",
+        "tc_5342_parse_at_path_line_ref",
+    );
+}
+
+// TC-5343 / NFR-5349, NFR-5350: DOM/CSP/engine/token guards; existing UX contracts.
+#[test]
+fn tc_5343_dom_security_and_regression_guards() {
+    run_node_file_case(
+        "editors/vscode/test/herdr-ux.test.js",
+        "tc_5343_dom_security_and_regression_guards",
+    );
+}

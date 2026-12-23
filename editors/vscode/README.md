@@ -44,6 +44,44 @@ At 480px and wider the rail and chat sit side by side. Below 480px, chat stays
 full height and the rail opens as a drawer from the top-left toggle. The drawer
 closes on the toggle, backdrop, Escape, or after selecting a conversation.
 
+After Cursor or VS Code finishes starting, the DmuxAI status-bar item shows
+waiting and running conversation counts even if the sidebar has never been
+opened. The counts reuse the same one-second `/api/state` poll as the sidebar,
+including other open worktrees. A workflow-confirm prompt counts as waiting.
+When at least one conversation is waiting, the item uses the warning
+background. Click it to jump to the waiting conversation, or to open a picker
+when several are waiting. If nothing is waiting, the click opens the sidebar.
+Set `dmuxai.statusBar` to `false` to hide the item. When both counts are 0,
+`dmuxai.statusBarIdle` is `icon` (default) or `hidden`. The tooltip lists
+Plan, SPEC, Interview, and Workflow confirm counts. It does not show dashboard
+URLs or tokens.
+
+Waiting conversations sort to the top of each worktree, then running
+conversations, then the rest in recent-activity order. A worktree that has a
+waiting conversation is listed immediately after the current worktree. Waiting
+rows show a warning icon next to the existing status text.
+
+**DmuxAI: Go to waiting conversation** opens a picker ordered waiting, running,
+then the rest, with the worktree name on each row. If exactly one conversation
+is waiting, the command jumps there without the picker. Choosing a row uses
+the same conversation and worktree switch path as the sidebar.
+
+**DmuxAI: Send Selection to DmuxAI** is on the Command Palette and the editor
+right-click menu. It inserts a workspace-relative reference at the composer
+caret and does not send it:
+
+- Multi-line selection: `@src/app.rs#L10-20`
+- Single-line selection: `@src/app.rs#L10`
+- Empty selection (caret only): `@src/app.rs#L10`
+- Several selections: references joined with spaces
+
+If the selection starts at column 0 and ends at column 0 of a later line, the
+end line is reduced by one so a whole-line drag matches the highlighted lines.
+Untitled files and files outside the workspace show a warning and insert
+nothing. Windows and WSL paths (`C:\…`, `/mnt/c/…`, `\\wsl$\…`,
+`\\wsl.localhost\…`) are converted to the Linux workspace-relative path.
+Chat links in the `@path#L10` / `@path#L10-20` form open at the start line.
+
 Use **DmuxAI: Open Chat** to focus the sidebar view. Use **DmuxAI: Open Panel**
 or **↗ 넓게 보기** / **DmuxAI: Open full view** (`dmuxai.openFullView`) to open
 the same unified UI in an editor tab; running it again reveals the existing

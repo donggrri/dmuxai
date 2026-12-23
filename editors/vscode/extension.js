@@ -18,8 +18,12 @@ const {
   worktreeSwitchPlan,
   newConversationPlan,
   worktreeGroups,
+  waitingJumpPlan,
+  headerBadges,
   ACTION_ERROR_TIMEOUT_MS,
 } = require('./lib/sidebarView');
+const { statusBarModel, containsSecret } = require('./lib/statusBar');
+const { formatEditorSelections, NO_EDITOR_WARNING } = require('./lib/selectionRef');
 const { sharedViews } = require('./lib/sidebarSession');
 const { createScopeState, reduceScope, reconcileScope } = require('./lib/fullViewPanel');
 const { pickOpenRoot, resolveOpenFile } = require('./lib/fileLinks');
@@ -228,6 +232,14 @@ class ChatViewProvider {
     this.workTab = 'chat';
     this.workItems = { items: [], launchAllowed: true };
     this.dashboardToken = '';
+    this.connecting = false;
+    this.keepPolling = false;
+    this.chatReady = false;
+    this.panelReady = false;
+    this.pendingChatMessages = [];
+    this.pendingPanelMessages = [];
+    this.pendingOrphanMessages = [];
+    this.statusBarItem = null;
   }
 
   get error() {
@@ -244,13 +256,16 @@ class ChatViewProvider {
 
   resolveChatView(webviewView) {
     this.chatView = webviewView;
+    this.chatReady = false;
+    if (this.pendingOrphanMessages.length) {
+      this.pendingChatMessages = this.pendingChatMessages.concat(this.pendingOrphanMessages);
+      this.pendingOrphanMessages = [];
+    }
     this.bindWebview(webviewView.webview);
     webviewView.onDidDispose(() => {
       if (this.chatView === webviewView) {
         this.chatView = null;
-      }
-      if (!this.chatView && !this.panel) {
-        this.stopPoll();
+        this.chatReady = false;
       }
     });
     this.ensureConnected();
@@ -276,13 +291,12 @@ class ChatViewProvider {
       }
     );
     this.panel = panel;
+    this.panelReady = false;
     this.bindWebview(panel.webview);
     panel.onDidDispose(() => {
       if (this.panel === panel) {
         this.panel = null;
-      }
-      if (!this.chatView && !this.panel) {
-        this.stopPoll();
+        this.panelReady = false;
       }
     });
     this.ensureConnected();
@@ -305,7 +319,14 @@ class ChatViewProvider {
       ],
     };
     webview.html = this.html(webview);
-    webview.onDidReceiveMessage((message) => this.onMessage(message));
+    webview.onDidReceiveMessage((message) => {
+      if (message && message.type === 'ready') {
+        this.markWebviewReady(webview);
+        this.render();
+        return;
+      }
+      this.onMessage(message);
+    });
   }
 
   html(webview) {
@@ -348,11 +369,91 @@ class ChatViewProvider {
   }
 
   post(message) {
+    this.deliverHostMessage(message);
+  }
+
+  deliverHostMessage(message) {
+    if (!this.chatView && !this.panel) {
+      this.pendingOrphanMessages.push(message);
+      return;
+    }
     if (this.chatView) {
-      this.chatView.webview.postMessage(message);
+      if (this.chatReady) {
+        this.chatView.webview.postMessage(message);
+      } else {
+        this.pendingChatMessages.push(message);
+      }
     }
     if (this.panel) {
-      this.panel.webview.postMessage(message);
+      if (this.panelReady) {
+        this.panel.webview.postMessage(message);
+      } else {
+        this.pendingPanelMessages.push(message);
+      }
+    }
+  }
+
+  flushPendingMessages(kind) {
+    if (kind === 'chat' && this.chatView && this.chatReady) {
+      const queued = this.pendingChatMessages.splice(0, this.pendingChatMessages.length);
+      queued.forEach((message) => this.chatView.webview.postMessage(message));
+    }
+    if (kind === 'panel' && this.panel && this.panelReady) {
+      const queued = this.pendingPanelMessages.splice(0, this.pendingPanelMessages.length);
+      queued.forEach((message) => this.panel.webview.postMessage(message));
+    }
+  }
+
+  markWebviewReady(webview) {
+    if (this.chatView && this.chatView.webview === webview) {
+      this.chatReady = true;
+      this.flushPendingMessages('chat');
+    }
+    if (this.panel && this.panel.webview === webview) {
+      this.panelReady = true;
+      this.flushPendingMessages('panel');
+    }
+  }
+
+  attachStatusBar(item) {
+    this.statusBarItem = item;
+    this.updateStatusBar();
+  }
+
+  updateStatusBar() {
+    if (!this.statusBarItem) {
+      return;
+    }
+    const model = statusBarModel(this.snapshot, this.extraSnapshots, {
+      enabled: config().get('statusBar') !== false,
+      idle: config().get('statusBarIdle') || 'icon',
+    });
+    if (containsSecret(model.text) || containsSecret(model.tooltip)) {
+      this.statusBarItem.text = '$(comment-discussion)';
+      this.statusBarItem.tooltip = 'DmuxAI';
+      this.statusBarItem.backgroundColor = undefined;
+      this.statusBarItem.show();
+      return;
+    }
+    this.statusBarItem.command = model.command;
+    this.statusBarItem.text = model.text || '$(comment-discussion)';
+    this.statusBarItem.tooltip = model.tooltip || 'DmuxAI';
+    this.statusBarItem.backgroundColor = model.warning
+      ? new vscode.ThemeColor('statusBarItem.warningBackground')
+      : undefined;
+    if (model.visible) {
+      this.statusBarItem.show();
+    } else {
+      this.statusBarItem.hide();
+    }
+  }
+
+  startBackground() {
+    this.keepPolling = true;
+    this.updateStatusBar();
+    if (workspaceFolder()) {
+      this.ensureConnected();
+      this.startPoll();
     }
   }
 
@@ -406,6 +507,7 @@ class ChatViewProvider {
       this.panel.webview.postMessage(payload);
     }
     this.postRunners();
+    this.updateStatusBar();
   }
 
   binaryResolver(runtime, distro) {
@@ -428,6 +530,18 @@ class ChatViewProvider {
   }
 
   async connect() {
+    if (this.connecting) {
+      return;
+    }
+    this.connecting = true;
+    try {
+      await this.connectNow();
+    } finally {
+      this.connecting = false;
+    }
+  }
+
+  async connectNow() {
     const folder = workspaceFolder();
     if (!folder) {
       this.status = 'No folder';
@@ -644,6 +758,11 @@ class ChatViewProvider {
 
   async refresh() {
     if (!this.client) {
+      if (this.keepPolling && workspaceFolder() && !this.connecting) {
+        await this.connect();
+      } else {
+        this.updateStatusBar();
+      }
       return;
     }
     try {
@@ -677,6 +796,97 @@ class ChatViewProvider {
       this.errors.onPollFailure(error.message);
       this.render();
     }
+  }
+
+  async focusSidebar() {
+    await vscode.commands.executeCommand('dmuxai.chat.focus');
+  }
+
+  async jumpToConversation(item) {
+    if (!item) {
+      return;
+    }
+    if (!this.client) {
+      await this.connect();
+    }
+    if (!this.client) {
+      await this.focusSidebar();
+      return;
+    }
+    await this.switchConversation({
+      path: item.path,
+      id: item.id,
+      current: item.current,
+      available: item.available,
+    });
+    await this.refresh();
+    await this.focusSidebar();
+  }
+
+  async goToWaiting(options) {
+    const plan = waitingJumpPlan(this.snapshot, this.extraSnapshots, options || { waitingJump: true });
+    if (plan.kind === 'focus') {
+      await this.focusSidebar();
+      return;
+    }
+    if (plan.kind === 'jump') {
+      await this.jumpToConversation(plan.item);
+      return;
+    }
+    const items = plan.items || [];
+    if (!items.length) {
+      vscode.window.showInformationMessage('No DmuxAI conversations are available.');
+      await this.focusSidebar();
+      return;
+    }
+    const picked = await vscode.window.showQuickPick(items, {
+      placeHolder: 'Go to a DmuxAI conversation',
+      matchOnDescription: true,
+    });
+    if (!picked) {
+      return;
+    }
+    await this.jumpToConversation(picked);
+  }
+
+  async sendSelection() {
+    const editor = vscode.window.activeTextEditor;
+    if (!editor || !editor.document) {
+      vscode.window.showWarningMessage(NO_EDITOR_WARNING);
+      return;
+    }
+    const document = editor.document;
+    const folders = vscode.workspace.workspaceFolders || [];
+    const workspaceRoots = [];
+    folders.forEach(function (folder) {
+      if (folder && folder.uri && folder.uri.fsPath) {
+        workspaceRoots.push(folder.uri.fsPath);
+        workspaceRoots.push(toLinuxWorkspace(folder.uri.fsPath));
+      }
+    });
+    if (this.snapshot && this.snapshot.workspace) {
+      workspaceRoots.push(this.snapshot.workspace);
+    }
+    const formatted = formatEditorSelections({
+      scheme: document.uri && document.uri.scheme,
+      untitled: Boolean(document.isUntitled),
+      fsPath: document.uri && (document.uri.fsPath || document.fileName),
+      workspaceRoots: workspaceRoots,
+      selections: (editor.selections || []).map(function (selection) {
+        return {
+          start: { line: selection.start.line, character: selection.start.character },
+          end: { line: selection.end.line, character: selection.end.character },
+        };
+      }),
+    });
+    if (!formatted.ok) {
+      vscode.window.showWarningMessage(formatted.error);
+      return;
+    }
+    await this.focusSidebar();
+    this.ensureConnected();
+    this.deliverHostMessage({ type: 'insertComposerText', text: formatted.text });
+    this.deliverHostMessage({ type: 'focusComposer' });
   }
 
   findGroup(workspacePath) {
@@ -1342,8 +1552,37 @@ function activate(context) {
       );
       vscode.commands.executeCommand('workbench.action.openSettings', 'dmuxai');
     }),
-    vscode.commands.registerCommand('dmuxai.refresh', () => provider.connect())
+    vscode.commands.registerCommand('dmuxai.refresh', () => provider.connect()),
+    vscode.commands.registerCommand('dmuxai.goToWaiting', () => provider.goToWaiting({ waitingJump: true })),
+    vscode.commands.registerCommand('dmuxai.sendSelection', () => provider.sendSelection()),
+    vscode.commands.registerCommand('dmuxai.statusBarClick', () => {
+      const waiting = provider.snapshot
+        ? headerBadges(provider.snapshot, provider.extraSnapshots).awaitingApproval
+        : 0;
+      if (waiting >= 1) {
+        return provider.goToWaiting({ waitingJump: true, fromStatusBar: true });
+      }
+      return provider.focusSidebar();
+    })
   );
+  const statusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 100);
+  statusBar.command = 'dmuxai.statusBarClick';
+  statusBar.text = '$(comment-discussion)';
+  statusBar.tooltip = 'DmuxAI';
+  context.subscriptions.push(statusBar);
+  provider.attachStatusBar(statusBar);
+  context.subscriptions.push(vscode.workspace.onDidChangeConfiguration((event) => {
+    if (event && typeof event.affectsConfiguration === 'function' && event.affectsConfiguration('dmuxai')) {
+      provider.updateStatusBar();
+    }
+  }));
+  context.subscriptions.push({
+    dispose: function () {
+      provider.keepPolling = false;
+      provider.stopPoll();
+    },
+  });
+  provider.startBackground();
   if (config().get('autoRegisterMcp') !== false) {
     registerMcpForWorkspace(false);
   }

@@ -12,6 +12,7 @@
   const URL_RE = /https?:\/\/[^\s]+/gi;
   const BACKTICK_RE = /`([^`\n]+)`/g;
   const BARE_RE = /(^|[^A-Za-z0-9_./\\-])((?:\.\.?\/)*(?:\/)?(?:[A-Za-z0-9._-]+\/)+[A-Za-z0-9._-]+(?::[1-9]\d*(?::[1-9]\d*)?)?|(?:\.\.?\/)*[A-Za-z0-9._-]+\.[A-Za-z][A-Za-z0-9]{1,10}(?::[1-9]\d*(?::[1-9]\d*)?)?)/g;
+  const AT_REF_RE = /(^|[^A-Za-z0-9_./\\-])(@(?:\.\.?\/)*(?:[A-Za-z0-9._-]+\/)*[A-Za-z0-9._-]+(?:\.[A-Za-z][A-Za-z0-9]{1,10})?#L[1-9]\d*(?:-[1-9]\d*)?)/g;
 
   function looksLikeVersion(value) {
     return /^v?\d+(?:\.\d+)+$/i.test(String(value || ''));
@@ -32,6 +33,30 @@
     }
     if (!text || isUrlLike(text) || looksLikeVersion(text)) {
       return null;
+    }
+    if (text.charAt(0) === '@') {
+      text = text.slice(1).trim();
+    }
+    const atMatch = /^(.+?)#L([1-9]\d*)(?:-([1-9]\d*))?$/.exec(text);
+    if (atMatch) {
+      const atPath = atMatch[1];
+      if (!atPath || isUrlLike(atPath) || looksLikeVersion(atPath)) {
+        return null;
+      }
+      const atSlash = /[\\/]/.test(atPath);
+      const atExt = /\.[A-Za-z][A-Za-z0-9]{1,10}$/.test(atPath);
+      if (!atSlash && !atExt) {
+        return null;
+      }
+      const atParsed = {
+        path: atPath,
+        raw: String(raw),
+        line: Number(atMatch[2]),
+      };
+      if (atMatch[3]) {
+        atParsed.endLine = Number(atMatch[3]);
+      }
+      return atParsed;
     }
     const match = /^(.+?)(?::([1-9]\d*)(?::([1-9]\d*))?)?$/.exec(text);
     if (!match) {
@@ -355,6 +380,26 @@
     const covered = hits.map(function (hit) {
       return [hit.start, hit.end];
     });
+    AT_REF_RE.lastIndex = 0;
+    match = AT_REF_RE.exec(source);
+    while (match) {
+      const raw = match[2];
+      const start = match.index + match[1].length;
+      const end = start + raw.length;
+      if (!overlaps(urlRanges, start, end) && !overlaps(covered, start, end)) {
+        const parsed = parseFileRef(raw);
+        if (parsed && shouldLinkFileRef(parsed, source, options)) {
+          hits.push({
+            start: start,
+            end: end,
+            parsed: parsed,
+            display: raw,
+          });
+          covered.push([start, end]);
+        }
+      }
+      match = AT_REF_RE.exec(source);
+    }
     BARE_RE.lastIndex = 0;
     match = BARE_RE.exec(source);
     while (match) {
@@ -584,5 +629,8 @@
     toComparableLinuxPath: toComparableLinuxPath,
     hostPathCandidates: hostPathCandidates,
     alignPathToRoot: alignPathToRoot,
+    parseWslUnc: parseWslUnc,
+    parseWindowsDrive: parseWindowsDrive,
+    parseMntDrive: parseMntDrive,
   };
 });
