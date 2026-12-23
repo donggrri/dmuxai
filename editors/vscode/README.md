@@ -27,10 +27,10 @@ user-level `web.json` is live. Otherwise it starts `dmuxai --web`.
 DmuxAI contributes one sidebar view, `dmuxai.chat`, with a unified two-column
 UI that shares one `dmuxai --web` session:
 
-- **Left rail:** `Worktrees (N)` with `+ New`, collapsible groups, and status
-  badges. Inactive worktrees whose folders are gone (`available: false`) are
+- **Left rail:** `Projects (N)` with `+ New`, collapsible groups, and status
+  badges. Inactive projects whose folders are gone (`available: false`) are
   hidden.
-- **Right chat column:** current worktree name, connection status,
+- **Right chat column:** current project name, connection status,
   `awaiting_approval` / `running` badges, **Runners**, **Dashboard ↗**, a rail
   toggle, the transcript, and the composer. **Runners** opens a compact panel
   with each runner's install/login status, version, and enable switch. **다시
@@ -47,7 +47,7 @@ closes on the toggle, backdrop, Escape, or after selecting a conversation.
 After Cursor or VS Code finishes starting, the DmuxAI status-bar item shows
 waiting and running conversation counts even if the sidebar has never been
 opened. The counts reuse the same one-second `/api/state` poll as the sidebar,
-including other open worktrees. A workflow-confirm prompt counts as waiting.
+including other open projects. A workflow-confirm prompt counts as waiting.
 When at least one conversation is waiting, the item uses the warning
 background. Click it to jump to the waiting conversation, or to open a picker
 when several are waiting. If nothing is waiting, the click opens the sidebar.
@@ -56,16 +56,16 @@ Set `dmuxai.statusBar` to `false` to hide the item. When both counts are 0,
 Plan, SPEC, Interview, and Workflow confirm counts. It does not show dashboard
 URLs or tokens.
 
-Waiting conversations sort to the top of each worktree, then running
-conversations, then the rest in recent-activity order. A worktree that has a
-waiting conversation is listed immediately after the current worktree. Each
+Waiting conversations sort to the top of each project, then running
+conversations, then the rest in recent-activity order. A project that has a
+waiting conversation is listed immediately after the current project. Each
 conversation row is a separated card with a small gap. Waiting rows show a
 warning icon and amber border next to the existing status text.
 
 **DmuxAI: Go to waiting conversation** opens a picker ordered waiting, running,
-then the rest, with the worktree name on each row. If exactly one conversation
+then the rest, with the project name on each row. If exactly one conversation
 is waiting, the command jumps there without the picker. Choosing a row uses
-the same conversation and worktree switch path as the sidebar.
+the same conversation and project switch path as the sidebar.
 
 **DmuxAI: Send Selection to DmuxAI** is on the Command Palette and the editor
 right-click menu. It inserts a workspace-relative reference at the composer
@@ -129,14 +129,14 @@ links. Raw HTML is shown as text. User messages stay plain text.
 File paths in chat messages and Plan/approval text, such as `plan.md`,
 `docs/plan.md`, `src/main.rs:42`, and `` `src/main.rs:42` ``, render as
 clickable links. Clicking a link opens that file in the editor, relative to
-the active worktree. Paths that leave the worktree, and missing files, show
+the active project. Paths that leave the project, and missing files, show
 an action error on the banner. Paths inside fenced code blocks stay code.
 
 When a run waits in `awaiting_spec_review`, the sidebar shows the spec path
 links with Approve, Edit, and Reject. When a grill interview is waiting, the
 sidebar shows the current questions, a `yes` shortcut, Send, Confirm, and
 Cancel. The main composer Send answers the interview instead of posting a new
-prompt. Header and worktree badges count both states as awaiting.
+prompt. Header and project badges count both states as awaiting.
 
 If a runner reports an error such as `Free usage limit reached`, the turn
 fails immediately and the message appears in the transcript and the sidebar

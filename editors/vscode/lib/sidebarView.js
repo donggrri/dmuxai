@@ -391,7 +391,7 @@ function worktreeSections(snapshot, extraSnapshots) {
     };
   });
   return {
-    title: 'Worktrees (' + groups.length + ')',
+    title: 'Projects (' + groups.length + ')',
     count: groups.length,
     groups: groups,
   };

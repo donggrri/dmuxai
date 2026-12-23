@@ -540,7 +540,7 @@
       return { ok: false, error: 'File open is unavailable.' };
     }
     if (!rootPath) {
-      return { ok: false, error: 'No active worktree or workspace root is available.' };
+      return { ok: false, error: 'No active project or workspace root is available.' };
     }
     if (!requestPath) {
       return { ok: false, error: 'File path is missing.' };
@@ -560,7 +560,7 @@
       ? pathMod.resolve(alignedRequest)
       : pathMod.resolve(resolvedRoot, alignedRequest);
     if (!isInsideRoot(resolvedRoot, candidate, pathMod)) {
-      return { ok: false, error: 'File is outside the active worktree.' };
+      return { ok: false, error: 'File is outside the active project.' };
     }
     if (!fs.existsSync(candidate)) {
       if (isPlannedWorkflowDoc(requestPath)) {
@@ -587,7 +587,7 @@
       return { ok: false, error: 'File not found: ' + requestPath };
     }
     if (!isInsideRoot(realRoot, realFile, pathMod)) {
-      return { ok: false, error: 'File is outside the active worktree.' };
+      return { ok: false, error: 'File is outside the active project.' };
     }
     const stat = fs.statSync(realFile);
     if (!stat.isFile()) {

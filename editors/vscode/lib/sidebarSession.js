@@ -173,7 +173,7 @@ function planWorktreeMessage(snapshot, message) {
   if (message.type === 'newInWorktree') {
     return newConversationPlan(group);
   }
-  return { ok: false, error: 'Unknown worktree action.' };
+  return { ok: false, error: 'Unknown project action.' };
 }
 
 function viewsAfterSnapshot(beforeSnapshot, afterSnapshot, extras) {
