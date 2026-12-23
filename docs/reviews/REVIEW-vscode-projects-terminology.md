@@ -26,12 +26,13 @@ Issue: GitHub #541
 | `python3 scripts/check-spec.py --all` | 163 specs, 163 pass, 0 fail |
 | `bash scripts/check-spec.sh docs/specs/SPEC-vscode-projects-terminology.md` | PASS |
 | `python3 scripts/check-tc-links.py` | 1927 defined, 1794 strong, 0 orphan, 0 undefined-test, 0 stale |
+| `python3 scripts/check-tc-links.py --base origin/main` | pass; 9 changed TCs checked |
 | `cargo fmt --check` | exit 0 (`rustc 1.100.1`) |
 | `cargo clippy --locked --all-targets --all-features -- -D warnings` | exit 0 (`rustc 1.100.1`) |
 | `cargo test --locked --all-targets` | lib 1192 passed, 1 ignored; bin 875 passed, 6 ignored; editor_cursor 157 passed, 1 ignored |
 | `cargo test --locked --test editor_cursor` | 157 passed, 1 ignored |
 
-`python3 scripts/check-tc-links.py --base origin/main` is recorded after the commit that adds TC-5360..TC-5368. Live Cursor / VS Code GUI click-through at 420px / 1280px was not run. Label coverage is source and view-model assertions. External-provider smoke tests were not run.
+Live Cursor / VS Code GUI click-through at 420px / 1280px was not run. Label coverage is source and view-model assertions. External-provider smoke tests were not run.
 
 ## Residual risk
 
