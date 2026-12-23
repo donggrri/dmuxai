@@ -58,8 +58,9 @@ URLs or tokens.
 
 Waiting conversations sort to the top of each worktree, then running
 conversations, then the rest in recent-activity order. A worktree that has a
-waiting conversation is listed immediately after the current worktree. Waiting
-rows show a warning icon next to the existing status text.
+waiting conversation is listed immediately after the current worktree. Each
+conversation row is a separated card with a small gap. Waiting rows show a
+warning icon and amber border next to the existing status text.
 
 **DmuxAI: Go to waiting conversation** opens a picker ordered waiting, running,
 then the rest, with the worktree name on each row. If exactly one conversation

@@ -8,7 +8,7 @@ All notable changes to dmuxai are listed here. Versions follow
 
 ### Added
 
-- Cursor and VS Code show a live DmuxAI status-bar badge with waiting and running counts, including before the sidebar is opened. Workflow-confirm waits count as waiting. Waiting conversations sort first, **DmuxAI: Go to waiting conversation** jumps or opens a picker, and **DmuxAI: Send Selection to DmuxAI** inserts `@path#L` references into the composer without sending them (issue #539).
+- Cursor and VS Code show a live DmuxAI status-bar badge with waiting and running counts, including before the sidebar is opened. Workflow-confirm waits count as waiting. Waiting conversations sort first, **DmuxAI: Go to waiting conversation** jumps or opens a picker, and **DmuxAI: Send Selection to DmuxAI** inserts `@path#L` references into the composer without sending them. Sidebar conversation rows are separated cards, and filenames such as `a..b.rs` stay valid workspace references (issue #539).
 - Codex runner status now reports install, version, and login state on `dmuxai runners status`, `GET /api/runners/status`, and the Runners panels. The probe runs `codex --version` and `codex login status` only, and a not-logged-in Codex row hints `codex login` or headless `codex login --device-auth`. grok status probing is unchanged (issue #535).
 - Cursor sidebar and full view show a `/` slash-command palette from `session.commands`, including `/workflow`. Keyboard and click selection work in the narrow sidebar and the full view (issue #536).
 

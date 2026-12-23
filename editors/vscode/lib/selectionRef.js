@@ -14,6 +14,16 @@ function normalizeRoots(roots) {
   }).filter(Boolean);
 }
 
+function isSafeRelativePath(relative) {
+  const normalized = String(relative || '').replace(/\\/g, '/');
+  if (!normalized || normalized === '..' || normalized.indexOf('../') === 0) {
+    return false;
+  }
+  return normalized.split('/').every(function (segment) {
+    return Boolean(segment) && segment !== '..';
+  });
+}
+
 function relativeWorkspacePath(filePath, workspaceRoots) {
   const fileLinux = toComparableLinuxPath(filePath);
   if (!fileLinux) {
@@ -31,7 +41,7 @@ function relativeWorkspacePath(filePath, workspaceRoots) {
     const prefix = rootLinux === '/' ? '/' : rootLinux + '/';
     if (fileLinux.indexOf(prefix) === 0) {
       const relative = fileLinux.slice(prefix.length).replace(/^\/+/, '');
-      if (relative && relative.indexOf('..') === -1) {
+      if (isSafeRelativePath(relative)) {
         return relative;
       }
     }
@@ -137,6 +147,7 @@ module.exports = {
   UNTITLED_WARNING,
   OUTSIDE_WARNING,
   NO_EDITOR_WARNING,
+  isSafeRelativePath,
   relativeWorkspacePath,
   adjustedLineRange,
   formatPathRef,

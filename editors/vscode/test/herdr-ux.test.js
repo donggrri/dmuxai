@@ -246,6 +246,12 @@ describe('vscode herdr ux', () => {
     assert.equal(sidebar.includes('innerHTML'), false);
     assert.equal(sidebar.includes('insertAdjacentHTML'), false);
     assert.match(css, /\.conversation-row\.conversation-waiting/);
+    assert.match(css, /\.conversation-list\s*\{[^}]*gap:\s*5px/);
+    assert.match(css, /\.conversation-list\s*\{[^}]*overflow-x:\s*hidden/);
+    assert.match(css, /\.conversation-row\s*\{[^}]*border:\s*1px solid var\(--border\)/);
+    assert.match(css, /\.conversation-row\s*\{[^}]*border-radius:\s*6px/);
+    assert.match(css, /\.conversation-row\.scope-active\s*\{[^}]*border-color:\s*var\(--blue\)/);
+    assert.match(css, /\.conversation-row\.conversation-waiting\s*\{[^}]*border-color:\s*var\(--amber\)/);
   });
 
   it('tc_5337_quick_pick_order', () => {
@@ -354,6 +360,26 @@ describe('vscode herdr ux', () => {
     });
     assert.equal(outside.ok, false);
     assert.equal(outside.error, OUTSIDE_WARNING);
+
+    const dotted = formatEditorSelections({
+      scheme: 'file',
+      fsPath: '/home/me/proj/a..b.rs',
+      workspaceRoots: ['/home/me/proj'],
+      selections: [{ start: { line: 9, character: 0 }, end: { line: 9, character: 4 } }],
+    });
+    assert.equal(dotted.ok, true);
+    assert.equal(dotted.text, '@a..b.rs#L10');
+    assert.equal(relativeWorkspacePath('/home/me/proj/a..b.rs', ['/home/me/proj']), 'a..b.rs');
+
+    const escaped = formatEditorSelections({
+      scheme: 'file',
+      fsPath: '/home/me/proj/../outside.rs',
+      workspaceRoots: ['/home/me/proj'],
+      selections: [{ start: { line: 0, character: 0 }, end: { line: 0, character: 0 } }],
+    });
+    assert.equal(escaped.ok, false);
+    assert.equal(escaped.error, OUTSIDE_WARNING);
+    assert.equal(relativeWorkspacePath('/home/me/proj/../outside.rs', ['/home/me/proj']), '');
 
     assert.equal(
       relativeWorkspacePath('\\\\wsl.localhost\\Ubuntu\\home\\me\\proj\\src\\app.rs', ['/home/me/proj']),
