@@ -26,6 +26,9 @@
   }
 
   function phaseLabel(phase, interviewNext) {
+    if (phase === 'pending_workflow_confirm') {
+      return 'Workflow confirm';
+    }
     const key = phaseKey(phase, interviewNext);
     if (key === 'interview') {
       return 'Interview';

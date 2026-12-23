@@ -11,13 +11,17 @@
     "Other"
   ],
   "activationEvents": [
+    "onStartupFinished",
     "onView:dmuxai.chat",
     "onCommand:dmuxai.registerCursorMcp",
     "onCommand:dmuxai.openDashboard",
     "onCommand:dmuxai.openSettings",
     "onCommand:dmuxai.openChat",
     "onCommand:dmuxai.openPanel",
-    "onCommand:dmuxai.openFullView"
+    "onCommand:dmuxai.openFullView",
+    "onCommand:dmuxai.goToWaiting",
+    "onCommand:dmuxai.sendSelection",
+    "onCommand:dmuxai.statusBarClick"
   ],
   "main": "./extension.js",
   "contributes": {
@@ -67,8 +71,35 @@
       {
         "command": "dmuxai.refresh",
         "title": "DmuxAI: Refresh chat"
+      },
+      {
+        "command": "dmuxai.goToWaiting",
+        "title": "DmuxAI: Go to waiting conversation"
+      },
+      {
+        "command": "dmuxai.sendSelection",
+        "title": "DmuxAI: Send Selection to DmuxAI"
+      },
+      {
+        "command": "dmuxai.statusBarClick",
+        "title": "DmuxAI: Status bar"
       }
     ],
+    "menus": {
+      "editor/context": [
+        {
+          "command": "dmuxai.sendSelection",
+          "when": "editorTextFocus",
+          "group": "navigation"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "dmuxai.statusBarClick",
+          "when": "false"
+        }
+      ]
+    },
     "configuration": {
       "title": "DmuxAI",
       "properties": {
@@ -106,6 +137,20 @@
           "type": "boolean",
           "default": true,
           "description": "When dmuxai is not found, automatically download and verify a matching Linux release binary into ~/.local/share/dmuxai/bin inside the Linux/WSL runtime."
+        },
+        "dmuxai.statusBar": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show the DmuxAI waiting/running status-bar badge."
+        },
+        "dmuxai.statusBarIdle": {
+          "type": "string",
+          "enum": [
+            "icon",
+            "hidden"
+          ],
+          "default": "icon",
+          "description": "When waiting and running counts are both 0, show an icon-only badge or hide the status-bar item."
         }
       }
     }

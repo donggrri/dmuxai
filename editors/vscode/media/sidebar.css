@@ -245,14 +245,52 @@ body {
 }
 .status-dot.running { background: var(--blue); }
 .status-dot.awaiting_approval { background: var(--amber); }
-.conversation-list { list-style: none; margin: 4px 0 0 18px; padding: 0; }
-.conversation-branch { display: flex; align-items: center; gap: 2px; min-width: 0; }
+.conversation-list {
+  list-style: none;
+  margin: 4px 0 0 12px;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: hidden;
+}
+.conversation-list > li {
+  min-width: 0;
+  max-width: 100%;
+}
+.conversation-branch { display: flex; align-items: center; gap: 2px; min-width: 0; max-width: 100%; }
 .conversation-branch .conversation-row { flex: 1; }
-.conversation-row { width: 100%; min-width: 0; }
+.conversation-row {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  padding: 4px 6px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--vscode-list-hoverBackground, rgba(127, 127, 127, 0.08));
+}
 .conversation-row.scope-active,
 .subtask-row.scope-active { outline: 1px solid var(--blue); }
+.conversation-row.scope-active {
+  border-color: var(--blue);
+  background: var(--vscode-list-activeSelectionBackground, rgba(59, 142, 234, 0.16));
+}
 .conversation-title { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .conversation-status { font-size: 11px; flex: 0 0 auto; }
+.conversation-row.conversation-waiting {
+  color: var(--amber);
+  border-color: var(--amber);
+  background: rgba(215, 164, 65, 0.12);
+}
+.conversation-waiting-icon { color: var(--amber); flex: 0 0 auto; }
+.conversation-row.conversation-waiting .conversation-status { color: var(--amber); font-weight: 600; }
+.conversation-row.conversation-waiting.scope-active {
+  border-color: var(--blue);
+  outline-color: var(--blue);
+}
 .subtask-toggle { width: 18px; flex: 0 0 auto; margin: 0; padding: 0 2px; }
 .subtask-list { list-style: none; margin: 2px 0 2px 16px; padding: 0; }
 .subtask-list.collapsed { display: none; }

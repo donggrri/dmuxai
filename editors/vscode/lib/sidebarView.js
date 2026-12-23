@@ -22,6 +22,11 @@ function sessionOf(snapshot) {
   return (snapshot && snapshot.session) || null;
 }
 
+function snapshotPendingWorkflowConfirm(snapshot) {
+  const session = sessionOf(snapshot);
+  return Boolean(session && session.pending_workflow_confirm === true);
+}
+
 function awaitingPhase(snapshot) {
   if (!snapshot) {
     return '';
@@ -37,6 +42,25 @@ function awaitingPhase(snapshot) {
   }
   if (states.indexOf('awaiting_approval') !== -1) {
     return 'awaiting_approval';
+  }
+  if (snapshotPendingWorkflowConfirm(snapshot)) {
+    return 'pending_workflow_confirm';
+  }
+  return '';
+}
+
+function waitingCategory(phase) {
+  if (phase === 'awaiting_approval') {
+    return 'plan';
+  }
+  if (phase === 'awaiting_spec_review') {
+    return 'spec';
+  }
+  if (phase === 'awaiting_interview') {
+    return 'interview';
+  }
+  if (phase === 'pending_workflow_confirm') {
+    return 'workflow';
   }
   return '';
 }
@@ -174,6 +198,9 @@ function conversationStatus(conversation, group, snapshot, extraSnapshots) {
   if (phase === 'awaiting_interview') {
     return 'Interview 대기';
   }
+  if (phase === 'pending_workflow_confirm') {
+    return 'Workflow 대기';
+  }
   if (phase) {
     return 'Plan 대기';
   }
@@ -223,16 +250,29 @@ function worktreeBadge(group, snapshot, extraSnapshots) {
   return 'idle';
 }
 
+function emptyWaitingBreakdown() {
+  return { plan: 0, spec: 0, interview: 0, workflow: 0 };
+}
+
+function addWaitingCategory(breakdown, phase) {
+  const category = waitingCategory(phase);
+  if (category) {
+    breakdown[category] += 1;
+  }
+}
+
 function headerBadges(snapshot, extraSnapshots) {
   const groups = visibleWorktreeGroups(snapshot);
   let awaitingApproval = 0;
   let running = 0;
+  const waitingBreakdown = emptyWaitingBreakdown();
   groups.forEach(function (group) {
     const conversations = group.conversations || [];
     if (!conversations.length) {
       const source = group.current ? snapshot : extraSnapshotFor(group, extraSnapshots);
       if (snapshotAwaitsHuman(source)) {
         awaitingApproval += 1;
+        addWaitingCategory(waitingBreakdown, awaitingPhase(source));
       } else if (source && source.turn && source.turn.state && source.turn.state !== 'idle' && source.turn.state !== 'failed') {
         running += 1;
       }
@@ -241,6 +281,7 @@ function headerBadges(snapshot, extraSnapshots) {
     conversations.forEach(function (conversation) {
       if (conversationAwaitsApproval(conversation, group, snapshot, extraSnapshots)) {
         awaitingApproval += 1;
+        addWaitingCategory(waitingBreakdown, conversationAwaitingPhase(conversation, group, snapshot, extraSnapshots));
         return;
       }
       if (conversation && conversation.running) {
@@ -256,15 +297,73 @@ function headerBadges(snapshot, extraSnapshots) {
     awaitingLabel: String(awaitingApproval),
     runningLabel: String(running),
     phase: awaitingPhase(snapshot),
+    waitingBreakdown: waitingBreakdown,
   };
+}
+
+function conversationSortTier(conversation, group, snapshot, extraSnapshots) {
+  if (conversationAwaitingPhase(conversation, group, snapshot, extraSnapshots)) {
+    return 0;
+  }
+  if (conversation && conversation.running) {
+    return 1;
+  }
+  return 2;
+}
+
+function sortConversationsByPriority(conversations, group, snapshot, extraSnapshots) {
+  return (conversations || []).map(function (conversation, index) {
+    return { conversation: conversation, index: index };
+  }).sort(function (left, right) {
+    const tierDelta = conversationSortTier(left.conversation, group, snapshot, extraSnapshots)
+      - conversationSortTier(right.conversation, group, snapshot, extraSnapshots);
+    if (tierDelta !== 0) {
+      return tierDelta;
+    }
+    return left.index - right.index;
+  }).map(function (entry) {
+    return entry.conversation;
+  });
+}
+
+function groupHasWaiting(group, snapshot, extraSnapshots) {
+  const conversations = (group && group.conversations) || [];
+  if (!conversations.length) {
+    const source = group && group.current ? snapshot : extraSnapshotFor(group, extraSnapshots);
+    return snapshotAwaitsHuman(source);
+  }
+  return conversations.some(function (conversation) {
+    return Boolean(conversationAwaitingPhase(conversation, group, snapshot, extraSnapshots));
+  });
+}
+
+function sortWorktreeGroupsByWaiting(groups, snapshot, extraSnapshots) {
+  const current = [];
+  const waiting = [];
+  const rest = [];
+  (groups || []).forEach(function (group) {
+    if (group && group.current) {
+      current.push(group);
+      return;
+    }
+    if (groupHasWaiting(group, snapshot, extraSnapshots)) {
+      waiting.push(group);
+      return;
+    }
+    rest.push(group);
+  });
+  return current.concat(waiting, rest);
 }
 
 function worktreeSections(snapshot, extraSnapshots) {
   const session = sessionOf(snapshot);
   const activeId = session && session.conversation_id ? session.conversation_id : '';
-  const groups = visibleWorktreeGroups(snapshot).map(function (group) {
+  const ordered = sortWorktreeGroupsByWaiting(visibleWorktreeGroups(snapshot), snapshot, extraSnapshots);
+  const groups = ordered.map(function (group) {
     const missing = group.available === false;
     const badge = missing ? 'missing' : worktreeBadge(group, snapshot, extraSnapshots);
+    const waitingGroup = !missing && groupHasWaiting(group, snapshot, extraSnapshots);
+    const conversations = sortConversationsByPriority(group.conversations || [], group, snapshot, extraSnapshots);
     return {
       path: group.path,
       name: group.name,
@@ -272,17 +371,21 @@ function worktreeSections(snapshot, extraSnapshots) {
       current: Boolean(group.current),
       available: group.available !== false,
       missing: missing,
-      defaultExpanded: Boolean(group.current),
+      defaultExpanded: Boolean(group.current) || waitingGroup,
       badge: badge,
       statusDot: missing ? 'missing' : badge === 'idle' ? 'idle' : badge.indexOf('running') === 0 ? 'running' : 'awaiting_approval',
-      conversations: (group.conversations || []).map(function (conversation) {
+      conversations: conversations.map(function (conversation) {
         const active = Boolean(group.current && conversation.id === activeId);
+        const phase = conversationAwaitingPhase(conversation, group, snapshot, extraSnapshots);
+        const waiting = Boolean(phase);
         return {
           id: conversation.id,
           title: conversation.title || String(conversation.id || '').slice(0, 8),
           active: active,
           marker: active ? '●' : '○',
           status: conversationStatus(conversation, group, snapshot, extraSnapshots),
+          waiting: waiting,
+          waitingIcon: waiting ? '⚠' : '',
         };
       }),
     };
@@ -291,6 +394,66 @@ function worktreeSections(snapshot, extraSnapshots) {
     title: 'Worktrees (' + groups.length + ')',
     count: groups.length,
     groups: groups,
+  };
+}
+
+function conversationPickItems(snapshot, extraSnapshots) {
+  const sections = worktreeSections(snapshot, extraSnapshots);
+  const items = [];
+  (sections.groups || []).forEach(function (group) {
+    if (group.missing) {
+      return;
+    }
+    (group.conversations || []).forEach(function (conversation) {
+      const waiting = Boolean(conversation.waiting);
+      const running = conversation.status === 'running';
+      items.push({
+        id: conversation.id,
+        path: group.path,
+        current: Boolean(group.current),
+        available: group.available !== false,
+        title: conversation.title || conversation.id,
+        worktreeName: group.name || group.path || 'Workspace',
+        status: conversation.status || 'idle',
+        waiting: waiting,
+        running: running,
+        label: conversation.title || conversation.id,
+        description: (group.name || group.path || 'Workspace') + ' · ' + (conversation.status || 'idle'),
+      });
+    });
+  });
+  return items.map(function (item, index) {
+    return { item: item, index: index };
+  }).sort(function (left, right) {
+    const leftTier = left.item.waiting ? 0 : left.item.running ? 1 : 2;
+    const rightTier = right.item.waiting ? 0 : right.item.running ? 1 : 2;
+    if (leftTier !== rightTier) {
+      return leftTier - rightTier;
+    }
+    return left.index - right.index;
+  }).map(function (entry) {
+    return entry.item;
+  });
+}
+
+function waitingConversations(snapshot, extraSnapshots) {
+  return conversationPickItems(snapshot, extraSnapshots).filter(function (item) {
+    return item.waiting;
+  });
+}
+
+function waitingJumpPlan(snapshot, extraSnapshots, options) {
+  const opts = options || {};
+  const waiting = waitingConversations(snapshot, extraSnapshots);
+  if (opts.fromStatusBar && waiting.length === 0) {
+    return { kind: 'focus' };
+  }
+  if (opts.waitingJump && waiting.length === 1) {
+    return { kind: 'jump', item: waiting[0] };
+  }
+  return {
+    kind: 'quickPick',
+    items: conversationPickItems(snapshot, extraSnapshots),
   };
 }
 
@@ -516,7 +679,9 @@ module.exports = {
   layoutForWidth,
   snapshotAwaitsApproval,
   snapshotAwaitsHuman,
+  snapshotPendingWorkflowConfirm,
   awaitingPhase,
+  waitingCategory,
   worktreeGroups,
   visibleWorktreeGroups,
   currentWorktreeName,
@@ -526,6 +691,11 @@ module.exports = {
   worktreeBadge,
   headerBadges,
   worktreeSections,
+  conversationPickItems,
+  waitingConversations,
+  waitingJumpPlan,
+  sortConversationsByPriority,
+  sortWorktreeGroupsByWaiting,
   graphMiniBar,
   loadConversationPayload,
   newConversationPayload,
