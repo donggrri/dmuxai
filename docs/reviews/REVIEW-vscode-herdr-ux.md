@@ -31,7 +31,7 @@ Issue: GitHub #539
 | `node --test editors/vscode/test/*.test.js` | 166 passed, 0 failed |
 | `python3 scripts/check-spec.py --all` | 162 specs, 162 pass, 0 fail |
 | `bash scripts/check-spec.sh docs/specs/SPEC-vscode-herdr-ux.md` | PASS |
-| `python3 scripts/check-tc-links.py --base origin/main` | recorded after the first commit, because untracked spec rows are invisible to the ratchet |
+| `python3 scripts/check-tc-links.py --base origin/main` | 1918 defined, 1785 strong, 0 orphan; 14 changed TCs checked |
 | `cargo fmt --check` | exit 0 (`rustc 1.100.1`) |
 | `cargo clippy --locked --all-targets --all-features -- -D warnings` | exit 0 |
 | `cargo test --locked --all-targets` | lib 1192 passed, 1 ignored; bin 875 passed, 6 ignored; editor_cursor 148 passed, 1 ignored |
