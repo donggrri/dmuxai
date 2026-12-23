@@ -6,6 +6,10 @@ All notable changes to dmuxai are listed here. Versions follow
 
 ## Unreleased
 
+### Changed
+
+- Cursor and VS Code sidebar and full view label the left rail `Projects (N)` and use `project` in the rail toggle, `+ New in this project`, empty states, and file-open errors. Internal worktree message types and the server API are unchanged (issue #541).
+
 ### Added
 
 - Cursor and VS Code show a live DmuxAI status-bar badge with waiting and running counts, including before the sidebar is opened. Workflow-confirm waits count as waiting. Waiting conversations sort first, **DmuxAI: Go to waiting conversation** jumps or opens a picker, and **DmuxAI: Send Selection to DmuxAI** inserts `@path#L` references into the composer without sending them. Sidebar conversation rows are separated cards, and filenames such as `a..b.rs` stay valid workspace references (issue #539).

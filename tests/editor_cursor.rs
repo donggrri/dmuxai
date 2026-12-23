@@ -1198,3 +1198,84 @@ fn tc_5343_dom_security_and_regression_guards() {
         "tc_5343_dom_security_and_regression_guards",
     );
 }
+
+// TC-5360 / UX-5360: left-rail title is Projects (N), including Projects (0).
+#[test]
+fn tc_5360_projects_section_title() {
+    run_node_file_case(
+        "editors/vscode/test/projects-terminology.test.js",
+        "tc_5360_projects_section_title",
+    );
+}
+
+// TC-5361 / UX-5360, UX-5361: HTML fallback heading and Projects rail toggle.
+#[test]
+fn tc_5361_projects_html_and_toggle() {
+    run_node_file_case(
+        "editors/vscode/test/projects-terminology.test.js",
+        "tc_5361_projects_html_and_toggle",
+    );
+}
+
+// TC-5362 / UX-5361: expanded group button says New in this project.
+#[test]
+fn tc_5362_new_in_this_project_label() {
+    run_node_file_case(
+        "editors/vscode/test/projects-terminology.test.js",
+        "tc_5362_new_in_this_project_label",
+    );
+}
+
+// TC-5363 / UX-5362: file-open errors say project.
+#[test]
+fn tc_5363_project_path_errors() {
+    run_node_file_case(
+        "editors/vscode/test/projects-terminology.test.js",
+        "tc_5363_project_path_errors",
+    );
+}
+
+// TC-5364 / UX-5363, FR-5364: unknown action uses project; internal messages stay.
+#[test]
+fn tc_5364_internal_worktree_compatibility() {
+    run_node_file_case(
+        "editors/vscode/test/projects-terminology.test.js",
+        "tc_5364_internal_worktree_compatibility",
+    );
+}
+
+// TC-5365 / UX-5365: README describes the rail as Projects.
+#[test]
+fn tc_5365_readme_projects_terminology() {
+    run_node_file_case(
+        "editors/vscode/test/projects-terminology.test.js",
+        "tc_5365_readme_projects_terminology",
+    );
+}
+
+// TC-5366 / NFR-5366, NFR-5367: DOM text rendering and repo guards.
+#[test]
+fn tc_5366_dom_and_repo_guards() {
+    run_node_file_case(
+        "editors/vscode/test/projects-terminology.test.js",
+        "tc_5366_dom_and_repo_guards",
+    );
+}
+
+// TC-5367 / UX-5368: PR #540 waiting sort, QuickPick, status bar, and @path#L remain.
+#[test]
+fn tc_5367_herdr_ux_contracts_remain() {
+    run_node_file_case(
+        "editors/vscode/test/projects-terminology.test.js",
+        "tc_5367_herdr_ux_contracts_remain",
+    );
+}
+
+// TC-5368 / FR-5369: no remaining user-facing worktree wording.
+#[test]
+fn tc_5368_no_user_facing_worktree_wording() {
+    run_node_file_case(
+        "editors/vscode/test/projects-terminology.test.js",
+        "tc_5368_no_user_facing_worktree_wording",
+    );
+}

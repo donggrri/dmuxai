@@ -1053,7 +1053,7 @@ describe('cursor sidebar and mcp', () => {
     assert.equal(groups[1].conversations[0].id, 'conv-b1');
 
     const sections = worktreeSections(snapshot);
-    assert.equal(sections.title, 'Worktrees (2)');
+    assert.equal(sections.title, 'Projects (2)');
     assert.equal(sections.groups[0].badge, 'awaiting_approval');
     assert.equal(sections.groups[0].defaultExpanded, true);
     assert.equal(sections.groups[0].conversations[0].marker, '●');
@@ -1102,10 +1102,10 @@ describe('cursor sidebar and mcp', () => {
     ]);
 
     const html = fs.readFileSync(path.join(root, 'media', 'sidebar.html'), 'utf8');
-    assert.match(html, /Worktrees \(0\)/);
+    assert.match(html, /Projects \(0\)/);
     assert.match(html, /\+ New/);
     const script = fs.readFileSync(path.join(root, 'media', 'sidebar.js'), 'utf8');
-    assert.match(script, /\+ New in this worktree/);
+    assert.match(script, /\+ New in this project/);
     assert.match(script, /▶/);
     assert.match(script, /▼/);
     assert.match(html, /id="worktreesList"/);
@@ -1261,7 +1261,7 @@ describe('cursor sidebar and mcp', () => {
       conversations: [{ id: 'conv-g1', title: 'Old', updated_at_ms: 10, running: false }],
     });
     const sections = worktreeSections(snapshot);
-    assert.equal(sections.title, 'Worktrees (2)');
+    assert.equal(sections.title, 'Projects (2)');
     assert.equal(sections.groups.some((group) => group.path === '/home/me/gone'), false);
     assert.equal(sections.groups[0].path, '/home/me/alpha');
 
@@ -1275,13 +1275,13 @@ describe('cursor sidebar and mcp', () => {
   it('tc_5022_compact_narrow_sidebar_layout', () => {
     // TC-5022 / UX-5022 / UX-5016 / UX-5017
     const sections = worktreeSections(multiWorktreeSnapshot());
-    assert.equal(sections.title, 'Worktrees (2)');
+    assert.equal(sections.title, 'Projects (2)');
     const bar = graphMiniBar(multiWorktreeSnapshot());
     assert.equal(bar.detailsLabel, '상세 ↗');
     assert.equal(bar.compact, true);
 
     const html = fs.readFileSync(path.join(root, 'media', 'sidebar.html'), 'utf8');
-    assert.match(html, /Worktrees \(0\)/);
+    assert.match(html, /Projects \(0\)/);
     assert.match(html, /\+ New/);
     assert.match(html, /상세 ↗/);
     const css = fs.readFileSync(path.join(root, 'media', 'sidebar.css'), 'utf8');
@@ -1457,7 +1457,7 @@ describe('cursor sidebar and mcp', () => {
       path: path,
     });
     assert.equal(traversal.ok, false);
-    assert.match(traversal.error, /outside the active worktree/);
+    assert.match(traversal.error, /outside the active project/);
 
     const absolute = resolveOpenFile({
       root: worktree,
@@ -1466,7 +1466,7 @@ describe('cursor sidebar and mcp', () => {
       path: path,
     });
     assert.equal(absolute.ok, false);
-    assert.match(absolute.error, /outside the active worktree/);
+    assert.match(absolute.error, /outside the active project/);
 
     const missing = resolveOpenFile({
       root: worktree,
@@ -1487,7 +1487,7 @@ describe('cursor sidebar and mcp', () => {
       path: path,
     });
     assert.equal(escaped.ok, false);
-    assert.match(escaped.error, /outside the active worktree/);
+    assert.match(escaped.error, /outside the active project/);
 
     const extension = fs.readFileSync(path.join(root, 'extension.js'), 'utf8');
     assert.match(extension, /message\.type === 'openFile'/);

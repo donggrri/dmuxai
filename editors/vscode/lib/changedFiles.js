@@ -356,7 +356,7 @@ function cardFor(message, turns) {
       return { ok: false, error: 'File open is unavailable.' };
     }
     if (!rootPath) {
-      return { ok: false, error: 'No active worktree or workspace root is available.' };
+      return { ok: false, error: 'No active project or workspace root is available.' };
     }
     const parts = splitRelative(options.requestPath);
     if (!parts) {
@@ -366,7 +366,7 @@ function cardFor(message, turns) {
     try {
       realRoot = fs.realpathSync(pathMod.resolve(rootPath));
     } catch (error) {
-      return { ok: false, error: 'No active worktree or workspace root is available.' };
+      return { ok: false, error: 'No active project or workspace root is available.' };
     }
     let current = realRoot;
     for (let i = 0; i < parts.length; i += 1) {
@@ -380,7 +380,7 @@ function cardFor(message, turns) {
       if (!exists) {
         const candidate = pathMod.join(current, ...parts.slice(i));
         if (!isInsideRoot(realRoot, candidate, pathMod)) {
-          return { ok: false, error: 'File is outside the active worktree.' };
+          return { ok: false, error: 'File is outside the active project.' };
         }
         return {
           ok: true,
@@ -394,10 +394,10 @@ function cardFor(message, turns) {
       try {
         realNext = fs.realpathSync(next);
       } catch (error) {
-        return { ok: false, error: 'File is outside the active worktree.' };
+        return { ok: false, error: 'File is outside the active project.' };
       }
       if (!isInsideRoot(realRoot, realNext, pathMod)) {
-        return { ok: false, error: 'File is outside the active worktree.' };
+        return { ok: false, error: 'File is outside the active project.' };
       }
       current = realNext;
     }

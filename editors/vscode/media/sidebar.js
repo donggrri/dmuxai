@@ -308,8 +308,8 @@
   }
 
   function renderWorktrees(worktrees) {
-    const model = worktrees || { title: 'Worktrees (0)', groups: [] };
-    ui.worktreesTitle.textContent = model.title || 'Worktrees (0)';
+    const model = worktrees || { title: 'Projects (0)', groups: [] };
+    ui.worktreesTitle.textContent = model.title || 'Projects (0)';
     clearElement(ui.worktreesList);
     (model.groups || []).forEach(function (group) {
       const wrap = document.createElement('div');
@@ -466,7 +466,7 @@
         const add = document.createElement('button');
         add.type = 'button';
         add.className = 'worktree-new';
-        add.textContent = '+ New in this worktree';
+        add.textContent = '+ New in this project';
         add.addEventListener('click', function () {
           post({
             type: 'newInWorktree',

@@ -480,7 +480,7 @@ describe('cursor sidebar changed files', () => {
       },
     });
     assert.equal(outside.ok, false);
-    assert.equal(outside.notice, 'File is outside the active worktree.');
+    assert.equal(outside.notice, 'File is outside the active project.');
     for (const requestPath of ['../secret', '/etc/passwd', 'src/../../etc/passwd', 'foo/../../../etc/passwd']) {
       const blocked = changed.resolveChangedPath({
         root: dir,
