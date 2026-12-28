@@ -105,3 +105,8 @@ Report vulnerabilities as described in [SECURITY.md](SECURITY.md) (repository **
 
 Be respectful in issues and reviews. Disagree on technical merits; keep discussion actionable
 and tied to specs and tests.
+
+## Code of Conduct
+
+Please read and follow our [Code of Conduct](CODE_OF_CONDUCT.md) in all community spaces.
+
